@@ -111,9 +111,9 @@ RTsql（**v0.2.0**）— 异步协程驱动的高性能嵌入式关系型数据�
 ## 仓库现场
 
 - **分支**: master
-- **提交基线**: 6824b3a6e77fbf980b2636f5d6de6cde3398273d
-- **ahead of origin**: 0
-- **工作区**: `.agents/memory/references.md`、`.agents/memory/improvements.md`、`.agents/docs/SNAPSHOT.md` 有未提交修改；`.agents/analysis/multi-file-owner-commit.md` 未入库。`openspec/changes/` 下无活跃 change。最新归档 `openspec/changes/archive/2026-11-24-ms55-index-node-lock/`。
+- **提交基线**: 225f092e4905c2919c63c9e38eddb1c64d2c6517
+- **ahead of origin**: 1
+- **工作区**: 干净。`openspec/changes/` 下无活跃 change。最新归档 `openspec/changes/archive/2026-11-24-ms55-index-node-lock/`。
 - **最新 tag**: 无
 
 ## 权威文档
