@@ -189,4 +189,33 @@ None
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+- 非阻塞 Minor：`decode_unsealed_frame` 在带 LSN 的内层完整解析、且内层 LSN 与信封 LSN 不一致时返回 `WalError::AuthFailed`。Act Response 自检已写明这条分支没有单独断言。现有 writer 不会写出这种帧；篡改覆盖的是 GCM 失败。这不使本 Cycle 的既有 Acceptance 失败。
+- 其余代码与 Act Response 一致。没有构成阻塞的 Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据。
+
+**Evidence**
+
+- Diff 范围是计划基点 `490989c79e97017f0b4683573908647cc2fc0aa0` 到 `0f1408d752d4111e7a812acf0263a8730930377d`。工作区干净，结论覆盖的代码在 Act 报告之后没有变化。
+- `PageCipher::seal` / `unseal` 的输出是 12 字节 nonce、密文和 16 字节 tag；AAD 不一致返回 `CryptoError::AuthFailed`。`encrypt_page` 与 `decrypt_page` 的函数体未改。crypto feature 下 `crypto` 模块为 `pub(crate)`。
+- 带 cipher 的 `write_batch` 与 `write_record` 写信封 `0xE1 | LSN u64 LE | nonce 12 | body_len u32 LE | body`。AAD 是 `rtsql.wal.frame.v1` 接信封 LSN 的 8 字节小端。`write_batch` 的内层是 `serialize_with_lsn(调用方 LSN)`，`write_record` 的内层是 `serialize()`，LSN 取写入时的文件末尾。落盘长度比内层多 41。`flush_locked` 用 `framed_len` 推进下一条偏移，并把该偏移交给 writer。`bytes_appended` 累加实际落盘长度。`rewrite_truncate` 的函数体未改，AAD 使用信封里的 LSN。
+- 带 cipher 的 reader 在首字节为 `0xE1` 时只解信封。长度不够是 `IncompleteRecord`。GCM 失败是 `AuthFailed`，该路径没有明文回退。旧布局内层的记录 LSN 取信封 LSN。其他首字节走原有明文解析。不带 cipher 的 `open`、`write_batch`、`write_record` 仍写内层明文。
+- `open_internal` 在存储收成 trait 对象之前取出 `FileStorage::page_cipher`。读写打开仍先 `open_or_init`，再经 `open_with_io_failpoint_and_cipher` 建 writer，并用 `full_recover_with_cipher` 恢复。`full_recover` 的原签名转调且不带 cipher。位点仍调用 `read_site_file`。`CheckpointManager::new` 不接收 cipher。
+- `assert_no_pending_wal` 使用同一把 cipher，只读打开不重放。密封认证失败时用这份 `FileStorage` 读页 0；`page_count()` 保存的是页数，为 0 时返回 `WalError("authentication failed")`。页失败是 `InvalidKey` 时打开结果是 `InvalidKey`；页读成功时结果是同一条认证失败。该读取不经过 BufferPool，也不写页。非 checkpoint 记录仍返回 `WalPendingRecovery`。
+- 测试断言对准 Acceptance：`encrypted_wal_hides_row_and_replays` 在 close 前检查 `.wal` 不含 `sidecar-secret-row`，重开后能查到该行，位点长度为 24。`wrong_key_readonly_sealed_wal_is_invalid_key` 断言 `InvalidKey`。`tampered_sealed_wal_open_is_not_invalid_key` 断言读写打开失败且不是 `InvalidKey`。`key_tampered_sealed_wal_exit_1` 断言退出码 1，且 stderr 含 `authentication failed`。`plaintext_frames_appended_to_sealed_wal_replay` 用无 cipher 的 `WalWriter::open` 追加 `BeginTxn`、`Insert`、`CommitTxn`，再以正确密钥打开并查到该行。`companion_files_stay_in_existing_plaintext_format` 仍断言 `site.len() == 24`，本 diff 未改该测试。`seal_roundtrip_binds_aad`、`sealed_frame_hides_payload_and_legacy_frame_still_parses` 和 `plaintext_append_frame_bytes_unchanged` 覆盖 T1 与 T2 的先行断言。
+- Persisted Evidence 为 none，不要求 `evidence/` 目录。
+- 验证沿用 Act Response「验证」一节对最终代码的报告：7 条命令均退出码 0，分别是 crypto 库测试 9 passed、`wal::` 21 passed、`encryption_test` 12 passed、`readonly_session_test` 15 passed、`key_wrong_key_exit_5` 1 passed、`key_tampered_sealed_wal_exit_1` 1 passed，以及 `cargo check --offline --tests --no-default-features`。代码与这些结论没有矛盾，本次没有重跑。
+
+**Follow-up Decision**
+
+既有 Acceptance 已满足。上面的 Minor 不需要当前 Cycle 修复，也不需要新的执行依据。Iteration Plan 保持不变。没有 Issue 候选。本次审查不展开 Iteration 001；T4 与 T5 仍只在 change `tasks.md` 的 Map 中。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None
