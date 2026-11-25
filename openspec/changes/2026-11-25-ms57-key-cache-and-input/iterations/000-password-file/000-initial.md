@@ -137,24 +137,34 @@ None
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-<基于代码、diff 和验证证据的发现；区分阻塞 Acceptance 与非阻塞 Minor finding，偏差原因（Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据）并入本节>
+- 非阻塞 Minor：密码文件去掉换行后不是 UTF-8 时，`resolve_password` 返回 `General`，消息含 `failed to read password file`、路径和 `password is not valid UTF-8`。`RTSQL_KEY` 已设置但不是 Unicode 时返回 `General("RTSQL_KEY is not valid Unicode")`。这是 Plan 遗漏的编码边界。打开面仍接收 `&str`，剩余字节要成为 `String`，非 Unicode 环境变量也不能当成未设置。Act Response 已写明这两条，并且没有专门测试。这不使本 Cycle 的既有 Acceptance 失败。
+- 其余代码与 Act Response 一致。`rtsql_key_env_is_empty` 和 `memory_key_channel_present` 只判断 `RTSQL_KEY` 是否为空、是否设置。口令字符串仍只由 `resolve_password` 产生，密码文件仍只由它读取。这同时满足分派前的空值拒绝、`:memory:` 在读文件前看变量是否设置，以及 `list`、`delete`、`completions` 不调用 `resolve_password`，与 Risks and Notes 一致。
+- 没有构成阻塞的 Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据。
 
 **Evidence**
 
-<文件、符号、命令和输出；沿用 Act Response 未失效结论时注明来源>
+- Diff 范围是 merge-base `d825a5cee5691ebe52b6a7c19c46bb85623e0e03` 到 `46c2aa6aec086b42c7d057c5b056b0670ad60ad0`。产品改动只在 `src/cli/mod.rs`、`src/storage/file_storage.rs`、`tests/cli_test.rs`。工作区干净，结论覆盖的代码在 Act 报告之后没有变化。
+- `CliArgs.key` 已去掉 `env = "RTSQL_KEY"`。`--password-file` 是全局参数，`allow_hyphen_values` 使路径 `-` 进入 `resolve_password`。两个字段的文档注释都写了 `RTSQL_KEY` 和优先级。
+- `resolve_password` 在 `--key` 为 `Some` 时直接返回该字符串，不读文件。`Some("")`、空文件、只剩换行，以及没有更高通道时的空 `RTSQL_KEY`，都是 `Usage("key must not be empty")`。路径 `-` 返回规定的 Usage，不读标准输入。读失败是 `General`，消息含 `failed to read password file` 和路径。只去掉一处末尾换行：先 `\r\n`，否则 `\n`。
+- `execute_command` 在分派前拒绝 `--key ""`，以及没有 `--key` 也没有 `--password-file` 时的空 `RTSQL_KEY`。`list`、`delete`、`completions` 不调用 `resolve_password`。主命令缺 `<db>` 或 `<sql>` 时不读文件。子命令的 `--readonly` 拒绝和生命周期子命令的 `:memory:` 拒绝都在读文件之前。`new_db` 在收到口令之后才 `create_dir_all`。
+- 主命令和 `import :memory:` 共用 `memory_key_channel_present` 与 `memory_key_usage`。文案是 `:memory: does not support --key / --password-file / RTSQL_KEY (an in-memory database is never encrypted)`。`schema :memory:` 仍由 `lifecycle_db_target` 在读文件前拒绝。`execute_main_command` 把同一份口令交给打开和 ATTACH；`run_sql` 把这份口令传给 `attach_database`。打开函数仍是 `open_with_lock_wait` 与 `open_readonly_with_lock_wait` 的 `Option<&str>`。
+- crypto 缺钥字符串是 `database is encrypted, supply --key, --password-file, or RTSQL_KEY: {path}`，经 `open_error_status` 加成 `invalid key: {detail}`，退出码 5。`no-crypto` 的 `encryption is not available in this build` 未改。`try_lock_with_backoff` 仍在 `validate_header` 之前。没有 `keys/`，没有新的派生，没有 `key` 子命令，`delete` 仍不接收口令。
+- 测试走 `CARGO_BIN_EXE_rtsql`。`key_password_file_opens_encrypted_database` 断言 SELECT、`schema`、`checkpoint` 退出码 0，且 `--help` 含 `--password-file` 与 `RTSQL_KEY`。`key_password_file_precedence` 断言文件高于错误的 `RTSQL_KEY`，`--key` 高于不存在的文件。`key_password_file_rejects_empty_missing_and_dash` 断言空文件和只含 `\n` 退出码 2，`pw\r\n` 退出码 0，`pw \n` 与 `pw\nextra` 退出码 5，缺失路径退出码 1 且 stderr 含路径，`-` 在 stdin 管道仍打开时退出码 2。`key_password_file_memory_rejected` 用并不存在的密码文件断言主命令和 `import :memory:` 退出码 2、stderr 含 `:memory:`、没有数据库文件和 `keys/`。`key_missing_exit_5_names_flag` 增加了 `--password-file`。`import_input_surface_test` 未改，仍断言 `does not support --key`，新文案包含这句。
+- Persisted Evidence 为 none，不要求 `evidence/` 目录。
+- 验证沿用 Act Response「验证」一节对最终代码的报告：先行测试退出码 101，失败点是 `unexpected argument '--password-file'`。实现后 `cargo test --test cli_test -- --test-threads=1` 退出码 0，132 passed，0 failed，2 ignored；`cargo test --test import_input_surface_test -- --test-threads=1` 退出码 0，12 passed，0 failed。代码与这些结论没有矛盾，本次没有重跑。
 
 **Follow-up Decision**
 
-<为何接受、为何留在当前 Cycle 修复、为何创建 rework Cycle，或为何必须重新规划>
+既有 Acceptance 已满足。上面的 Minor 不需要当前 Cycle 修复，也不需要新的执行依据。Iteration Plan 保持不变。没有 Issue 候选。本次审查不展开 Iteration 001；T2 与 T3 仍只在 change `tasks.md` 的 Map 中。
 
 **Next Cycle**
 
-<`rework-required` 或 `replan-required` 创建的同一 Iteration 后继 Cycle；当前 Cycle 修复或没有后继时写 None>
+None
 
 **Next Iteration**
 
-<仅在当前 Iteration 被接受后记录下一逻辑 Iteration 路径；没有则写 None>
+None
