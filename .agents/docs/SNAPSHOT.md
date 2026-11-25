@@ -111,8 +111,8 @@ RTsql（**v0.2.0**）— 异步协程驱动的高性能嵌入式关系型数据�
 ## 仓库现场
 
 - **分支**: master
-- **提交基线**: 988b43449e610714e11b1011209e1bc5b1fa99cc
-- **ahead of origin**: 11
+- **提交基线**: 71801a0ccfbda8e6d662a9f762b508233224da60
+- **ahead of origin**: 24
 - **工作区**: 干净。`openspec/changes/` 下无活跃 change。最新归档 `openspec/changes/archive/2026-11-25-ms57-key-cache-and-input/`。
 - **最新 tag**: 无
 
