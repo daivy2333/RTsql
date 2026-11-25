@@ -111,8 +111,8 @@ RTsql（**v0.2.0**）— 异步协程驱动的高性能嵌入式关系型数据�
 ## 仓库现场
 
 - **分支**: master
-- **提交基线**: 225f092e4905c2919c63c9e38eddb1c64d2c6517
-- **ahead of origin**: 1
+- **提交基线**: 988b43449e610714e11b1011209e1bc5b1fa99cc
+- **ahead of origin**: 11
 - **工作区**: 干净。`openspec/changes/` 下无活跃 change。最新归档 `openspec/changes/archive/2026-11-25-ms56-sidecar-confidentiality/`。
 - **最新 tag**: 无
 
