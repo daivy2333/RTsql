@@ -698,6 +698,33 @@ impl RecoveryManager {
         buffer_pool: Arc<BufferPool>,
         table_manager: Arc<TableManager>,
     ) -> Result<RecoveryResult, WalError> {
+        Self::full_recover_inner(
+            db_path,
+            buffer_pool,
+            table_manager,
+            #[cfg(feature = "crypto")]
+            None,
+        )
+        .await
+    }
+
+    /// 生产读写打开使用的入口。只把密钥交给 WAL reader；位点仍走 `read_site_file`。
+    #[cfg(feature = "crypto")]
+    pub(crate) async fn full_recover_with_cipher(
+        db_path: &Path,
+        buffer_pool: Arc<BufferPool>,
+        table_manager: Arc<TableManager>,
+        cipher: Option<Arc<crate::storage::crypto::PageCipher>>,
+    ) -> Result<RecoveryResult, WalError> {
+        Self::full_recover_inner(db_path, buffer_pool, table_manager, cipher).await
+    }
+
+    async fn full_recover_inner(
+        db_path: &Path,
+        buffer_pool: Arc<BufferPool>,
+        table_manager: Arc<TableManager>,
+        #[cfg(feature = "crypto")] cipher: Option<Arc<crate::storage::crypto::PageCipher>>,
+    ) -> Result<RecoveryResult, WalError> {
         let wal_path = db_path.with_extension("wal");
 
         if !wal_path.exists() {
@@ -719,6 +746,9 @@ impl RecoveryManager {
         // 的位点只作废 lsn 过滤，水位仍 ≤ 真实历史 max，推进分配器恒安全
         let checkpoint_tx_watermark = site.and_then(|s| s.tx_watermark);
 
+        #[cfg(feature = "crypto")]
+        let mut reader = WalReader::open_with_cipher(&wal_path, cipher)?;
+        #[cfg(not(feature = "crypto"))]
         let mut reader = WalReader::open(&wal_path)?;
         let records = reader.read_all_with_lsn()?;
 

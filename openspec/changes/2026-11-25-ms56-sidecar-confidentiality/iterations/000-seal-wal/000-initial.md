@@ -130,6 +130,63 @@ PASS。审查计划的 11 项都通过，RTM 没有 Missing 或 Simplified。这
 
 ## Act Response
 
+- Status: reported
+
+### 实际改动
+
+- `src/storage/crypto.rs`：`PageCipher::seal` / `unseal`。输出为 `12 字节 OsRng nonce || AES-GCM 密文 || 16 字节 tag`。AAD 不一致返回 `CryptoError::AuthFailed`。`encrypt_page` / `decrypt_page` 未改。
+- `src/storage/mod.rs`：crypto feature 下 `crypto` 模块改为 `pub(crate)`，`PageCipher` 对本 crate 可见。
+- `src/wal/record.rs`：`WalError::AuthFailed`，Display 为 `authentication failed`。crypto feature 下增加 `SEALED_FRAME_MAGIC`、`SEALED_FRAME_OVERHEAD`、`wal_frame_aad`。
+- `src/wal/writer.rs`：`open_with_io_failpoint_and_cipher`、`framed_len`、`seal_wal_frame`。带 cipher 时 `write_batch` 与 `write_record` 写信封 `0xE1 | LSN u64 LE | nonce | body_len | body`。`write_batch` 的内层是 `serialize_with_lsn(调用方给出的 LSN)`，`write_record` 的内层仍是 `serialize()`，其 LSN 取写入时的文件末尾。`bytes_appended` 累加落盘长度。`rewrite_truncate` 未改。单元测试用的 `open_with_cipher` 只在 `cfg(test)` 下存在。
+- `src/wal/reader.rs`：`open_with_cipher`。首字节 `0xE1` 时只解信封；长度不够是 `IncompleteRecord`；GCM 失败或带 LSN 内层与信封 LSN 不一致是 `AuthFailed`，不回退明文解析。旧布局内层的记录 LSN 取信封 LSN。其他首字节走原有明文解析。
+- `src/wal/buffer.rs`：`flush_locked` 用 `framed_len` 推进下一条偏移，并把该起始偏移交给 writer。
+- `src/storage/file_storage.rs`：`page_cipher`，在收成 trait 对象之前交出已持有的 `Option<Arc<PageCipher>>`。
+- `src/database.rs`：`open_internal` 取出这把密钥。读写打开仍先 `open_or_init`，再经 `open_with_io_failpoint_and_cipher` 建 writer，并用 `full_recover_with_cipher` 恢复。`assert_no_pending_wal` 改为 async，用同一把密钥解析 WAL；密封认证失败时用这份 `FileStorage` 读页 0，不写回。页失败是 `InvalidKey` 则打开结果是 `InvalidKey`；页读成功或 `page_count == 0` 时结果是 `WalError("authentication failed")`。不把 cipher 交给 `CheckpointManager`。
+- `src/wal/recovery.rs`：原 `full_recover` 签名不变，转调 `full_recover_inner` 且不带 cipher。新入口 `full_recover_with_cipher` 只把 cipher 交给 WAL reader。位点仍调用 `read_site_file`。
+- 测试：`seal_roundtrip_binds_aad`；`sealed_frame_hides_payload_and_legacy_frame_still_parses`；`plaintext_append_frame_bytes_unchanged`；`encrypted_wal_hides_row_and_replays`；`wrong_key_readonly_sealed_wal_is_invalid_key`；`readonly_sealed_checkpoint_reads_committed_row`；`tampered_sealed_wal_open_is_not_invalid_key`；`plaintext_frames_appended_to_sealed_wal_replay`；`key_tampered_sealed_wal_exit_1`。
+
+### 与计划的偏差
+
+- 方法名选 `seal` / `unseal`。被替代方案是把 `encrypt_page` 改成调用同一密封函数。未采用，因为本任务禁止改变 4124 字节页记录。
+- crypto 导出选 `pub(crate) mod crypto`。被替代方案是只再导出 `PageCipher`。模块导出让 WAL 能使用 `PageCipher` 和 `CryptoError`，符合「mod.rs 的 crypto feature 导出」。
+- 密封 `write_batch` 把调用方传入的 LSN 写入信封，不在 writer 里重新 seek。`flush_locked` 用落盘长度算出这个偏移并传入，因此它就是该帧写入时的文件起始偏移。`write_record` 没有调用方 LSN，仍在文件末尾读取。被替代方案是 `write_batch` 忽略元组里的 LSN 自行 seek。未采用，因为计划要求把同一个起始偏移交给 writer，且明文 `write_batch` 本来就嵌入调用方 LSN。
+- 只读认证仲裁读页 0。`page_count == 0` 视为没有可鉴别的页。页读取若返回 `InvalidKey` 以外的错误，原样传播，不改写成认证失败。被替代方案是把任何非 `InvalidKey` 都当成无法鉴别并返回认证失败。未采用，因为计划只把「页读成功」和「没有可鉴别的页」规定为认证失败。
+
+### 自检
+
+- 发现：`cargo check --offline --tests --no-default-features` 首次退出码 0，但 lib test 有 3 条警告（`WalReader`、`Arc`、`contains_secret` 在关闭 crypto feature 时未使用）。已把这三处收进 `cfg(feature = "crypto")`。复查该 check 退出码 0，且不再有 rustc 警告。随后重跑 `cargo test --lib wal:: -- --test-threads=1`：21 passed，0 failed，退出码 0。
+- 遗留 Minor：内层 LSN 与信封 LSN 不一致的 `AuthFailed` 分支已实现，没有单独断言。现有 writer 不会写出这种帧；篡改覆盖的是 GCM 失败。
+
+### 验证
+
+先行测试：
+
+- T1 RED：`cargo test --lib seal_roundtrip_binds_aad -- --test-threads=1`。退出码 101。`PageCipher::seal` / `unseal` 不存在，测试未运行。
+- T1 GREEN：`cargo test --lib seal_roundtrip_binds_aad -- --test-threads=1`。1 passed，0 failed，退出码 0。随后 `cargo test --lib page_roundtrip -- --test-threads=1`。1 passed，0 failed，退出码 0。
+- T2 RED：`cargo test --lib sealed_frame_hides_payload_and_legacy_frame_still_parses -- --test-threads=1`。退出码 101。`open_with_cipher` 不存在，测试未运行。
+- T2 GREEN：见下面第 2 条。两条新测试包含在 21 条里并且通过。
+- T3 RED：`cargo test --test encryption_test encrypted_wal_hides_row_and_replays -- --test-threads=1`。退出码 101。0 passed，1 failed。失败断言是 close 前的 `.wal` 仍含 `sidecar-secret-row`。
+
+最终代码上的 Verification，均带 `--test-threads=1`，按顺序执行：
+
+1. `cargo test --lib storage::crypto::tests`。9 passed，0 failed，退出码 0。
+2. `cargo test --lib wal::`。警告修复后重跑：21 passed，0 failed，退出码 0。含 `test_site_roundtrip_carries_watermark`。
+3. `cargo test --test encryption_test`。12 passed，0 failed，退出码 0。含 `companion_files_stay_in_existing_plaintext_format` 的 24 字节断言、只读查行、篡改后不是 `InvalidKey`、明文帧追加后能查到该行。
+4. `cargo test --test readonly_session_test`。15 passed，0 failed，退出码 0。
+5. `cargo test --test cli_test key_wrong_key_exit_5`。1 passed，0 failed，退出码 0。
+6. `cargo test --test cli_test key_tampered_sealed_wal_exit_1`。1 passed，0 failed，退出码 0。
+7. `cargo check --offline --tests --no-default-features`。警告修复后重跑，退出码 0，无 rustc 警告。
+
+第 1、3、4、5、6 条在测试模块警告修复之前已经通过。该修复只给测试导入和辅助函数加了 `cfg(feature = "crypto")`，并改了一条 `cfg(test)` 注释，没有改这些命令编译到的产品代码。
+
+### Experience Candidates
+
+None
+
+### 未解决问题
+
+无。Iteration 001 未展开。
+
 ## Plan Review
 
 - Review Result: pending

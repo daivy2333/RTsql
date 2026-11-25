@@ -3640,6 +3640,62 @@ fn key_wrong_key_exit_5() {
     );
 }
 
+/// 篡改密封 WAL 帧后查询：退出码 1，stderr 含 `authentication failed`
+#[test]
+fn key_tampered_sealed_wal_exit_1() {
+    let dir = fixture();
+    let out = run_cli(dir.path(), &["new", "--key", "pw", "sealed"]);
+    assert_eq!(out.code, Some(0), "new failed: {}", out.stderr);
+    let out = run_cli(
+        dir.path(),
+        &[
+            "--key",
+            "pw",
+            "sealed",
+            "CREATE TABLE t (id INT PRIMARY KEY, note STRING)",
+        ],
+    );
+    assert_eq!(out.code, Some(0), "create failed: {}", out.stderr);
+    let out = run_cli(
+        dir.path(),
+        &[
+            "--key",
+            "pw",
+            "sealed",
+            "INSERT INTO t VALUES (1, 'sidecar-secret-row')",
+        ],
+    );
+    assert_eq!(out.code, Some(0), "insert failed: {}", out.stderr);
+
+    let wal_path = dir.path().join("db/sealed.wal");
+    let mut wal = fs::read(&wal_path).expect("sealed wal exists");
+    assert_eq!(
+        wal.first().copied(),
+        Some(0xE1),
+        "expected a sealed frame at the start of the wal"
+    );
+    let last = wal.len() - 1;
+    wal[last] ^= 0x01;
+    fs::write(&wal_path, wal).unwrap();
+
+    let out = run_cli(
+        dir.path(),
+        &["--key", "pw", "sealed", "SELECT note FROM t"],
+    );
+    assert_eq!(
+        out.code,
+        Some(1),
+        "tampered sealed wal must exit 1: {} / {}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("authentication failed"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
 /// (5) 加密库无钥打开：exit 5 且消息点名 `--key`
 #[test]
 fn key_missing_exit_5_names_flag() {

@@ -3,6 +3,10 @@
 //! 负责将 WAL 记录持久化到磁盘
 
 use super::record::{WalError, WalRecord};
+#[cfg(feature = "crypto")]
+use super::record::{wal_frame_aad, SEALED_FRAME_MAGIC, SEALED_FRAME_OVERHEAD};
+#[cfg(feature = "crypto")]
+use crate::storage::crypto::{PageCipher, NONCE_SIZE};
 use crate::storage::{consume_io_failpoint, IoFailPoint, IoFailPointSlot};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -35,6 +39,9 @@ pub struct WalWriter {
     /// MS33 Iter001（T2.1）：受控 I/O 失败开关单元——`Database` 打开时分发
     /// 同一单元（`open_with_io_failpoint`），未接线时保持空开关。
     io_failpoint: IoFailPointSlot,
+    /// 加密库打开时持有的页密钥。`None` 时帧字节与明文库相同。
+    #[cfg(feature = "crypto")]
+    cipher: Option<Arc<PageCipher>>,
 }
 
 impl WalWriter {
@@ -48,6 +55,38 @@ impl WalWriter {
     pub(crate) fn open_with_io_failpoint(
         db_path: &std::path::Path,
         io_failpoint: IoFailPointSlot,
+    ) -> Result<Self, WalError> {
+        Self::open_inner(
+            db_path,
+            io_failpoint,
+            #[cfg(feature = "crypto")]
+            None,
+        )
+    }
+
+    /// 单元测试用的无失败开关入口。生产路径用 [`Self::open_with_io_failpoint_and_cipher`]。
+    #[cfg(all(feature = "crypto", test))]
+    pub(crate) fn open_with_cipher(
+        db_path: &std::path::Path,
+        cipher: Option<Arc<PageCipher>>,
+    ) -> Result<Self, WalError> {
+        Self::open_with_io_failpoint_and_cipher(db_path, Arc::new(Mutex::new(None)), cipher)
+    }
+
+    /// 生产读写路径使用的入口：失败开关与页密钥一起注入。
+    #[cfg(feature = "crypto")]
+    pub(crate) fn open_with_io_failpoint_and_cipher(
+        db_path: &std::path::Path,
+        io_failpoint: IoFailPointSlot,
+        cipher: Option<Arc<PageCipher>>,
+    ) -> Result<Self, WalError> {
+        Self::open_inner(db_path, io_failpoint, cipher)
+    }
+
+    fn open_inner(
+        db_path: &std::path::Path,
+        io_failpoint: IoFailPointSlot,
+        #[cfg(feature = "crypto")] cipher: Option<Arc<PageCipher>>,
     ) -> Result<Self, WalError> {
         let wal_path = db_path.with_extension("wal");
 
@@ -65,16 +104,28 @@ impl WalWriter {
             bytes_appended: AtomicU64::new(0),
             checkpoint_bytes_threshold: AtomicU64::new(DEFAULT_CHECKPOINT_BYTES),
             io_failpoint,
+            #[cfg(feature = "crypto")]
+            cipher,
         })
+    }
+
+    /// 一条记录的落盘长度。带密钥时比 `serialize_with_lsn` 多 41 字节。
+    pub(crate) fn framed_len(&self, plain_len: u64) -> u64 {
+        #[cfg(feature = "crypto")]
+        if self.cipher.is_some() {
+            return plain_len + SEALED_FRAME_OVERHEAD;
+        }
+        plain_len
     }
 
     /// 写入 WAL 记录（异步包装）
     pub async fn write_record(&self, record: WalRecord) -> Result<u64, WalError> {
-        let buf = record.serialize();
-        let frame_len = buf.len() as u64;
+        let inner = record.serialize();
         let file = Arc::clone(&self.file);
+        #[cfg(feature = "crypto")]
+        let cipher = self.cipher.clone();
 
-        let lsn = spawn_blocking(move || {
+        let (lsn, frame_len) = spawn_blocking(move || {
             let mut file = file.lock().unwrap();
 
             // Seek to end to get correct LSN
@@ -85,10 +136,20 @@ impl WalWriter {
                 .stream_position()
                 .map_err(|e| WalError::IoError(e.to_string()))?;
 
+            #[cfg(feature = "crypto")]
+            let buf = if let Some(cipher) = cipher.as_deref() {
+                seal_wal_frame(cipher, lsn, &inner)
+            } else {
+                inner
+            };
+            #[cfg(not(feature = "crypto"))]
+            let buf = inner;
+            let frame_len = buf.len() as u64;
+
             file.write_all(&buf)
                 .map_err(|e| WalError::IoError(e.to_string()))?;
 
-            Ok(lsn)
+            Ok((lsn, frame_len))
         })
         .await
         .map_err(|e| WalError::IoError(e.to_string()))??;
@@ -239,13 +300,23 @@ impl WalWriter {
     pub async fn write_batch(&self, records: Vec<(u64, WalRecord)>) -> Result<(), WalError> {
         let file = Arc::clone(&self.file);
         let count = records.len() as u64;
+        #[cfg(feature = "crypto")]
+        let cipher = self.cipher.clone();
 
         let appended = spawn_blocking(move || {
             let mut file = file.lock().unwrap();
             let mut appended = 0u64;
 
             for (lsn, record) in &records {
-                let buf = record.serialize_with_lsn(*lsn);
+                let inner = record.serialize_with_lsn(*lsn);
+                #[cfg(feature = "crypto")]
+                let buf = if let Some(cipher) = cipher.as_deref() {
+                    seal_wal_frame(cipher, *lsn, &inner)
+                } else {
+                    inner
+                };
+                #[cfg(not(feature = "crypto"))]
+                let buf = inner;
                 file.write_all(&buf)
                     .map_err(|e| WalError::IoError(e.to_string()))?;
                 appended += buf.len() as u64;
@@ -264,5 +335,122 @@ impl WalWriter {
         // 同源——该批各帧序列化长度之和。
         self.bytes_appended.fetch_add(appended, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+/// 信封 `0xE1 | LSN u64 LE | nonce 12 | body_len u32 LE | body`。
+/// `body` 是 GCM 输出（密文 + tag），AAD 绑定写入时的文件起始偏移。
+#[cfg(feature = "crypto")]
+fn seal_wal_frame(cipher: &PageCipher, lsn: u64, inner: &[u8]) -> Vec<u8> {
+    let sealed = cipher.seal(&wal_frame_aad(lsn), inner);
+    let nonce = &sealed[..NONCE_SIZE];
+    let body = &sealed[NONCE_SIZE..];
+    let mut frame = Vec::with_capacity(inner.len() + SEALED_FRAME_OVERHEAD as usize);
+    frame.push(SEALED_FRAME_MAGIC);
+    frame.extend_from_slice(&lsn.to_le_bytes());
+    frame.extend_from_slice(nonce);
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(body);
+    debug_assert_eq!(
+        frame.len() as u64,
+        inner.len() as u64 + SEALED_FRAME_OVERHEAD
+    );
+    frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WalWriter;
+    use crate::storage::RowId;
+    use crate::wal::record::WalRecord;
+    #[cfg(feature = "crypto")]
+    use crate::wal::reader::WalReader;
+    #[cfg(feature = "crypto")]
+    use std::sync::Arc;
+    use tempfile::NamedTempFile;
+
+    const SECRET: &[u8] = b"sidecar-secret-row";
+
+    fn secret_insert() -> WalRecord {
+        WalRecord::Insert {
+            tx_id: 7,
+            table_name: "sidecar".into(),
+            row_id: RowId::new(1, 0),
+            tuple_data: SECRET.to_vec(),
+        }
+    }
+
+    #[cfg(feature = "crypto")]
+    fn contains_secret(bytes: &[u8]) -> bool {
+        bytes.windows(SECRET.len()).any(|window| window == SECRET)
+    }
+
+    #[cfg(feature = "crypto")]
+    #[tokio::test]
+    async fn sealed_frame_hides_payload_and_legacy_frame_still_parses() {
+        use crate::storage::crypto::PageCipher;
+
+        let cipher = Arc::new(PageCipher::new([9u8; 32]));
+        let record = secret_insert();
+
+        let sealed_db = NamedTempFile::new().unwrap();
+        let sealed_writer =
+            WalWriter::open_with_cipher(sealed_db.path(), Some(Arc::clone(&cipher))).unwrap();
+        sealed_writer
+            .write_batch(vec![(0, record.clone())])
+            .await
+            .unwrap();
+        drop(sealed_writer);
+
+        let sealed_wal = sealed_db.path().with_extension("wal");
+        let sealed_bytes = std::fs::read(&sealed_wal).unwrap();
+        assert!(
+            !contains_secret(&sealed_bytes),
+            "sealed wal must not contain the row text"
+        );
+
+        let mut reader = WalReader::open_with_cipher(&sealed_wal, Some(Arc::clone(&cipher))).unwrap();
+        assert_eq!(
+            reader.read_next_with_lsn().unwrap(),
+            Some((0, record.clone()))
+        );
+
+        let plain_db = NamedTempFile::new().unwrap();
+        let plain_writer = WalWriter::open(plain_db.path()).unwrap();
+        plain_writer
+            .write_batch(vec![(0, record.clone())])
+            .await
+            .unwrap();
+        let plain_wal = plain_db.path().with_extension("wal");
+        let plain_bytes = std::fs::read(&plain_wal).unwrap();
+        assert!(
+            contains_secret(&plain_bytes),
+            "plaintext wal must still contain the row text"
+        );
+
+        let sealed_len = sealed_bytes.len() as u64;
+        let append_writer = WalWriter::open(sealed_db.path()).unwrap();
+        append_writer
+            .write_batch(vec![(sealed_len, record.clone())])
+            .await
+            .unwrap();
+        let mixed = std::fs::read(&sealed_wal).unwrap();
+        assert!(contains_secret(&mixed));
+
+        assert_eq!(
+            reader.read_next_with_lsn().unwrap(),
+            Some((sealed_len, record))
+        );
+    }
+
+    #[tokio::test]
+    async fn plaintext_append_frame_bytes_unchanged() {
+        let db = NamedTempFile::new().unwrap();
+        let writer = WalWriter::open(db.path()).unwrap();
+        let record = secret_insert();
+        let lsn = 0u64;
+        writer.write_batch(vec![(lsn, record.clone())]).await.unwrap();
+        let bytes = std::fs::read(db.path().with_extension("wal")).unwrap();
+        assert_eq!(bytes, record.serialize_with_lsn(lsn));
     }
 }

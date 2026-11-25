@@ -12,6 +12,7 @@ use rtsql::database::Database;
 use rtsql::network::protocol::{to_response, Response};
 use rtsql::storage::StorageError;
 use rtsql::transaction::IsolationLevel;
+use rtsql::wal::{WalReader, WalRecord, WalWriter};
 use tempfile::tempdir;
 
 const KEY: &str = "pw";
@@ -280,4 +281,252 @@ async fn plaintext_dump_to_encrypted_target_migration() {
         "target scan",
     );
     assert_eq!(src_rows, dst_rows);
+}
+
+const SECRET_ROW: &str = "sidecar-secret-row";
+
+fn wal_contains_secret(path: &std::path::Path) -> bool {
+    let wal = std::fs::read(path.with_extension("wal")).unwrap();
+    let secret = SECRET_ROW.as_bytes();
+    wal.windows(secret.len()).any(|window| window == secret)
+}
+
+/// 加密库提交后的 `.wal` 不含行文本；close 再重开仍能查到该行，位点仍是 24 字节。
+#[tokio::test]
+async fn encrypted_wal_hides_row_and_replays() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("enc.db");
+    {
+        let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY))
+            .await
+            .unwrap();
+        let created = to_response(
+            db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, note STRING)")
+                .await,
+        );
+        assert!(
+            !matches!(created, Response::Error { .. }),
+            "create table failed: {created:?}"
+        );
+        assert_affected(
+            to_response(
+                db.execute_sql(&format!("INSERT INTO t VALUES (1, '{SECRET_ROW}')"))
+                    .await,
+            ),
+            "insert",
+            1,
+        );
+        assert!(
+            !wal_contains_secret(&path),
+            "sealed wal must not contain the row text before close"
+        );
+        db.close().await.unwrap();
+    }
+    let site = std::fs::read(path.with_extension("checkpoint")).unwrap();
+    assert_eq!(site.len(), 24, "checkpoint site stays 24 bytes");
+    let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY))
+        .await
+        .unwrap();
+    let scan = rows(
+        to_response(db.execute_sql("SELECT note FROM t").await),
+        "reopen scan",
+    );
+    assert_eq!(scan, vec![vec![serde_json::json!(SECRET_ROW)]]);
+}
+
+/// 干净关闭后的密封 WAL，错误密钥只读打开仍是 `InvalidKey`。
+#[tokio::test]
+async fn wrong_key_readonly_sealed_wal_is_invalid_key() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("enc.db");
+    {
+        let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY))
+            .await
+            .unwrap();
+        create_t(&db).await;
+        assert_affected(
+            to_response(db.execute_sql("INSERT INTO t VALUES (1, 10)").await),
+            "insert",
+            1,
+        );
+        db.close().await.unwrap();
+    }
+    let err = match Database::open_readonly_with_key(&path, Some("wrong")).await {
+        Err(e) => e,
+        Ok(_) => panic!("expected InvalidKey for wrong readonly key"),
+    };
+    assert!(
+        matches!(err, StorageError::InvalidKey(_)),
+        "got: {err:?}"
+    );
+}
+
+/// 正确密钥只读打开干净关闭的加密库，能查到已提交的行。
+#[tokio::test]
+async fn readonly_sealed_checkpoint_reads_committed_row() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("enc.db");
+    {
+        let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY))
+            .await
+            .unwrap();
+        let created = to_response(
+            db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, note STRING)")
+                .await,
+        );
+        assert!(
+            !matches!(created, Response::Error { .. }),
+            "create table failed: {created:?}"
+        );
+        assert_affected(
+            to_response(
+                db.execute_sql(&format!("INSERT INTO t VALUES (1, '{SECRET_ROW}')"))
+                    .await,
+            ),
+            "insert",
+            1,
+        );
+        db.close().await.unwrap();
+    }
+    let db = Database::open_readonly_with_key(&path, Some(KEY))
+        .await
+        .unwrap();
+    let scan = rows(
+        to_response(db.execute_sql("SELECT note FROM t").await),
+        "readonly scan",
+    );
+    assert_eq!(scan, vec![vec![serde_json::json!(SECRET_ROW)]]);
+}
+
+/// 翻转密封帧 1 字节后，读写打开失败，且错误不是 `InvalidKey`。
+#[tokio::test]
+async fn tampered_sealed_wal_open_is_not_invalid_key() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("enc.db");
+    {
+        let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY))
+            .await
+            .unwrap();
+        create_t(&db).await;
+        assert_affected(
+            to_response(db.execute_sql("INSERT INTO t VALUES (1, 10)").await),
+            "insert",
+            1,
+        );
+        db.close().await.unwrap();
+    }
+    let wal_path = path.with_extension("wal");
+    let mut wal = std::fs::read(&wal_path).unwrap();
+    assert_eq!(wal.first().copied(), Some(0xE1), "checkpoint marker is sealed");
+    let last = wal.len() - 1;
+    wal[last] ^= 0x01;
+    std::fs::write(&wal_path, wal).unwrap();
+    let err = match Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY)).await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("expected sealed-frame authentication failure"),
+    };
+    assert!(
+        !matches!(err, StorageError::InvalidKey(_)),
+        "tampered frame must not be InvalidKey, got: {err:?}"
+    );
+}
+
+/// 把明文库里已提交的 Begin/Insert/Commit 按加密库 WAL 末尾的新偏移追加，重开能查到该行。
+#[tokio::test]
+async fn plaintext_frames_appended_to_sealed_wal_replay() {
+    let dir = tempdir().unwrap();
+    let plain = dir.path().join("plain.db");
+    let enc = dir.path().join("enc.db");
+    let copied = {
+        let db = Database::open(&plain).await.unwrap();
+        let created = to_response(
+            db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, note STRING)")
+                .await,
+        );
+        assert!(
+            !matches!(created, Response::Error { .. }),
+            "create plaintext table failed: {created:?}"
+        );
+        assert_affected(
+            to_response(
+                db.execute_sql(&format!("INSERT INTO t VALUES (1, '{SECRET_ROW}')"))
+                    .await,
+            ),
+            "plaintext insert",
+            1,
+        );
+        let mut reader = WalReader::open(&plain.with_extension("wal")).unwrap();
+        let records = reader.read_all().unwrap();
+        let secret = SECRET_ROW.as_bytes();
+        let tx_id = records
+            .iter()
+            .find_map(|record| match record {
+                WalRecord::Insert { tx_id, tuple_data, .. }
+                    if tuple_data.windows(secret.len()).any(|window| window == secret) =>
+                {
+                    Some(*tx_id)
+                }
+                _ => None,
+            })
+            .expect("plaintext wal contains the committed row");
+        let copied: Vec<WalRecord> = records
+            .into_iter()
+            .filter(|record| {
+                record.tx_id() == tx_id
+                    && matches!(
+                        record,
+                        WalRecord::BeginTxn { .. }
+                            | WalRecord::Insert { .. }
+                            | WalRecord::CommitTxn { .. }
+                    )
+            })
+            .collect();
+        assert!(
+            copied.iter().any(|record| matches!(record, WalRecord::BeginTxn { .. }))
+                && copied
+                    .iter()
+                    .any(|record| matches!(record, WalRecord::CommitTxn { .. })),
+            "copied records: {copied:?}"
+        );
+        db.close().await.unwrap();
+        copied
+    };
+
+    {
+        let db = Database::open_with_key(&enc, IsolationLevel::RepeatableRead, Some(KEY))
+            .await
+            .unwrap();
+        let created = to_response(
+            db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, note STRING)")
+                .await,
+        );
+        assert!(
+            !matches!(created, Response::Error { .. }),
+            "create encrypted table failed: {created:?}"
+        );
+        db.close().await.unwrap();
+    }
+
+    let wal_path = enc.with_extension("wal");
+    let mut offset = std::fs::metadata(&wal_path).unwrap().len();
+    let writer = WalWriter::open(&enc).unwrap();
+    for record in copied {
+        let frame_len = record.serialize_with_lsn(offset).len() as u64;
+        writer
+            .write_batch(vec![(offset, record)])
+            .await
+            .unwrap();
+        offset += frame_len;
+    }
+    drop(writer);
+
+    let db = Database::open_with_key(&enc, IsolationLevel::RepeatableRead, Some(KEY))
+        .await
+        .unwrap();
+    let scan = rows(
+        to_response(db.execute_sql("SELECT note FROM t").await),
+        "replayed scan",
+    );
+    assert_eq!(scan, vec![vec![serde_json::json!(SECRET_ROW)]]);
 }

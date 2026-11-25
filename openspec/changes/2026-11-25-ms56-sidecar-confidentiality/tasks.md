@@ -10,7 +10,7 @@ Gate 2：PASS。`iterations/000-seal-wal/000-initial.md` 的 Plan Context 为 `r
 
 - 需求与 BDD：completed。场景草图和缺口处理在 `proposal.md`。
 - 规格增量：`specs/database-encryption/spec.md`。
-- 000 的 `000-initial.md`：本计划交付时 Plan Context 为 `ready`。Act Response 尚未填写。Review Result 为 `pending`。
+- 000 的 `000-initial.md`：Plan Context 为 `ready`。Act Response 为 `reported`。Review Result 为 `pending`。
 - Iteration 001 只写在下面的 Map 里，不建目录。
 - Persisted Evidence：none。
 

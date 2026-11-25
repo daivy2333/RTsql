@@ -120,6 +120,46 @@ impl PageCipher {
         page.copy_from_slice(&plaintext);
         Ok(page)
     }
+
+    /// 按调用方 AAD 密封任意字节。输出 `12B nonce || 密文 || 16B tag`。
+    pub(crate) fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let mut nonce_bytes = [0u8; NONCE_SIZE];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::<Aes256Gcm>::try_from(nonce_bytes.as_slice())
+            .expect("nonce length is fixed at compile time");
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .expect("AES-GCM encryption cannot fail for a valid key and nonce");
+        let mut sealed = Vec::with_capacity(NONCE_SIZE + ciphertext.len());
+        sealed.extend_from_slice(&nonce_bytes);
+        sealed.extend_from_slice(&ciphertext);
+        sealed
+    }
+
+    /// 解开 [`seal`] 的输出。AAD 不一致或认证失败返回 [`CryptoError::AuthFailed`]。
+    pub(crate) fn unseal(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if sealed.len() < NONCE_SIZE {
+            return Err(CryptoError::AuthFailed);
+        }
+        let nonce = Nonce::<Aes256Gcm>::try_from(&sealed[..NONCE_SIZE])
+            .expect("nonce length is fixed at compile time");
+        self.cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &sealed[NONCE_SIZE..],
+                    aad,
+                },
+            )
+            .map_err(|_| CryptoError::AuthFailed)
+    }
 }
 
 #[cfg(test)]
@@ -177,6 +217,23 @@ mod tests {
         let record = cipher.encrypt_page(PageId(3), &page);
         assert_eq!(record.len(), ENCRYPTED_PAGE_RECORD_SIZE);
         assert_eq!(cipher.decrypt_page(PageId(3), &record), Ok(page));
+    }
+
+    #[test]
+    fn seal_roundtrip_binds_aad() {
+        let cipher = test_cipher();
+        let plaintext = b"sidecar-secret-row";
+        let aad = b"rtsql.wal.frame.v1";
+        let sealed = cipher.seal(aad, plaintext);
+        assert_eq!(sealed.len(), NONCE_SIZE + plaintext.len() + 16);
+        assert_eq!(
+            cipher.unseal(aad, &sealed).as_deref(),
+            Ok(plaintext.as_slice())
+        );
+        assert_eq!(
+            cipher.unseal(b"other-aad", &sealed),
+            Err(CryptoError::AuthFailed)
+        );
     }
 
     #[test]
