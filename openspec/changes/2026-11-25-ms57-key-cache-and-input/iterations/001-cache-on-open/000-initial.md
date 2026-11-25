@@ -214,35 +214,61 @@ PASS。检查项没有 BLOCKED，没有 SKIPPED。批准来自本次 goal，不�
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
-<实际完成内容；含修改的文件、符号和作用>
+T2 让打开路径能交出并接受 32 字节派生密钥。
+
+- `PageCipher` 保存 `new` 收到的 32 字节，`key_bytes()` 返回副本。`encrypt_page` 仍是 4124 字节。
+- `DerivedOpenError` 有 `SaltMismatch` 和 `Storage(StorageError)`，由 `src/storage/mod.rs` 以 `pub(crate)` 再导出。不新增公开 `StorageError` 变体。
+- crypto 构建用内部 `OpenSecret` 区分口令和派生密钥。口令变体仍调用 `derive_key`。派生变体不接收密码，也不调用 `derive_key`。
+- `FileStorage::open_derived_with_lock_io_failpoint` 接受密钥、盐、`lock_wait` 和现有 `IoFailPointSlot`。`open_readonly_derived_with_lock` 不接收 failpoint。顺序仍是锁，再解头。盐不同或头未加密返回 `SaltMismatch`，不读页。盐相同则用调用方的 32 字节构造 `PageCipher`。0 字节文件不写头，返回 `Storage(InvalidKey)`。
+- `Database` 增加私有 `encryption_key`。`open_internal` 的后半段抽出 `assemble`，在 `page_cipher()` 移入恢复之前复制 `key_bytes()`。明文库和 `:memory:` 是 `None`。`encryption_key()` 交出这个副本。`open_with_derived_key` 与 `open_readonly_with_derived_key` 走同一条组装。公开 `open_with_key`、`open_with_lock_wait`、`open_readonly_with_lock_wait` 的签名不变。
+- `no-crypto` 构建不编译 `PageCipher`、`DerivedOpenError` 和这些新函数。
+
+T3 让 CLI 在打开和 ATTACH 上使用 77 字节限期缓存。
+
+- 新文件 `src/cli/key_cache.rs` 只在 `cli` 与 `crypto` 同时启用时编译。布局是 `RTk1`、版本 1、盐、AES-256 密钥、`expires_at`。文件名是规范路径操作系统字节的小写十六进制，长度大于 255 则不写。目录 `keys/` 设为 `0700`，文件设为 `0600`。写入是同目录临时文件、`sync_all`、再 `rename`。
+- `open_database` 是主库和 ATTACH 的同一个打开函数。`:memory:` 不进入。有口令时不读缓存；打开成功且 `encryption_key()` 为 `Some` 才写缓存，失败只写 stderr 里的 `key cache`，不改退出码。无口令时才读缓存。过期且 `None` 打开得到 `InvalidKey` 时，detail 换成点名三条口令通道的过期句子，现有映射只加一次 `invalid key:`。盐预检在锁外进行；不一致或解不出头就 `None` 打开一次，不调用派生打开。盐一致才派生打开。`SaltMismatch` 再 `None` 打开一次。`DatabaseLocked` 和含 `decryption failed` 的 `InvalidKey` 原样返回。命中不改 `expires_at`。
+- `src/cli/mod.rs` 的 `open_main_or_attach` 把 `execute_command_inner_mode` 和 `attach_database` 接到这个函数。无 crypto 构建仍走原来的口令打开。
+- `key_missing_exit_5_names_flag` 在 `new --key` 之后、无口令打开之前删除本次 `keys/`。
 
 ### 与计划的偏差
 
-<偏差、原因和影响；没有则整节省略>
-
-### 阻塞交接
-
-<正常完成整节省略；blocked 时填写>
+`database_encryption_key_matches_page_cipher` 在核对口令打开的 `encryption_key()` 之后，又用同一把密钥和盐调用 `Database::open_with_derived_key` 与 `open_readonly_with_derived_key`。计划点名的断言仍在。加这两次打开，是因为 T2 要求这两条 `pub(crate)` 函数，而指定测试原先只比较 `FileStorage`；不调用它们时，集成测试构建会把它们当成未使用代码。影响是这条测试多一次读写恢复和一次只读打开，并锁住库会话的派生打开。
 
 ### 自检
 
-<自检发现、已修复内容和遗留 Minor 问题；没有发现则整节省略>
+crypto 构建里，`IsolationLevel` 只出现在被条件编译去掉的无 crypto 打开分支，集成测试编译因此警告未使用导入。导入已改成只在无 crypto 时编译。之后的验证编译没有新警告。没有遗留 Minor。
 
 ### 验证
 
-<命令或操作、实际结果、支持的 Acceptance 和结论；沿用既有结论时注明来源>
+T2 先行失败：
 
-### Experience Candidates
+- `cargo test --lib storage::crypto::tests::page_cipher_retains_key_bytes -- --test-threads=1` 退出码 101。`key_bytes` 不存在，编译失败。
+- 补上 `key_bytes` 后同一命令退出码 0，1 passed，0 failed。
+- `cargo test --lib storage::file_storage::tests::derived_open_same_salt_reads_without_password -- --test-threads=1` 退出码 101。派生打开、`DerivedOpenError` 和 `encryption_key` 都不存在，编译失败。
 
-<没有候选时整节省略，不写 None；有候选时记录类型、主题、证据和满足产物门槛的原因>
+T2 完成命令，各一次：
 
-### 未解决问题
+- `cargo test --lib storage::crypto::tests -- --test-threads=1` 退出码 0。10 passed，0 failed。`page_cipher_retains_key_bytes` 通过，4124 字节记录还在。
+- `cargo test --lib storage::file_storage:: -- --test-threads=1` 退出码 0。18 passed，0 failed，1 ignored。派生打开、`encryption_key`、`encrypted_db_on_disk_shape` 和 `wrong_key_fails_on_first_read` 都通过。
 
-<未解决问题；没有则整节省略>
+T3 没有再改这两条命令覆盖的文件，沿用上面的结果，不重跑。
+
+T3 先行失败：
+
+- `cargo test --test cli_test key_cache_second_open_without_password -- --test-threads=1` 退出码 101。1 failed。不带口令的 SELECT 是退出码 5，不是 0。
+- `cargo test --test cli_test key_cache_ -- --test-threads=1` 退出码 101。2 passed，14 failed。当时还没有缓存，免口令打开、过期、权限和警告都达不到。`key_cache_plaintext_and_memory_create_none` 与 `key_cache_salt_mismatch_same_as_missing` 在没有缓存时已经是要求的结果，所以先通过。
+
+T3 完成命令，各一次：
+
+- `cargo test --lib cli::key_cache -- --test-threads=1` 退出码 0。7 passed，0 failed。77 字节往返、坏布局、过期边界、时钟失败、小写十六进制、128/127 字节文件名，以及 `key_library_open_ignores_cache` 通过。
+- `cargo test --test cli_test key_ -- --test-threads=1` 退出码 0。32 passed，0 failed。免口令打开、过期、复制、盐、认证失败、错误密码文件、写失败、明文和内存、锁、只读、ATTACH、符号链接、长路径、缺 HOME、坏缓存，以及删掉 `keys/` 后的 `key_missing_exit_5_names_flag` 都通过。
+- `cargo test --test encryption_test -- --test-threads=1` 退出码 0。15 passed，0 failed。公开口令路径和页布局还在。
+- `cargo test --test e2e_test e7_encryption_journey -- --test-threads=1` 退出码 0。1 passed，0 failed。
+- `cargo check --offline --tests --no-default-features` 退出码 0。新路径没有进无 crypto 的构建。
 
 ## Plan Review
 

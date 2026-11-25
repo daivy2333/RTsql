@@ -129,6 +129,42 @@ pub(crate) fn consume_io_failpoint(slot: &IoFailPointSlot, point: IoFailPoint) -
     }
 }
 
+/// 派生密钥打开的失败：盐不一致，或打开过程中的存储错误。
+#[cfg(feature = "crypto")]
+#[derive(Debug)]
+pub(crate) enum DerivedOpenError {
+    SaltMismatch,
+    Storage(StorageError),
+}
+
+#[cfg(feature = "crypto")]
+impl From<StorageError> for DerivedOpenError {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(err)
+    }
+}
+
+/// 打开时的密钥材料。口令变体继续派生；派生变体直接使用调用方给出的 32 字节。
+#[cfg(feature = "crypto")]
+enum OpenSecret<'a> {
+    Password(Option<&'a str>),
+    Derived {
+        key: &'a [u8; 32],
+        salt: &'a [u8; 32],
+    },
+}
+
+#[cfg(feature = "crypto")]
+fn password_storage<T>(result: std::result::Result<T, DerivedOpenError>) -> Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(DerivedOpenError::Storage(err)) => Err(err),
+        Err(DerivedOpenError::SaltMismatch) => Err(StorageError::Internal(
+            "password open produced a salt mismatch".into(),
+        )),
+    }
+}
+
 /// MS28 T1（`database-file-lock` R1 MODIFIED）：advisory 锁获取的 deadline
 /// 循环——首次尝试失败后以 2ms 间隔重试，直至 `Instant::now()` 越过
 /// `now + max(wait, LOCK_VISIBILITY_FLOOR)`。`wait` 为用户等待预算
@@ -192,55 +228,80 @@ impl FileStorage {
         lock_wait: Option<Duration>,
         io_failpoint: IoFailPointSlot,
     ) -> Result<Self> {
-        let wait = lock_wait.unwrap_or(DEFAULT_LOCK_WAIT);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-
-        // MS10-T02: advisory exclusive lock, held for the fd's lifetime and
-        // released on drop/process exit. Taken before WAL open and recovery
-        // so a rejected second opener never touches companion files.
-        try_lock_with_backoff(&file, path, |f| f.try_lock(), wait)?;
-
-        let file_len = file.metadata()?.len();
-        let page_size = Page::PAGE_SIZE;
-
-        // MS10-T03: format header — initialize (new database) or validate
-        // before any page is parsed and before WAL or companion files are
-        // touched (design D4). No fsync (D7): a torn header on a database
-        // that has no pages yet is rejected as NotADatabase on next open.
         #[cfg(feature = "crypto")]
-        let (cipher, record_size, page_count) = if file_len == 0 {
-            let (cipher, record_size) = Self::initialize_header(&file, key)?;
-            (cipher, record_size, 0)
-        } else {
-            Self::validate_header(&file, path, key, file_len)?
-        };
+        {
+            return password_storage(Self::open_with_secret(
+                path,
+                OpenSecret::Password(key),
+                lock_wait,
+                Some(io_failpoint),
+                false,
+            ));
+        }
         #[cfg(not(feature = "crypto"))]
-        let (record_size, page_count) = if file_len == 0 {
-            let record_size = Self::initialize_header(&file, path, key)?;
-            (record_size, 0)
-        } else {
-            Self::validate_header(&file, path, key, file_len)?
-        };
+        {
+            let wait = lock_wait.unwrap_or(DEFAULT_LOCK_WAIT);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
 
-        Ok(Self {
-            file: Arc::new(file),
-            page_size,
-            record_size,
-            #[cfg(feature = "crypto")]
-            cipher,
-            file_len: AtomicU64::new(page_count),
-            free_pages: Mutex::new(Vec::new()),
-            pending_frees: Mutex::new(Vec::new()),
-            release_id: AtomicU64::new(0),
-            failed_pages: Mutex::new(HashSet::new()),
-            readonly: false,
-            io_failpoint,
-        })
+            // MS10-T02: advisory exclusive lock, held for the fd's lifetime and
+            // released on drop/process exit. Taken before WAL open and recovery
+            // so a rejected second opener never touches companion files.
+            try_lock_with_backoff(&file, path, |f| f.try_lock(), wait)?;
+
+            let file_len = file.metadata()?.len();
+            let page_size = Page::PAGE_SIZE;
+
+            // MS10-T03: format header — initialize (new database) or validate
+            // before any page is parsed and before WAL or companion files are
+            // touched (design D4). No fsync (D7): a torn header on a database
+            // that has no pages yet is rejected as NotADatabase on next open.
+            let (record_size, page_count) = if file_len == 0 {
+                let record_size = Self::initialize_header(&file, path, key)?;
+                (record_size, 0)
+            } else {
+                Self::validate_header(&file, path, key, file_len)?
+            };
+
+            Ok(Self {
+                file: Arc::new(file),
+                page_size,
+                record_size,
+                file_len: AtomicU64::new(page_count),
+                free_pages: Mutex::new(Vec::new()),
+                pending_frees: Mutex::new(Vec::new()),
+                release_id: AtomicU64::new(0),
+                failed_pages: Mutex::new(HashSet::new()),
+                readonly: false,
+                io_failpoint,
+            })
+        }
+    }
+
+    /// 用已经派生的 32 字节和期望的盐打开。不接收密码，不调用 `derive_key`。
+    /// 0 字节文件不写头。盐不同或头未加密时返回 [`DerivedOpenError::SaltMismatch`]。
+    #[cfg(feature = "crypto")]
+    pub(crate) fn open_derived_with_lock_io_failpoint(
+        path: &Path,
+        key: [u8; 32],
+        salt: [u8; 32],
+        lock_wait: Option<Duration>,
+        io_failpoint: IoFailPointSlot,
+    ) -> std::result::Result<Self, DerivedOpenError> {
+        Self::open_with_secret(
+            path,
+            OpenSecret::Derived {
+                key: &key,
+                salt: &salt,
+            },
+            lock_wait,
+            Some(io_failpoint),
+            false,
+        )
     }
 
     /// MS26 T1：只读打开（`readonly-open-mode` R1）——advisory 共享锁，
@@ -265,48 +326,144 @@ impl FileStorage {
         key: Option<&str>,
         lock_wait: Option<Duration>,
     ) -> Result<Self> {
-        let wait = lock_wait.unwrap_or(DEFAULT_LOCK_WAIT);
-        // 只读句柄：无 `write`、无 `create` —— 缺失文件由 open 直接报错
-        // （点名路径，语义同「该路径尚不是 RTsql 数据库」）。
-        let file = match OpenOptions::new().read(true).open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(StorageError::NotADatabase(path.display().to_string()));
-            }
-            Err(e) => return Err(StorageError::Io(e)),
-        };
-
-        try_lock_with_backoff(&file, path, |f| f.try_lock_shared(), wait)?;
-
-        let file_len = file.metadata()?.len();
-        // 0 字节文件尚不是数据库（读写构造此时会写头创建新库，只读构造
-        // 无写权限）→ 与截断头同类诚实拒绝。
         #[cfg(feature = "crypto")]
-        let (cipher, record_size, page_count) = if file_len == 0 {
-            return Err(StorageError::NotADatabase(path.display().to_string()));
-        } else {
-            Self::validate_header(&file, path, key, file_len)?
-        };
+        {
+            return password_storage(Self::open_with_secret(
+                path,
+                OpenSecret::Password(key),
+                lock_wait,
+                None,
+                true,
+            ));
+        }
         #[cfg(not(feature = "crypto"))]
-        let (record_size, page_count) = if file_len == 0 {
-            return Err(StorageError::NotADatabase(path.display().to_string()));
+        {
+            let wait = lock_wait.unwrap_or(DEFAULT_LOCK_WAIT);
+            // 只读句柄：无 `write`、无 `create` —— 缺失文件由 open 直接报错
+            // （点名路径，语义同「该路径尚不是 RTsql 数据库」）。
+            let file = match OpenOptions::new().read(true).open(path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(StorageError::NotADatabase(path.display().to_string()));
+                }
+                Err(e) => return Err(StorageError::Io(e)),
+            };
+
+            try_lock_with_backoff(&file, path, |f| f.try_lock_shared(), wait)?;
+
+            let file_len = file.metadata()?.len();
+            // 0 字节文件尚不是数据库（读写构造此时会写头创建新库，只读构造
+            // 无写权限）→ 与截断头同类诚实拒绝。
+            let (record_size, page_count) = if file_len == 0 {
+                return Err(StorageError::NotADatabase(path.display().to_string()));
+            } else {
+                Self::validate_header(&file, path, key, file_len)?
+            };
+
+            Ok(Self {
+                file: Arc::new(file),
+                page_size: Page::PAGE_SIZE,
+                record_size,
+                file_len: AtomicU64::new(page_count),
+                free_pages: Mutex::new(Vec::new()),
+                pending_frees: Mutex::new(Vec::new()),
+                release_id: AtomicU64::new(0),
+                failed_pages: Mutex::new(HashSet::new()),
+                readonly: true,
+                io_failpoint: Arc::new(Mutex::new(None)),
+            })
+        }
+    }
+
+    /// 只读派生密钥打开。不接收 failpoint，也不创建文件。
+    #[cfg(feature = "crypto")]
+    pub(crate) fn open_readonly_derived_with_lock(
+        path: &Path,
+        key: [u8; 32],
+        salt: [u8; 32],
+        lock_wait: Option<Duration>,
+    ) -> std::result::Result<Self, DerivedOpenError> {
+        Self::open_with_secret(
+            path,
+            OpenSecret::Derived {
+                key: &key,
+                salt: &salt,
+            },
+            lock_wait,
+            None,
+            true,
+        )
+    }
+
+    /// crypto 打开核心。口令与派生密钥共用锁和头解码；密钥材料只在对应变体里使用。
+    #[cfg(feature = "crypto")]
+    fn open_with_secret(
+        path: &Path,
+        secret: OpenSecret<'_>,
+        lock_wait: Option<Duration>,
+        io_failpoint: Option<IoFailPointSlot>,
+        readonly: bool,
+    ) -> std::result::Result<Self, DerivedOpenError> {
+        let wait = lock_wait.unwrap_or(DEFAULT_LOCK_WAIT);
+        let file = if readonly {
+            match OpenOptions::new().read(true).open(path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(StorageError::NotADatabase(path.display().to_string()).into());
+                }
+                Err(e) => return Err(StorageError::Io(e).into()),
+            }
         } else {
-            Self::validate_header(&file, path, key, file_len)?
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(StorageError::from)?
+        };
+
+        if readonly {
+            try_lock_with_backoff(&file, path, |f| f.try_lock_shared(), wait)?;
+        } else {
+            try_lock_with_backoff(&file, path, |f| f.try_lock(), wait)?;
+        }
+
+        let file_len = file.metadata().map_err(StorageError::from)?.len();
+        let page_size = Page::PAGE_SIZE;
+        let (cipher, record_size, page_count) = if file_len == 0 {
+            match secret {
+                OpenSecret::Derived { .. } => {
+                    return Err(StorageError::InvalidKey(format!(
+                        "cannot open a zero-length file with a derived key: {}",
+                        path.display()
+                    ))
+                    .into());
+                }
+                OpenSecret::Password(key) => {
+                    if readonly {
+                        return Err(StorageError::NotADatabase(path.display().to_string()).into());
+                    }
+                    let (cipher, record_size) = Self::initialize_header(&file, key)?;
+                    (cipher, record_size, 0)
+                }
+            }
+        } else {
+            Self::validate_header(&file, path, secret, file_len)?
         };
 
         Ok(Self {
             file: Arc::new(file),
-            page_size: Page::PAGE_SIZE,
+            page_size,
             record_size,
-            #[cfg(feature = "crypto")]
             cipher,
             file_len: AtomicU64::new(page_count),
             free_pages: Mutex::new(Vec::new()),
             pending_frees: Mutex::new(Vec::new()),
             release_id: AtomicU64::new(0),
             failed_pages: Mutex::new(HashSet::new()),
-            readonly: true,
-            io_failpoint: Arc::new(Mutex::new(None)),
+            readonly,
+            io_failpoint: io_failpoint.unwrap_or_else(|| Arc::new(Mutex::new(None))),
         })
     }
 
@@ -367,41 +524,52 @@ impl FileStorage {
     fn validate_header(
         file: &std::fs::File,
         path: &Path,
-        key: Option<&str>,
+        secret: OpenSecret<'_>,
         file_len: u64,
-    ) -> Result<(Option<Arc<PageCipher>>, usize, u64)> {
+    ) -> std::result::Result<(Option<Arc<PageCipher>>, usize, u64), DerivedOpenError> {
         let page_size = Page::PAGE_SIZE;
         if file_len < HEADER_SIZE as u64 {
-            return Err(StorageError::NotADatabase(path.display().to_string()));
+            return Err(StorageError::NotADatabase(path.display().to_string()).into());
         }
         let mut buf = [0u8; HEADER_SIZE];
-        file.read_exact_at(&mut buf, 0)?;
+        file.read_exact_at(&mut buf, 0)
+            .map_err(StorageError::from)?;
         let header = FileHeader::decode(&buf).map_err(|e| header_rejection(e, path))?;
         let encrypted = header.flags & FLAG_ENCRYPTED != 0;
-        let cipher = match (encrypted, key) {
-            (true, None) => {
-                return Err(StorageError::InvalidKey(format!(
-                    "database is encrypted, supply --key, --password-file, or RTSQL_KEY: {}",
-                    path.display()
-                )));
+        let cipher = match secret {
+            OpenSecret::Password(key) => match (encrypted, key) {
+                (true, None) => {
+                    return Err(StorageError::InvalidKey(format!(
+                        "database is encrypted, supply --key, --password-file, or RTSQL_KEY: {}",
+                        path.display()
+                    ))
+                    .into());
+                }
+                (false, Some(_)) => {
+                    return Err(StorageError::InvalidKey(format!(
+                        "database is not encrypted: {}",
+                        path.display()
+                    ))
+                    .into());
+                }
+                (true, Some(password)) => {
+                    let (m_kib, t, p) = header.kdf_params();
+                    Some(Arc::new(PageCipher::new(derive_key(
+                        password.as_bytes(),
+                        &header.salt,
+                        m_kib,
+                        t,
+                        p,
+                    ))))
+                }
+                (false, None) => None,
+            },
+            OpenSecret::Derived { key, salt } => {
+                if !encrypted || header.salt != *salt {
+                    return Err(DerivedOpenError::SaltMismatch);
+                }
+                Some(Arc::new(PageCipher::new(*key)))
             }
-            (false, Some(_)) => {
-                return Err(StorageError::InvalidKey(format!(
-                    "database is not encrypted: {}",
-                    path.display()
-                )));
-            }
-            (true, Some(password)) => {
-                let (m_kib, t, p) = header.kdf_params();
-                Some(Arc::new(PageCipher::new(derive_key(
-                    password.as_bytes(),
-                    &header.salt,
-                    m_kib,
-                    t,
-                    p,
-                ))))
-            }
-            (false, None) => None,
         };
         let record_size = if encrypted {
             ENCRYPTED_PAGE_RECORD_SIZE
@@ -413,7 +581,8 @@ impl FileStorage {
             return Err(StorageError::PageSizeMismatch {
                 expected: record_size,
                 actual: (data_len % record_size as u64) as usize,
-            });
+            }
+            .into());
         }
         Ok((cipher, record_size, data_len / record_size as u64))
     }
@@ -1419,6 +1588,208 @@ mod tests {
             Ok(_) => panic!("expected InvalidKey for encrypted opened without key"),
         };
         assert!(matches!(err, StorageError::InvalidKey(_)), "got: {err:?}");
+    }
+
+    #[cfg(feature = "crypto")]
+    fn header_salt(path: &Path) -> [u8; 32] {
+        let raw = std::fs::read(path).unwrap();
+        let mut salt = [0u8; 32];
+        salt.copy_from_slice(&raw[20..52]);
+        salt
+    }
+
+    #[cfg(feature = "crypto")]
+    fn empty_failpoint() -> IoFailPointSlot {
+        Arc::new(Mutex::new(None))
+    }
+
+    /// 盐相同的派生密钥打开不接收密码，读回的页与口令打开时写入的相同。
+    #[cfg(feature = "crypto")]
+    #[tokio::test]
+    async fn derived_open_same_salt_reads_without_password() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("enc.db");
+        let page = page_with(0x5A);
+        let key = {
+            let storage = FileStorage::open_with_key(&path, Some("pw")).unwrap();
+            storage.write_page(PageId(0), &page).await.unwrap();
+            let key = storage.page_cipher().unwrap().key_bytes();
+            drop(storage);
+            key
+        };
+        let storage = FileStorage::open_derived_with_lock_io_failpoint(
+            &path,
+            key,
+            header_salt(&path),
+            None,
+            empty_failpoint(),
+        )
+        .unwrap();
+        let read_back = storage.read_page(PageId(0)).await.unwrap();
+        assert_eq!(read_back.data.as_ref(), page.data.as_ref());
+    }
+
+    /// 盐不同时返回 SaltMismatch，不把被篡改的页读成 InvalidKey。
+    #[cfg(feature = "crypto")]
+    #[tokio::test]
+    async fn derived_open_wrong_salt_skips_tampered_page() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("enc.db");
+        let key = {
+            let storage = FileStorage::open_with_key(&path, Some("pw")).unwrap();
+            storage
+                .write_page(PageId(0), &page_with(0x11))
+                .await
+                .unwrap();
+            let key = storage.page_cipher().unwrap().key_bytes();
+            drop(storage);
+            key
+        };
+        let mut raw = std::fs::read(&path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        std::fs::write(&path, &raw).unwrap();
+        let mut salt = [0u8; 32];
+        salt.copy_from_slice(&raw[20..52]);
+        salt[0] ^= 0x01;
+        let err = match FileStorage::open_derived_with_lock_io_failpoint(
+            &path,
+            key,
+            salt,
+            None,
+            empty_failpoint(),
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("expected SaltMismatch for a derived open with the wrong salt"),
+        };
+        assert!(
+            matches!(err, DerivedOpenError::SaltMismatch),
+            "got: {err:?}"
+        );
+    }
+
+    /// 0 字节文件的派生打开不写头，返回 InvalidKey。
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn derived_open_zero_length_does_not_write_header() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("empty.db");
+        std::fs::write(&path, b"").unwrap();
+        let err = match FileStorage::open_derived_with_lock_io_failpoint(
+            &path,
+            [9u8; 32],
+            [8u8; 32],
+            None,
+            empty_failpoint(),
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("expected InvalidKey for a zero-length derived open"),
+        };
+        assert!(
+            matches!(err, DerivedOpenError::Storage(StorageError::InvalidKey(_))),
+            "got: {err:?}"
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    /// 明文库配全零盐做派生打开是 SaltMismatch，头仍是明文。
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn derived_open_plaintext_is_salt_mismatch() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("plain.db");
+        drop(FileStorage::open(&path).unwrap());
+        let before = std::fs::read(&path).unwrap();
+        let err = match FileStorage::open_derived_with_lock_io_failpoint(
+            &path,
+            [1u8; 32],
+            [0u8; 32],
+            None,
+            empty_failpoint(),
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("expected SaltMismatch for a plaintext derived open"),
+        };
+        assert!(
+            matches!(err, DerivedOpenError::SaltMismatch),
+            "got: {err:?}"
+        );
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(&after[..HEADER_SIZE], &before[..HEADER_SIZE]);
+        assert_eq!(u32::from_le_bytes(after[12..16].try_into().unwrap()), 0);
+    }
+
+    /// 口令打开后的会话交得出构造时的密钥；明文和内存是 None。
+    #[cfg(feature = "crypto")]
+    #[tokio::test]
+    async fn database_encryption_key_matches_page_cipher() {
+        use crate::database::Database;
+        use crate::transaction::IsolationLevel;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("enc.db");
+        let from_db = {
+            let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some("pw"))
+                .await
+                .unwrap();
+            let key = db.encryption_key();
+            drop(db);
+            key
+        };
+        let storage = FileStorage::open_with_key(&path, Some("pw")).unwrap();
+        let from_cipher = storage.page_cipher().unwrap().key_bytes();
+        drop(storage);
+        assert_eq!(from_db, Some(from_cipher));
+
+        let salt = header_salt(&path);
+        let db = Database::open_with_derived_key(
+            &path,
+            IsolationLevel::RepeatableRead,
+            from_cipher,
+            salt,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.encryption_key(), Some(from_cipher));
+        db.close().await.unwrap();
+        drop(db);
+        let db = Database::open_readonly_with_derived_key(&path, from_cipher, salt, None)
+            .await
+            .unwrap();
+        assert_eq!(db.encryption_key(), Some(from_cipher));
+        drop(db);
+
+        let plain = dir.path().join("plain.db");
+        let db = Database::open_with_key(&plain, IsolationLevel::RepeatableRead, None)
+            .await
+            .unwrap();
+        assert_eq!(db.encryption_key(), None);
+        drop(db);
+
+        let mem = Database::open_in_memory().await.unwrap();
+        assert_eq!(mem.encryption_key(), None);
+    }
+
+    /// 同一把密钥和盐的只读派生打开能读回已提交页。
+    #[cfg(feature = "crypto")]
+    #[tokio::test]
+    async fn derived_readonly_open_reads_existing_page() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("enc.db");
+        let page = page_with(0x42);
+        let key = {
+            let storage = FileStorage::open_with_key(&path, Some("pw")).unwrap();
+            storage.write_page(PageId(0), &page).await.unwrap();
+            let key = storage.page_cipher().unwrap().key_bytes();
+            drop(storage);
+            key
+        };
+        let storage =
+            FileStorage::open_readonly_derived_with_lock(&path, key, header_salt(&path), None)
+                .unwrap();
+        let read_back = storage.read_page(PageId(0)).await.unwrap();
+        assert_eq!(read_back.data.as_ref(), page.data.as_ref());
     }
 
     /// (5) 密文单字节篡改：首读认证失败

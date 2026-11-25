@@ -59,15 +59,22 @@ pub(crate) fn derive_key(password: &[u8], salt: &[u8; 32], m_kib: u32, t: u32, p
 /// 持有派生密钥的页加密器，封装单页明/密 transform。
 pub(crate) struct PageCipher {
     cipher: Aes256Gcm,
+    key: [u8; KEY_SIZE],
 }
 
 impl PageCipher {
     pub(crate) fn new(key: [u8; KEY_SIZE]) -> Self {
-        let key = Key::<Aes256Gcm>::try_from(key.as_slice())
+        let aes_key = Key::<Aes256Gcm>::try_from(key.as_slice())
             .expect("key length is fixed at compile time");
         Self {
-            cipher: Aes256Gcm::new(&key),
+            cipher: Aes256Gcm::new(&aes_key),
+            key,
         }
+    }
+
+    /// 构造时收到的 32 字节密钥副本。
+    pub(crate) fn key_bytes(&self) -> [u8; KEY_SIZE] {
+        self.key
     }
 
     /// 加密单页：随机 nonce + AES-256-GCM，输出 `nonce || ciphertext || tag`。
@@ -289,5 +296,16 @@ mod tests {
         assert_ne!(&r1[..NONCE_SIZE], &r2[..NONCE_SIZE]);
         // 不同 nonce 下解密均还原同一明文
         assert_eq!(cipher.decrypt_page(PageId(5), &r2), Ok(page));
+    }
+
+    #[test]
+    fn page_cipher_retains_key_bytes() {
+        let key = [0x5Au8; KEY_SIZE];
+        let cipher = PageCipher::new(key);
+        assert_eq!(cipher.key_bytes(), key);
+        let page = [0xA5u8; 4096];
+        let record = cipher.encrypt_page(PageId(7), &page);
+        assert_eq!(record.len(), ENCRYPTED_PAGE_RECORD_SIZE);
+        assert_eq!(cipher.decrypt_page(PageId(7), &record), Ok(page));
     }
 }

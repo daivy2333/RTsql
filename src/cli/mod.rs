@@ -1,5 +1,7 @@
 //! CLI —— one-shot 命令入口：参数解析、名称解析、三阶段执行、渲染、退出码
 
+#[cfg(feature = "crypto")]
+mod key_cache;
 pub mod lifecycle;
 pub mod render;
 pub mod resolve;
@@ -16,7 +18,9 @@ use crate::pipeline::{
 use crate::profiling::{is_profiling_enabled, print_timings, record_time, with_profiling_scope};
 use crate::result::{value_to_json, SqlOutcome};
 use crate::storage::StorageError;
-use crate::transaction::{IsolationLevel, TransactionSession};
+#[cfg(not(feature = "crypto"))]
+use crate::transaction::IsolationLevel;
+use crate::transaction::TransactionSession;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use render::{render, OutputKind, QueryPayload};
 use std::collections::HashMap;
@@ -673,6 +677,29 @@ fn sigterm_future() -> SignalFuture {
     }
 }
 
+/// 主库和 ATTACH 共用的文件库打开。`:memory:` 不进入这里。
+/// crypto 构建在这里读写限期缓存；无 crypto 构建保持口令打开。
+async fn open_main_or_attach(
+    path: &Path,
+    key: Option<&str>,
+    readonly: bool,
+    lock_wait: Option<Duration>,
+) -> Result<Database, StorageError> {
+    #[cfg(feature = "crypto")]
+    {
+        key_cache::open_database(path, key, readonly, lock_wait).await
+    }
+    #[cfg(not(feature = "crypto"))]
+    {
+        if readonly {
+            Database::open_readonly_with_lock_wait(path, key, lock_wait).await
+        } else {
+            Database::open_with_lock_wait(path, IsolationLevel::RepeatableRead, key, lock_wait)
+                .await
+        }
+    }
+}
+
 fn open_error_status(db_path: &Path, e: StorageError) -> ExitStatus {
     match e {
         StorageError::DatabaseLocked(_) => {
@@ -748,11 +775,8 @@ async fn execute_command_inner_mode(
     let open = async {
         if in_memory {
             Database::open_in_memory().await
-        } else if readonly {
-            Database::open_readonly_with_lock_wait(db_path, key, lock_wait).await
         } else {
-            Database::open_with_lock_wait(db_path, IsolationLevel::RepeatableRead, key, lock_wait)
-                .await
+            open_main_or_attach(db_path, key, readonly, lock_wait).await
         }
     };
     let db = tokio::select! {
@@ -896,12 +920,10 @@ async fn attach_database(
     }
     // 附加库以主库同源参数打开（RR + 同一密钥通道 + 同一锁等待预算）：
     // 加密面共用全局 --key，锁等待预算经 MS28 busy-timeout 通道穿线。
-    let db = if readonly {
-        Database::open_readonly_with_lock_wait(&path, key, lock_wait).await
-    } else {
-        Database::open_with_lock_wait(&path, IsolationLevel::RepeatableRead, key, lock_wait).await
-    }
-    .map_err(|e| attach_open_failure(&path, e))?;
+    // 缓存按附加库自己的路径读写，不复用主库的派生密钥。
+    let db = open_main_or_attach(&path, key, readonly, lock_wait)
+        .await
+        .map_err(|e| attach_open_failure(&path, e))?;
     // MS20-T02（design D3）：附加库沿用合法 checkpoint 水位 env 通道（主库在
     // mode 入口应用）——打开成功后在此应用，使每个提交库按自身阈值检查水位。
     if let Ok(Some(bytes)) = checkpoint_bytes_from_env() {

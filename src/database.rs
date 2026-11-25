@@ -6,12 +6,14 @@
 use crate::executor::{PhysicalPlan, Value};
 use crate::plan_cache::PlanCache;
 use crate::result::{RowCursor, SqlError, SqlOutcome};
+#[cfg(feature = "crypto")]
+use crate::storage::crypto::PageCipher;
+#[cfg(feature = "crypto")]
+use crate::storage::DerivedOpenError;
 use crate::storage::{
     AsyncStorage, BufferPool, CatalogKind, ColumnType, FileStorage, IoFailPoint, IoFailPointSlot,
     MemoryStorage, Result, StorageError, TableManager, TableMeta,
 };
-#[cfg(feature = "crypto")]
-use crate::storage::crypto::PageCipher;
 use crate::table_stats::{ColumnStat, SessionStats};
 use crate::transaction::{IsolationLevel, Snapshot, Transaction, TransactionManager};
 use crate::wal::{CheckpointManager, RecoveryManager, WALBuffer, WalReader, WalRecord, WalWriter};
@@ -119,6 +121,43 @@ async fn construct_file_storage(
     }
 }
 
+/// 派生密钥的同步构造。读写把现有 failpoint 传进 `FileStorage`；只读不接收。
+#[cfg(feature = "crypto")]
+async fn construct_file_storage_derived(
+    mode: OpenMode,
+    path: &Path,
+    key: [u8; 32],
+    salt: [u8; 32],
+    lock_wait: Option<Duration>,
+    io_failpoint: IoFailPointSlot,
+) -> std::result::Result<FileStorage, DerivedOpenError> {
+    let path = path.to_path_buf();
+    let (tx, rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        let result = match mode {
+            OpenMode::ReadWrite => FileStorage::open_derived_with_lock_io_failpoint(
+                &path,
+                key,
+                salt,
+                lock_wait,
+                io_failpoint,
+            ),
+            OpenMode::ReadOnly => {
+                let _ = io_failpoint;
+                FileStorage::open_readonly_derived_with_lock(&path, key, salt, lock_wait)
+            }
+            OpenMode::Memory => unreachable!("memory mode constructs MemoryStorage inline"),
+        };
+        let _ = tx.send(result);
+    });
+    match rx.await {
+        Ok(result) => result,
+        Err(e) => Err(DerivedOpenError::Storage(StorageError::Internal(format!(
+            "storage init failed: {e}"
+        )))),
+    }
+}
+
 /// MS21 Iter005 (T5-a/D12): in-memory view registry entry — the persisted
 /// definition SQL plus the persisted column-name list (the explicit column
 /// list, or the definition's output header when none was given). Loaded
@@ -185,6 +224,9 @@ pub struct Database {
     diagnostics: Arc<crate::diagnostics::Diagnostics>,
     /// 本会话的基表统计。克隆共享，关闭后再打开为空，不写目录或 WAL。
     pub(crate) session_stats: Arc<SessionStats>,
+    /// 打开时从页加密器复制的 32 字节。明文库和 `:memory:` 是 `None`。
+    #[cfg(feature = "crypto")]
+    encryption_key: Option<[u8; 32]>,
 }
 
 /// MS34 Iter000（T01）：库属隐式语句的作用域守卫。
@@ -333,6 +375,12 @@ impl Database {
         self.mode == OpenMode::ReadOnly
     }
 
+    /// 本次打开装上的 32 字节派生密钥。明文库和内存库是 `None`。
+    #[cfg(feature = "crypto")]
+    pub(crate) fn encryption_key(&self) -> Option<[u8; 32]> {
+        self.encryption_key
+    }
+
     /// change 2026-10-24-open-defect-batch-storage-ddl-legacy-evidence
     /// Iteration 003（T10）：本会话的数据库文件路径（内存会话为 `":memory:"`）。
     ///
@@ -368,8 +416,79 @@ impl Database {
             ),
             OpenMode::Memory => None,
         };
+        Self::assemble(mode, path, isolation, file_storage, io_failpoint).await
+    }
+
+    /// 用已经派生的 32 字节和期望的盐做读写打开。不改公开口令签名。
+    #[cfg(feature = "crypto")]
+    pub(crate) async fn open_with_derived_key(
+        path: &Path,
+        isolation: IsolationLevel,
+        key: [u8; 32],
+        salt: [u8; 32],
+        lock_wait: Option<Duration>,
+    ) -> std::result::Result<Self, DerivedOpenError> {
+        let io_failpoint: IoFailPointSlot = Arc::new(std::sync::Mutex::new(None));
+        let storage = construct_file_storage_derived(
+            OpenMode::ReadWrite,
+            path,
+            key,
+            salt,
+            lock_wait,
+            io_failpoint.clone(),
+        )
+        .await?;
+        Self::assemble(
+            OpenMode::ReadWrite,
+            path,
+            isolation,
+            Some(storage),
+            io_failpoint,
+        )
+        .await
+        .map_err(DerivedOpenError::Storage)
+    }
+
+    /// 用已经派生的 32 字节和期望的盐做只读打开。不接收 failpoint。
+    #[cfg(feature = "crypto")]
+    pub(crate) async fn open_readonly_with_derived_key(
+        path: &Path,
+        key: [u8; 32],
+        salt: [u8; 32],
+        lock_wait: Option<Duration>,
+    ) -> std::result::Result<Self, DerivedOpenError> {
+        let io_failpoint: IoFailPointSlot = Arc::new(std::sync::Mutex::new(None));
+        let storage = construct_file_storage_derived(
+            OpenMode::ReadOnly,
+            path,
+            key,
+            salt,
+            lock_wait,
+            io_failpoint.clone(),
+        )
+        .await?;
+        Self::assemble(
+            OpenMode::ReadOnly,
+            path,
+            IsolationLevel::RepeatableRead,
+            Some(storage),
+            io_failpoint,
+        )
+        .await
+        .map_err(DerivedOpenError::Storage)
+    }
+
+    async fn assemble(
+        mode: OpenMode,
+        path: &Path,
+        isolation: IsolationLevel,
+        file_storage: Option<FileStorage>,
+        io_failpoint: IoFailPointSlot,
+    ) -> Result<Self> {
         #[cfg(feature = "crypto")]
         let wal_cipher = file_storage.as_ref().and_then(FileStorage::page_cipher);
+        #[cfg(feature = "crypto")]
+        let encryption_key = wal_cipher.as_ref().map(|cipher| cipher.key_bytes());
         // 恢复会移走 `wal_cipher`。checkpoint 用的是同一把密钥的这份 clone，
         // 不重新派生。只读打开不构造管理器。
         #[cfg(feature = "crypto")]
@@ -556,6 +675,8 @@ impl Database {
             path: path.to_path_buf(),
             diagnostics: Arc::new(crate::diagnostics::Diagnostics::new()),
             session_stats: Arc::new(SessionStats::default()),
+            #[cfg(feature = "crypto")]
+            encryption_key,
         })
     }
 

@@ -3752,6 +3752,12 @@ fn key_missing_exit_5_names_flag() {
     let dir = fixture();
     let out = run_cli(dir.path(), &["new", "--key", "pw", "app5"]);
     assert_eq!(out.code, Some(0), "new failed: {}", out.stderr);
+    let keys = dir.path().join("keys");
+    match fs::remove_dir_all(&keys) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => panic!("remove keys: {err}"),
+    }
     let out = run_cli(dir.path(), &["app5", "SELECT 1"]);
     assert_eq!(out.code, Some(5), "missing key must exit 5: {}", out.stderr);
     assert!(
@@ -3762,6 +3768,494 @@ fn key_missing_exit_5_names_flag() {
     assert!(
         out.stderr.contains("--password-file"),
         "stderr must name --password-file: {}",
+        out.stderr
+    );
+}
+
+/// 口令打开后，900 秒内同一规范路径可以不带口令打开。缓存不含密码。
+#[test]
+fn key_cache_second_open_without_password() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = fixture();
+    let password = "cache-marker-password-0123456789abcdef";
+    let out = run_cli(dir.path(), &["new", "--key", password, "app"]);
+    assert_eq!(out.code, Some(0), "new failed: {}", out.stderr);
+    let out = run_cli(
+        dir.path(),
+        &[
+            "--key",
+            password,
+            "app",
+            "CREATE TABLE t (id INT PRIMARY KEY, note STRING)",
+        ],
+    );
+    assert_eq!(out.code, Some(0), "create failed: {}", out.stderr);
+
+    let t0 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let out = run_cli(
+        dir.path(),
+        &[
+            "--key",
+            password,
+            "app",
+            "INSERT INTO t VALUES (1, 'cache-row-marker')",
+        ],
+    );
+    let t1 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(out.code, Some(0), "insert failed: {}", out.stderr);
+
+    let out = run_cli(dir.path(), &["app", "SELECT note FROM t"]);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "passwordless select failed: {}",
+        out.stderr
+    );
+    assert!(
+        out.stdout.contains("cache-row-marker"),
+        "stdout: {}",
+        out.stdout
+    );
+
+    let keys = dir.path().join("keys");
+    let mut files = fs::read_dir(&keys)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(files.len(), 1, "expected one cache file, got {files:?}");
+    let cache = fs::read(&files[0]).unwrap();
+    assert_eq!(cache.len(), 77);
+    assert_eq!(&cache[..4], b"RTk1");
+    assert_eq!(cache[4], 1);
+    let db = fs::read(dir.path().join("db/app.db")).unwrap();
+    assert_eq!(&cache[5..37], &db[20..52]);
+    assert!(
+        !cache.windows(password.len()).any(|window| window == password.as_bytes()),
+        "cache must not contain the password"
+    );
+    assert_eq!(
+        fs::metadata(&keys).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let expires_at = u64::from_le_bytes(cache[69..77].try_into().unwrap());
+    assert!(
+        t0 + 900 <= expires_at && expires_at <= t1 + 900,
+        "expires_at {expires_at} not in [{}, {}]",
+        t0 + 900,
+        t1 + 900
+    );
+}
+
+fn create_encrypted_note(dir: &Path, name: &str, note: &str) {
+    let out = run_cli(dir, &["new", "--key", "pw", name]);
+    assert_eq!(out.code, Some(0), "new {name} failed: {}", out.stderr);
+    let out = run_cli(
+        dir,
+        &[
+            "--key",
+            "pw",
+            name,
+            "CREATE TABLE t (id INT PRIMARY KEY, note STRING)",
+        ],
+    );
+    assert_eq!(out.code, Some(0), "create {name} failed: {}", out.stderr);
+    let sql = format!("INSERT INTO t VALUES (1, '{note}')");
+    let out = run_cli(dir, &["--key", "pw", name, &sql]);
+    assert_eq!(out.code, Some(0), "insert {name} failed: {}", out.stderr);
+}
+
+fn cache_file_paths(dir: &Path) -> Vec<std::path::PathBuf> {
+    let keys = dir.join("keys");
+    if !keys.is_dir() {
+        return Vec::new();
+    }
+    let mut files = fs::read_dir(&keys)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
+fn read_only_cache(dir: &Path) -> (std::path::PathBuf, Vec<u8>) {
+    let files = cache_file_paths(dir);
+    assert_eq!(files.len(), 1, "expected one cache file, got {files:?}");
+    let bytes = fs::read(&files[0]).unwrap();
+    (files[0].clone(), bytes)
+}
+
+fn cache_name_for(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    fs::canonicalize(path)
+        .unwrap()
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn run_cli_without_home(dir: &Path, args: &[&str]) -> CliOutput {
+    let child = Command::new(env!("CARGO_BIN_EXE_rtsql"))
+        .args(args)
+        .current_dir(dir)
+        .env_remove("RTSQL_HOME")
+        .env_remove("HOME")
+        .env_remove("RTSQL_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rtsql without home");
+    wait_cli(child)
+}
+
+#[test]
+fn key_cache_hit_does_not_extend_expiry() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "kept");
+    let (_, before) = read_only_cache(dir.path());
+    let out = run_cli(dir.path(), &["app", "SELECT note FROM t"]);
+    assert_eq!(out.code, Some(0), "passwordless select failed: {}", out.stderr);
+    let (_, after) = read_only_cache(dir.path());
+    assert_eq!(&before[69..77], &after[69..77]);
+}
+
+#[test]
+fn key_cache_expired_exit_5() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "later");
+    let (path, mut bytes) = read_only_cache(dir.path());
+    bytes[69..77].copy_from_slice(&0u64.to_le_bytes());
+    fs::write(&path, &bytes).unwrap();
+
+    let out = run_cli(dir.path(), &["app", "SELECT note FROM t"]);
+    assert_eq!(out.code, Some(5), "expired cache must exit 5: {}", out.stderr);
+    assert!(out.stderr.contains("key cache expired"), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("--key"), "stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains("--password-file"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("RTSQL_KEY"), "stderr: {}", out.stderr);
+    assert_eq!(out.stderr.matches("invalid key:").count(), 1, "stderr: {}", out.stderr);
+
+    let out = run_cli(dir.path(), &["--key", "pw", "app", "SELECT note FROM t"]);
+    assert_eq!(out.code, Some(0), "password reopen failed: {}", out.stderr);
+    let (_, refreshed) = read_only_cache(dir.path());
+    let expires_at = u64::from_le_bytes(refreshed[69..77].try_into().unwrap());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(expires_at > now, "expires_at {expires_at} now {now}");
+}
+
+#[test]
+fn key_cache_copy_is_new_path() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "original-row");
+    let src = dir.path().join("db/app.db");
+    let dst = dir.path().join("copied.db");
+    fs::copy(&src, &dst).unwrap();
+    assert!(!dir.path().join("copied.wal").exists());
+    assert!(!dir.path().join("copied.checkpoint").exists());
+
+    let copied = run_cli(dir.path(), &[dst.to_str().unwrap(), "SELECT note FROM t"]);
+    assert_eq!(copied.code, Some(5), "copied path stderr: {}", copied.stderr);
+    assert!(copied.stderr.contains("invalid key"), "stderr: {}", copied.stderr);
+    assert!(
+        !copied.stderr.contains("decryption failed"),
+        "stderr: {}",
+        copied.stderr
+    );
+
+    let original = run_cli(dir.path(), &["app", "SELECT note FROM t"]);
+    assert_eq!(
+        original.code,
+        Some(0),
+        "original path failed: {}",
+        original.stderr
+    );
+}
+
+#[test]
+fn key_cache_salt_mismatch_same_as_missing() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "first-salt");
+    create_encrypted_note(dir.path(), "other", "second-salt");
+    let app = dir.path().join("db/app.db");
+    let other = dir.path().join("db/other.db");
+    fs::remove_file(app.with_extension("wal")).ok();
+    fs::remove_file(app.with_extension("checkpoint")).ok();
+    fs::copy(&other, &app).unwrap();
+
+    let out = run_cli(dir.path(), &["app", "SELECT note FROM t"]);
+    assert_eq!(out.code, Some(5), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("invalid key"), "stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains("database is encrypted"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("decryption failed"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("key cache expired"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
+#[test]
+fn key_cache_auth_failure_not_rewritten_as_expired() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "sealed");
+    let (path, mut bytes) = read_only_cache(dir.path());
+    bytes[37] ^= 0xff;
+    fs::write(&path, &bytes).unwrap();
+
+    let out = run_cli(dir.path(), &["app", "SELECT note FROM t"]);
+    assert_eq!(out.code, Some(5), "stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains("decryption failed"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("key cache expired"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
+#[test]
+fn key_cache_wrong_password_file_keeps_expiry() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "kept");
+    let (_, before) = read_only_cache(dir.path());
+    fs::write(dir.path().join("password.txt"), "wrong").unwrap();
+    let out = run_cli(
+        dir.path(),
+        &[
+            "--password-file",
+            "password.txt",
+            "app",
+            "SELECT note FROM t",
+        ],
+    );
+    assert_eq!(out.code, Some(5), "stderr: {}", out.stderr);
+    let (_, after) = read_only_cache(dir.path());
+    assert_eq!(&before[69..77], &after[69..77]);
+}
+
+#[test]
+fn key_cache_write_failure_keeps_open() {
+    let dir = fixture();
+    let keys = dir.path().join("keys");
+    fs::write(&keys, b"occupied").unwrap();
+    create_encrypted_note(dir.path(), "app", "still-open");
+    let out = run_cli(dir.path(), &["--key", "pw", "app", "SELECT note FROM t"]);
+    assert_eq!(out.code, Some(0), "select failed: {}", out.stderr);
+    assert!(
+        out.stdout.contains("still-open"),
+        "stdout: {}",
+        out.stdout
+    );
+    assert!(out.stderr.contains("key cache"), "stderr: {}", out.stderr);
+    assert!(keys.is_file(), "placeholder file must remain");
+    assert_eq!(fs::read(&keys).unwrap(), b"occupied");
+}
+
+#[test]
+fn key_cache_plaintext_and_memory_create_none() {
+    let dir = fixture();
+    let out = run_cli(dir.path(), &["new", "plain"]);
+    assert_eq!(out.code, Some(0), "plain new failed: {}", out.stderr);
+    let out = run_cli(dir.path(), &["plain", "SELECT 1"]);
+    assert_eq!(out.code, Some(0), "plain select failed: {}", out.stderr);
+    assert!(
+        cache_file_paths(dir.path()).is_empty(),
+        "plaintext must not create a cache file"
+    );
+
+    let out = run_cli(dir.path(), &[":memory:", "SELECT 1"]);
+    assert_eq!(out.code, Some(0), "memory select failed: {}", out.stderr);
+    assert!(
+        !dir.path().join("keys").exists(),
+        "memory must not create keys/"
+    );
+}
+
+#[test]
+fn key_cache_lock_is_exit_4() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "locked");
+    let db = dir.path().join("db/app.db");
+    let holder = fs::File::open(&db).unwrap();
+    holder.try_lock().expect("test process acquires flock");
+
+    let out = run_cli_env(
+        dir.path(),
+        &[("RTSQL_BUSY_TIMEOUT", "0")],
+        &["app", "SELECT note FROM t"],
+    );
+    assert_eq!(out.code, Some(4), "valid cache stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains("database is locked"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("key cache expired"),
+        "stderr: {}",
+        out.stderr
+    );
+    let (path, mut bytes) = read_only_cache(dir.path());
+
+    bytes[69..77].copy_from_slice(&0u64.to_le_bytes());
+    fs::write(&path, &bytes).unwrap();
+    let out = run_cli_env(
+        dir.path(),
+        &[("RTSQL_BUSY_TIMEOUT", "0")],
+        &["app", "SELECT note FROM t"],
+    );
+    assert_eq!(out.code, Some(4), "expired cache stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains("database is locked"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("key cache expired"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(path.is_file(), "cache file must remain");
+}
+
+#[test]
+fn key_cache_readonly_open_without_password() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "readonly-row");
+    let out = run_cli(
+        dir.path(),
+        &["--readonly", "app", "SELECT note FROM t"],
+    );
+    assert_eq!(out.code, Some(0), "readonly failed: {}", out.stderr);
+    assert!(
+        out.stdout.contains("readonly-row"),
+        "stdout: {}",
+        out.stdout
+    );
+}
+
+#[test]
+fn key_cache_attach_uses_own_cache() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "main-note");
+    create_encrypted_note(dir.path(), "aux", "aux-note");
+    let sql = "SELECT note FROM t; ATTACH 'aux' AS aux; SELECT note FROM aux.t";
+    let out = run_cli(dir.path(), &["app", sql]);
+    assert_eq!(out.code, Some(0), "attach failed: {}", out.stderr);
+    assert!(out.stdout.contains("main-note"), "stdout: {}", out.stdout);
+    assert!(out.stdout.contains("aux-note"), "stdout: {}", out.stdout);
+
+    let aux_cache = dir.path().join("keys").join(cache_name_for(&dir.path().join("db/aux.db")));
+    fs::remove_file(&aux_cache).unwrap();
+    let out = run_cli(dir.path(), &["app", sql]);
+    assert_eq!(out.code, Some(5), "missing aux cache stderr: {}", out.stderr);
+    assert!(out.stderr.contains("invalid key"), "stderr: {}", out.stderr);
+    assert!(
+        !out.stderr.contains("decryption failed"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
+#[test]
+fn key_cache_symlink_shares_canonical_entry() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "linked-row");
+    let db = dir.path().join("db/app.db");
+    let link = dir.path().join("via-link.db");
+    std::os::unix::fs::symlink(&db, &link).unwrap();
+    let out = run_cli(dir.path(), &[link.to_str().unwrap(), "SELECT note FROM t"]);
+    assert_eq!(out.code, Some(0), "symlink open failed: {}", out.stderr);
+    assert_eq!(cache_file_paths(dir.path()).len(), 1);
+}
+
+#[test]
+fn key_cache_long_name_warns_and_opens() {
+    let dir = fixture();
+    let db = dir.path().join("p".repeat(140));
+    let path = db.to_str().unwrap();
+    let out = run_cli(dir.path(), &["new", "--key", "pw", path]);
+    assert_eq!(out.code, Some(0), "new failed: {}", out.stderr);
+    let canonical = fs::canonicalize(&db).unwrap();
+    assert!(
+        canonical.as_os_str().len() > 127,
+        "canonical path is only {} bytes",
+        canonical.as_os_str().len()
+    );
+    assert!(out.stderr.contains("key cache"), "stderr: {}", out.stderr);
+    assert!(
+        cache_file_paths(dir.path()).is_empty(),
+        "long name must not create a cache file"
+    );
+}
+
+#[test]
+fn key_cache_home_missing_warns_on_path_open() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "home-row");
+    let db = fs::canonicalize(dir.path().join("db/app.db")).unwrap();
+    let out = run_cli_without_home(
+        dir.path(),
+        &["--key", "pw", db.to_str().unwrap(), "SELECT note FROM t"],
+    );
+    assert_eq!(out.code, Some(0), "path open failed: {}", out.stderr);
+    assert!(out.stdout.contains("home-row"), "stdout: {}", out.stdout);
+    assert!(out.stderr.contains("key cache"), "stderr: {}", out.stderr);
+}
+
+#[test]
+fn key_cache_unreadable_warns() {
+    let dir = fixture();
+    create_encrypted_note(dir.path(), "app", "hidden");
+    let (path, _) = read_only_cache(dir.path());
+    fs::write(&path, b"not-a-key-cache").unwrap();
+    let out = run_cli(dir.path(), &["app", "SELECT note FROM t"]);
+    assert_eq!(out.code, Some(5), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("key cache"), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("invalid key"), "stderr: {}", out.stderr);
+    assert!(
+        !out.stderr.contains("decryption failed"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("key cache expired"),
+        "stderr: {}",
         out.stderr
     );
 }
