@@ -86,15 +86,54 @@ PASS。检查项没有 BLOCKED，没有 SKIPPED。批准来自本次 goal，不�
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
-<实际完成内容；含修改的文件、符号和作用>
+- `src/cli/mod.rs::CliArgs`：去掉 `key` 的 `env = "RTSQL_KEY"`。增加全局 `--password-file <PATH>`（`allow_hyphen_values`，使路径 `-` 进入解析而不是被 clap 当成 flag）。两个字段的文档注释都写明 `RTSQL_KEY` 和「`--key` 高于 `--password-file`，高于 `RTSQL_KEY`」。
+- `resolve_password`：唯一把通道变成口令字符串的函数，也是唯一读取密码文件的函数。`--key` 有值时不读文件；`Some("")`、空文件、只剩换行、以及没有更高通道时的 `RTSQL_KEY=""` 都是 `Usage("key must not be empty")`，不落到下一条。路径 `-` 返回规定的 Usage，不读标准输入。打不开的文件是 `General`，消息含 `failed to read password file` 和路径。只去掉一处末尾换行：先 `\r\n`，否则 `\n`。
+- `execute_command`：分派前拒绝 `--key ""`，以及没有 `--key` 也没有 `--password-file` 时的 `RTSQL_KEY=""`（`rtsql_key_env_is_empty`）。`list`、`delete`、`completions` 不调用 `resolve_password`。会开库的命令在 `new` 创建父目录和任何 `open` 之前调用它，把 `Option<String>` 传给原来接收 `args.key` 的臂。主命令缺 `<db>`/`<sql>` 时不读密码文件。子命令的 `--readonly` 拒绝仍在读文件之前。
+- `memory_key_channel_present` / `memory_key_usage`：主命令和 `import :memory:` 共用。`--key`、`--password-file` 或已设置的 `RTSQL_KEY` 任一存在就拒绝，文案为 `:memory: does not support --key / --password-file / RTSQL_KEY (an in-memory database is never encrypted)`。判定在读密码文件之前；环境变量只看是否设置。`schema :memory:` 仍走原生命周期拒绝，不读密码文件。
+- `execute_main_command`：接收已经解析的口令。打开和 ATTACH 捕获同一份，不再读环境变量或密码文件。`:memory:` 的 `--readonly` 拒绝仍在打开前。
+- `src/storage/file_storage.rs::FileStorage::validate_header`：crypto 缺钥字符串改为 `database is encrypted, supply --key, --password-file, or RTSQL_KEY: {path}`。`no-crypto` 文案未改。没有 `keys/`，没有新的派生，没有 `key` 子命令，`delete` 与页、WAL、checkpoint 未改。打开函数仍接收密码或 `None`。
+
+### 与计划的偏差
+
+所选方案：口令字符串只由 `resolve_password` 产生，密码文件只由它读取。分派前的空 `RTSQL_KEY` 由 `rtsql_key_env_is_empty` 单独判断；`:memory:` 是否带了环境变量由 `memory_key_channel_present` 用 `var_os` 判断，不取口令值。
+
+理由：任务同时要求三件事：口令值从 `resolve_password` 出来；`list`、`delete`、`completions` 不调用它；没有更高通道时的 `RTSQL_KEY=""` 在分派前拒绝。内存库判定还必须在读文件之前知道变量是否设置，否则去掉 clap 的 `env` 后，只设 `RTSQL_KEY` 的 `:memory:` 会漏拒。这样 `key_empty_exit_2` 仍是退出码 2，`delete` 和 `list` 在空环境变量上的退出码也与现在相同。
+
+被替代方案：环境变量只允许 `resolve_password` 读取，三个不开库命令因此忽略 `RTSQL_KEY=""`。这会改变它们今天的退出码 2，也放不下分派前的空值拒绝，以及「判定函数必须看变量是否设置」。
+
+未写进场景的边界，按同一优先序处理：
+
+- 密码文件去掉换行后不是 UTF-8：返回 `General`，消息含 `failed to read password file`、路径和 `password is not valid UTF-8`。打开面接收的是 `&str`，剩余字节必须原样成为 `String`。被替代的 `from_utf8_lossy` 会改掉字节。
+- `RTSQL_KEY` 已设置但不是 Unicode：返回 `General("RTSQL_KEY is not valid Unicode")`。`std::env::var` 把这种情况和「未设置」「空字符串」分开；当成未设置会静默变成无钥打开。
+
+### 自检
+
+Gate 3：requirement 覆盖 SELECT、`schema`、`checkpoint`、优先级、空通道、缺失路径、`-`、两处 `:memory:` 和缺钥文案。计划点名的文件和符号都已处理。没有计划外产品改动，没有新警告，没有身份证明或判定层。测试通过是因为退出码和 stderr 文案，不是因为夹具放过。未发现需要再改的 Critical 或 Important 问题。
+
+遗留 Minor：上面两条未写进场景的编码边界没有专门测试。
 
 ### 验证
 
-<命令或操作、实际结果、支持的 Acceptance 和结论；沿用既有结论时注明来源>
+先行测试（实现前）：`cargo test --test cli_test key_password_file_opens_encrypted_database -- --test-threads=1`。退出码 101。1 failed，0 passed。失败点是 `unexpected argument '--password-file'`，断言期望退出码 0，实际 2。
+
+实现后按 Verification 顺序，各跑一次：
+
+- `cargo test --test cli_test -- --test-threads=1`。退出码 0。132 passed，0 failed，2 ignored。其中 `key_password_file_opens_encrypted_database`、`key_password_file_precedence`、`key_password_file_rejects_empty_missing_and_dash`、`key_password_file_memory_rejected`、`key_missing_exit_5_names_flag`、`key_flag_overrides_env`、`key_empty_exit_2` 均为 ok。支持本 Cycle 的 Acceptance：密码文件能打开并完成这三条命令；文件高于 `RTSQL_KEY`，`--key` 高于一个不存在的文件；空文件和只含换行是退出码 2，`pw\r\n` 成功，`pw \n` 与 `pw\nextra` 是退出码 5，缺失路径是退出码 1，`-` 是退出码 2 且进程在 stdin 仍打开时退出；主命令和 `import :memory:` 退出码 2、stderr 含 `:memory:`、没有数据库文件和 `keys/`；旧通道仍在，缺钥消息点名 `--password-file`。
+- `cargo test --test import_input_surface_test -- --test-threads=1`。退出码 0。12 passed，0 failed。`memory_import_key_rejected_and_others_still_guarded` 为 ok，内存库文案仍含 `does not support --key`。
+
+两条命令一起说明共享入口上的其他 CLI 行为没有被解析改动带偏。
+
+### Experience Candidates
+
+None
+
+### 未解决问题
+
+None
 
 ## Plan Review
 

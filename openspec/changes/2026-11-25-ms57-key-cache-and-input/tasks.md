@@ -10,7 +10,7 @@ Gate 2：PASS。`iterations/000-password-file/000-initial.md` 的 Plan Context �
 
 - 需求与 BDD：completed。场景草图和缺口处理在 `proposal.md`。
 - 规格增量：`specs/database-encryption/spec.md`。
-- 000 的 `000-initial.md`：Plan Context 为 `ready`。Act Response 尚未填写。Review Result 为 `pending`。
+- 000 的 `000-initial.md`：Plan Context 为 `ready`。Act Response 为 `reported`。Review Result 为 `pending`。
 - 001、002 只列在下面的 Iteration Plan 里，目录未创建。
 - Persisted Evidence：none。
 

@@ -381,7 +381,7 @@ impl FileStorage {
         let cipher = match (encrypted, key) {
             (true, None) => {
                 return Err(StorageError::InvalidKey(format!(
-                    "database is encrypted, supply --key or RTSQL_KEY: {}",
+                    "database is encrypted, supply --key, --password-file, or RTSQL_KEY: {}",
                     path.display()
                 )));
             }

@@ -3759,6 +3759,11 @@ fn key_missing_exit_5_names_flag() {
         "stderr must name --key: {}",
         out.stderr
     );
+    assert!(
+        out.stderr.contains("--password-file"),
+        "stderr must name --password-file: {}",
+        out.stderr
+    );
 }
 
 /// (6) 明文库带钥打开：exit 5（明密互斥）
@@ -3790,6 +3795,281 @@ fn key_empty_exit_2() {
         "empty env key must exit 2: {}",
         out.stderr
     );
+}
+
+/// 密码文件打开加密库：SELECT、schema、checkpoint 都成功，且 --help 点名新通道。
+#[test]
+fn key_password_file_opens_encrypted_database() {
+    let dir = fixture();
+    let out = run_cli(dir.path(), &["new", "--key", "pw", "app"]);
+    assert_eq!(out.code, Some(0), "new --key failed: {}", out.stderr);
+    fs::write(dir.path().join("password.txt"), "pw\n").unwrap();
+
+    let out = run_cli(
+        dir.path(),
+        &["--password-file", "password.txt", "app", "SELECT 1"],
+    );
+    assert_eq!(
+        out.code,
+        Some(0),
+        "password-file select failed: {}",
+        out.stderr
+    );
+    let out = run_cli(
+        dir.path(),
+        &["--password-file", "password.txt", "schema", "app"],
+    );
+    assert_eq!(
+        out.code,
+        Some(0),
+        "password-file schema failed: {}",
+        out.stderr
+    );
+    let out = run_cli(
+        dir.path(),
+        &["--password-file", "password.txt", "checkpoint", "app"],
+    );
+    assert_eq!(
+        out.code,
+        Some(0),
+        "password-file checkpoint failed: {}",
+        out.stderr
+    );
+
+    let out = run_cli(dir.path(), &["--help"]);
+    assert_eq!(out.code, Some(0), "help failed: {}", out.stderr);
+    assert!(
+        out.stdout.contains("--password-file"),
+        "help must name --password-file: {}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("RTSQL_KEY"),
+        "help must name RTSQL_KEY: {}",
+        out.stdout
+    );
+}
+
+/// 密码文件高于 RTSQL_KEY；--key 高于密码文件，且不读取一个不存在的文件。
+#[test]
+fn key_password_file_precedence() {
+    let dir = fixture();
+    let out = run_cli(dir.path(), &["new", "--key", "pw", "app"]);
+    assert_eq!(out.code, Some(0), "new failed: {}", out.stderr);
+    fs::write(dir.path().join("pwfile"), "pw").unwrap();
+
+    let out = run_cli_env(
+        dir.path(),
+        &[("RTSQL_KEY", "wrong")],
+        &["--password-file", "pwfile", "app", "SELECT 1"],
+    );
+    assert_eq!(
+        out.code,
+        Some(0),
+        "password file must outrank RTSQL_KEY: {}",
+        out.stderr
+    );
+
+    let out = run_cli(
+        dir.path(),
+        &[
+            "--key",
+            "pw",
+            "--password-file",
+            "missing-pwfile",
+            "app",
+            "SELECT 1",
+        ],
+    );
+    assert_eq!(
+        out.code,
+        Some(0),
+        "--key must outrank a missing password file: {}",
+        out.stderr
+    );
+}
+
+/// 空文件与只含换行是用法错误；只去掉一处末尾换行；缺失路径是一般错误；`-` 不读 stdin。
+#[test]
+fn key_password_file_rejects_empty_missing_and_dash() {
+    let dir = fixture();
+    let out = run_cli(dir.path(), &["new", "--key", "pw", "app"]);
+    assert_eq!(out.code, Some(0), "new failed: {}", out.stderr);
+
+    fs::write(dir.path().join("empty.txt"), "").unwrap();
+    let out = run_cli(
+        dir.path(),
+        &["--password-file", "empty.txt", "app", "SELECT 1"],
+    );
+    assert_eq!(out.code, Some(2), "empty file must exit 2: {}", out.stderr);
+    assert!(
+        out.stderr.contains("key must not be empty"),
+        "stderr: {}",
+        out.stderr
+    );
+
+    fs::write(dir.path().join("newline.txt"), "\n").unwrap();
+    let out = run_cli(
+        dir.path(),
+        &["--password-file", "newline.txt", "app", "SELECT 1"],
+    );
+    assert_eq!(
+        out.code,
+        Some(2),
+        "newline-only file must exit 2: {}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("key must not be empty"),
+        "stderr: {}",
+        out.stderr
+    );
+
+    fs::write(dir.path().join("crlf.txt"), "pw\r\n").unwrap();
+    let out = run_cli(
+        dir.path(),
+        &["--password-file", "crlf.txt", "app", "SELECT 1"],
+    );
+    assert_eq!(out.code, Some(0), "crlf password file failed: {}", out.stderr);
+
+    fs::write(dir.path().join("trailing-space.txt"), "pw \n").unwrap();
+    let out = run_cli(
+        dir.path(),
+        &[
+            "--password-file",
+            "trailing-space.txt",
+            "app",
+            "SELECT 1",
+        ],
+    );
+    assert_eq!(
+        out.code,
+        Some(5),
+        "trailing space must stay in the password: {}",
+        out.stderr
+    );
+
+    fs::write(dir.path().join("extra.txt"), "pw\nextra").unwrap();
+    let out = run_cli(
+        dir.path(),
+        &["--password-file", "extra.txt", "app", "SELECT 1"],
+    );
+    assert_eq!(
+        out.code,
+        Some(5),
+        "bytes after a non-trailing newline must stay: {}",
+        out.stderr
+    );
+
+    let out = run_cli(
+        dir.path(),
+        &["--password-file", "missing.txt", "app", "SELECT 1"],
+    );
+    assert_eq!(out.code, Some(1), "missing file must exit 1: {}", out.stderr);
+    assert!(
+        out.stderr.contains("failed to read password file"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("missing.txt"),
+        "stderr must name the path: {}",
+        out.stderr
+    );
+
+    // stdin 保持打开且不写入。若实现把 `-` 读成标准输入，进程会停在读上，等待超时。
+    let child = spawn_cli_stdin(
+        dir.path(),
+        &["--password-file", "-", "app", "SELECT 1"],
+    );
+    let out = wait_cli(child);
+    assert_eq!(out.code, Some(2), "dash path must exit 2: {}", out.stderr);
+    assert!(
+        out.stderr
+            .contains("password file '-' is not supported; stdin is not a password source"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
+/// 主命令和 import 的 `:memory:` 在读密码文件之前拒绝，且不创建数据库文件或 keys/。
+#[test]
+fn key_password_file_memory_rejected() {
+    let dir = fixture();
+    let out = run_cli(
+        dir.path(),
+        &[
+            "--password-file",
+            "no-such-pw",
+            ":memory:",
+            "SELECT 1",
+        ],
+    );
+    assert_eq!(
+        out.code,
+        Some(2),
+        "main :memory: must exit 2: {}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains(":memory:"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert_no_database_files_or_keys(dir.path());
+
+    let out = run_cli(
+        dir.path(),
+        &[
+            "import",
+            ":memory:",
+            "t",
+            "-",
+            "--csv",
+            "--password-file",
+            "no-such-pw",
+        ],
+    );
+    assert_eq!(
+        out.code,
+        Some(2),
+        "import :memory: must exit 2: {}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains(":memory:"),
+        "stderr: {}",
+        out.stderr
+    );
+    assert_no_database_files_or_keys(dir.path());
+}
+
+fn assert_no_database_files_or_keys(dir: &Path) {
+    assert!(
+        !dir.join("keys").exists(),
+        "keys/ must not be created under {}",
+        dir.display()
+    );
+    let mut database_files = Vec::new();
+    collect_database_files(dir, &mut database_files);
+    assert!(
+        database_files.is_empty(),
+        "database files must not be created: {database_files:?}"
+    );
+}
+
+fn collect_database_files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_database_files(&path, found);
+        } else if path.extension().is_some_and(|ext| ext == "db") {
+            found.push(path);
+        }
+    }
 }
 
 /// (8) 无钥 `list` 不受密钥通道影响
