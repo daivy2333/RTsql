@@ -106,7 +106,7 @@ rtsql --format table demo-restored "SELECT id, name, age FROM people ORDER BY id
 
 伴生文件名由主文件名派生，因此任何重命名或移动都必须让 `<db>.wal` 与 `<db>.checkpoint` 随主文件以同一基名同行。写入进行中的文件级拷贝必须包含 `<db>.wal`；否则先让写入方关闭——或运行 `rtsql checkpoint <db>` 将 WAL 折入主文件——再对副本执行 `rtsql <db> "SELECT count(*) FROM t"` 确认。
 
-Schema 变更在语句边界持久：成功的 `CREATE TABLE`、`CREATE INDEX`、`CREATE VIEW`、`ALTER TABLE ADD COLUMN`、`CREATE TABLE AS SELECT` 在语句返回前即将其 catalog 页有序落盘——`__tables` 行最后落盘作为 commit point——因此进程在其后任何时刻被杀死，重开仍能找到该 schema，数据行由 WAL 重放恢复。剩余的崩溃窗口是 `DROP` 类语句（页释放为 checkpoint 基准）与加密库上的 DDL（其 WAL 与 checkpoint 伴生文件按设计为明文）；这两类之后用 `rtsql check <db>` 校验，或备份优先使用 `dump` / `restore`。
+Schema 变更在语句边界持久：成功的 `CREATE TABLE`、`CREATE INDEX`、`CREATE VIEW`、`ALTER TABLE ADD COLUMN`、`CREATE TABLE AS SELECT` 在语句返回前即将其 catalog 页有序落盘——`__tables` 行最后落盘作为 commit point——因此进程在其后任何时刻被杀死，重开仍能找到该 schema，数据行由 WAL 重放恢复。剩余的崩溃窗口是 `DROP` 类语句（页释放为 checkpoint 基准）；之后用 `rtsql check <db>` 校验，或备份优先使用 `dump` / `restore`。
 
 `rtsql delete <db>` 删除单个数据库文件族；`./install.sh --uninstall --purge-data` 在卸载时清空整个数据目录。两者均不可通过 RTsql 恢复。
 
@@ -296,7 +296,7 @@ rtsql app "ATTACH 'orders' AS o; \
 
 加密数据库以 64 字节明文头开始，后续保存加密页记录。文件头包含随机 32 字节 Argon2id 盐和持久化 KDF 参数。每个 4096 字节页写为 4124 字节记录，包含 12 字节 nonce、密文和 16 字节 AES-GCM 认证 tag；page ID 作为附加认证数据绑定到记录。
 
-`.wal` 和 `.checkpoint` 伴生文件保持原有明文格式。加密主数据库不会加密 dump 输出或这些伴生文件。
+加密库新写入的 WAL 帧和 checkpoint 位点已密封。明文库的 `.wal` 与 `.checkpoint` 仍是现有明文格式。dump 输出仍是明文。
 
 ## 库 API
 
@@ -363,7 +363,7 @@ CLI 级资源占用（一次性进程，加载 2,000 行后执行 `SELECT COUNT(
 ## 已知限制
 
 - 2026-10-28，在 Linux x86_64 上，`cargo build --locked --offline --release --bin rtsql` 得到 release 二进制。该二进制在路径含 `/` 的临时库上执行了 `CREATE TABLE t (id INT)`、`INSERT INTO t (id) VALUES (1)` 和 `SELECT id FROM t`，查询输出包含 `{"columns":["id"],"rows":[[1]]}`。同一组语句在静态 `x86_64-unknown-linux-musl` 二进制上完成。该二进制由 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/opt/musl/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc cargo rustc --locked --offline --release --bin rtsql --target x86_64-unknown-linux-musl -- -C target-feature=+crt-static` 构建，`ldd` 输出为 `statically linked`。macOS 本次未运行。尚未实现 Windows 文件 I/O。RISC-V 64 Linux 以静态 musl 交叉构建产物交付，尚未在真实 RISC-V 硬件上验证。
-- 只加密主数据库文件；WAL、checkpoint 和 dump 输出仍为明文。
+- 加密库新写入的 WAL 帧和 checkpoint 位点已密封。明文库的 `.wal` 与 `.checkpoint` 仍是现有明文格式，dump 输出仍是明文。
 - 不支持原地切换明文/加密状态；请使用 `dump` 和 `restore`。
 - 不包含密钥轮换、密钥管理子命令、密钥缓存和 `--password-file`。
 - 打开加密数据库时会执行 Argon2id。2026-09-24 记录的一次小库 dev profile 样本约为 0.35–0.39 秒，明文打开低于 1 毫秒；该数字仅是现场观察，不是基准保证。

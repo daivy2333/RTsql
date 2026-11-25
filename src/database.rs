@@ -370,6 +370,10 @@ impl Database {
         };
         #[cfg(feature = "crypto")]
         let wal_cipher = file_storage.as_ref().and_then(FileStorage::page_cipher);
+        // 恢复会移走 `wal_cipher`。checkpoint 用的是同一把密钥的这份 clone，
+        // 不重新派生。只读打开不构造管理器。
+        #[cfg(feature = "crypto")]
+        let checkpoint_cipher = wal_cipher.clone();
         if mode == OpenMode::ReadOnly {
             let storage = file_storage
                 .as_ref()
@@ -511,14 +515,25 @@ impl Database {
 
         // 5. Initialize checkpoint manager (MS07-T05)（只读模式为 None——R3）
         let checkpoint_manager = if mode == OpenMode::ReadWrite {
-            Some(Arc::new(CheckpointManager::new(
+            let wal_writer = wal_writer
+                .clone()
+                .expect("ReadWrite mode holds a WAL writer");
+            #[cfg(feature = "crypto")]
+            let manager = CheckpointManager::new_with_cipher(
                 path,
-                wal_writer
-                    .clone()
-                    .expect("ReadWrite mode holds a WAL writer"),
+                wal_writer,
                 buffer_pool.clone(),
                 pending_wal_at_open,
-            )))
+                checkpoint_cipher,
+            );
+            #[cfg(not(feature = "crypto"))]
+            let manager = CheckpointManager::new(
+                path,
+                wal_writer,
+                buffer_pool.clone(),
+                pending_wal_at_open,
+            );
+            Some(Arc::new(manager))
         } else {
             None
         };

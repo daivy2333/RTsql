@@ -133,7 +133,79 @@ PASS。审查计划的 11 项都通过，RTM 没有 Missing 或 Simplified。这
 
 ## Act Response
 
-- Status: 由 Act 填写为 reported 或 blocked
+- Status: reported
+
+### 实际改动
+
+- `src/wal/checkpoint.rs`：`read_site_file` 签名不变，按文件实际长度和前 4 字节分类。不存在或短于 16 字节，以及以 `RTs1` 开头但不是 56 字节，返回 `Ok(None)`。恰好 56 字节且以 `RTs1` 开头、又没有 cipher 时返回 `WalError::AuthFailed`。其余不少于 16 字节仍按明文：16 至 23 字节没有水位，不少于 24 字节只用前 24 字节。crypto feature 下新增 `read_site_file_with_cipher` 和 `CheckpointManager::new_with_cipher`。有 cipher 时 `write_checkpoint_site` 仍截断写整个文件并 `sync_all`，字节是 `RTs1` 接 `PageCipher::seal` 对原来 24 字节的输出，AAD 是 `rtsql.checkpoint.site.v1`。`read_checkpoint_site` 使用管理器持有的 cipher。`new` 写入 `None`。未启用 crypto feature 时管理器没有 cipher 字段，56 字节 `RTs1` 文件直接 `AuthFailed`，不引用 `PageCipher`。
+- `src/wal/recovery.rs`：`full_recover` 与 `full_recover_with_cipher` 的签名不变。`full_recover_inner` 把已经收到的 cipher 交给 `read_site_file_with_cipher`。`redo_from` 与水位提取的匹配未改。
+- `src/database.rs`：`open_internal` 在把 `wal_cipher` 移进恢复之前先 `clone` 一份。恢复成功后用这份 clone 调用 `new_with_cipher`。不新派生密钥。只读打开仍不构造管理器，也不读位点文件。
+- 测试：`sealed_site_roundtrip_and_torn_magic_is_none`、`sealed_site_auth_failure_is_auth_failed`、`legacy_plaintext_site_filters_wal_and_carries_watermark`、`torn_magic_site_does_not_advance_watermark`、`tampered_sealed_checkpoint_open_is_not_invalid_key`、`key_tampered_sealed_checkpoint_exit_1`。`companion_files_stay_in_existing_plaintext_format` 与 `encrypted_wal_hides_row_and_replays` 的位点断言改为 56 字节且以 `RTs1` 开头。
+- 文档：`README.md` 与 `README.zh-CN.md` 的第 109、299、366 行，`rtsql-docs/SKILL.md` 第 197 行。第 299 与第 366 行的中英句子写明加密库新 WAL 帧和 checkpoint 位点已密封、明文库这两份文件仍是现有明文、dump 仍是明文。三处崩溃窗口只保留 `DROP`，页释放仍是 checkpoint 基准，之后仍用 `rtsql check` 或优先 `dump` / `restore`。`rtsql-docs/SKILL.md` 第 386 行未改。
+
+### 与计划的偏差
+
+- 入口名选 `read_site_file_with_cipher` 与 `CheckpointManager::new_with_cipher`。理由是本 crate 已经用 `full_recover_with_cipher`、`open_with_cipher` 表示「原签名不变，多一把已派生的密钥」。被替代的名字是另起一个不带 `with_cipher` 的读取函数。未采用，因为恢复和打开路径已经用这个后缀。给 `read_site_file` 和 `new` 直接加 cipher 参数的做法，计划已经排除，本次没有重开。
+
+### 自检
+
+- 发现：crypto feature 的非测试构建里，`read_site_file` 最初只转调 `read_site_file_with_cipher`，而生产路径不再调用它，`cargo test --test encryption_test` 编译出 `dead_code` 警告。已改成 `read_site_file` 自己实现无 cipher 分类，`read_site_file_with_cipher(None)` 调用它；有 cipher 时仍只走 `unseal`，不回退明文。随后按 Verification 前四条重跑，加密测试编译不再有 rustc 警告。
+- 遗留 Minor：无。
+
+### 验证
+
+先行测试。`legacy_plaintext_site_filters_wal_and_carries_watermark` 在修改读取器之前运行，不是 RED 见证：
+
+- `cargo test --test encryption_test legacy_plaintext_site_filters_wal_and_carries_watermark -- --test-threads=1`。1 passed，0 failed，退出码 0。
+
+RED，产品代码尚未改：
+
+- `cargo test --test encryption_test companion_files_stay_in_existing_plaintext_format -- --test-threads=1 --exact`。退出码 101。0 passed，1 failed。断言左值 24、右值 56。
+- `cargo test --test encryption_test encrypted_wal_hides_row_and_replays -- --test-threads=1 --exact`。退出码 101。0 passed，1 failed。断言左值 24、右值 56。
+- `cargo test --test encryption_test torn_magic_site_does_not_advance_watermark -- --test-threads=1 --exact`。退出码 101。0 passed，1 failed。`current_tx_id` 为 424242。
+- `cargo test --test encryption_test tampered_sealed_checkpoint_open_is_not_invalid_key -- --test-threads=1 --exact`。退出码 101。0 passed，1 failed。断言左值 24、右值 56。
+- `cargo test --test cli_test key_tampered_sealed_checkpoint_exit_1 -- --test-threads=1`。退出码 101。0 passed，1 failed。断言左值 24、右值 56。
+- `cargo test --lib wal::checkpoint -- --test-threads=1`。退出码 101。`new_with_cipher` 与 `read_site_file_with_cipher` 不存在，测试未运行。
+
+最终代码上的 Verification。前三条带 `--test-threads=1`。警告修复后按这个顺序重跑，T5 只改文档，这四条没有再跑：
+
+1. `cargo test --lib wal::checkpoint -- --test-threads=1`。7 passed，0 failed，退出码 0。含两个新测试，以及 `test_site_roundtrip_carries_watermark`、`test_legacy_16b_site_reads_without_watermark`、`test_short_site_is_invalid`。
+2. `cargo test --test encryption_test -- --test-threads=1`。15 passed，0 failed，退出码 0。编译无 rustc 警告。
+3. `cargo test --test cli_test key_tampered_sealed_checkpoint_exit_1 -- --test-threads=1`。1 passed，0 failed，退出码 0。
+4. `cargo check --offline --tests --no-default-features`。退出码 0。
+
+T5 阅读：`README.md` 与 `README.zh-CN.md` 的第 109、299、366 行，以及 `rtsql-docs/SKILL.md` 第 197 行，满足该任务的 GREEN condition。第 109 行和技能文档第 197 行只保留 `DROP` 窗口，没有「两类」或 “either”，也没有把加密库 DDL 写成新的崩溃窗口。第 299 与第 366 行的中英句子都写了密封、明文库伴生文件、明文 dump 这三件事。第 89 行附近的 dump 明文导出，以及第 366 行旁边的原地转换、密钥轮换、密钥缓存和 `--password-file`，都还在。`rtsql-docs/SKILL.md` 第 386 行仍是旧句。
+
+分批全量在文档改完后跑了一次。执行当时 `ls tests/*.rs | sort` 得 N = 171，B = ceil(171 / 12) = 15。前 9 批各 11 个文件，后 6 批各 12 个。加上单独的 `--lib --bins`，共 16 批。批内和批间顺序执行。结束后 `consumed=171`，文件集合 diff 为 0，missing / extra / duplicate 都是 0。每一批退出码 0，摘要行 failed 为 0。命令本身退出码 0。
+
+| 批 | 目标 | 退出码 | passed / failed / ignored |
+|---|---|---:|---|
+| B00 | `--lib --bins` | 0 | 472 / 0 / 1 |
+| B01 | aggregate_extension_test, aggregate_output_shape_test, aggregate_test, alter_table_test, attach_session_test, btree_merge_test, btree_scale_test, btree_split_test, btree_test, busy_timeout_test, cache_perf_test | 0 | 149 / 0 / 0 |
+| B02 | catalog_bounded_read_test, catalog_durability_test, chain_join_test, check_command_test, checkpoint_command_test, checkpoint_redo_reduction_test, checkpoint_skip_test, checkpoint_test, cli_main_profiling_test, cli_test, composite_index_lifecycle_test | 0 | 197 / 0 / 2 |
+| B03 | composite_index_runtime_test, concurrent_test, connection_limit_test, constraint_enforcement_test, cross_db_dml_test, cross_db_query_test, crypto_off_build_test, ctas_test, cte_test, data_page_bounded_read_test, database_file_lock_test | 0 | 130 / 0 / 0 |
+| B04 | datetime_function_test, datetime_type_test, ddl_catalog_transactional_test, ddl_crash_recovery_test, ddl_layout_publication_test, ddl_rewrite_consistency_test, decimal_blob_test, default_declaration_test, default_precheck_test, derived_scan_alias_test, diagnostics_comparison_test | 0 | 125 / 0 / 0 |
+| B05 | diagnostics_facade_test, diagnostics_statement_test, diagnostics_wait_test, dml_tombstone_abandon_window_test, dml_tx_id_test, drop_persistence_test, drop_table_free_test, e2e_test, encryption_test, executor_test, explain_test | 0 | 147 / 0 / 0 |
+| B06 | explicit_tx_test, expression_e2e_test, file_header_test, file_storage_io_test, free_page_lifecycle_test, full_table_dml_test, gc_test, group_by_expr_test, hash_join_build_side_test, import_input_surface_test, index_key_encoding_evaluation_test | 0 | 133 / 0 / 0 |
+| B07 | index_manager_test, index_page_ownership_stack_overflow_test, index_page_ownership_test, index_range_routing_test, index_read_bounded_read_test, index_write_atomicity_test, insert_column_list_test, insert_select_test, isolation_level_test, join_output_resolution_test, join_reorder_test | 0 | 81 / 0 / 0 |
+| B08 | join_test, key_type_conformance_test, keyless_eq_routing_test, keyless_row_test, legacy_compat_test, limit_test, memory_db_test, ms53_allocator_measure, ms53_copy_measure, mvcc_abort_test, mvcc_commit_test | 0 | 80 / 0 / 0 |
+| B09 | mvcc_record_test, mvcc_tombstone_visibility_test, nested_loop_join_test, network_protocol_test, network_server_test, no_from_select_test, order_by_alias_sort_test, outer_join_test, overflow_page_test, param_binding_test, parser_test | 0 | 123 / 0 / 0 |
+| B10 | pg_integration_test, pg_messages_test, pg_protocol_test, pipeline_test, plan_cache_test, plan_exec_test, planner_test, predicate_test, prefetch_test, prepared_statement_test, projection_expression_test, projection_test | 0 | 223 / 0 / 0 |
+| B11 | pushdown_test, query_memory_test, readonly_session_test, recovery_bounded_read_test, recovery_e2e_test, recovery_error_surface_test, recovery_replay_convergence_test, recovery_tail_persistence_test, recovery_test, recovery_wal_convergence_test, release_durability_precondition_test, release_path_bounded_read_test | 0 | 84 / 0 / 0 |
+| B12 | result_consumption_test, runtime_test, scalar_function_test, scalar_subquery_comparison_test, schema_persistence_test, secondary_index_equality_test, secondary_index_test, select_distinct_test, self_join_test, session_lifecycle_test, set_operations_test, sort_merge_join_test | 0 | 166 / 0 / 0 |
+| B13 | sort_test, sql_differential_test, statement_cancellation_test, storage_test, string_index_runtime_test, string_index_sql_test, string_secondary_index_test, structural_property_test, subquery_alias_binding_test, subquery_test, subset_insert_test, sync_loader_test | 0 | 158 / 0 / 0 |
+| B14 | table_alias_resolution_test, table_manager_test, table_statistics_test, truncate_test, tx_statement_test, typed_api_test, typed_batch_write_test, update_expression_test, update_index_maintenance_test, upsert_test, value_test, version_chain_test | 0 | 162 / 0 / 0 |
+| B15 | view_test, visibility_test, wal_auto_checkpoint_test, wal_buffer_test, wal_handle_test, wal_integration_test, wal_record_test, wal_recovery_large_test, wal_writer_test, write_failure_state_test, write_path_slot_bounds_test, write_type_conformance_test | 0 | 98 / 0 / 0 |
+
+B00 的 472 / 0 / 1 来自 lib 一行加 bin 的 0 / 0 / 0。B02 的 2 ignored 在 `cli_test` 那一行。没有一批需要复核。
+
+### Experience Candidates
+
+None
+
+### 未解决问题
+
+无。未展开下一 Iteration。
 
 ## Plan Review
 

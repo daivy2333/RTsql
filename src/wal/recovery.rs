@@ -708,7 +708,7 @@ impl RecoveryManager {
         .await
     }
 
-    /// 生产读写打开使用的入口。只把密钥交给 WAL reader；位点仍走 `read_site_file`。
+    /// 生产读写打开使用的入口。同一把密钥交给位点读取和 WAL reader。
     #[cfg(feature = "crypto")]
     pub(crate) async fn full_recover_with_cipher(
         db_path: &Path,
@@ -731,9 +731,16 @@ impl RecoveryManager {
             return Ok(RecoveryResult::default());
         }
 
-        // 消费 checkpoint 位点（24B 兼容读，语义与 CheckpointManager 一致）：
-        // 位点缺失/损坏（<16B）/ LSN 超出 WAL 文件长度（代际失效）→ 全量重放（0）；
-        // 有效位点语义 = 只重放记录偏移 ≥ site 的数据记录（位点前缀已由刷脏页覆盖）
+        // 消费 checkpoint 位点。缺失、短于 16 字节、或以 `RTs1` 开头但不是
+        // 56 字节 → None → 全量重放（0）。恰好 56 字节的 `RTs1` 认证失败则
+        // 打开失败。其余不少于 16 字节按明文。有效位点只重放偏移 ≥ site 的
+        // 数据记录；LSN 超出 WAL 长度时只作废 LSN，水位仍保留。
+        #[cfg(feature = "crypto")]
+        let site = super::checkpoint::read_site_file_with_cipher(
+            &db_path.with_extension("checkpoint"),
+            cipher.clone(),
+        )?;
+        #[cfg(not(feature = "crypto"))]
         let site = super::checkpoint::read_site_file(&db_path.with_extension("checkpoint"))?;
         let wal_len = std::fs::metadata(&wal_path)
             .map_err(|e| WalError::IoError(e.to_string()))?

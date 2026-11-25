@@ -4,11 +4,20 @@
 
 use super::{WalError, WalRecord, WalWriter};
 use crate::storage::BufferPool;
+#[cfg(feature = "crypto")]
+use crate::storage::crypto::PageCipher;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 密封位点魔数。只有恰好 56 字节且以此开头的文件才走认证。
+const SITE_MAGIC: &[u8] = b"RTs1";
+/// `RTs1` + nonce(12) + 密文(24) + tag(16)
+const SEALED_SITE_LEN: u64 = 56;
+#[cfg(feature = "crypto")]
+const SITE_AAD: &[u8] = b"rtsql.checkpoint.site.v1";
 
 /// Checkpoint 管理器（位点读写 + 刷脏页 + 截断 WAL）
 pub struct CheckpointManager {
@@ -20,6 +29,9 @@ pub struct CheckpointManager {
     /// 该形态视同未决工作参与零工作判定——无论恢复重放是否实际发生 redo，
     /// 本会话 close()/checkpoint() SHALL 执行完整 checkpoint 截断 WAL。
     pending_wal_at_open: bool,
+    /// 打开主文件时已经派生的那把密钥。`None` 时位点仍是 24 字节明文。
+    #[cfg(feature = "crypto")]
+    cipher: Option<Arc<PageCipher>>,
 }
 
 /// Checkpoint 位点（MS17-T02 Iter002，design D8：24B = lsn + timestamp + tx watermark）
@@ -31,38 +43,104 @@ pub struct CheckpointSite {
     pub tx_watermark: Option<u64>,
 }
 
-/// 读取位点文件（兼容读：≥24B 携带水位 / 16B..24B 旧格式无水位 / <16B → None）
-///
-/// 自由函数供恢复端按 db_path 消费位点，与 `CheckpointManager` 共享同一语义
-pub(crate) fn read_site_file(path: &std::path::Path) -> Result<Option<CheckpointSite>, WalError> {
+struct LoadedSite {
+    /// 文件实际长度。分类用这个值，不用读取返回的字节数。
+    len: u64,
+    prefix: Vec<u8>,
+}
+
+fn site_io(err: std::io::Error) -> WalError {
+    WalError::IoError(err.to_string())
+}
+
+/// 不存在或短于 16 字节返回 `Ok(None)`。否则返回实际长度和最多 56 字节的前缀。
+fn load_site(path: &std::path::Path) -> Result<Option<LoadedSite>, WalError> {
     if !path.exists() {
         return Ok(None);
     }
-
-    let mut file = File::open(path).map_err(|e| WalError::IoError(e.to_string()))?;
-
-    let mut buf = [0u8; 24];
-    let bytes_read = file
-        .read(&mut buf)
-        .map_err(|e| WalError::IoError(e.to_string()))?;
-
-    if bytes_read < 16 {
-        return Ok(None); // 部分位点，视为无效
+    let mut file = File::open(path).map_err(site_io)?;
+    let len = file.metadata().map_err(site_io)?.len();
+    if len < 16 {
+        return Ok(None);
     }
+    let to_read = std::cmp::min(len, SEALED_SITE_LEN) as usize;
+    let mut prefix = vec![0u8; to_read];
+    file.read_exact(&mut prefix).map_err(site_io)?;
+    Ok(Some(LoadedSite { len, prefix }))
+}
 
-    let lsn = u64::from_le_bytes(buf[..8].try_into().unwrap());
-    let timestamp = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-    let tx_watermark = if bytes_read >= 24 {
-        Some(u64::from_le_bytes(buf[16..24].try_into().unwrap()))
+fn parse_plain_site(bytes: &[u8]) -> CheckpointSite {
+    let lsn = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let timestamp = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let tx_watermark = if bytes.len() >= 24 {
+        Some(u64::from_le_bytes(bytes[16..24].try_into().unwrap()))
     } else {
-        None // 16B 旧格式位点：无水位字段
+        None
     };
-
-    Ok(Some(CheckpointSite {
+    CheckpointSite {
         lsn,
         timestamp,
         tx_watermark,
-    }))
+    }
+}
+
+fn decode_loaded(
+    loaded: LoadedSite,
+    unseal: impl FnOnce(&[u8]) -> Result<CheckpointSite, WalError>,
+) -> Result<Option<CheckpointSite>, WalError> {
+    if loaded.prefix.starts_with(SITE_MAGIC) {
+        if loaded.len != SEALED_SITE_LEN {
+            return Ok(None);
+        }
+        return unseal(&loaded.prefix[SITE_MAGIC.len()..]).map(Some);
+    }
+    let plain_len = std::cmp::min(loaded.prefix.len(), 24);
+    Ok(Some(parse_plain_site(&loaded.prefix[..plain_len])))
+}
+
+fn reject_sealed_site(_: &[u8]) -> Result<CheckpointSite, WalError> {
+    Err(WalError::AuthFailed)
+}
+
+/// 读取位点文件。等价于不带 cipher 的读取。
+///
+/// 不存在或短于 16 字节：`Ok(None)`。以 `RTs1` 开头、长度不少于 16 且不是
+/// 56：`Ok(None)`。恰好 56 字节且以 `RTs1` 开头：`AuthFailed`（这里没有
+/// cipher）。其余不少于 16 字节的文件按明文：16 至 23 字节没有水位，不少于
+/// 24 字节只用前 24 字节。
+pub(crate) fn read_site_file(path: &std::path::Path) -> Result<Option<CheckpointSite>, WalError> {
+    match load_site(path)? {
+        Some(loaded) => decode_loaded(loaded, reject_sealed_site),
+        None => Ok(None),
+    }
+}
+
+/// 带打开时那把密钥的位点读取。`cipher` 为 `None` 时与 [`read_site_file`] 相同。
+/// 恰好 56 字节且以 `RTs1` 开头时：没有 cipher、认证失败、或明文不是 24 字节，
+/// 都是 `AuthFailed`，不是 `Ok(None)`。有密钥时不回落到不带密钥的明文解析。
+#[cfg(feature = "crypto")]
+pub(crate) fn read_site_file_with_cipher(
+    path: &std::path::Path,
+    cipher: Option<Arc<PageCipher>>,
+) -> Result<Option<CheckpointSite>, WalError> {
+    let Some(cipher) = cipher else {
+        return read_site_file(path);
+    };
+    let Some(loaded) = load_site(path)? else {
+        return Ok(None);
+    };
+    decode_loaded(loaded, |body| unseal_site(&cipher, body))
+}
+
+#[cfg(feature = "crypto")]
+fn unseal_site(cipher: &PageCipher, body: &[u8]) -> Result<CheckpointSite, WalError> {
+    let plain = cipher
+        .unseal(SITE_AAD, body)
+        .map_err(|_| WalError::AuthFailed)?;
+    if plain.len() != 24 {
+        return Err(WalError::AuthFailed);
+    }
+    Ok(parse_plain_site(&plain))
 }
 
 impl CheckpointManager {
@@ -78,12 +156,39 @@ impl CheckpointManager {
         buffer_pool: Arc<BufferPool>,
         pending_wal_at_open: bool,
     ) -> Self {
+        #[cfg(feature = "crypto")]
+        {
+            Self::new_with_cipher(db_path, wal_writer, buffer_pool, pending_wal_at_open, None)
+        }
+        #[cfg(not(feature = "crypto"))]
+        {
+            let checkpoint_path = db_path.with_extension("checkpoint");
+            Self {
+                checkpoint_path,
+                wal_writer,
+                buffer_pool,
+                pending_wal_at_open,
+            }
+        }
+    }
+
+    /// 与 [`Self::new`] 相同，并保存打开主文件时已经派生的密钥。
+    /// `None` 时写入仍是 24 字节明文。
+    #[cfg(feature = "crypto")]
+    pub(crate) fn new_with_cipher(
+        db_path: &std::path::Path,
+        wal_writer: Arc<WalWriter>,
+        buffer_pool: Arc<BufferPool>,
+        pending_wal_at_open: bool,
+        cipher: Option<Arc<PageCipher>>,
+    ) -> Self {
         let checkpoint_path = db_path.with_extension("checkpoint");
         Self {
             checkpoint_path,
             wal_writer,
             buffer_pool,
             pending_wal_at_open,
+            cipher,
         }
     }
 
@@ -97,10 +202,22 @@ impl CheckpointManager {
     /// 读取 checkpoint 位点
     /// 返回位点或 None（无位点文件）
     pub fn read_checkpoint_site(&self) -> Result<Option<CheckpointSite>, WalError> {
-        read_site_file(&self.checkpoint_path)
+        #[cfg(feature = "crypto")]
+        {
+            read_site_file_with_cipher(&self.checkpoint_path, self.cipher.clone())
+        }
+        #[cfg(not(feature = "crypto"))]
+        {
+            read_site_file(&self.checkpoint_path)
+        }
     }
 
-    /// 写入 checkpoint 位点（24B：lsn + timestamp + tx watermark）
+    /// 写入 checkpoint 位点。
+    ///
+    /// 没有 cipher 时仍是 24 字节：`lsn`、`timestamp`、`tx_watermark` 三个小端
+    /// u64。有 cipher 时以截断方式写整个文件：`RTs1` 接这 24 字节的
+    /// `PageCipher::seal` 输出，AAD 为 `rtsql.checkpoint.site.v1`，共 56 字节。
+    /// 步骤 5 和步骤 8 都调用本函数。
     ///
     /// MS17-T02 Iter002（design D8）：水位 MUST 在 LSN 捕获之后读取
     /// （见 [`CheckpointManager::checkpoint`]），保证位点前缀内一切
@@ -111,23 +228,33 @@ impl CheckpointManager {
         timestamp: u64,
         tx_watermark: u64,
     ) -> Result<(), WalError> {
+        let mut plain = [0u8; 24];
+        plain[..8].copy_from_slice(&lsn.to_le_bytes());
+        plain[8..16].copy_from_slice(&timestamp.to_le_bytes());
+        plain[16..].copy_from_slice(&tx_watermark.to_le_bytes());
+
+        #[cfg(feature = "crypto")]
+        let bytes = if let Some(cipher) = &self.cipher {
+            let sealed = cipher.seal(SITE_AAD, &plain);
+            let mut out = Vec::with_capacity(SITE_MAGIC.len() + sealed.len());
+            out.extend_from_slice(SITE_MAGIC);
+            out.extend_from_slice(&sealed);
+            out
+        } else {
+            plain.to_vec()
+        };
+        #[cfg(not(feature = "crypto"))]
+        let bytes = plain.to_vec();
+
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&self.checkpoint_path)
-            .map_err(|e| WalError::IoError(e.to_string()))?;
+            .map_err(site_io)?;
 
-        let mut buf = [0u8; 24];
-        buf[..8].copy_from_slice(&lsn.to_le_bytes());
-        buf[8..16].copy_from_slice(&timestamp.to_le_bytes());
-        buf[16..].copy_from_slice(&tx_watermark.to_le_bytes());
-
-        file.write_all(&buf)
-            .map_err(|e| WalError::IoError(e.to_string()))?;
-
-        file.sync_all()
-            .map_err(|e| WalError::IoError(e.to_string()))?;
+        file.write_all(&bytes).map_err(site_io)?;
+        file.sync_all().map_err(site_io)?;
 
         Ok(())
     }
@@ -378,5 +505,110 @@ mod tests {
         std::fs::write(&path, [0u8; 8]).unwrap();
 
         assert!(read_site_file(&path).unwrap().is_none());
+    }
+
+    #[cfg(feature = "crypto")]
+    fn test_cipher() -> Arc<crate::storage::crypto::PageCipher> {
+        use crate::storage::crypto::{derive_key, PageCipher};
+        Arc::new(PageCipher::new(derive_key(
+            b"password",
+            &[7u8; 32],
+            19456,
+            2,
+            1,
+        )))
+    }
+
+    #[cfg(feature = "crypto")]
+    fn manager_with_cipher(db_path: &std::path::Path) -> CheckpointManager {
+        let wal_writer = Arc::new(WalWriter::open(db_path).unwrap());
+        let storage = FileStorage::open(db_path).unwrap();
+        let buffer_pool = Arc::new(BufferPool::new(10, Arc::new(storage)).unwrap());
+        CheckpointManager::new_with_cipher(db_path, wal_writer, buffer_pool, false, Some(test_cipher()))
+    }
+
+    /// 带 cipher 的位点是 56 字节且以 `RTs1` 开头；半截魔数和短魔数不是位点；
+    /// 56 字节全 0 仍按明文读前 24 字节。
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn sealed_site_roundtrip_and_torn_magic_is_none() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("site.db");
+        let manager = manager_with_cipher(&db_path);
+
+        manager
+            .write_checkpoint_site(1024, 1234567890, 42)
+            .unwrap();
+        let bytes = std::fs::read(&manager.checkpoint_path).unwrap();
+        assert_eq!(bytes.len(), 56);
+        assert_eq!(&bytes[..4], b"RTs1");
+        let site = manager.read_checkpoint_site().unwrap().unwrap();
+        assert_eq!(
+            site,
+            CheckpointSite {
+                lsn: 1024,
+                timestamp: 1234567890,
+                tx_watermark: Some(42),
+            }
+        );
+
+        for len in [16usize, 24, 64] {
+            let path = dir.path().join(format!("torn-{len}.checkpoint"));
+            let mut buf = vec![0u8; len];
+            buf[..4].copy_from_slice(b"RTs1");
+            std::fs::write(&path, &buf).unwrap();
+            assert!(
+                read_site_file(&path).unwrap().is_none(),
+                "{len}-byte RTs1 file must not yield a site"
+            );
+        }
+
+        let short = dir.path().join("short-magic.checkpoint");
+        let mut short_buf = vec![0u8; 10];
+        short_buf[..4].copy_from_slice(b"RTs1");
+        std::fs::write(&short, &short_buf).unwrap();
+        assert!(read_site_file(&short).unwrap().is_none());
+
+        let zeros = dir.path().join("zeros.checkpoint");
+        std::fs::write(&zeros, [0u8; 56]).unwrap();
+        let site = read_site_file(&zeros).unwrap().unwrap();
+        assert_eq!(
+            site,
+            CheckpointSite {
+                lsn: 0,
+                timestamp: 0,
+                tx_watermark: Some(0),
+            }
+        );
+    }
+
+    /// 完整的 56 字节 `RTs1` 文件被改 1 字节后，有 cipher 和无 cipher 的读取都是 `AuthFailed`。
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn sealed_site_auth_failure_is_auth_failed() {
+        let cipher = test_cipher();
+        let mut plain = [0u8; 24];
+        plain[..8].copy_from_slice(&1024u64.to_le_bytes());
+        plain[8..16].copy_from_slice(&1234567890u64.to_le_bytes());
+        plain[16..].copy_from_slice(&42u64.to_le_bytes());
+        let sealed = cipher.seal(b"rtsql.checkpoint.site.v1", &plain);
+        let mut file = Vec::with_capacity(4 + sealed.len());
+        file.extend_from_slice(b"RTs1");
+        file.extend_from_slice(&sealed);
+        assert_eq!(file.len(), 56);
+        let last = file.len() - 1;
+        file[last] ^= 0x01;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tampered.checkpoint");
+        std::fs::write(&path, &file).unwrap();
+
+        let err = read_site_file_with_cipher(&path, Some(Arc::clone(&cipher))).unwrap_err();
+        assert!(matches!(err, WalError::AuthFailed));
+        let err = read_site_file(&path).unwrap_err();
+        assert!(
+            matches!(err, WalError::AuthFailed),
+            "full sealed site without a cipher must be AuthFailed, got {err:?}"
+        );
     }
 }

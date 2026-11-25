@@ -106,7 +106,7 @@ Copying `<db>.db` alone is equivalent to a full backup **only after the writer c
 
 Companion names are derived from the main file name, so any rename or move must carry `<db>.wal` and `<db>.checkpoint` along under the same base name. A file-level copy taken while a writer is active should include `<db>.wal`; otherwise close the writer first — or run `rtsql checkpoint <db>` to fold the WAL into the main file — and verify with `rtsql <db> "SELECT count(*) FROM t"` on the copy.
 
-Schema changes are durable at the statement boundary: a successful `CREATE TABLE`, `CREATE INDEX`, `CREATE VIEW`, `ALTER TABLE ADD COLUMN`, or `CREATE TABLE AS SELECT` writes its catalog pages to disk before the statement returns — the `__tables` row lands last, as the commit point — so a process killed at any later instant still finds the schema on reopen, and WAL replay recovers the rows. The remaining crash windows are `DROP` statements (whose page release is checkpoint-based) and DDL on encrypted databases (whose WAL and checkpoint sidecars are plaintext by design); after either, verify with `rtsql check <db>` or prefer `dump` / `restore` for backups.
+Schema changes are durable at the statement boundary: a successful `CREATE TABLE`, `CREATE INDEX`, `CREATE VIEW`, `ALTER TABLE ADD COLUMN`, or `CREATE TABLE AS SELECT` writes its catalog pages to disk before the statement returns — the `__tables` row lands last, as the commit point — so a process killed at any later instant still finds the schema on reopen, and WAL replay recovers the rows. The remaining crash window is `DROP` statements (whose page release is checkpoint-based); after that, verify with `rtsql check <db>` or prefer `dump` / `restore` for backups.
 
 `rtsql delete <db>` removes one database family; `./install.sh --uninstall --purge-data` wipes the whole data directory during uninstall. Neither is recoverable through RTsql.
 
@@ -296,7 +296,7 @@ Every constraint a `CREATE TABLE` statement accepts is either enforced or reject
 
 An encrypted database uses a 64-byte plaintext header followed by encrypted page records. The header contains a random 32-byte Argon2id salt and persisted KDF parameters. Each 4096-byte page is stored as a 4124-byte record containing a 12-byte nonce, ciphertext, and a 16-byte AES-GCM authentication tag. The page ID is authenticated as additional data.
 
-The `.wal` and `.checkpoint` sidecar files remain in their existing plaintext formats. Encrypting a main database file does not encrypt an exported dump or these sidecars.
+Newly written WAL frames and checkpoint sites on an encrypted database are sealed. A plaintext database keeps its `.wal` and `.checkpoint` files in the existing plaintext formats. Dump output remains plaintext.
 
 ## Library API
 
@@ -363,7 +363,7 @@ Reading the numbers: RTsql's per-statement insert path and index lookups are fas
 ## Known limitations
 
 - On 2026-10-28, Linux x86_64 `cargo build --locked --offline --release --bin rtsql` produced a release binary that created a temporary database at a path containing `/` and ran `CREATE TABLE t (id INT)`, `INSERT INTO t (id) VALUES (1)`, and `SELECT id FROM t`. The query output contained `{"columns":["id"],"rows":[[1]]}`. The same statements completed with a static `x86_64-unknown-linux-musl` binary built by `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/opt/musl/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc cargo rustc --locked --offline --release --bin rtsql --target x86_64-unknown-linux-musl -- -C target-feature=+crt-static`. `ldd` reported `statically linked`. macOS was not run. Windows file I/O is not implemented. RISC-V 64 Linux is delivered as a static musl cross-build artifact and has not been validated on real RISC-V hardware.
-- Only the main database file is encrypted. WAL, checkpoint, and dump output remain plaintext.
+- Newly written WAL frames and checkpoint sites on an encrypted database are sealed. A plaintext database's `.wal` and `.checkpoint` stay in the existing plaintext formats, and dump output remains plaintext.
 - There is no in-place plaintext/encrypted conversion; use `dump` and `restore`.
 - Key rotation, a key-management subcommand, key caching, and `--password-file` are not included.
 - Argon2id runs when an encrypted database is opened. A small dev-profile sample recorded on 2026-09-24 took about 0.35–0.39 seconds, versus sub-millisecond plaintext opens; this is an observation, not a benchmark guarantee.

@@ -3696,6 +3696,56 @@ fn key_tampered_sealed_wal_exit_1() {
     );
 }
 
+/// 篡改密封 checkpoint 位点后查询：退出码 1，stderr 含 `authentication failed`
+#[test]
+fn key_tampered_sealed_checkpoint_exit_1() {
+    let dir = fixture();
+    let out = run_cli(dir.path(), &["new", "--key", "pw", "site"]);
+    assert_eq!(out.code, Some(0), "new failed: {}", out.stderr);
+    let out = run_cli(
+        dir.path(),
+        &[
+            "--key",
+            "pw",
+            "site",
+            "CREATE TABLE t (id INT PRIMARY KEY, note STRING)",
+        ],
+    );
+    assert_eq!(out.code, Some(0), "create failed: {}", out.stderr);
+    let out = run_cli(
+        dir.path(),
+        &[
+            "--key",
+            "pw",
+            "site",
+            "INSERT INTO t VALUES (1, 'sidecar-secret-row')",
+        ],
+    );
+    assert_eq!(out.code, Some(0), "insert failed: {}", out.stderr);
+
+    let checkpoint_path = dir.path().join("db/site.checkpoint");
+    let mut site = fs::read(&checkpoint_path).expect("sealed checkpoint exists");
+    assert_eq!(site.len(), 56, "sealed checkpoint site is 56 bytes");
+    assert_eq!(&site[..4], b"RTs1", "do not flip the magic");
+    let last = site.len() - 1;
+    site[last] ^= 0x01;
+    fs::write(&checkpoint_path, site).unwrap();
+
+    let out = run_cli(dir.path(), &["--key", "pw", "site", "SELECT note FROM t"]);
+    assert_eq!(
+        out.code,
+        Some(1),
+        "tampered sealed checkpoint must exit 1: {} / {}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("authentication failed"),
+        "stderr: {}",
+        out.stderr
+    );
+}
+
 /// (5) 加密库无钥打开：exit 5 且消息点名 `--key`
 #[test]
 fn key_missing_exit_5_names_flag() {
