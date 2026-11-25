@@ -381,9 +381,11 @@ impl WALBuffer {
             let mut file_offset_lsn_records = Vec::with_capacity(records.len());
             let mut offset = base_offset;
             for (_logical_lsn, record) in records {
-                let serialized_len = record.serialize_with_lsn(offset).len() as u64;
+                let on_disk_len = self
+                    .wal_writer
+                    .framed_len(record.serialize_with_lsn(offset).len() as u64);
                 file_offset_lsn_records.push((offset, record));
-                offset += serialized_len;
+                offset += on_disk_len;
             }
 
             // Io = 这次 `write_batch` 的整段耗时（失败也照记）。

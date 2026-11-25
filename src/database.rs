@@ -7,9 +7,11 @@ use crate::executor::{PhysicalPlan, Value};
 use crate::plan_cache::PlanCache;
 use crate::result::{RowCursor, SqlError, SqlOutcome};
 use crate::storage::{
-    BufferPool, CatalogKind, ColumnType, FileStorage, IoFailPoint, IoFailPointSlot, MemoryStorage,
-    Result, StorageError, TableManager, TableMeta,
+    AsyncStorage, BufferPool, CatalogKind, ColumnType, FileStorage, IoFailPoint, IoFailPointSlot,
+    MemoryStorage, Result, StorageError, TableManager, TableMeta,
 };
+#[cfg(feature = "crypto")]
+use crate::storage::crypto::PageCipher;
 use crate::table_stats::{ColumnStat, SessionStats};
 use crate::transaction::{IsolationLevel, Snapshot, Transaction, TransactionManager};
 use crate::wal::{CheckpointManager, RecoveryManager, WALBuffer, WalReader, WalRecord, WalWriter};
@@ -37,14 +39,25 @@ pub(crate) enum OpenMode {
 /// `Checkpoint` 标记记录（干净关闭后步骤 6/7 的残留形态）放行；任何其他
 /// 记录（数据重放、未提交事务）点名拒绝。只读会话不执行重放——恢复经
 /// BufferPool 驱逐刷脏页落盘，只读会话无法保证不写盘。
-fn assert_no_pending_wal(path: &Path) -> Result<()> {
+async fn assert_no_pending_wal(
+    path: &Path,
+    storage: &FileStorage,
+    #[cfg(feature = "crypto")] cipher: Option<Arc<PageCipher>>,
+) -> Result<()> {
     let wal_path = path.with_extension("wal");
     if !wal_path.exists() {
         return Ok(());
     }
     let to_storage = |e: crate::wal::WalError| StorageError::WalError(e.to_string());
+    #[cfg(feature = "crypto")]
+    let mut reader = WalReader::open_with_cipher(&wal_path, cipher).map_err(to_storage)?;
+    #[cfg(not(feature = "crypto"))]
     let mut reader = WalReader::open(&wal_path).map_err(to_storage)?;
-    let records = reader.read_all().map_err(to_storage)?;
+    let records = match reader.read_all() {
+        Ok(records) => records,
+        Err(crate::wal::WalError::AuthFailed) => return sealed_wal_auth_failure(storage).await,
+        Err(err) => return Err(to_storage(err)),
+    };
     if records
         .iter()
         .all(|record| matches!(record, WalRecord::Checkpoint { .. }))
@@ -54,6 +67,18 @@ fn assert_no_pending_wal(path: &Path) -> Result<()> {
     Err(StorageError::WalPendingRecovery(
         wal_path.display().to_string(),
     ))
+}
+
+/// 密封帧认证失败后读一页，区分错钥和帧被篡改。只读，不把页标脏，不写回。
+async fn sealed_wal_auth_failure(storage: &FileStorage) -> Result<()> {
+    if storage.page_count() == 0 {
+        return Err(StorageError::WalError("authentication failed".into()));
+    }
+    match storage.read_page(crate::storage::PageId(0)).await {
+        Ok(_) => Err(StorageError::WalError("authentication failed".into())),
+        Err(StorageError::InvalidKey(detail)) => Err(StorageError::InvalidKey(detail)),
+        Err(other) => Err(other),
+    }
 }
 
 /// MS28 T2（design D5）：FileStorage 的同步构造（锁等待 + 头校验 + KDF 均为
@@ -335,26 +360,32 @@ impl Database {
         // 一单元给 FileStorage（ReadWrite）与 WalWriter；armed 前不改变任何
         // 写入行为。
         let io_failpoint: IoFailPointSlot = Arc::new(std::sync::Mutex::new(None));
-        // 1. Initialize storage
-        let storage: Arc<dyn crate::storage::AsyncStorage> = match mode {
-            // MS28 T2（design D5）：FileStorage 构造移入专用 std::thread +
-            // oneshot 回传——锁等待期间 open future 真实让出，CLI 阶段 1
-            // select! 的信号分支可达（等待可被 SIGINT/SIGTERM 即时中断）。
-            OpenMode::ReadWrite => Arc::new(
+        // 1. Initialize storage。密钥在收成 trait 对象之前取出，只读检查和
+        // 读写 WAL 用的是打开主文件时派生的同一把。
+        let file_storage = match mode {
+            OpenMode::ReadWrite | OpenMode::ReadOnly => Some(
                 construct_file_storage(mode, path, key, lock_wait, io_failpoint.clone()).await?,
             ),
-            // 只读：共享锁 + 只读句柄。与读写构造同纪律——锁先于伴生文件
-            // 判定，被拒的第二打开者不触碰任何文件（MS10-T02 R2）。
-            OpenMode::ReadOnly => {
-                let storage =
-                    construct_file_storage(mode, path, key, lock_wait, io_failpoint.clone())
-                        .await?;
-                // WAL 未决谓词先于任何页写入与重放（`readonly-open-mode` R2）。
-                assert_no_pending_wal(path)?;
-                Arc::new(storage)
-            }
-            // 内存：无文件路径、无锁、无格式头（`in-memory-database` R1）。
-            OpenMode::Memory => Arc::new(MemoryStorage::new()),
+            OpenMode::Memory => None,
+        };
+        #[cfg(feature = "crypto")]
+        let wal_cipher = file_storage.as_ref().and_then(FileStorage::page_cipher);
+        // 恢复会移走 `wal_cipher`。checkpoint 用的是同一把密钥的这份 clone，
+        // 不重新派生。只读打开不构造管理器。
+        #[cfg(feature = "crypto")]
+        let checkpoint_cipher = wal_cipher.clone();
+        if mode == OpenMode::ReadOnly {
+            let storage = file_storage
+                .as_ref()
+                .expect("readonly open has a file storage");
+            #[cfg(feature = "crypto")]
+            assert_no_pending_wal(path, storage, wal_cipher.clone()).await?;
+            #[cfg(not(feature = "crypto"))]
+            assert_no_pending_wal(path, storage).await?;
+        }
+        let storage: Arc<dyn AsyncStorage> = match file_storage {
+            Some(storage) => Arc::new(storage),
+            None => Arc::new(MemoryStorage::new()),
         };
         let buffer_pool = Arc::new(BufferPool::new(100, storage.clone())?);
         // MS07-T01: TableManager is async + takes storage. It bootstraps
@@ -390,9 +421,16 @@ impl Database {
 
         // 2. Initialize WAL（只读模式不持有 WAL 句柄——R3 零写入）
         let (wal_writer, wal_buffer) = if mode == OpenMode::ReadWrite {
+            #[cfg(feature = "crypto")]
+            let opened = WalWriter::open_with_io_failpoint_and_cipher(
+                path,
+                io_failpoint.clone(),
+                wal_cipher.clone(),
+            );
+            #[cfg(not(feature = "crypto"))]
+            let opened = WalWriter::open_with_io_failpoint(path, io_failpoint.clone());
             let wal_writer = Arc::new(
-                WalWriter::open_with_io_failpoint(path, io_failpoint.clone())
-                    .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?,
+                opened.map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?,
             );
 
             // 2b. Initialize WAL buffer with Group Commit
@@ -412,10 +450,23 @@ impl Database {
         // 的 close()/checkpoint() SHALL 执行完整 checkpoint 截断 WAL。
         let mut pending_wal_at_open = false;
         if mode == OpenMode::ReadWrite {
-            let recovery_result =
-                RecoveryManager::full_recover(path, buffer_pool.clone(), table_manager.clone())
-                    .await
-                    .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
+            #[cfg(feature = "crypto")]
+            let recovery_result = RecoveryManager::full_recover_with_cipher(
+                path,
+                buffer_pool.clone(),
+                table_manager.clone(),
+                wal_cipher,
+            )
+            .await
+            .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
+            #[cfg(not(feature = "crypto"))]
+            let recovery_result = RecoveryManager::full_recover(
+                path,
+                buffer_pool.clone(),
+                table_manager.clone(),
+            )
+            .await
+            .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
             pending_wal_at_open = recovery_result.wal_had_tx_records;
 
             // MS09 Iter000 001-replan (D10/T6-R3): advance the tx id allocator
@@ -464,14 +515,25 @@ impl Database {
 
         // 5. Initialize checkpoint manager (MS07-T05)（只读模式为 None——R3）
         let checkpoint_manager = if mode == OpenMode::ReadWrite {
-            Some(Arc::new(CheckpointManager::new(
+            let wal_writer = wal_writer
+                .clone()
+                .expect("ReadWrite mode holds a WAL writer");
+            #[cfg(feature = "crypto")]
+            let manager = CheckpointManager::new_with_cipher(
                 path,
-                wal_writer
-                    .clone()
-                    .expect("ReadWrite mode holds a WAL writer"),
+                wal_writer,
                 buffer_pool.clone(),
                 pending_wal_at_open,
-            )))
+                checkpoint_cipher,
+            );
+            #[cfg(not(feature = "crypto"))]
+            let manager = CheckpointManager::new(
+                path,
+                wal_writer,
+                buffer_pool.clone(),
+                pending_wal_at_open,
+            );
+            Some(Arc::new(manager))
         } else {
             None
         };

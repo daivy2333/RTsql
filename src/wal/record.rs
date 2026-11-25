@@ -582,6 +582,8 @@ pub enum WalError {
     IoError(String),
     /// CRC32 校验不匹配
     ChecksumMismatch,
+    /// 密封帧认证失败（GCM 失败，或带 LSN 内层与信封 LSN 不一致）
+    AuthFailed,
     /// Redo 阶段失败（上下文含表名或 tx_id；K05 显式化，不再静默吞错）
     RedoFailed(String),
 }
@@ -594,12 +596,30 @@ impl std::fmt::Display for WalError {
             WalError::InvalidUtf8 => write!(f, "Invalid UTF-8 string in WAL record"),
             WalError::IoError(msg) => write!(f, "WAL IO error: {}", msg),
             WalError::ChecksumMismatch => write!(f, "WAL record CRC32 checksum mismatch"),
+            WalError::AuthFailed => write!(f, "authentication failed"),
             WalError::RedoFailed(msg) => write!(f, "WAL redo failed: {}", msg),
         }
     }
 }
 
 impl std::error::Error for WalError {}
+
+/// 密封 WAL 帧魔数。不是 [`WalRecordType`]，明文解析不会把它当成记录类型。
+#[cfg(feature = "crypto")]
+pub(crate) const SEALED_FRAME_MAGIC: u8 = 0xE1;
+
+/// 密封帧比内层明文多出的字节：magic(1) + lsn(8) + nonce(12) + body_len(4) + tag(16)。
+#[cfg(feature = "crypto")]
+pub(crate) const SEALED_FRAME_OVERHEAD: u64 = 41;
+
+/// 密封帧 AAD：`rtsql.wal.frame.v1` 后面接信封 LSN 的 8 字节小端。
+#[cfg(feature = "crypto")]
+pub(crate) fn wal_frame_aad(lsn: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(18 + 8);
+    aad.extend_from_slice(b"rtsql.wal.frame.v1");
+    aad.extend_from_slice(&lsn.to_le_bytes());
+    aad
+}
 
 // ============================================================================
 // Helper functions for serialization

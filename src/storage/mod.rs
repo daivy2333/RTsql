@@ -5,7 +5,7 @@ pub mod btree;
 mod buffer_pool;
 pub mod catalog;
 #[cfg(feature = "crypto")]
-mod crypto;
+pub(crate) mod crypto;
 pub mod data;
 mod data_page;
 mod error;

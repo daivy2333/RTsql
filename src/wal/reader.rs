@@ -4,14 +4,23 @@
 //! 支持旧格式 (type+len+data) 和新格式 (lsn+type+len+body+crc32)
 
 use super::record::{WalError, WalRecord, WalRecordType};
+#[cfg(feature = "crypto")]
+use super::record::{wal_frame_aad, SEALED_FRAME_MAGIC};
+#[cfg(feature = "crypto")]
+use crate::storage::crypto::{PageCipher, NONCE_SIZE};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "crypto")]
+use std::sync::Arc;
 
 /// WAL 读取器
 pub struct WalReader {
     file: File,
     wal_path: PathBuf,
+    /// 加密库打开时持有的页密钥。`None` 时只走明文帧解析。
+    #[cfg(feature = "crypto")]
+    cipher: Option<Arc<PageCipher>>,
 }
 
 impl WalReader {
@@ -21,7 +30,20 @@ impl WalReader {
         Ok(Self {
             file,
             wal_path: wal_path.to_path_buf(),
+            #[cfg(feature = "crypto")]
+            cipher: None,
         })
+    }
+
+    /// 带页密钥打开。`None` 与 [`Self::open`] 的明文解析相同。
+    #[cfg(feature = "crypto")]
+    pub(crate) fn open_with_cipher(
+        wal_path: &Path,
+        cipher: Option<Arc<PageCipher>>,
+    ) -> Result<Self, WalError> {
+        let mut reader = Self::open(wal_path)?;
+        reader.cipher = cipher;
+        Ok(reader)
     }
 
     /// 读取下一条 WAL 记录
@@ -57,6 +79,11 @@ impl WalReader {
 
         if bytes_read == 0 {
             return Ok(None); // 正常结束
+        }
+
+        #[cfg(feature = "crypto")]
+        if self.cipher.is_some() && peek_buf[0] == SEALED_FRAME_MAGIC {
+            return self.read_sealed_frame(&peek_buf, bytes_read).map(Some);
         }
 
         if bytes_read < 5 {
@@ -129,6 +156,59 @@ impl WalReader {
         Ok((lsn, record))
     }
 
+    /// 只解 `0xE1` 信封。长度不够是 `IncompleteRecord`；GCM 失败或带 LSN
+    /// 内层与信封 LSN 不一致是 `AuthFailed`，不再回退明文解析。
+    #[cfg(feature = "crypto")]
+    fn read_sealed_frame(
+        &mut self,
+        peek_buf: &[u8; 13],
+        bytes_read: usize,
+    ) -> Result<(u64, WalRecord), WalError> {
+        const HEADER_LEN: usize = 1 + 8 + NONCE_SIZE + 4;
+        let mut header = [0u8; HEADER_LEN];
+        let copied = bytes_read.min(HEADER_LEN);
+        header[..copied].copy_from_slice(&peek_buf[..copied]);
+        if copied < HEADER_LEN {
+            self.read_exact_or_incomplete(&mut header[copied..])?;
+        }
+
+        let mut lsn_bytes = [0u8; 8];
+        lsn_bytes.copy_from_slice(&header[1..9]);
+        let lsn = u64::from_le_bytes(lsn_bytes);
+        let len_at = 1 + 8 + NONCE_SIZE;
+        let mut body_len_bytes = [0u8; 4];
+        body_len_bytes.copy_from_slice(&header[len_at..len_at + 4]);
+        let body_len = u32::from_le_bytes(body_len_bytes) as usize;
+
+        let mut body = vec![0u8; body_len];
+        if body_len > 0 {
+            self.read_exact_or_incomplete(&mut body)?;
+        }
+
+        let mut sealed = Vec::with_capacity(NONCE_SIZE + body_len);
+        sealed.extend_from_slice(&header[9..9 + NONCE_SIZE]);
+        sealed.extend_from_slice(&body);
+        let cipher = self
+            .cipher
+            .as_ref()
+            .expect("sealed frame is read only when a cipher is installed");
+        let inner = cipher
+            .unseal(&wal_frame_aad(lsn), &sealed)
+            .map_err(|_| WalError::AuthFailed)?;
+        decode_unsealed_frame(lsn, &inner)
+    }
+
+    #[cfg(feature = "crypto")]
+    fn read_exact_or_incomplete(&mut self, buf: &mut [u8]) -> Result<(), WalError> {
+        match self.file.read_exact(buf) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Err(WalError::IncompleteRecord)
+            }
+            Err(err) => Err(WalError::IoError(err.to_string())),
+        }
+    }
+
     /// 读取所有 WAL 记录（带记录起始字节偏移）
     pub fn read_all_with_lsn(&mut self) -> Result<Vec<(u64, WalRecord)>, WalError> {
         let mut records = Vec::new();
@@ -178,4 +258,23 @@ impl std::io::Seek for WalReader {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         self.file.seek(pos)
     }
+}
+
+/// 解开后的内层：整段带 LSN 且 CRC 通过时，内层 LSN 必须等于信封 LSN；
+/// 否则按旧布局解析，记录 LSN 取信封上的 LSN。
+#[cfg(feature = "crypto")]
+fn decode_unsealed_frame(envelope_lsn: u64, inner: &[u8]) -> Result<(u64, WalRecord), WalError> {
+    if let Ok((inner_lsn, record, consumed)) = WalRecord::deserialize_with_lsn(inner) {
+        if consumed == inner.len() {
+            if inner_lsn != envelope_lsn {
+                return Err(WalError::AuthFailed);
+            }
+            return Ok((envelope_lsn, record));
+        }
+    }
+    let (record, consumed) = WalRecord::deserialize(inner)?;
+    if consumed != inner.len() {
+        return Err(WalError::IncompleteRecord);
+    }
+    Ok((envelope_lsn, record))
 }

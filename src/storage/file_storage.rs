@@ -457,6 +457,12 @@ impl FileStorage {
         self.file_len.load(Ordering::SeqCst)
     }
 
+    /// 打开期已经派生的页密钥。调用方必须在把存储收成 trait 对象之前取走。
+    #[cfg(feature = "crypto")]
+    pub(crate) fn page_cipher(&self) -> Option<Arc<PageCipher>> {
+        self.cipher.clone()
+    }
+
     fn read_page_blocking(
         file: Arc<std::fs::File>,
         page_id: PageId,

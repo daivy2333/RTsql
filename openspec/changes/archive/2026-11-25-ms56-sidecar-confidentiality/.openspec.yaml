@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-11-25
+goal: 加密库新写入的 WAL 帧不再携带可重放的明文行内容，checkpoint 位点不再以 24
+  字节明文公开恢复元数据。错钥、旧明文库和恢复失败保持各自的确定结果。算法仍是 AES-256-GCM 与 Argon2id。
