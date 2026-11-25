@@ -11,7 +11,7 @@
 
 ## Milestone Roadmap
 
-详细的已完成里程碑段已归档，见文件末墓碑。MS22 已 superseded 退回 improvements，候选见 `.agents/memory/improvements.md`。当前路线上的里程碑均已完成。
+详细的已完成里程碑段已归档，见文件末墓碑。MS22 已 superseded 退回 improvements，候选见 `.agents/memory/improvements.md`。MS45–MS55 已完成。MS56 与 MS57 为 ready。
 
 ### MS45：主命令 profiling 不再因索引扫描中止
 
@@ -156,6 +156,32 @@
 - **Consumes**: I025、I029、I030
 - **Split signals**: 格式变更与节点锁若不能用同一次恢复和并发测试判断，分成两个 change，不新编号。格式变更若使旧库打不开且没有已写明的兼容路径，退回范围审议。
 
+### MS56：加密库伴生文件的机密性
+
+- **Status**: ready
+- **Outcome**: 加密库的 WAL 与 checkpoint 有已确认的威胁模型和兼容要求。确认后实施，则行内容不再留在可重放的明文日志里，checkpoint 不再公开恢复元数据；错钥、旧明文库和恢复失败各有确定结果。确认后不实施，主文件加密保持现状，也同样完成本阶段。算法仍用现有的 AES-GCM 与 Argon2id。
+- **Rationale**: 主库文件已经加密，伴生文件仍可能泄露行内容或恢复元数据。这是同一条机密性上的缺口。密钥如何输入用另一次验收。
+- **Dependencies**: None
+- **Scope**: I060。先确认威胁模型和兼容要求，再决定 WAL 帧与 checkpoint 载荷是否加密。范围包含密钥派生、认证、旧明文库、错钥拒绝和恢复失败。
+- **Non-goals**: 密钥缓存、密钥轮换、`--password-file`、加密性能基线、更换算法、跨文件一次提交。
+- **Stable result**: 后续密钥缓存和恢复可以按本阶段的结论处理加密库的伴生文件。
+- **Related changes**: None
+- **Consumes**: I060
+- **Split signals**: WAL 帧与 checkpoint 若不能用同一次恢复和错钥测试判断，分成两个 change，不新编号。两者格式若分叉到可以独立交付、独立回退，再拆里程碑。
+
+### MS57：加密库的密钥缓存与输入通道
+
+- **Status**: ready
+- **Outcome**: 派生密钥可以在限期内免重复输入，并能查看、写入和删除。`--password-file` 与现有 `--key`、`RTSQL_KEY` 一样可以打开加密库。页加密格式不变。
+- **Rationale**: 缓存、子命令和密码文件都落在同一次打开。子命令管理的是缓存中的派生密钥，密码文件是另一条输入；单独成里程碑就只剩一个通道。建议在 MS56 之后做，避免缓存里的派生密钥和伴生文件的密钥派生各定一次。
+- **Dependencies**: None
+- **Scope**: I054、I055、I056。派生密钥的限期缓存与过期重问，`key set/remove/status`，以及 `--password-file`。
+- **Non-goals**: 密钥轮换、伴生文件加密、更换算法、加密性能基线。
+- **Stable result**: 打开加密库除了每次输入密钥，还有一条受管理的密钥路径。
+- **Related changes**: None
+- **Consumes**: I054、I055、I056
+- **Split signals**: `--password-file` 若必须先于缓存交付，且缓存设计挡住该通道，再拆成后续里程碑。密钥轮换不并入本阶段。
+
 ## 依赖关系图
 
 初版后统一路线（2026-09-24 规划、2026-10-01 用户批准重排：功能补齐前置、性能优化殿后独立，均无硬前置，编号与执行序无关；2026-10-19 用户批准底层设计批 MS30–MS32 前置。2026-10-23 性能批 MS22 退出本图，退回 improvements）：
@@ -186,6 +212,8 @@ MS52 撕裂树与跨进程访问的去留 ✓（无前置）
 MS53 复制、分配与行锁 ✓（无前置；建议序 MS49 后）
 MS52 ──→ MS54 脏页批量写与 I/O 后端 ✓
 MS55 索引页空间与锁 ✓（无前置；建议序 MS52 后）
+MS56 加密库伴生文件的机密性（无前置）
+MS57 加密库的密钥缓存与输入通道（无前置；建议序 MS56 后）
 ```
 
 ## 与 OpenSpec Changes 同步

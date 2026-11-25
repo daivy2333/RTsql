@@ -786,3 +786,11 @@ Database → Pipeline → Executor Tree
 ```
 
 - **状态**: active
+
+## R87: 跨文件一次提交
+
+- **类型**: analysis
+- **路径**: `.agents/analysis/multi-file-owner-commit.md`
+- **版本或日期**: 2026-11-24（revision `6824b3a6e77fbf980b2636f5d6de6cde3398273d`，静态读码与公开文档核对，未运行测试）
+- **用途**: 检索「一个所有者打开的多个文件同一次提交、崩溃后一起留下或一起没有、调用方停下时仍可停止的操作也停下」这一讨论方向，以及当前打开、附加库提交、取消和函数注册的事实边界。
+- **状态**: active
