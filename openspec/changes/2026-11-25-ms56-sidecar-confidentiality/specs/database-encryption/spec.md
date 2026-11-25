@@ -56,9 +56,9 @@
 
 ### Requirement: 加密库 WAL 帧密封
 
-加密库新追加的每个 WAL 帧 SHALL 写成密封信封：`0xE1 | 12 字节 nonce | u32 小端 body 长度 | body`。body SHALL 是同一 AES-256 密钥对「该记录在明文库中会追加的那一段帧字节」做 AES-256-GCM 的输出，其中含 16 字节 tag。nonce SHALL 每次写入从操作系统随机源新生成。附加认证数据 SHALL 绑定固定域分隔和该信封在文件中的起始偏移。解密后的字节 SHALL 再按现有明文帧规则解析。
+加密库新追加的每个 WAL 帧 SHALL 写成密封信封：`0xE1 | 8 字节小端 LSN | 12 字节 nonce | u32 小端 body 长度 | body`。这里的 LSN SHALL 是该信封写入时的文件起始偏移，并随字节一起被 checkpoint 原样搬移。body SHALL 是同一 AES-256 密钥对「该记录在明文库中会追加的那一段帧字节」做 AES-256-GCM 的输出，其中含 16 字节 tag。nonce SHALL 每次写入从操作系统随机源新生成。附加认证数据 SHALL 绑定固定域分隔和信封内这份 LSN，SHALL NOT 绑定搬移之后的新文件偏移。解密后的字节 SHALL 再按现有明文帧规则解析。带 LSN 与 CRC 的内层帧，其 LSN SHALL 与信封 LSN 相同，不同则恢复失败。
 
-加密库已存在的明文 WAL 帧 SHALL 仍按现有规则解析和重放。同一文件允许明文帧前缀后接密封帧。打开加密库时 SHALL NOT 为了消除旧明文帧而重写整个 `.wal`。checkpoint 既有的按文件偏移截取后缀并原样搬回文件头的行为 SHALL 保持，搬移时不解密再加密。
+加密库已存在的明文 WAL 帧 SHALL 仍按现有规则解析和重放。同一文件中的每一帧按自己的开头分派：`0xE1` 走密封，其他字节走现有明文规则。打开加密库时 SHALL NOT 为了消除旧明文帧而重写整个 `.wal`。checkpoint 既有的按文件偏移截取后缀并原样搬回文件头的行为 SHALL 保持，搬移时不解密再加密；搬移后的密封帧 SHALL 仍能通过认证。
 
 自上次 checkpoint 以来计入自动 checkpoint 水位的字节数 SHALL 使用帧的落盘长度。密封帧按其信封长度计入。
 
