@@ -281,4 +281,33 @@ None。
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+- 非阻塞 Minor。`README.md` 第 180 行、`README.zh-CN.md` 第 180 行、`rtsql-docs/SKILL.md` 的 `delete` 命令行仍只写 `.wal` 与 `.checkpoint`。这三处不在 T6 点名的句子里。任务禁止改点名范围之外的句子，也禁止新增命令总表行。点名的 `delete` 段落已经写明：缓存文件存在时用原有逐文件报告在 dry-run 中列出或在实删时去掉，不存在时不加行，锁拒绝时缓存不动。Act 自检写了英文 README 和 SKILL，没有写下中文命令表。这不改变产品行为。
+- 非阻塞，Plan 错误。`key_commands_reject_memory`、`test_delete_without_cache_same_lines` 和 `test_delete_locked_keeps_cache` 的 GREEN 条件写了「先看到失败」。这三条断言的是改动前已经成立的结果：clap 不认识 `key` 时 `:memory:` 已是退出码 2；没有缓存时删除输出本来就是三行；锁拒绝本来就在 `delete_file_family` 之前返回。Act Response「与计划的偏差」与代码一致。实现后分别由 `:memory:` 守卫、不加缓存行和锁拒绝满足。既有 Acceptance 不因此失败。
+- 没有构成阻塞的 Plan 遗漏、Act 偏离、现状变化或新证据。
+
+**Evidence**
+
+- 本 Cycle 的 diff 是 `48a3809..030355c`。审查前工作区干净，HEAD 是 Act 提交 `030355cfbdb349891b310038eab18deee4497e50`。Iteration 000 与 001 的正文没有被这次提交改写。Persisted Evidence 为 none，不要求 `evidence/` 目录。
+- `src/cli/mod.rs` 的 `Command::Key` 与 `KeyCommand` 接纳 `set`、`remove`、`status`。`lifecycle_db_target` 把三个库参数交给既有 `:memory:` 守卫，该守卫在 `dispatch_key` 之前。空口令和 `--readonly` 也在分派之前。`key remove` 与 `key status` 和 `list`、`delete`、`completions` 一样不调用 `resolve_password`；`key set` 仍调用。`dispatch_key` 在 crypto 构建调用 `key_cache::run_key_command`；无 crypto 构建不引用 `key_cache`，返回退出码 1，消息是 `encryption is not available in this build`。
+- `key_set` 先确认 `resolve_db_path` 的文件存在，再用本次口令和 `lock_wait` 调用 `Database::open_with_lock_wait`，隔离级别与 `password_open` 相同，不调用 `open_database`。`InvalidKey` 与 `DatabaseLocked` 走 `open_error_status`，分别是退出码 5 和 4。`encryption_key()` 为 `None` 时先 `close`，再返回含 `database is not encrypted` 的退出码 5，`close` 的错误不改变这个退出码。密钥为 `Some` 时调用既有 `store_derived_key`（头盐、`now + 900`、77 字节原子写），然后 `close`。写失败仍关闭并返回写入错误；写成功而关闭失败时退出码 1，缓存已留下。两者都成功时 `ExitStatus::Success`，不调用 `emit_stdout`。
+- `key_remove` 不打开、不删除数据库。存在时 `removed <path>`，不存在时 `absent <path>`，都是退出码 0。`key_status` 用 `render` 和 `kind` 输出一行，列是 `database`、`cache`、`state`、`expires_at`、`salt_match`。状态顺序是不存在、不可解码、时钟失败、过期、盐不同、其余 `active`。过期时仍比较盐。`expires_at <= now` 与 `classify_expiry` 的过期边界相同；时钟失败是 `system clock is unavailable`，不输出行。行里没有口令，也没有记录里 `37..69` 的 32 字节。基目录失败的消息含 `neither RTSQL_HOME nor HOME is set`。名字不能形成的消息含 `cache name is too long`。这两项对 `key set` 发生在 `open_with_lock_wait` 成功之后。
+- `cache_path_for_delete` 使用与打开相同的 `identity_path` 和 `cache_path_for`。失败返回 `None`，不写 stderr。`delete_file_family` 在主文件还在时取得这条路径。实删只在主文件已经不在且缓存文件存在时删除，句子是 `deleted {path} ({n} bytes)`，加在主文件那一行之后。dry-run 只写 `would delete`，不删除。缓存不存在不加行，也不写 `absent`。锁拒绝仍在 `delete_db` 进入 `delete_file_family` 之前返回。缓存删除失败是 `failed to delete {path}: {error}`，退出码 1，不恢复已删的主文件。无 crypto 的 `delete_file_family` 不引用 `key_cache`。
+- 点名句子已改，范围外的句子未改。两种 README 的 `delete` 说明、优先级、缺钥、只读加密库、`:memory:` 和已知限制，以及 SKILL 的约 26、132、143、170、337、368、372、452、502 行，合在一起能读到：`--password-file` 高于 `RTSQL_KEY`、低于 `--key`；三条口令都没有时，有效缓存让同一规范路径在 900 秒内不带口令打开，命中不顺延；三个子命令管理派生密钥而不是密码；`delete` 的缓存行、缺行和锁拒绝；页格式和伴生文件格式不变；不包含密钥轮换和加密性能基线。`:memory:` 把三条口令和 `--readonly` 列为用法错误，并且不创建缓存目录。SKILL 仍写着命令行参数可能被看见，环境变量不是秘密仓库。没有把 `--password-file` 写成未包含。
+- 新增测试覆盖 Acceptance 点名的断言。`key_set_status_remove` 用长于 32 字节的密码，检查 `set` 的空 stdout、`active`、`salt_match` 为 `yes`、`t0 + 900 <= expires_at <= t1 + 900`、stdout 不含该密码和缓存 `37..69`、免口令 SELECT 退出码 0、两次 `remove` 退出码 0，以及之后 SELECT 退出码 5 且数据库文件仍在。错误口令、明文库、不读缓存、过期、缺失、库文件不存在时盐为 `unknown`、盐不同、坏文件、写入失败、锁、缺 HOME、长名字和 `:memory:` 都有对应断言。`test_delete_removes_existing_cache` 用含 `/` 和 `..` 的路径核对 `read_only_cache` 的那条路径；dry-run 不删，实删去掉主文件、`.wal`、`.checkpoint` 和缓存。没有缓存时 stdout 恰好是三行加末尾换行。锁拒绝时主文件和缓存都还在。
+- 验证沿用 Act Response「验证」一节，本次没有重跑。覆盖这些结论的代码在报告之后没有变化：T4 先行 `key_set_status_remove` 退出码 101，`key_set_` 5 failed，`key_status_` 3 failed，`key_commands_` 1 passed、2 failed。完成后 `cargo test --test cli_test key_set_status_remove -- --test-threads=1` 退出码 0，1 passed；`cargo test --test cli_test key_ -- --test-threads=1` 退出码 0，43 passed，0 failed。T5 先行 `test_delete_removes_existing_cache` 退出码 101；另外两条保持性测试退出码 0。完成后 `cargo test --test cli_test test_delete_ -- --test-threads=1` 退出码 0，10 passed，0 failed；因 `key_cache.rs` 增加了 `cache_path_for_delete` 而重跑的 `key_` 仍是 43 passed，0 failed。T6 没有改产品代码。43 等于 Iteration 001 的 32 再加上本 Cycle 的 11 条 `key_` 测试；10 等于原有 7 条 `test_delete_` 再加上 3 条。代码与这些结论没有矛盾。
+
+**Follow-up Decision**
+
+既有 Acceptance 已满足。上面的 Minor 和 Plan 对三条保持性测试的 RED 措辞都不需要当前 Cycle 修复，也不需要新的执行依据。Iteration Plan 保持不变。没有 Issue 候选。这是 Map 的最后一个 Iteration，不展开后继。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None
