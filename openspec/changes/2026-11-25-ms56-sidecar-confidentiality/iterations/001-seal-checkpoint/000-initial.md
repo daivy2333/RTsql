@@ -209,7 +209,27 @@ None
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立阅读 `366383f..122aad0` 的代码和 diff 后，Act Response 与实现一致。没有阻塞 Acceptance 的发现，也没有 Minor。偏差分类里没有 Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据。入口名 `read_site_file_with_cipher` 与 `CheckpointManager::new_with_cipher` 是 Plan Context 允许的自选，并已写在 Act Response。
+
+**Evidence**
+
+- Diff 范围是本 Cycle 计划提交 `366383f` 到 `122aad0f95d839c494548227f49ecb27f88c3bb0`。工作区干净。产品改动只在 `src/wal/checkpoint.rs`、`src/wal/recovery.rs`、`src/database.rs`、`tests/encryption_test.rs`、`tests/cli_test.rs`，以及 T5 点名的三份文档。`PageCipher::seal` / `unseal`、WAL 信封、`tests/checkpoint_test.rs`、`tests/checkpoint_skip_test.rs` 和 Iteration 000 的 Cycle 文件都不在这份 diff 里。
+- 带 cipher 的 `write_checkpoint_site` 仍以 `truncate(true)` 写整个文件并 `sync_all`。字节是 `RTs1` 接 `PageCipher::seal` 对原来 24 字节的输出。AAD 是 `rtsql.checkpoint.site.v1`，不含 LSN。`seal` 每次调用用 `OsRng` 生成 12 字节 nonce，输出是 nonce、密文和 16 字节 tag。步骤 5 与步骤 8 都调用这一个函数。没有 cipher 时写入仍是那 24 字节。明文库的 `FileStorage::page_cipher` 为 `None`，`open_internal` 把这份 `None` clone 交给 `new_with_cipher`，打开路径不再调用 `derive_key`。
+- `load_site` 用文件实际长度分类。不存在或短于 16 字节返回 `Ok(None)`。以 `RTs1` 开头且长度不是 56 返回 `Ok(None)`。恰好 56 字节且以 `RTs1` 开头时，无 cipher、`unseal` 失败或明文不是 24 字节都是 `WalError::AuthFailed`。有 cipher 时不回退明文。其余不少于 16 字节仍按明文：16 至 23 字节没有水位，不少于 24 字节只用前 24 字节。I/O 失败是 `WalError::IoError`。未启用 crypto feature 时管理器没有 cipher 字段，56 字节 `RTs1` 文件走 `reject_sealed_site`，不引用 `PageCipher`。
+- `read_site_file`、`CheckpointManager::new`、`write_checkpoint_site`、`read_checkpoint_site`、`full_recover`、`full_recover_with_cipher` 的签名未改。`read_checkpoint_site` 使用管理器持有的 cipher。`full_recover_inner` 把已经收到的 cipher 交给 `read_site_file_with_cipher`。`redo_from` 与 `checkpoint_tx_watermark` 的匹配未改。`.wal` 不存在时的早退也未改。
+- `open_internal` 在 `wal_cipher` 移进恢复之前 clone 出 `checkpoint_cipher`，恢复成功后再 `new_with_cipher`。只读打开仍不构造管理器。恢复仍在 `open_or_init` 之后。`StorageError::WalError` 的 Display 是 `WAL error: {0}`，`WalError::AuthFailed` 的 Display 是 `authentication failed`。`open_error_status` 仍只把 `InvalidKey` 映射为退出码 5，其余打开错误映射为退出码 1。本 Cycle 没有改 `src/cli/mod.rs`。
+- 测试对准 Acceptance。`sealed_site_roundtrip_and_torn_magic_is_none` 断言 56 字节、`RTs1` 和三个字段往返，并对 16/24/64 字节魔数、10 字节魔数断言 `Ok(None)`，对 56 字节全 0 断言明文前 24 字节。`sealed_site_auth_failure_is_auth_failed` 翻转最后 1 字节后，有 cipher 和无 cipher 的读取都是 `AuthFailed`。`legacy_plaintext_site_filters_wal_and_carries_watermark` 两次各自建临时加密库，用无 cipher 的 `WalWriter::open` 追加 `BeginTxn`、`Insert`、`CommitTxn`；24 字节位点要求 `current_tx_id() >= 424242`，16 字节位点要求小于 424242，两次都只留下 `kept-row`。`torn_magic_site_does_not_advance_watermark` 把 24 字节 `RTs1` 文件的水位写成 424242，打开成功且事务号小于 424242。`tampered_sealed_checkpoint_open_is_not_invalid_key` 与 `key_tampered_sealed_checkpoint_exit_1` 都先确认 56 字节和 `RTs1`，再翻转最后 1 字节；前者断言错误不是 `InvalidKey` 且 Display 含 `authentication failed`，后者走 `run_cli`，断言退出码 1 且 stderr 含同一句。`companion_files_stay_in_existing_plaintext_format` 与 `encrypted_wal_hides_row_and_replays` 断言 close 后的位点长 56 且以 `RTs1` 开头，后者重开仍能查到 `sidecar-secret-row`。三个旧位点测试仍在。
+- T5 七处已阅读。`README.md` 与 `README.zh-CN.md` 的第 109、299、366 行，以及 `rtsql-docs/SKILL.md` 第 197 行，满足 GREEN condition。第 299 与第 366 行的中英句子都写了密封、明文库伴生文件和明文 dump。三处崩溃窗口只保留 `DROP`，页释放仍是 checkpoint 基准，之后仍是 `rtsql check` 或优先 `dump` / `restore`。第 89 行附近的 dump 明文导出，以及第 366 行旁边的原地转换、密钥轮换、密钥缓存和 `--password-file`，都还在。`rtsql-docs/SKILL.md` 第 386 行仍是旧句，按计划不构成 Acceptance 缺口。
+- Persisted Evidence 为 none，不要求 `evidence/` 目录。
+- 验证沿用 Act Response「验证」一节对最终代码的报告，本次没有重跑。`wal::checkpoint` 7 passed 与该模块 7 个测试一致。`encryption_test` 15 passed 与文件中 15 个测试一致。`key_tampered_sealed_checkpoint_exit_1` 1 passed。`cargo check --offline --tests --no-default-features` 退出码 0。分批全量表有 16 批，每批退出码 0，摘要行 failed 为 0。对照当前 `tests/*.rs`：N = 171，前 9 批各 11 个文件，后 6 批各 12 个，171 个名字各出现一次，missing、extra、duplicate 都是 0。代码与这些结论没有矛盾。
+
+**Follow-up Decision**
+
+既有 Acceptance 已满足。不需要当前 Cycle 修复，也不需要新的执行依据。Iteration Plan 保持不变。没有 Issue 候选。本 Iteration 是 Map 中的最后一个。
 
 **Next Cycle**
 
