@@ -117,7 +117,7 @@ rtsql delete demo --dry-run
 rtsql delete demo
 ```
 
-`delete` removes `<db>.db` together with its `.wal` and `.checkpoint` companions, reports the freed bytes per file, and exits 0. It is a file-level management operation: it does not open the database, does not validate content, and needs no `--key` even for an encrypted database. A database currently open in another session is refused with exit code 4 and nothing is deleted; a missing database is refused with exit code 1. Companion files that are already absent are reported as `absent` and are not an error.
+`delete` removes `<db>.db` together with its `.wal` and `.checkpoint` companions, reports the freed bytes per file, and exits 0. When a derived-key cache file already exists, the same per-file report lists it on `--dry-run` or deletes it after the main file; when no cache file exists, no extra line is added. It is a file-level management operation: it does not open the database, does not validate content, and needs no `--key` even for an encrypted database. A database currently open in another session is refused with exit code 4 and nothing is deleted, including the cache file; a missing database is refused with exit code 1. Companion files that are already absent are reported as `absent` and are not an error.
 
 ### Create an encrypted database
 
@@ -128,7 +128,7 @@ rtsql --key 'replace-with-a-password' secure "INSERT INTO notes VALUES (1, 'priv
 rtsql --key 'replace-with-a-password' secure "SELECT id, body FROM notes"
 ```
 
-`RTSQL_KEY` is equivalent to `--key`; an explicit `--key` takes precedence:
+`--key` takes precedence over `--password-file`, which takes precedence over `RTSQL_KEY`:
 
 ```bash
 RTSQL_KEY='replace-with-a-password' rtsql secure "SELECT id, body FROM notes"
@@ -142,7 +142,7 @@ rtsql new secure-copy --key 'replace-with-a-password'
 rtsql --key 'replace-with-a-password' restore secure-copy demo.sql
 ```
 
-Opening an encrypted database without a key, opening a plaintext database with a key, and using the wrong key all return exit code 5. An empty key is rejected with exit code 2 before a database is opened.
+Opening an encrypted database with no `--key`, `--password-file`, `RTSQL_KEY`, or valid derived-key cache returns exit code 5, as do opening a plaintext database with a password and using the wrong password. A valid cache opens the same canonical path without a password for 900 seconds, and a hit does not extend that expiry. `rtsql key set`, `key remove`, and `key status` write, delete, and show the derived key; they do not store the password. An empty password is rejected with exit code 2 before a database is opened.
 
 ### Uninstall
 
@@ -193,14 +193,14 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 - **No pending WAL:** a read-only session runs no recovery, so an open is refused when the `.wal` still holds unreplayed records. The message names the read-write path that performs the recovery; the exit code is `1`.
 - **No writes at all:** recovery and checkpoint are skipped, and `INSERT` / `UPDATE` / `DELETE` / `UPSERT` / `REPLACE` and every DDL statement are refused at plan time with SQLSTATE `25006` (exit code `3`). `SELECT`, `ATTACH`, `DETACH`, and transaction statements are unaffected. The CLI renders the code: text formats end the stderr error line with ` [SQLSTATE 25006]`, and `--format json` reports the error as a single-line JSON object on stderr carrying a `sqlstate` field (omitted when the error has no class).
 - **Cross-database:** `ATTACH` inside a read-only session opens the attached database read-only as well.
-- **Encrypted databases:** pass `--key` as usual; a wrong key still fails with exit code `5`.
+- **Encrypted databases:** pass `--key`, `--password-file`, or `RTSQL_KEY` as usual. A valid derived-key cache for the same canonical path also opens the database, and a wrong password still fails with exit code `5`.
 - **Main command only:** combining `--readonly` with a lifecycle or analysis subcommand is a usage error (exit code `2`) — those commands keep their read-write open.
 
 ### In-memory databases
 
 `rtsql :memory: <sql>` runs the whole session in memory. The full SQL surface is available, including DDL, transactions, and `ATTACH`, and no file is created: there is no `.db`, `.wal`, or `.checkpoint` companion, `close()` and `checkpoint()` do nothing, and the data is discarded when the process exits.
 
-Lifecycle subcommands, `--key`, and `--readonly` are usage errors for `:memory:` (exit code `2`).
+Lifecycle subcommands, `--key`, `--password-file`, `RTSQL_KEY`, and `--readonly` are usage errors for `:memory:` (exit code `2`) and do not create a cache directory.
 
 ### Cross-database sessions
 
@@ -365,7 +365,7 @@ Reading the numbers: RTsql's per-statement insert path and index lookups are fas
 - On 2026-10-28, Linux x86_64 `cargo build --locked --offline --release --bin rtsql` produced a release binary that created a temporary database at a path containing `/` and ran `CREATE TABLE t (id INT)`, `INSERT INTO t (id) VALUES (1)`, and `SELECT id FROM t`. The query output contained `{"columns":["id"],"rows":[[1]]}`. The same statements completed with a static `x86_64-unknown-linux-musl` binary built by `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/opt/musl/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc cargo rustc --locked --offline --release --bin rtsql --target x86_64-unknown-linux-musl -- -C target-feature=+crt-static`. `ldd` reported `statically linked`. macOS was not run. Windows file I/O is not implemented. RISC-V 64 Linux is delivered as a static musl cross-build artifact and has not been validated on real RISC-V hardware.
 - Newly written WAL frames and checkpoint sites on an encrypted database are sealed. A plaintext database's `.wal` and `.checkpoint` stay in the existing plaintext formats, and dump output remains plaintext.
 - There is no in-place plaintext/encrypted conversion; use `dump` and `restore`.
-- Key rotation, a key-management subcommand, key caching, and `--password-file` are not included.
+- Key rotation and an encryption performance baseline are not included. Page format and companion-file formats are unchanged.
 - Argon2id runs when an encrypted database is opened. A small dev-profile sample recorded on 2026-09-24 took about 0.35–0.39 seconds, versus sub-millisecond plaintext opens; this is an observation, not a benchmark guarantee.
 - Repeatable Read and Read Committed are available; serializable isolation is not.
 - Window functions, user-defined functions, time-zone types, `TIMESTAMPTZ`, and `INTERVAL` storage columns are not included.

@@ -217,8 +217,32 @@ enum Command {
         #[arg(long)]
         top: Option<usize>,
     },
+    /// 写入、删除或查看派生密钥限期缓存
+    Key {
+        #[command(subcommand)]
+        action: KeyCommand,
+    },
     #[command(hide = true)]
     Completions { shell: CompletionShell },
+}
+
+#[derive(Subcommand)]
+enum KeyCommand {
+    /// 用已经解析的口令打开加密库，并写入派生密钥缓存
+    Set {
+        /// 裸名或含 `/` 的文件路径
+        db: String,
+    },
+    /// 删除派生密钥缓存，不删除数据库文件
+    Remove {
+        /// 裸名或含 `/` 的文件路径
+        db: String,
+    },
+    /// 查看派生密钥缓存状态
+    Status {
+        /// 裸名或含 `/` 的文件路径
+        db: String,
+    },
 }
 
 #[derive(ValueEnum, Clone, Copy)]
@@ -288,7 +312,8 @@ fn emit_error_status(format: Option<FormatArg>, status: &ExitStatus) {
 async fn execute_command(args: &CliArgs) -> ExitStatus {
     // 空口令在分派前拒绝，且不落到下一条通道。`--key ""` 直接拒绝。
     // 没有 `--key` 也没有 `--password-file` 时，`RTSQL_KEY=""` 同样拒绝：
-    // list/delete/completions 不调用 resolve_password，但仍守这条空值。
+    // list/delete/completions 以及 `key remove` / `key status` 不调用
+    // resolve_password，但仍守这条空值。
     if args.key.as_deref() == Some("")
         || (args.key.is_none() && args.password_file.is_none() && rtsql_key_env_is_empty())
     {
@@ -340,10 +365,13 @@ async fn execute_command(args: &CliArgs) -> ExitStatus {
         );
     }
     // 开库命令在 `new` 创建父目录和任何 open 之前解析口令。list、delete、
-    // completions 不解析。主命令缺参时不读密码文件。`:memory:` 的密钥通道
-    // 拒绝也在读文件之前，主命令与 import 共用同一判定。
+    // completions、`key remove` 和 `key status` 不解析。主命令缺参时不读密码文件。
+    // `:memory:` 的密钥通道拒绝也在读文件之前，主命令与 import 共用同一判定。
     let password = match &args.command {
         Some(Command::List | Command::Delete { .. } | Command::Completions { .. }) => None,
+        Some(Command::Key {
+            action: KeyCommand::Remove { .. } | KeyCommand::Status { .. },
+        }) => None,
         None if args.db.is_none() || args.sql.is_none() => None,
         None if args.db.as_deref() == Some(MEMORY_DB) && memory_key_channel_present(args) => {
             return memory_key_usage();
@@ -385,6 +413,9 @@ async fn execute_command(args: &CliArgs) -> ExitStatus {
             .await
         }
         Some(Command::Delete { db, dry_run }) => lifecycle::delete_db(db, *dry_run),
+        Some(Command::Key { action }) => {
+            dispatch_key(action, args.format, password, lock_wait).await
+        }
         Some(Command::Checkpoint { db }) => lifecycle::checkpoint_db(db, password, lock_wait).await,
         Some(Command::Check { db }) => lifecycle::check_db(db, password, lock_wait).await,
         Some(Command::Stats { db, table }) => {
@@ -409,6 +440,30 @@ async fn execute_command(args: &CliArgs) -> ExitStatus {
         }
         None => execute_main_command(args, password, lock_wait).await,
     }
+}
+
+/// `key set` 使用已经解析的口令。`remove` 和 `status` 的调用方传入 `None`，
+/// 因为它们不读取口令。无 crypto 构建不引用缓存模块。
+#[cfg(feature = "crypto")]
+async fn dispatch_key(
+    action: &KeyCommand,
+    format: Option<FormatArg>,
+    password: Option<&str>,
+    lock_wait: Option<Duration>,
+) -> ExitStatus {
+    key_cache::run_key_command(action, format, password, lock_wait).await
+}
+
+#[cfg(not(feature = "crypto"))]
+async fn dispatch_key(
+    action: &KeyCommand,
+    format: Option<FormatArg>,
+    password: Option<&str>,
+    lock_wait: Option<Duration>,
+) -> ExitStatus {
+    let _ = (action, format, password, lock_wait);
+    std::future::ready(()).await;
+    ExitStatus::General("encryption is not available in this build".to_string())
 }
 
 const ENV_RTSQL_KEY: &str = "RTSQL_KEY";
@@ -558,6 +613,9 @@ fn lifecycle_db_target(command: &Command) -> Option<&str> {
         | Command::Delete { db, .. }
         | Command::Checkpoint { db }
         | Command::Check { db } => Some(db.as_str()),
+        Command::Key {
+            action: KeyCommand::Set { db } | KeyCommand::Remove { db } | KeyCommand::Status { db },
+        } => Some(db.as_str()),
         Command::Import { .. }
         | Command::List
         | Command::Stats { .. }

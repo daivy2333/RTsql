@@ -15,7 +15,9 @@ use crate::storage::{DerivedOpenError, FileHeader, StorageError, HEADER_SIZE};
 use crate::transaction::IsolationLevel;
 
 use super::emit_stderr;
+use super::render::{render, QueryPayload};
 use super::resolve::rtsql_home;
+use super::{emit_stdout, kind, ExitStatus, FormatArg};
 
 const MAGIC: &[u8; 4] = b"RTk1";
 const VERSION: u8 = 1;
@@ -275,6 +277,173 @@ pub(crate) async fn open_database(
         },
         Load::Miss => password_open(path, None, readonly, lock_wait).await,
     }
+}
+
+/// `key set`、`key remove`、`key status`。`set` 使用调用方已经解析的口令，
+/// 直接口令打开，不读缓存。
+pub(crate) async fn run_key_command(
+    action: &super::KeyCommand,
+    format: Option<FormatArg>,
+    password: Option<&str>,
+    lock_wait: Option<Duration>,
+) -> ExitStatus {
+    match action {
+        super::KeyCommand::Set { db } => key_set(db, password, lock_wait).await,
+        super::KeyCommand::Remove { db } => key_remove(db),
+        super::KeyCommand::Status { db } => key_status(db, format),
+    }
+}
+
+fn resolved_db(db: &str) -> Result<PathBuf, ExitStatus> {
+    super::resolve::resolve_db_path(db).map_err(ExitStatus::General)
+}
+
+/// `delete` 查询缓存文件。名字过长、基目录解析失败或规范路径取不到时返回
+/// `None`，不写 stderr。身份和文件名与打开路径相同。
+pub(super) fn cache_path_for_delete(db_path: &Path) -> Option<PathBuf> {
+    let identity = identity_path(db_path).ok()?;
+    cache_path_for(&identity).ok().flatten()
+}
+
+fn cache_file_of(db_path: &Path) -> Result<PathBuf, ExitStatus> {
+    let identity = identity_path(db_path).map_err(ExitStatus::General)?;
+    match cache_path_for(&identity) {
+        Ok(Some(path)) => Ok(path),
+        Ok(None) => Err(ExitStatus::General("cache name is too long".to_string())),
+        Err(message) => Err(ExitStatus::General(message)),
+    }
+}
+
+async fn key_set(
+    db: &str,
+    password: Option<&str>,
+    lock_wait: Option<Duration>,
+) -> ExitStatus {
+    let db_path = match resolved_db(db) {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    if !db_path.exists() {
+        return ExitStatus::General(format!("{} does not exist", db_path.display()));
+    }
+    let database = match Database::open_with_lock_wait(
+        &db_path,
+        IsolationLevel::RepeatableRead,
+        password,
+        lock_wait,
+    )
+    .await
+    {
+        Ok(database) => database,
+        Err(err) => return super::open_error_status(&db_path, err),
+    };
+    let Some(key) = database.encryption_key() else {
+        let _ = database.close().await;
+        return ExitStatus::InvalidKey(format!(
+            "database is not encrypted: {}",
+            db_path.display()
+        ));
+    };
+    let stored = store_derived_key(&db_path, key);
+    let closed = database.close().await;
+    if let Err(message) = stored {
+        return ExitStatus::General(message);
+    }
+    if let Err(err) = closed {
+        return ExitStatus::General(format!("failed to close {}: {err}", db_path.display()));
+    }
+    ExitStatus::Success
+}
+
+fn key_remove(db: &str) -> ExitStatus {
+    let db_path = match resolved_db(db) {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let cache_path = match cache_file_of(&db_path) {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let shown = cache_path.display().to_string();
+    let line = match fs::remove_file(&cache_path) {
+        Ok(()) => format!("removed {shown}"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => format!("absent {shown}"),
+        Err(err) => {
+            return ExitStatus::General(format!("failed to remove {shown}: {err}"));
+        }
+    };
+    match emit_stdout(&line) {
+        Ok(()) => ExitStatus::Success,
+        Err(err) => ExitStatus::General(err),
+    }
+}
+
+fn key_status(db: &str, format: Option<FormatArg>) -> ExitStatus {
+    let db_path = match resolved_db(db) {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let cache_path = match cache_file_of(&db_path) {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let (state, expires_at, salt_match) = match status_row(&db_path, &cache_path) {
+        Ok(row) => row,
+        Err(status) => return status,
+    };
+    let columns = ["database", "cache", "state", "expires_at", "salt_match"].map(str::to_string);
+    let row = vec![
+        serde_json::Value::String(db_path.display().to_string()),
+        serde_json::Value::String(cache_path.display().to_string()),
+        serde_json::Value::String(state.to_string()),
+        expires_at,
+        serde_json::Value::String(salt_match.to_string()),
+    ];
+    let text = render(kind(format), &columns, &QueryPayload::Rows(vec![row]));
+    match emit_stdout(&text) {
+        Ok(()) => ExitStatus::Success,
+        Err(err) => ExitStatus::General(err),
+    }
+}
+
+fn status_row(
+    db_path: &Path,
+    cache_path: &Path,
+) -> Result<(&'static str, serde_json::Value, &'static str), ExitStatus> {
+    let bytes = match fs::read(cache_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(("absent", serde_json::Value::Null, "unknown"));
+        }
+        Err(err) => {
+            return Err(ExitStatus::General(format!(
+                "failed to read cache {}: {err}",
+                cache_path.display()
+            )));
+        }
+    };
+    let record = match decode_record(&bytes) {
+        Ok(record) => record,
+        Err(()) => return Ok(("unreadable", serde_json::Value::Null, "unknown")),
+    };
+    let now = now_unix().map_err(|_| ExitStatus::General("system clock is unavailable".to_string()))?;
+    let salt_match = match read_header(db_path) {
+        Ok(header) if header.salt == record.salt => "yes",
+        Ok(_) => "no",
+        Err(()) => "unknown",
+    };
+    let state = if record.expires_at <= now {
+        "expired"
+    } else if salt_match == "no" {
+        "salt-mismatch"
+    } else {
+        "active"
+    };
+    Ok((
+        state,
+        serde_json::Value::Number(record.expires_at.into()),
+        salt_match,
+    ))
 }
 
 async fn open_from_fresh(

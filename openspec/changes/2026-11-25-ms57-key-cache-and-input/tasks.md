@@ -12,7 +12,7 @@ Gate 2：PASS。`iterations/000-password-file/000-initial.md`、`iterations/001-
 - 规格增量：`specs/database-encryption/spec.md`。
 - 000 的 `000-initial.md`：Plan Context 为 `ready`。Act Response 为 `reported`。Review Result 为 `accepted`。
 - 001 的 `iterations/001-cache-on-open/000-initial.md`：Plan Context 为 `ready`。Act Response 为 `reported`。Review Result 为 `accepted`。
-- 002 的 `iterations/002-manage-cache/000-initial.md`：Plan Context 为 `ready`。
+- 002 的 `iterations/002-manage-cache/000-initial.md`：Plan Context 为 `ready`。Act Response 为 `reported`。Review Result 为 `pending`。
 - Persisted Evidence：none。
 
 ## 全部任务与归属

@@ -205,6 +205,80 @@ PASS。检查项没有 BLOCKED，没有 SKIPPED。批准来自本次 goal，不�
 
 ## Act Response
 
+- Status: reported
+
+### 实际改动
+
+实现沿用 Plan Context 选定的方案。三个子命令的 crypto 实现在 `src/cli/key_cache.rs`，由 `src/cli/mod.rs` 分派。`key set` 调用 `Database::open_with_lock_wait`，不调用 `open_database`。`key remove` 和 `key status` 不调用 `resolve_password`。`delete` 向缓存模块查询路径，不另写一套文件名。文档只改点名句子。被替代的做法没有采用：不复用 `open_database`，不把缺钥的 `key set` 改成退出码 2，名字过长不报 `absent`，盐比较不先于过期，无 crypto 构建仍注册 `key` 且在 `:memory:` 守卫之后返回退出码 1，缓存不存在时 `delete` 不加行，验证不升成全量。
+
+T4 增加 `rtsql key set`、`key remove`、`key status`。
+
+- `src/cli/mod.rs` 的 `Command::Key` 和 `KeyCommand` 接纳这三个子命令。`lifecycle_db_target` 把它们的库参数交给既有 `:memory:` 守卫。`key remove` 和 `key status` 与 `list`、`delete`、`completions` 一样跳过 `resolve_password`。`key set` 仍解析口令。空口令、`--readonly` 和 `:memory:` 的守卫仍在分派之前。
+- `dispatch_key` 在 crypto 构建调用 `key_cache::run_key_command`。无 crypto 构建不引用 `key_cache`，返回退出码 1，消息是 `encryption is not available in this build`。
+- `key_set` 先确认文件存在，再用本次口令和 `lock_wait` 调用 `Database::open_with_lock_wait`。`InvalidKey` 和 `DatabaseLocked` 走 `open_error_status`。`encryption_key()` 为 `None` 时先 `close`，再以退出码 5 返回含 `database is not encrypted` 的消息；`close` 的错误不改变这个退出码。密钥为 `Some` 时调用既有 `store_derived_key`，然后 `close`。写失败仍关闭，退出码 1，stderr 保留写入错误。写成功而关闭失败时退出码 1，缓存保留。两者都成功时退出码 0，不调用 `emit_stdout`。
+- `key_remove` 不打开、不删除数据库。缓存文件存在时 stdout 一行 `removed <path>`，不存在时一行 `absent <path>`，都是退出码 0。
+- `key_status` 用 `render` 和 `kind` 输出一行。列是 `database`、`cache`、`state`、`expires_at`、`salt_match`。状态顺序是不存在、不可解码、时钟失败、过期、盐不同、其余为 `active`。过期时仍比较盐。输出不含口令和 32 字节派生密钥。
+- 基目录解析失败的消息含 `neither RTSQL_HOME nor HOME is set`。十六进制名字不能形成的消息含 `cache name is too long`。这两项对 `key set` 发生在口令打开成功之后。
+
+T5 让 `delete` 去掉已有缓存。
+
+- `key_cache::cache_path_for_delete` 使用与打开相同的 `identity_path` 和 `cache_file_name`。名字过长、基目录失败或规范路径取不到时返回 `None`，不写 stderr。
+- `delete_file_family` 在主文件还在时取得这条路径。实删在主文件已经不在且缓存文件存在时，用 `deleted {path} ({n} bytes)` 删掉它。`--dry-run` 在缓存存在时加 `would delete {path} ({n} bytes)`，不删除。缓存不存在不加行，也不写 `absent`。这一行在主文件那一行之后。锁拒绝仍在进入 `delete_file_family` 之前返回。缓存删除失败沿用 `failed to delete {path}: {error}`，退出码 1，不把已删的主文件写回去。无 crypto 构建的 `delete_file_family` 不引用 `key_cache`。
+
+T6 只改点名句子。
+
+- `README.md` 与 `README.zh-CN.md` 的 `delete` 说明、口令优先级、缺钥说明、只读加密库、`:memory:`，以及已知限制里原来写成未包含的那一句。
+- `rtsql-docs/SKILL.md` 的操作提醒、`:memory:`、`--key`、`RTSQL_KEY`、内存 import、加密库通道、缺钥动作、只读加密库和完成检查。命令行参数可能被看见、环境变量不是秘密仓库，这两句保留。
+
+### 与计划的偏差
+
+`key_commands_reject_memory` 在子命令存在之前已经通过。当时 clap 不认识 `key`，把 `:memory:` 报成用法错误，退出码是 2，stderr 含这个词，也没有 `keys/`。实现后同一断言由既有生命周期守卫满足：三个子命令都在分派前退出码 2。
+
+`test_delete_without_cache_same_lines` 和 `test_delete_locked_keeps_cache` 在 `delete` 学会缓存之前已经通过。没有缓存时输出本来就是 wal、checkpoint、主文件三行；锁拒绝本来就在 `delete_file_family` 之前返回，不会动缓存。这两条测试锁住的是必须保持的旧结果。
+
+`key status` 的过期判断直接比较 `expires_at <= now`，时钟失败走 `now_unix` 的 `Err`，消息是 `system clock is unavailable`。这与 `classify_expiry` 的 `Expired` 和 `NoClock` 同一边界。被替代的做法是在 `status` 里再包一层 `classify_expiry`。状态行还要比较盐，时间判断留在 `status_row` 里更直接。
+
+### 自检
+
+T4、T5、T6 的 Gate 3 没有发现计划范围内的 Critical 或 Important 问题。`open_database`、77 字节布局、公开 `open_with_key`、页记录、WAL 和 checkpoint 都没有改。`list`、`delete`、`completions` 仍不调用 `resolve_password`。
+
+遗留 Minor：`README.md` 约 180 行和 `rtsql-docs/SKILL.md` 的 `delete` 命令表仍只写 `.wal` 与 `.checkpoint`。这两处不在点名句子里，任务禁止改点名范围之外的句子，也禁止新增命令总表行。点名的 `delete` 段落已经写上缓存行。
+
+### 验证
+
+T4 先行失败，产品代码改动之前：
+
+- `cargo test --test cli_test key_set_status_remove -- --test-threads=1` 退出码 101。0 passed，1 failed。`key set` 退出码 2，clap 报 `unexpected argument 'app'`。
+- `cargo test --test cli_test key_set_ -- --test-threads=1` 退出码 101。0 passed，5 failed。
+- `cargo test --test cli_test key_status_ -- --test-threads=1` 退出码 101。0 passed，3 failed。
+- `cargo test --test cli_test key_commands_ -- --test-threads=1` 退出码 101。1 passed，2 failed。通过的是上面的 `key_commands_reject_memory`。`key_commands_home_missing_exit_1` 与 `key_commands_long_name_exit_1` 都是退出码 2，不是 1。
+
+T4 完成后：
+
+- `cargo test --test cli_test key_set_status_remove -- --test-threads=1` 退出码 0。1 passed，0 failed。
+- `cargo test --test cli_test key_ -- --test-threads=1` 退出码 0。43 passed，0 failed。
+
+T5 先行，产品代码改动之前：
+
+- `cargo test --test cli_test test_delete_removes_existing_cache -- --test-threads=1` 退出码 101。0 passed，1 failed。dry-run 只报告 wal、checkpoint 和主文件，没有缓存路径。
+- `cargo test --test cli_test test_delete_without_cache_same_lines -- --test-threads=1` 退出码 0。1 passed，0 failed。
+- `cargo test --test cli_test test_delete_locked_keeps_cache -- --test-threads=1` 退出码 0。1 passed，0 failed。
+
+T5 完成后：
+
+- `cargo test --test cli_test test_delete_ -- --test-threads=1` 退出码 0。10 passed，0 failed。
+- T5 给 `src/cli/key_cache.rs` 增加了 `cache_path_for_delete`，因此重跑 `cargo test --test cli_test key_ -- --test-threads=1`。退出码 0。43 passed，0 failed。
+
+T6 没有先行测试命令。改前读到的点名句子仍是旧说法：`delete` 只写三个家族文件，优先级只写 `--key` 与 `RTSQL_KEY`，缺钥说明不提缓存，`:memory:` 不提 `--password-file` 和 `RTSQL_KEY`，已知限制把密钥管理子命令、密钥缓存和 `--password-file` 写成未包含。改完后逐句读过。这些句子能读到：`--password-file` 高于 `RTSQL_KEY`、低于 `--key`；三条口令都没有时，有效缓存让同一规范路径在 900 秒内不带口令打开，命中不顺延；`key set`、`key remove`、`key status` 管理派生密钥而不是密码；`delete` 在缓存存在时用原有逐文件报告列出或删除，不存在时不加行，锁拒绝时缓存也不动；页格式和伴生文件格式不变；不包含密钥轮换和加密性能基线。没有再把 `--password-file` 写成未包含。T6 没有改产品代码，T4 与 T5 的测试不重跑。
+
+### Experience Candidates
+
+None。
+
+### 未解决问题
+
+无。
+
 ## Plan Review
 
 - Review Result: pending
