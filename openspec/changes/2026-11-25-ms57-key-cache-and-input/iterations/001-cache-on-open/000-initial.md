@@ -272,32 +272,35 @@ T3 完成命令，各一次：
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-<基于代码、diff 和验证证据的发现；区分阻塞 Acceptance 与非阻塞 Minor finding，偏差原因（Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据）并入本节>
-
-**Acceptance Gaps**
-
-<未满足的既有 Acceptance 及证据；没有则整节删除，不写"无">
+- 非阻塞 Minor，Act 偏离：`database_encryption_key_matches_page_cipher` 在核对口令打开的 `encryption_key()` 与 `FileStorage::page_cipher().key_bytes()` 之后，又调用 `Database::open_with_derived_key` 和 `open_readonly_with_derived_key`。计划点名的断言都在，明文和内存仍是 `None`。Act Response「与计划的偏差」写的原因与代码一致：T2 要求这两条 `pub(crate)` 函数，而指定测试原先只比较 `FileStorage`。这不使既有 Acceptance 失败。
+- 其余实现与 Act Response、Task Definition 一致。`PageCipher` 留下构造时的 32 字节，`encrypt_page` 仍写出 4124 字节。`DerivedOpenError` 只有 `SaltMismatch` 和 `Storage`，由 `src/storage/mod.rs` 以 `pub(crate)` 再导出。口令变体仍调用 `derive_key`；派生变体用调用方的 32 字节构造 `PageCipher`，盐不同或头未加密时在读页之前返回 `SaltMismatch`。0 字节文件不写头。`encryption_key()` 在 `page_cipher()` 移入恢复之前复制。公开 `open_with_key`、`open_with_lock_wait`、`open_readonly_with_lock_wait` 的签名未改。
+- `open_database` 是主库和 ATTACH 的同一个打开函数，`:memory:` 不进入。有口令时不读缓存；成功且 `encryption_key()` 为 `Some` 才写 77 字节缓存。无口令时才读。过期且 `None` 打开得到 `InvalidKey` 时换成点名三条通道的句子，映射只加一次 `invalid key:`。盐预检在锁外；不一致或解不出头就 `None` 打开一次。`SaltMismatch` 再 `None` 打开一次。`DatabaseLocked` 和页认证失败的 `InvalidKey` 原样返回。命中不改最后 8 字节。`list`、`delete`、`completions` 仍不调用 `resolve_password`，也不进入这个打开函数。`no-crypto` 不编译 `key_cache`、`DerivedOpenError` 和 `encryption_key`。
+- 没有构成阻塞的 Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据。
 
 **Evidence**
 
-<文件、符号、命令和输出；沿用 Act Response 未失效结论时注明来源>
+- 本 Cycle 的产品 diff 是 `2fe0185..ce50210`。工作区干净，HEAD 就是 Act 提交 `ce5021014b72c852d0b2fbb70fca4bf98d86df75`。Iteration 000 的正文和它已接受的产品结论没有被这次提交改写。
+- `src/storage/crypto.rs` 的 `PageCipher` 增加私有 `key`，`key_bytes()` 返回副本。`page_cipher_retains_key_bytes` 断言这 32 字节，并且 `encrypt_page` 的长度仍是 `ENCRYPTED_PAGE_RECORD_SIZE`。
+- `src/storage/file_storage.rs` 的 `open_with_secret` 先锁再解头。`OpenSecret::Password` 的缺钥、明文带钥和 `derive_key` 字符串与 000 相同。`OpenSecret::Derived` 在 `!encrypted` 或盐不同时返回 `SaltMismatch`，不调用 `decrypt_page`。`file_len == 0` 的派生打开返回 `Storage(InvalidKey)`，测试断言长度仍是 0。读写派生打开接收 `IoFailPointSlot`，只读派生打开不接收。`no-crypto` 的 `encryption is not available in this build` 未改。
+- `src/database.rs` 的 `assemble` 在恢复移走 `wal_cipher` 之前执行 `encryption_key = wal_cipher.as_ref().map(|cipher| cipher.key_bytes())`。明文和 `:memory:` 因此是 `None`。`open_with_derived_key` 与 `open_readonly_with_derived_key` 走同一条组装，失败包进 `DerivedOpenError::Storage`。
+- `src/cli/key_cache.rs` 的布局是 `RTk1`、版本 1、盐、密钥、小端 `expires_at`，共 77 字节。文件名是规范路径操作系统字节的小写十六进制，长度大于 255 则不写。目录 `0700`，文件 `0600`，写入是同目录临时文件、`sync_all`、再 `rename`。`expires_at > now` 才有效。`open_database` 按上面的口令、过期、盐和错误分支分派。`key_library_open_ignores_cache` 调用公开 `Database::open_with_key(..., None)`，断言 `InvalidKey` 且缓存字节不变。
+- `src/cli/mod.rs` 的 `open_main_or_attach` 把 `execute_command_inner_mode` 和 `attach_database` 接到 `open_database`。`:memory:` 仍走 `open_in_memory`。无 crypto 仍走原来的口令打开。`open_error_status` 与 `attach_open_failure` 仍把 `DatabaseLocked` 映射为退出码 4，把 `InvalidKey(detail)` 映射为 `invalid key: {detail}`。
+- `tests/cli_test.rs` 的 `key_missing_exit_5_names_flag` 在 `new --key` 之后删除本次 `keys/`。`key_cache_second_open_without_password` 覆盖免口令打开、77 字节、盐、不含密码、`0700` / `0600` 和 `t0 + 900 <= expires_at <= t1 + 900`。过期、复制、盐替换、认证失败、错误密码文件、写失败、明文和内存、锁、只读、ATTACH、符号链接、长路径、缺 `HOME`、坏缓存都有对应断言。
+- Persisted Evidence 为 none，不要求 `evidence/` 目录。
+- 验证沿用 Act Response「验证」一节，本次没有重跑。覆盖这些结论的代码在报告之后没有变化：T2 先行 `page_cipher_retains_key_bytes` 与 `derived_open_same_salt_reads_without_password` 退出码 101。完成后 `cargo test --lib storage::crypto::tests -- --test-threads=1` 退出码 0，10 passed，0 failed；`cargo test --lib storage::file_storage:: -- --test-threads=1` 退出码 0，18 passed，0 failed，1 ignored。T3 先行 `key_cache_second_open_without_password` 退出码 101，不带口令的 SELECT 是退出码 5。完成后 `cargo test --lib cli::key_cache -- --test-threads=1` 退出码 0，7 passed，0 failed；`cargo test --test cli_test key_ -- --test-threads=1` 退出码 0，32 passed，0 failed；`cargo test --test encryption_test -- --test-threads=1` 退出码 0，15 passed，0 failed；`cargo test --test e2e_test e7_encryption_journey -- --test-threads=1` 退出码 0，1 passed，0 failed；`cargo check --offline --tests --no-default-features` 退出码 0。代码与这些结论没有矛盾。
 
 **Follow-up Decision**
 
-<为何接受、为何留在当前 Cycle 修复、为何创建 rework Cycle，或为何必须重新规划>
-
-**Iteration Plan Update**
-
-<仅 `replan-required` 填写目标、范围、依赖、验证方式或验收边界变化；没有则整节省略>
+既有 Acceptance 已满足。上面的 Minor 不需要当前 Cycle 修复，也不需要新的执行依据。Iteration Plan 保持不变。没有 Issue 候选。本次审查不展开 Iteration 002；T4、T5、T6 仍只在 change `tasks.md` 的 Map 中。
 
 **Next Cycle**
 
-<`rework-required` 或 `replan-required` 创建的同一 Iteration 后继 Cycle；当前 Cycle 修复或没有后继时写 None>
+None
 
 **Next Iteration**
 
-<仅在当前 Iteration 被接受后记录下一逻辑 Iteration 路径；没有则写 None>
+None
