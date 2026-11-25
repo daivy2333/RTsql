@@ -117,7 +117,7 @@ rtsql delete demo --dry-run
 rtsql delete demo
 ```
 
-`delete` 删除 `<db>.db` 及其 `.wal`、`.checkpoint` 伴生文件，逐文件报告释放的字节数并以退出码 0 结束。它是文件级管理操作：不开库、不校验内容，加密库也无需 `--key`。库正被其他会话打开时以退出码 4 显式拒绝且不删除任何文件；库不存在时以退出码 1 拒绝。伴生文件本就不存在时报 `absent`，不算错误。
+`delete` 删除 `<db>.db` 及其 `.wal`、`.checkpoint` 伴生文件，逐文件报告释放的字节数并以退出码 0 结束。派生密钥缓存文件已存在时，沿用同一逐文件报告：`--dry-run` 只列出它，实删则在主文件之后删掉它；缓存文件不存在时不增加输出行。它是文件级管理操作：不开库、不校验内容，加密库也无需 `--key`。库正被其他会话打开时以退出码 4 显式拒绝且不删除任何文件，缓存文件也不动；库不存在时以退出码 1 拒绝。伴生文件本就不存在时报 `absent`，不算错误。
 
 ### 创建加密数据库
 
@@ -128,7 +128,7 @@ rtsql --key 'replace-with-a-password' secure "INSERT INTO notes VALUES (1, 'priv
 rtsql --key 'replace-with-a-password' secure "SELECT id, body FROM notes"
 ```
 
-`RTSQL_KEY` 与 `--key` 等效；两者同时存在时，显式 `--key` 优先：
+`--key` 高于 `--password-file`，`--password-file` 高于 `RTSQL_KEY`：
 
 ```bash
 RTSQL_KEY='replace-with-a-password' rtsql secure "SELECT id, body FROM notes"
@@ -142,7 +142,7 @@ rtsql new secure-copy --key 'replace-with-a-password'
 rtsql --key 'replace-with-a-password' restore secure-copy demo.sql
 ```
 
-未提供密钥打开加密库、向明文库提供密钥、使用错误密钥，都会返回退出码 5。空密钥会在打开数据库前以退出码 2 拒绝。
+未提供 `--key`、`--password-file`、`RTSQL_KEY`，也没有有效的派生密钥缓存时打开加密库，向明文库提供口令，以及使用错误口令，都会返回退出码 5。有效缓存可以让同一规范路径在 900 秒内不带口令打开，命中不顺延到期时间。`rtsql key set`、`key remove` 和 `key status` 写入、删除和查看的是派生密钥，不是密码。空口令会在打开数据库前以退出码 2 拒绝。
 
 ### 卸载
 
@@ -193,14 +193,14 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 - **无未决 WAL**：只读会话不执行恢复，因此 `.wal` 中仍有未重放记录时拒绝打开，错误文案点名需以读写模式完成恢复，退出码为 `1`。
 - **零写入**：不运行恢复也不 checkpoint，`INSERT` / `UPDATE` / `DELETE` / `UPSERT` / `REPLACE` 与全部 DDL 在计划期以 SQLSTATE `25006` 拒绝（退出码 `3`）；`SELECT`、`ATTACH`、`DETACH` 与事务语句不受限。CLI 输出会点名该代码：文本格式在 stderr 错误行尾附加 ` [SQLSTATE 25006]`，`--format json` 以 stderr 单行 JSON 对象报告错误并携带 `sqlstate` 字段（错误无分类时省略字段）。
 - **跨库**：只读会话内的 `ATTACH` 将附加库也以只读模式打开。
-- **加密库**：照常传入 `--key`；密钥错误仍为退出码 `5`。
+- **加密库**：照常传入 `--key`、`--password-file` 或 `RTSQL_KEY`。同一规范路径上的有效派生密钥缓存也可以打开，口令错误仍为退出码 `5`。
 - **仅主命令**：`--readonly` 与生命周期或分析子命令组合是用法错误（退出码 `2`）——这些子命令维持读写打开。
 
 ### 内存数据库
 
 `rtsql :memory: <sql>` 让整个会话在内存中运行。SQL 面完整可用（含 DDL、事务与 `ATTACH`），且不创建任何文件：没有 `.db`、`.wal` 或 `.checkpoint` 伴生文件，`close()` 与 `checkpoint()` 都是无操作，进程退出即丢弃全部数据。
 
-生命周期子命令、`--key` 与 `--readonly` 对 `:memory:` 都是用法错误（退出码 `2`）。
+生命周期子命令、`--key`、`--password-file`、`RTSQL_KEY` 与 `--readonly` 对 `:memory:` 都是用法错误（退出码 `2`），并且不创建缓存目录。
 
 ### 跨库会话
 
@@ -365,7 +365,7 @@ CLI 级资源占用（一次性进程，加载 2,000 行后执行 `SELECT COUNT(
 - 2026-10-28，在 Linux x86_64 上，`cargo build --locked --offline --release --bin rtsql` 得到 release 二进制。该二进制在路径含 `/` 的临时库上执行了 `CREATE TABLE t (id INT)`、`INSERT INTO t (id) VALUES (1)` 和 `SELECT id FROM t`，查询输出包含 `{"columns":["id"],"rows":[[1]]}`。同一组语句在静态 `x86_64-unknown-linux-musl` 二进制上完成。该二进制由 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/opt/musl/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc cargo rustc --locked --offline --release --bin rtsql --target x86_64-unknown-linux-musl -- -C target-feature=+crt-static` 构建，`ldd` 输出为 `statically linked`。macOS 本次未运行。尚未实现 Windows 文件 I/O。RISC-V 64 Linux 以静态 musl 交叉构建产物交付，尚未在真实 RISC-V 硬件上验证。
 - 加密库新写入的 WAL 帧和 checkpoint 位点已密封。明文库的 `.wal` 与 `.checkpoint` 仍是现有明文格式，dump 输出仍是明文。
 - 不支持原地切换明文/加密状态；请使用 `dump` 和 `restore`。
-- 不包含密钥轮换、密钥管理子命令、密钥缓存和 `--password-file`。
+- 不包含密钥轮换和加密性能基线。页格式和伴生文件格式不变。
 - 打开加密数据库时会执行 Argon2id。2026-09-24 记录的一次小库 dev profile 样本约为 0.35–0.39 秒，明文打开低于 1 毫秒；该数字仅是现场观察，不是基准保证。
 - 支持 Repeatable Read 和 Read Committed，不支持 serializable。
 - 不包含窗口函数、自定义函数、时区类型、`TIMESTAMPTZ` 和 `INTERVAL` 存储列。

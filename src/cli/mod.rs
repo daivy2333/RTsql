@@ -1,5 +1,7 @@
 //! CLI —— one-shot 命令入口：参数解析、名称解析、三阶段执行、渲染、退出码
 
+#[cfg(feature = "crypto")]
+mod key_cache;
 pub mod lifecycle;
 pub mod render;
 pub mod resolve;
@@ -16,7 +18,9 @@ use crate::pipeline::{
 use crate::profiling::{is_profiling_enabled, print_timings, record_time, with_profiling_scope};
 use crate::result::{value_to_json, SqlOutcome};
 use crate::storage::StorageError;
-use crate::transaction::{IsolationLevel, TransactionSession};
+#[cfg(not(feature = "crypto"))]
+use crate::transaction::IsolationLevel;
+use crate::transaction::TransactionSession;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use render::{render, OutputKind, QueryPayload};
 use std::collections::HashMap;
@@ -102,9 +106,12 @@ struct CliArgs {
     /// 输出格式（默认：TTY 用 table，非 TTY 用 json）
     #[arg(short, long, value_enum, global = true)]
     format: Option<FormatArg>,
-    /// 加密库密钥；也可经 RTSQL_KEY 环境变量提供（显式 flag 优先）
-    #[arg(long, value_name = "KEY", global = true, env = "RTSQL_KEY")]
+    /// 加密库口令。优先级：`--key` 高于 `--password-file`，高于 `RTSQL_KEY`。
+    #[arg(long, value_name = "KEY", global = true)]
     key: Option<String>,
+    /// 从文件读取加密库口令。优先级：`--key` 高于 `--password-file`，高于 `RTSQL_KEY`。
+    #[arg(long, value_name = "PATH", global = true, allow_hyphen_values = true)]
+    password_file: Option<String>,
     // MS28 T1：advisory 锁等待预算（毫秒，默认 5000）——flag 经 clap 完成
     // u64 校验；未给 flag 时经 RTSQL_BUSY_TIMEOUT 提供（代码侧校验，ISS13），
     // 显式 flag 优先。0 ＝ 不额外等待，仅内部 ~8ms 可见性下限窗口。独占与
@@ -210,8 +217,32 @@ enum Command {
         #[arg(long)]
         top: Option<usize>,
     },
+    /// 写入、删除或查看派生密钥限期缓存
+    Key {
+        #[command(subcommand)]
+        action: KeyCommand,
+    },
     #[command(hide = true)]
     Completions { shell: CompletionShell },
+}
+
+#[derive(Subcommand)]
+enum KeyCommand {
+    /// 用已经解析的口令打开加密库，并写入派生密钥缓存
+    Set {
+        /// 裸名或含 `/` 的文件路径
+        db: String,
+    },
+    /// 删除派生密钥缓存，不删除数据库文件
+    Remove {
+        /// 裸名或含 `/` 的文件路径
+        db: String,
+    },
+    /// 查看派生密钥缓存状态
+    Status {
+        /// 裸名或含 `/` 的文件路径
+        db: String,
+    },
 }
 
 #[derive(ValueEnum, Clone, Copy)]
@@ -279,8 +310,13 @@ fn emit_error_status(format: Option<FormatArg>, status: &ExitStatus) {
 }
 
 async fn execute_command(args: &CliArgs) -> ExitStatus {
-    // 空密钥防呆（开库前拒绝）：误设空环境变量不得静默降级为无钥打开
-    if args.key.as_deref() == Some("") {
+    // 空口令在分派前拒绝，且不落到下一条通道。`--key ""` 直接拒绝。
+    // 没有 `--key` 也没有 `--password-file` 时，`RTSQL_KEY=""` 同样拒绝：
+    // list/delete/completions 以及 `key remove` / `key status` 不调用
+    // resolve_password，但仍守这条空值。
+    if args.key.as_deref() == Some("")
+        || (args.key.is_none() && args.password_file.is_none() && rtsql_key_env_is_empty())
+    {
         return ExitStatus::Usage("key must not be empty".to_string());
     }
     // MS28 T1 + ISS13：锁等待预算单点解析——flag 显式值优先，未给 flag 时
@@ -320,20 +356,42 @@ async fn execute_command(args: &CliArgs) -> ExitStatus {
             ));
         }
     }
-    match &args.command {
-        // MS26 T1：`--readonly` 只属主命令——生命周期子命令维持读写打开
-        // （proposal 假设 10），显式拒绝而非静默忽略。
-        Some(_) if args.readonly => ExitStatus::Usage(
+    // MS26 T1：`--readonly` 只属主命令——生命周期子命令维持读写打开
+    // （proposal 假设 10），显式拒绝而非静默忽略。先于口令解析，避免
+    // 只读拒绝去读密码文件。
+    if args.readonly && args.command.is_some() {
+        return ExitStatus::Usage(
             "--readonly is only supported by the main command (rtsql <db> <sql>)".to_string(),
-        ),
-        Some(Command::New { target }) => {
-            lifecycle::new_db(target, args.key.as_deref(), lock_wait).await
+        );
+    }
+    // 开库命令在 `new` 创建父目录和任何 open 之前解析口令。list、delete、
+    // completions、`key remove` 和 `key status` 不解析。主命令缺参时不读密码文件。
+    // `:memory:` 的密钥通道拒绝也在读文件之前，主命令与 import 共用同一判定。
+    let password = match &args.command {
+        Some(Command::List | Command::Delete { .. } | Command::Completions { .. }) => None,
+        Some(Command::Key {
+            action: KeyCommand::Remove { .. } | KeyCommand::Status { .. },
+        }) => None,
+        None if args.db.is_none() || args.sql.is_none() => None,
+        None if args.db.as_deref() == Some(MEMORY_DB) && memory_key_channel_present(args) => {
+            return memory_key_usage();
         }
+        Some(Command::Import { db, .. }) if db == MEMORY_DB && memory_key_channel_present(args) => {
+            return memory_key_usage();
+        }
+        _ => match resolve_password(args.key.as_deref(), args.password_file.as_deref()) {
+            Ok(password) => password,
+            Err(status) => return status,
+        },
+    };
+    let password = password.as_deref();
+    match &args.command {
+        Some(Command::New { target }) => lifecycle::new_db(target, password, lock_wait).await,
         Some(Command::List) => lifecycle::list(args.format).await,
-        Some(Command::Schema { db }) => lifecycle::schema(db, args.key.as_deref(), lock_wait).await,
-        Some(Command::Dump { db }) => lifecycle::dump(db, args.key.as_deref(), lock_wait).await,
+        Some(Command::Schema { db }) => lifecycle::schema(db, password, lock_wait).await,
+        Some(Command::Dump { db }) => lifecycle::dump(db, password, lock_wait).await,
         Some(Command::Restore { db, file }) => {
-            lifecycle::restore(db, file, args.key.as_deref(), lock_wait).await
+            lifecycle::restore(db, file, password, lock_wait).await
         }
         Some(Command::Import {
             db,
@@ -341,41 +399,33 @@ async fn execute_command(args: &CliArgs) -> ExitStatus {
             file,
             csv,
         }) => {
-            // MS29 T3：`:memory:` import 豁免——`--key` 组合与主命令同文案
-            // 点名拒绝（内存库永不加密）；读写形态经 memory 路由打开。
-            let memory = db == MEMORY_DB;
-            if memory && args.key.is_some() {
-                return ExitStatus::Usage(format!(
-                    "{MEMORY_DB} does not support --key / RTSQL_KEY (an in-memory database is never encrypted)"
-                ));
-            }
+            // MS29 T3：`:memory:` import 豁免密钥通道后的读写形态经 memory 路由打开。
             lifecycle::import_csv(
                 db,
                 table,
                 file,
                 *csv,
                 args.format,
-                args.key.as_deref(),
+                password,
                 lock_wait,
-                memory,
+                db == MEMORY_DB,
             )
             .await
         }
         Some(Command::Delete { db, dry_run }) => lifecycle::delete_db(db, *dry_run),
-        Some(Command::Checkpoint { db }) => {
-            lifecycle::checkpoint_db(db, args.key.as_deref(), lock_wait).await
+        Some(Command::Key { action }) => {
+            dispatch_key(action, args.format, password, lock_wait).await
         }
-        Some(Command::Check { db }) => {
-            lifecycle::check_db(db, args.key.as_deref(), lock_wait).await
-        }
+        Some(Command::Checkpoint { db }) => lifecycle::checkpoint_db(db, password, lock_wait).await,
+        Some(Command::Check { db }) => lifecycle::check_db(db, password, lock_wait).await,
         Some(Command::Stats { db, table }) => {
-            lifecycle::stats(db, table, args.format, args.key.as_deref(), lock_wait).await
+            lifecycle::stats(db, table, args.format, password, lock_wait).await
         }
         Some(Command::Sample { db, table, n }) => {
-            lifecycle::sample(db, table, *n, args.format, args.key.as_deref(), lock_wait).await
+            lifecycle::sample(db, table, *n, args.format, password, lock_wait).await
         }
         Some(Command::Profile { db, table, top }) => {
-            lifecycle::profile(db, table, *top, args.format, args.key.as_deref(), lock_wait).await
+            lifecycle::profile(db, table, *top, args.format, password, lock_wait).await
         }
         Some(Command::Completions { shell }) => {
             let mut command = CliArgs::command();
@@ -388,7 +438,99 @@ async fn execute_command(args: &CliArgs) -> ExitStatus {
             );
             ExitStatus::Success
         }
-        None => execute_main_command(args, lock_wait).await,
+        None => execute_main_command(args, password, lock_wait).await,
+    }
+}
+
+/// `key set` 使用已经解析的口令。`remove` 和 `status` 的调用方传入 `None`，
+/// 因为它们不读取口令。无 crypto 构建不引用缓存模块。
+#[cfg(feature = "crypto")]
+async fn dispatch_key(
+    action: &KeyCommand,
+    format: Option<FormatArg>,
+    password: Option<&str>,
+    lock_wait: Option<Duration>,
+) -> ExitStatus {
+    key_cache::run_key_command(action, format, password, lock_wait).await
+}
+
+#[cfg(not(feature = "crypto"))]
+async fn dispatch_key(
+    action: &KeyCommand,
+    format: Option<FormatArg>,
+    password: Option<&str>,
+    lock_wait: Option<Duration>,
+) -> ExitStatus {
+    let _ = (action, format, password, lock_wait);
+    std::future::ready(()).await;
+    ExitStatus::General("encryption is not available in this build".to_string())
+}
+
+const ENV_RTSQL_KEY: &str = "RTSQL_KEY";
+
+/// 没有更高通道时，已设置且为空的 `RTSQL_KEY`。不读取密码文件。
+fn rtsql_key_env_is_empty() -> bool {
+    matches!(std::env::var(ENV_RTSQL_KEY), Ok(value) if value.is_empty())
+}
+
+/// `:memory:` 是否带了任一密钥通道。只判断 `RTSQL_KEY` 是否设置，不取口令值。
+fn memory_key_channel_present(args: &CliArgs) -> bool {
+    args.key.is_some() || args.password_file.is_some() || std::env::var_os(ENV_RTSQL_KEY).is_some()
+}
+
+fn memory_key_usage() -> ExitStatus {
+    ExitStatus::Usage(format!(
+        "{MEMORY_DB} does not support --key / --password-file / RTSQL_KEY (an in-memory database is never encrypted)"
+    ))
+}
+
+/// 口令优先级的唯一取值点：`--key`，否则密码文件，否则 `RTSQL_KEY`。
+///
+/// `key_flag` 为 `Some` 时不读文件。路径 `"-"` 不读标准输入。文件只去掉一处
+/// 末尾换行（`\r\n` 优先于 `\n`）。空结果不落到下一条通道。
+fn resolve_password(
+    key_flag: Option<&str>,
+    password_file: Option<&str>,
+) -> Result<Option<String>, ExitStatus> {
+    if let Some(key) = key_flag {
+        if key.is_empty() {
+            return Err(ExitStatus::Usage("key must not be empty".to_string()));
+        }
+        return Ok(Some(key.to_string()));
+    }
+    if let Some(path) = password_file {
+        if path == "-" {
+            return Err(ExitStatus::Usage(
+                "password file '-' is not supported; stdin is not a password source".to_string(),
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|error| {
+            ExitStatus::General(format!("failed to read password file {path}: {error}"))
+        })?;
+        let password_bytes = if bytes.ends_with(b"\r\n") {
+            &bytes[..bytes.len() - 2]
+        } else if bytes.ends_with(b"\n") {
+            &bytes[..bytes.len() - 1]
+        } else {
+            bytes.as_slice()
+        };
+        if password_bytes.is_empty() {
+            return Err(ExitStatus::Usage("key must not be empty".to_string()));
+        }
+        let password = String::from_utf8(password_bytes.to_vec()).map_err(|_| {
+            ExitStatus::General(format!(
+                "failed to read password file {path}: password is not valid UTF-8"
+            ))
+        })?;
+        return Ok(Some(password));
+    }
+    match std::env::var(ENV_RTSQL_KEY) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(ExitStatus::General(
+            "RTSQL_KEY is not valid Unicode".to_string(),
+        )),
+        Ok(value) if value.is_empty() => Err(ExitStatus::Usage("key must not be empty".to_string())),
+        Ok(value) => Ok(Some(value)),
     }
 }
 
@@ -471,6 +613,9 @@ fn lifecycle_db_target(command: &Command) -> Option<&str> {
         | Command::Delete { db, .. }
         | Command::Checkpoint { db }
         | Command::Check { db } => Some(db.as_str()),
+        Command::Key {
+            action: KeyCommand::Set { db } | KeyCommand::Remove { db } | KeyCommand::Status { db },
+        } => Some(db.as_str()),
         Command::Import { .. }
         | Command::List
         | Command::Stats { .. }
@@ -483,7 +628,11 @@ fn lifecycle_db_target(command: &Command) -> Option<&str> {
 /// 主命令臂：db/sql 任一缺失 → 手动 usage（exit 2）；合法输入走既有全链路。
 /// `lock_wait` 由 `execute_command` 单点解析（flag > RTSQL_BUSY_TIMEOUT）传入，
 /// 本臂不再自行读取环境变量。
-async fn execute_main_command(args: &CliArgs, lock_wait: Option<Duration>) -> ExitStatus {
+async fn execute_main_command(
+    args: &CliArgs,
+    key: Option<&str>,
+    lock_wait: Option<Duration>,
+) -> ExitStatus {
     let (db, sql) = match (&args.db, &args.sql) {
         (Some(db), Some(sql)) => (db, sql),
         _ => {
@@ -494,21 +643,14 @@ async fn execute_main_command(args: &CliArgs, lock_wait: Option<Duration>) -> Ex
         }
     };
     // MS26 T4（`in-memory-database` R1/R3）：`:memory:` 特判在名称解析之前——
-    // 该实参不解析为文件、不取文件锁、不产生任何伴生文件；`--key`（无持久化，
-    // 加密无意义）与 `--readonly`（只读语义面向文件库的共享锁）组合点名拒绝
-    // exit 2。守卫早于 open，故拒绝路径零副作用。
+    // 该实参不解析为文件、不取文件锁、不产生任何伴生文件。密钥通道拒绝在
+    // `execute_command` 读密码文件之前完成；`--readonly`（只读语义面向文件库
+    // 的共享锁）仍在这里点名拒绝 exit 2。守卫早于 open，故拒绝路径零副作用。
     let memory = db == MEMORY_DB;
-    if memory {
-        if args.key.is_some() {
-            return ExitStatus::Usage(format!(
-                "{MEMORY_DB} does not support --key / RTSQL_KEY (an in-memory database is never encrypted)"
-            ));
-        }
-        if args.readonly {
-            return ExitStatus::Usage(format!(
-                "{MEMORY_DB} does not support --readonly (read-only sessions open a file-backed database)"
-            ));
-        }
+    if memory && args.readonly {
+        return ExitStatus::Usage(format!(
+            "{MEMORY_DB} does not support --readonly (read-only sessions open a file-backed database)"
+        ));
     }
     let db_path = if memory {
         Path::new(MEMORY_DB).to_path_buf()
@@ -528,22 +670,31 @@ async fn execute_main_command(args: &CliArgs, lock_wait: Option<Duration>) -> Ex
         }
         path
     };
-    // sql/format/key 按值捕获：work future 拥有它们，满足 for<'a> 的 HRTB 工厂约束
+    // sql/format/key 按值捕获：work future 拥有它们，满足 for<'a> 的 HRTB 工厂约束。
+    // 口令已在分派前解析，ATTACH 捕获的是同一份，不再读环境变量或密码文件。
     let sql = sql.clone();
     let format = args.format;
-    let key = args.key.clone();
+    let attach_key = key.map(str::to_owned);
     let readonly = args.readonly;
     execute_command_inner_mode(
         &db_path,
-        args.key.as_deref(),
+        key,
         readonly,
         memory,
         lock_wait,
         move |db, attach_session| {
-            let key = key.clone();
+            let attach_key = attach_key;
             let lock_wait = lock_wait;
             Box::pin(async move {
-                run_sql(db, &sql, format, key.as_deref(), lock_wait, attach_session).await
+                run_sql(
+                    db,
+                    &sql,
+                    format,
+                    attach_key.as_deref(),
+                    lock_wait,
+                    attach_session,
+                )
+                .await
             })
         },
         sigint_future,
@@ -581,6 +732,29 @@ fn sigterm_future() -> SignalFuture {
             stream.recv().await;
         }),
         Err(_) => Box::pin(std::future::pending::<()>()),
+    }
+}
+
+/// 主库和 ATTACH 共用的文件库打开。`:memory:` 不进入这里。
+/// crypto 构建在这里读写限期缓存；无 crypto 构建保持口令打开。
+async fn open_main_or_attach(
+    path: &Path,
+    key: Option<&str>,
+    readonly: bool,
+    lock_wait: Option<Duration>,
+) -> Result<Database, StorageError> {
+    #[cfg(feature = "crypto")]
+    {
+        key_cache::open_database(path, key, readonly, lock_wait).await
+    }
+    #[cfg(not(feature = "crypto"))]
+    {
+        if readonly {
+            Database::open_readonly_with_lock_wait(path, key, lock_wait).await
+        } else {
+            Database::open_with_lock_wait(path, IsolationLevel::RepeatableRead, key, lock_wait)
+                .await
+        }
     }
 }
 
@@ -659,11 +833,8 @@ async fn execute_command_inner_mode(
     let open = async {
         if in_memory {
             Database::open_in_memory().await
-        } else if readonly {
-            Database::open_readonly_with_lock_wait(db_path, key, lock_wait).await
         } else {
-            Database::open_with_lock_wait(db_path, IsolationLevel::RepeatableRead, key, lock_wait)
-                .await
+            open_main_or_attach(db_path, key, readonly, lock_wait).await
         }
     };
     let db = tokio::select! {
@@ -807,12 +978,10 @@ async fn attach_database(
     }
     // 附加库以主库同源参数打开（RR + 同一密钥通道 + 同一锁等待预算）：
     // 加密面共用全局 --key，锁等待预算经 MS28 busy-timeout 通道穿线。
-    let db = if readonly {
-        Database::open_readonly_with_lock_wait(&path, key, lock_wait).await
-    } else {
-        Database::open_with_lock_wait(&path, IsolationLevel::RepeatableRead, key, lock_wait).await
-    }
-    .map_err(|e| attach_open_failure(&path, e))?;
+    // 缓存按附加库自己的路径读写，不复用主库的派生密钥。
+    let db = open_main_or_attach(&path, key, readonly, lock_wait)
+        .await
+        .map_err(|e| attach_open_failure(&path, e))?;
     // MS20-T02（design D3）：附加库沿用合法 checkpoint 水位 env 通道（主库在
     // mode 入口应用）——打开成功后在此应用，使每个提交库按自身阈值检查水位。
     if let Ok(Some(bytes)) = checkpoint_bytes_from_env() {

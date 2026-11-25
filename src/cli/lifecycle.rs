@@ -110,12 +110,13 @@ pub(super) async fn list(format: Option<FormatArg>) -> ExitStatus {
 }
 
 /// `delete <db>`：文件级删除主文件与 `.wal` / `.checkpoint` 伴生文件族。
+/// 缓存文件存在时，在主文件那一行之后按同一句式报告；实删还把它删掉。
+/// 缓存不存在、名字过长、基目录解析失败或规范路径取不到时不加行。
 ///
-/// 不开库、不校验库内容（头部无效或零字节同样可删）、不触及密钥通道
-/// （加密库的删除与明文库无差别）。锁探测与删除在同一个 `try_lock` 持有
-/// 窗口内完成，消除检查-删除竞态：持有引擎同款 advisory 独占锁期间不可能
-/// 存在其他 RTsql 打开者。`dry_run` 是纯预览——不探测锁、不打开文件，
-/// 因此对打开中的库 dry-run 成功而实删失败是预期差异。
+/// 不开库、不校验库内容（头部无效或零字节同样可删）、不调用 `resolve_password`。
+/// 锁探测与删除在同一个 `try_lock` 持有窗口内完成，消除检查-删除竞态：持有
+/// 引擎同款 advisory 独占锁期间不可能存在其他 RTsql 打开者。`dry_run` 是纯
+/// 预览——不探测锁、不打开文件，因此对打开中的库 dry-run 成功而实删失败是预期差异。
 pub(super) fn delete_db(db: &str, dry_run: bool) -> ExitStatus {
     let db_path = match resolve_existing_db(db) {
         Ok(path) => path,
@@ -148,9 +149,15 @@ pub(super) fn delete_db(db: &str, dry_run: bool) -> ExitStatus {
 /// 逐文件报告并删除文件族（`dry_run` 时只报告）：伴生 `.wal` / `.checkpoint`
 /// 优先、主文件最后——中途崩溃的最坏残留态是「主文件在而伴生已清」，主文件
 /// 按最后 checkpoint 状态干净可开、可重试；反序会在新库重建后残留可被恢复
-/// 重放的旧 WAL。缺失文件报 `absent` 不算错误；首个非 NotFound 错误在报告后
-/// 整体 General。
+/// 重放的旧 WAL。缺失伴生文件报 `absent` 不算错误；首个非 NotFound 错误在报告后
+/// 整体 General。缓存路径在主文件还在时取好。实删只在主文件已经不在、且缓存
+/// 文件存在时删除缓存；缓存不存在不加行。
 fn delete_file_family(db_path: &Path, dry_run: bool) -> ExitStatus {
+    #[cfg(feature = "crypto")]
+    let cache_path = super::key_cache::cache_path_for_delete(db_path);
+    #[cfg(not(feature = "crypto"))]
+    let cache_path: Option<std::path::PathBuf> = None;
+
     let mut lines: Vec<String> = Vec::new();
     let mut failure: Option<String> = None;
 
@@ -193,12 +200,51 @@ fn delete_file_family(db_path: &Path, dry_run: bool) -> ExitStatus {
         }
     }
 
+    if let Some(path) = cache_path.as_deref() {
+        if dry_run || !db_path.exists() {
+            report_existing_cache(&mut lines, &mut failure, path, dry_run);
+        }
+    }
+
     if let Err(e) = emit_stdout(&lines.join("\n")) {
         return ExitStatus::General(e);
     }
     match failure {
         Some(message) => ExitStatus::General(message),
         None => ExitStatus::Success,
+    }
+}
+
+/// 缓存文件存在才加一行。句子与家族相同，但不写 `absent`。
+fn report_existing_cache(
+    lines: &mut Vec<String>,
+    failure: &mut Option<String>,
+    path: &std::path::Path,
+    dry_run: bool,
+) {
+    let shown = path.display().to_string();
+    let size = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            let message = format!("failed to stat {shown}: {e}");
+            lines.push(message.clone());
+            failure.get_or_insert(message);
+            return;
+        }
+    };
+    if dry_run {
+        lines.push(format!("would delete {shown} ({size} bytes)"));
+        return;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => lines.push(format!("deleted {shown} ({size} bytes)")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let message = format!("failed to delete {shown}: {e}");
+            lines.push(message.clone());
+            failure.get_or_insert(message);
+        }
     }
 }
 

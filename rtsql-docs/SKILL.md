@@ -23,7 +23,7 @@ Use this skill to operate an RTsql database from a shell or an automated agent. 
 - Keep `BEGIN`, its statements, and `COMMIT` or `ROLLBACK` in one invocation.
 - Do not retry exit code `4` blindly; another RTsql process owns the database lock.
 - Do not retry encryption errors with guessed keys. Confirm the database type and key source first.
-- Use `RTSQL_KEY` instead of a command-line key when process arguments may be visible. Environment variables are not a secret store.
+- Use `RTSQL_KEY` or `--password-file` instead of a command-line `--key` when process arguments may be visible. Environment variables are not a secret store.
 - Obtain explicit approval before running `install.sh --uninstall --purge-data`.
 
 ## Install and deploy
@@ -129,7 +129,7 @@ A subcommand name takes precedence over a bare database name. To open a database
 rtsql :memory: "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'Ada'); SELECT name FROM t"
 ```
 
-It creates no `.db`, `.wal`, or `.checkpoint` file, `close()` and `checkpoint()` do nothing, and the data is gone when the process exits. Use it for tests, throwaway calculations, and multi-statement pipelines that should leave no cleanup behind. Reject other lifecycle subcommands, `--key`, and `--readonly` for `:memory:` with exit code `2` instead of silently ignoring them; the one exception is `import`, which works and leaves nothing behind (with `--key` it is still refused).
+It creates no `.db`, `.wal`, or `.checkpoint` file, `close()` and `checkpoint()` do nothing, and the data is gone when the process exits. Use it for tests, throwaway calculations, and multi-statement pipelines that should leave no cleanup behind. Reject other lifecycle subcommands, `--key`, `--password-file`, `RTSQL_KEY`, and `--readonly` for `:memory:` with exit code `2` instead of silently ignoring them, and do not create a cache directory; the one exception is `import`, which works and leaves nothing behind (with `--key`, `--password-file`, or `RTSQL_KEY` it is still refused).
 
 ## Command reference
 
@@ -140,7 +140,7 @@ It creates no `.db`, `.wal`, or `.checkpoint` file, `close()` and `checkpoint()`
 | Surface | Effect |
 |---|---|
 | `--format <table\|json\|csv\|tsv>` | Output format; default is `table` on a TTY and `json` otherwise. Global flag. The `table` format truncates cells longer than 64 characters (headers included) to 61 characters plus `...`; `json`/`csv`/`tsv` always carry full values. |
-| `--key <key>` | Key for an encrypted database; `RTSQL_KEY` is the fallback. Global flag; applies to every command that opens a database. |
+| `--key <key>` | Key for an encrypted database. `--key` is above `--password-file`, which is above `RTSQL_KEY`. Global flag; applies to every command that opens a database. |
 | `--busy-timeout <ms>` | Lock wait budget in milliseconds (default 5000); `0` waits only for an internal ~8 ms visibility floor. Applies to every command that opens a database, for the exclusive and the read-only shared lock alike; an explicit flag wins over `RTSQL_BUSY_TIMEOUT`. `:memory:` accepts and ignores it; the `delete` lock probe never waits. |
 | `--readonly` | Open the main database read-only (shared advisory lock; writes are refused at plan time with SQLSTATE `25006`, exit `3`). Main command only; rejected with exit `2` alongside a subcommand. |
 | `;`-separated statements | Each statement runs as its own auto-commit transaction, in order, with fail-fast reporting (`statement k of n failed`). Wrap atomic work in `BEGIN` … `COMMIT` inside one invocation. |
@@ -167,7 +167,7 @@ It creates no `.db`, `.wal`, or `.checkpoint` file, `close()` and `checkpoint()`
 | Variable | Effect |
 |---|---|
 | `RTSQL_HOME` | Base directory for bare-name resolution (`<home>/db/<name>.db`); defaults to `$HOME/.rtsql`. |
-| `RTSQL_KEY` | Default key for encrypted databases; an explicit `--key` wins. An empty value is refused with exit `2`. |
+| `RTSQL_KEY` | Default key for encrypted databases. `--password-file` wins over it, and an explicit `--key` wins over both. An empty value is refused with exit `2`. |
 | `RTSQL_WAL_CHECKPOINT_BYTES` | Auto-checkpoint threshold in bytes (default 16 MiB); `0` disables. An invalid value is refused before the database opens with exit `2`. |
 | `RTSQL_BUSY_TIMEOUT` | Default lock wait budget in milliseconds (default 5000); `0` waits only for the internal ~8 ms visibility floor. An invalid value is refused before any database opens with exit `2`; an explicit `--busy-timeout` wins. |
 
@@ -334,7 +334,7 @@ echo 'id,name
 1,Ada' | rtsql import :memory: people - --csv   # in-memory import: nothing left behind
 ```
 
-A file-based import against a missing database is exit `1` with no file created; `:memory:` is accepted for `import` (and `import` only) while `--key` on an in-memory import is a usage error, exit `2`.
+A file-based import against a missing database is exit `1` with no file created; `:memory:` is accepted for `import` (and `import` only) while `--key`, `--password-file`, or `RTSQL_KEY` on an in-memory import is a usage error, exit `2`, and does not create a cache directory.
 
 ### Analyze data
 
@@ -365,11 +365,11 @@ Use the environment channel when process arguments should not contain the key:
 RTSQL_KEY='replace-with-a-password' rtsql secure "SELECT id, body FROM notes"
 ```
 
-`--key` overrides `RTSQL_KEY` and applies to every command that opens a database. `list` does not open a database and is unaffected.
+`--key` is above `--password-file`, which is above `RTSQL_KEY`, and all three apply to every command that opens a database. When none is set, a valid derived-key cache opens the same canonical path for 900 seconds without a password, and a hit does not extend the expiry. `rtsql key set`, `key remove`, and `key status` manage that derived key, not the password. `list` does not open a database and is unaffected.
 
 | Condition | Exit | Action |
 |---|---:|---|
-| Encrypted database, no key | 5 | Supply `--key` or `RTSQL_KEY` |
+| Encrypted database, no password and no valid cache | 5 | Supply `--key`, `--password-file`, or `RTSQL_KEY` |
 | Plaintext database, key supplied | 5 | Check the database type and remove the key |
 | Wrong key | 5 | Confirm the intended key; do not guess |
 | Corrupted encrypted page | 5 | Treat the authentication failure as possible page damage |
@@ -449,7 +449,7 @@ Two refusals are specific to read-only opens:
 - Exit code `1` with a message naming pending WAL: the database has unreplayed `.wal` records. Open it once without `--readonly` to complete recovery, then retry read-only — replay happens at open and the read-write close truncates a WAL that held transaction records, so the recovering session only needs to run a read such as `SELECT 1`. The refusal leaves every file unchanged.
 - Exit code `2`: `--readonly` was combined with a subcommand. `--readonly` belongs to the main command; subcommands keep their read-write open.
 
-An encrypted database opens read-only with `--key` as usual. A read-write session excludes readers and other writers, and a read-only session excludes a read-write one; conflicts wait out the busy-timeout budget and are reported as exit code `4` only when the budget is exhausted.
+An encrypted database opens read-only with `--key`, `--password-file`, `RTSQL_KEY`, or a valid derived-key cache as usual. A read-write session excludes readers and other writers, and a read-only session excludes a read-write one; conflicts wait out the busy-timeout budget and are reported as exit code `4` only when the budget is exhausted.
 
 A plaintext database starts with a 64-byte header and stores 4096-byte page images. An encrypted database uses the same header size, a 32-byte random salt, persisted Argon2id parameters, and 4124-byte encrypted page records containing a nonce, ciphertext, and authentication tag.
 
@@ -499,7 +499,7 @@ Before reporting an RTsql operation as complete:
 
 1. Confirm the resolved database path.
 2. Confirm whether the database is plaintext or encrypted.
-3. Supply the intended key through `--key` or `RTSQL_KEY` when needed.
+3. Supply the intended password through `--key`, `--password-file`, or `RTSQL_KEY` when needed. A valid derived-key cache for the same canonical path can open the database without a password for 900 seconds, and a hit does not extend the expiry.
 4. Use an explicit output format for machine-readable work.
 5. Keep multi-statement atomic work inside one transaction invocation.
 6. Check the process exit code, not only stdout.
