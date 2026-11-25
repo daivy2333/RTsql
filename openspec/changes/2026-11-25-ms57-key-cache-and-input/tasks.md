@@ -4,7 +4,7 @@
 
 Gate 1：PASS。需求、场景和范围来自 MS57，以及 `proposal.md` 里由本次 goal 授权写入的选择。这是批准，不是跳过。没有需求裁剪，没有 SKIPPED。
 
-Gate 2：PASS。`iterations/000-password-file/000-initial.md` 与 `iterations/001-cache-on-open/000-initial.md` 的 Plan Context 均为 `ready`。这是批准，不是跳过。没有 SKIPPED。检查项没有 BLOCKED。Persisted Evidence 为 none。
+Gate 2：PASS。`iterations/000-password-file/000-initial.md`、`iterations/001-cache-on-open/000-initial.md` 与 `iterations/002-manage-cache/000-initial.md` 的 Plan Context 均为 `ready`。这是批准，不是跳过。没有 SKIPPED。检查项没有 BLOCKED。Persisted Evidence 为 none。
 
 ## 当前批次状态
 
@@ -12,7 +12,7 @@ Gate 2：PASS。`iterations/000-password-file/000-initial.md` 与 `iterations/00
 - 规格增量：`specs/database-encryption/spec.md`。
 - 000 的 `000-initial.md`：Plan Context 为 `ready`。Act Response 为 `reported`。Review Result 为 `accepted`。
 - 001 的 `iterations/001-cache-on-open/000-initial.md`：Plan Context 为 `ready`。Act Response 为 `reported`。Review Result 为 `accepted`。
-- 002 只列在下面的 Iteration Plan 里，目录未创建。
+- 002 的 `iterations/002-manage-cache/000-initial.md`：Plan Context 为 `ready`。
 - Persisted Evidence：none。
 
 ## 全部任务与归属

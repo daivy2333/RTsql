@@ -136,6 +136,15 @@ rtsql key status <db>
 
 被替代的做法：`status` 打印派生密钥。这会把 `0600` 文件的内容送到 stdout 和终端回显。另一替代是缓存不存在时 `remove` 退出码 1。脚本清理需要幂等。
 
+Iteration 002 把上面没有写明的交点定下来：
+
+- `key set` 不走带缓存的打开。它只用口令打开。错误口令在 `Database::open_with_lock_wait` 读目录页时已经是 `InvalidKey`，不会返回已打开的会话，因此退出码 5 发生在写缓存之前。完全不给口令也同样不读缓存；这是退出码 5，不是新的用法错误。空字符串仍由分派前的检查以退出码 2 拒绝。
+- 明文库不给口令时打开会成功，且 `encryption_key()` 为 `None`。这时先关闭会话，再以退出码 5 结束，消息沿用 `database is not encrypted`，不写缓存。
+- 十六进制名字不能形成时，`set`、`status`、`remove` 都是退出码 1，stderr 含 `cache name is too long`，不创建 `keys/`，不删除数据库。
+- `status` 与打开使用同一判定顺序。格式读不出是 `unreadable`，退出码 0。条目能读但时钟读不出是退出码 1，消息含 `system clock is unavailable`，不猜 `active` 或 `expired`。已过期就是 `expired`，即使盐也不同。未过期且盐不同是 `salt-mismatch`。未过期且盐相同，或盐暂时无法读取，是 `active`。`salt_match` 分别是 `yes`、`no`、`unknown`。
+- `remove` 和 `status` 不调用 `resolve_password`。已经给出的密码文件缺失不会让它们失败。空口令的分派前检查仍然生效。
+- 无 crypto 的构建仍解析这三个子命令。执行时退出码 1，消息含 `encryption is not available in this build`，不创建 `keys/`。`:memory:`、空口令和 `--readonly` 的既有守卫仍在这之前。
+
 ### D10：delete 与保持不变的格式
 
 选定：`delete` 在解开主文件之前先取规范路径。主文件已经删除，且对应缓存文件存在时，删掉缓存并在现有逐文件报告里加一行。缓存不存在时不多印一行，因此没有缓存的现有 `delete` 输出不变。`--dry-run` 只在缓存文件存在时报告它，不删除。锁拒绝时不碰缓存，也不碰库文件。
@@ -143,6 +152,8 @@ rtsql key status <db>
 页记录仍是 `12 + 4096 + 16`。加密库新 WAL 帧仍是 `0xE1` 信封，新 checkpoint 仍是 56 字节 `RTs1`。明文库这两份文件仍是现有明文。不第二次做 Argon2id 以外的 KDF，不换 AES-GCM。
 
 被替代的做法：每次 `delete` 都报告缓存 absent。那会改掉所有现有删除输出。
+
+规范路径在解开主文件之前取得。主文件已经不在，且该缓存文件存在时，用现有的 `deleted` 或 `would delete` 句子加一行。缓存文件不存在、名字过长、基目录解析失败或规范路径取不到时不加行，也不因此让 `delete` 失败，也不另写 stderr。锁拒绝仍在进入删除之前返回。缓存路径只向 crypto 构建里的缓存模块查询。无 crypto 的 `delete` 不引用该模块。被替代的做法是在 `lifecycle` 再写一套文件名，或者基目录解析失败时让路径形式的 `delete` 失败。
 
 ## 打开顺序
 
