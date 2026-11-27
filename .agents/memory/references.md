@@ -54,18 +54,18 @@
 ## R06: M19 DataScan 路径分析（已实施）
 
 - **类型**: analysis
-- **路径**: `.agents/analysis/archive/m19-datascan-path.md`
+- **路径**: `git show 9b94cbf:.agents/analysis/archive/m19-datascan-path.md`
 - **版本或日期**: 2026-09-24（Artifact-Archive 迁移）
 - **用途**: DataScan 路径的原始分析；结论已随 M19 交付，权威面见 `openspec/specs/` 的存储与扫描行为域与 project-model M02
-- **状态**: completed
+- **状态**: completed [ARCHIVED 2026-11-25]
 
 ## R07: M21 页面级 MVCC 遗留项分析（已解决）
 
 - **类型**: analysis
-- **路径**: `.agents/analysis/archive/m21-page-visibility-incomplete.md`
+- **路径**: `git show 9b94cbf:.agents/analysis/archive/m21-page-visibility-incomplete.md`
 - **版本或日期**: 2026-09-24（Artifact-Archive 迁移）
 - **用途**: 页面级 MVCC 遗留项的原始分析；遗留项已完成，权威为 `openspec/specs/mvcc-tombstone-visibility` 与 project-model M10、M17
-- **状态**: completed
+- **状态**: completed [ARCHIVED 2026-11-25]
 
 ## 已归档 Change 索引
 
@@ -174,26 +174,26 @@
 ## R21: ISS01 min_create_tx_id=0 毒化 all-invisible 快路径
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS01-min-create-tx-id-zero-poisoning.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS01-min-create-tx-id-zero-poisoning.md`
 - **版本或日期**: 2026-09-14
 - **用途**: 写路径首建页级可见性条目时 `min_create_tx_id` 被 `or_default()` 钉 0、`find_visible_version` all-invisible 快路径对该页永久失效（保守方向、损失优化）的缺陷台账；MS08 实测域量化与修复裁定的输入（002-rework Plan Review F4(c) 裁定残留）
-- **状态**: closed（2026-09-23 fixed → MS17-T02 change 归档，哨兵语义双向闭合 0/MAX 毒化）[ARCHIVED 2026-09-24]
+- **状态**: closed（2026-09-23 fixed → MS17-T02 change 归档，哨兵语义双向闭合 0/MAX 毒化）[ARCHIVED 2026-09-24] [ARCHIVED 2026-11-25]
 
 ## R22: ISS02 IN×JOIN 子查询计划期误报 Subquery returns multiple columns
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS02-in-subquery-join-plan-rejection.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS02-in-subquery-join-plan-rejection.md`
 - **版本或日期**: 2026-09-14
 - **用途**: `IN (SELECT … JOIN …)` 计划期误报「requires single column」的缺陷台账——`get_subquery_first_column` 无 Join/NLJ 形态臂（等值 Hash 同源预存，`subquery.rs:437` fallback）、关联参数仅扫 WHERE 与 WHERE+JOIN 拒绝面的三面叠加边界；IN×JOIN 能力裁定与诊断文案修正决策的输入（MS09 Iteration 001 000-initial Plan Review F5 裁定残留）
-- **状态**: closed（2026-09-23 fixed → MS17-T02 change 归档，最小诚实化拒绝；能力解锁留 improvement 候选）[ARCHIVED 2026-09-24]
+- **状态**: closed（2026-09-23 fixed → MS17-T02 change 归档，最小诚实化拒绝；能力解锁留 improvement 候选）[ARCHIVED 2026-09-24] [ARCHIVED 2026-11-25]
 
 ## R23: ISS03 标量子查询 select-list 输出表头与行形状不一致
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS03-scalar-subquery-header-shape-mismatch.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS03-scalar-subquery-header-shape-mismatch.md`
 - **版本或日期**: 2026-09-14
 - **用途**: `get_plan_output_columns` SubqueryEval 臂未计入执行器插入的标量列、表头 N 列对 N+1 值行（I034 同族缺口，SubqueryEval 臂在其修复范围外，e51c4a3 即预存）的缺陷台账；标量子查询输出形状修复独立小 change 规划的输入（MS09 Iteration 002 000-initial Plan Review F4 裁定残留）
-- **状态**: closed（2026-09-23 fixed → MS17-T02 change 归档，SubqueryEval 臂按 `result_column_index` 插列）[ARCHIVED 2026-09-24]
+- **状态**: closed（2026-09-23 fixed → MS17-T02 change 归档，SubqueryEval 臂按 `result_column_index` 插列）[ARCHIVED 2026-09-24] [ARCHIVED 2026-11-25]
 
 ## R24: 进程内 close→reopen 数据库测试配方 Runbook
 
@@ -270,122 +270,122 @@
 ## R33: ISS05 二级索引等值扫描结果集错误（重复发射 + 索引条目缺失）
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS05-secondary-index-equality-scan-wrong-results.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS05-secondary-index-equality-scan-wrong-results.md`
 - **版本或日期**: 2026-10-12
 - **用途**: 非唯一二级索引等值查询静默错结果的缺陷台账——`search_all_from_page_async` 等值分隔键无 break 双侧收集共享子树成倍重访（根因 Confirmed，`index_manager.rs:214-237`）+ 索引条目缺失（UPDATE KeyNotFound 探针证实、产生行 Unconfirmed）；含失败 UPDATE 索引面副作用与同步版漏行潜伏变体；修复 change 立项与验收（结果集与 DataScan 严格相等）的输入
-- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，闭区间下探 + `delete_exact` 同集合下探，叶链破坏与 scan_all 同面缺陷一并修复，双向严格相等与零副作用验收） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，闭区间下探 + `delete_exact` 同集合下探，叶链破坏与 scan_all 同面缺陷一并修复，双向严格相等与零副作用验收） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R34: ISS06 import 自动建表后未 checkpoint 崩溃整库砖化
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS06-crash-after-auto-create-table-bricks-db.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS06-crash-after-auto-create-table-bricks-db.md`
 - **版本或日期**: 2026-10-12
 - **用途**: DDL catalog 脏页仅池内 + WAL 已有该表已提交行 + SIGKILL 后全命令 exit 1、`check` 恢复指引不可达死锁的缺陷台账（DDL 不入 WAL/池驱逐时序/redo 硬拒绝机制链）；恢复策略设计决策与修复 change 立项的输入
-- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，DDL 语句边界 catalog 有序落盘（列行先、表行最后 = commit point + `flush_commit_point` 接线），建后即崩恢复可达） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，DDL 语句边界 catalog 有序落盘（列行先、表行最后 = commit point + `flush_commit_point` 接线），建后即崩恢复可达） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R35: ISS07 派生表与视图内层别名/表达式项外层不可见
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS07-derived-view-inner-alias-invisible.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS07-derived-view-inner-alias-invisible.md`
 - **版本或日期**: 2026-10-12
 - **用途**: FROM 派生表与视图通道 `building_subquery` 抑制面致内层列别名与计算列外层 42703/58000、CTE 通道正常的三通道不一致缺陷台账（含语料 `sql-views` R3 矛盾）；修复 change 立项与语料同步处置的输入
-- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，`building_from_derived` 放行扩 + 视图展开同型置位，语料 `sql-views` 矛盾同步收敛） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，`building_from_derived` 放行扩 + 视图展开同型置位，语料 `sql-views` 矛盾同步收敛） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R36: ISS08 CREATE TABLE 失败残留半表（DDL 无原子性）
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS08-create-table-failure-residual-half-table.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS08-create-table-failure-residual-half-table.md`
 - **版本或日期**: 2026-10-12
 - **用途**: 超大 DEFAULT 页满建表失败后残留可写半表、同名重建被拒的缺陷台账；预检先行拒绝或 catalog 写入回滚的方案取舍与立项输入（与 ISS14 同场景交叉）
-- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，建表失败零残留（孤儿列行清理/`open_or_init` 裁剪/页释放），同名可重试） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，建表失败零残留（孤儿列行清理/`open_or_init` 裁剪/页释放），同名可重试） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R37: ISS09 IN/EXISTS 子查询（SemiJoin）下 ORDER BY 非输出列 42703
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS09-semijoin-orderby-non-output-column.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS09-semijoin-orderby-non-output-column.md`
 - **版本或日期**: 2026-10-12
 - **用途**: SemiJoin/AntiJoin `output_columns` 按投影窄集装配与排序键校验联合致非输出列拒绝、字面量 IN 不受影响的缺陷台账；SemiJoin 形状对齐 design D10 或校验放行的方案取舍输入
-- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，SemiJoin/AntiJoin 基座全宽承载 + `sort_projection` 两消费面对齐，ORDER BY 非输出列可用） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，SemiJoin/AntiJoin 基座全宽承载 + `sort_projection` 两消费面对齐，ORDER BY 非输出列可用） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R38: ISS10 CLI help 文本泄漏内部任务标记
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS10-help-internal-marker-leak.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS10-help-internal-marker-leak.md`
 - **版本或日期**: 2026-10-12
 - **用途**: `--busy-timeout`/`--readonly` help 含「MS28 T1：」「MS26 T1：」「proposal 假设 10」（`cli/mod.rs:107-114` doc comment）的文案缺陷台账；小文案批修复输入
-- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，help 用户视角改写，内部标记移出用户可见面） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，help 用户视角改写，内部标记移出用户可见面） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R39: ISS11 错误消息前缀双层包装
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS11-error-prefix-double-wrapping.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS11-error-prefix-double-wrapping.md`
 - **版本或日期**: 2026-10-12
 - **用途**: `Parse error: Parse error:` 嵌套（`pipeline.rs:113` 与 `error.rs:74` 两层包装、既有断言锁定双层形态）的文案缺陷台账；单一包装层选定与断言校准输入
-- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，`parse_stage` 去前缀 + 漏斗点单层赋予，断言校准矩阵随批落地） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，`parse_stage` 去前缀 + 漏斗点单层赋予，断言校准矩阵随批落地） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R40: ISS12 schema/dump DDL 渲染类型短名
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS12-ddl-renders-short-type-names.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS12-ddl-renders-short-type-names.md`
 - **版本或日期**: 2026-10-12
 - **用途**: 声明 INTEGER/TEXT 渲染为 INT/STRING（`lifecycle.rs:1025` `column_type_sql`）的保真度缺陷台账（往返可达、数据无损）；渲染声明名或文档化规范化语义的决策输入
-- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，`column_type_sql` 标准长名（INTEGER/TEXT/FLOAT/BOOLEAN/DATE/TIMESTAMP），dump→restore 多代幂等） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，`column_type_sql` 标准长名（INTEGER/TEXT/FLOAT/BOOLEAN/DATE/TIMESTAMP），dump→restore 多代幂等） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R41: ISS13 RTSQL_BUSY_TIMEOUT 非法值报错只引用 flag
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS13-busy-timeout-env-error-mentions-flag-only.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS13-busy-timeout-env-error-mentions-flag-only.md`
 - **版本或日期**: 2026-10-12
 - **用途**: env 通道非法值报错渲染为 flag 参数错误、未点名 `RTSQL_BUSY_TIMEOUT` 的排障误导缺陷台账；与 `RTSQL_KEY`/`RTSQL_WAL_CHECKPOINT_BYTES` 同族 env 校验面一并核对输入
-- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，env 非法值代码侧校验点名变量与实际值（`RTSQL_KEY` 同族核对非误报不动）） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，env 非法值代码侧校验点名变量与实际值（`RTSQL_KEY` 同族核对非误报不动）） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R42: ISS14 超大 DEFAULT 建表失败报 Page full 不指名默认值过大
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS14-oversized-default-error-message.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS14-oversized-default-error-message.md`
 - **版本或日期**: 2026-10-12
 - **用途**: DEFAULT 字面量超 catalog 页内容量时拒绝文案为泛化 Page full 的错误质量缺陷台账（文档已承认边界、错误面未承载）；与 ISS08 预检方向合并处置输入
-- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，`catalog_column_row_fits` 计划期点名预检（ALTER 同款），与 ISS08 零残留同批收敛） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-14 fixed → change `2026-10-13-e2e-verification-and-defect-closure` 归档，`catalog_column_row_fits` 计划期点名预检（ALTER 同款），与 ISS08 零残留同批收敛） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R43: ISS15 table 渲染列宽未封顶致 ≥65536 字符单元格 panic（exit 101）
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS15-table-renderer-panics-on-64k-cell.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS15-table-renderer-panics-on-64k-cell.md`
 - **版本或日期**: 2026-10-14
 - **用途**: `--format table`（TTY 默认）下行集单元格字符数 ≥ 65536 时 `render_table` 未封顶列宽触发 std::fmt 动态宽度上限 panic 的输出面崩溃缺陷台账；影响 SELECT/stats/sample/profile 全部 table 渲染面，JSON/CSV/TSV 不受影响
-- **状态**: closed（2026-10-15 fixed → change `2026-10-14-iss15-table-truncation-and-combination-gaps` 归档，`render_table` 列宽封顶 64 字符截断 + 组合面 e2e 见证补齐；规格 1 MODIFIED + 2 ADDED 合并） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-15 fixed → change `2026-10-14-iss15-table-truncation-and-combination-gaps` 归档，`render_table` 列宽封顶 64 字符截断 + 组合面 e2e 见证补齐；规格 1 MODIFIED + 2 ADDED 合并） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R44: ISS16 相关标量子查询外参未绑定（WHERE 静默空集 / select list 塌缩或报错）
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS16-correlated-scalar-subquery-unbound.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS16-correlated-scalar-subquery-unbound.md`
 - **版本或日期**: 2026-10-15
 - **用途**: 相关标量子查询外层参数绑定失效的正确性缺陷台账（文档宣称 correlated included）；WHERE 形态静默空集、select list 形态输出塌缩或 `Subquery returns multiple rows` 报错；最小 2 表库即复现，上游 subquery 测试全绿的覆盖缺口输入
-- **状态**: closed（2026-10-15 fixed → change `2026-10-15-subquery-alias-binding-and-error-prefix` 归档，`extract_subquery_table_names` 声明限定符化〔别名优先 + 基表名并列保留的用户豁免裁定〕消除幻影相关参数源；规格 `sql-table-alias-resolution` +1 Requirement） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-15 fixed → change `2026-10-15-subquery-alias-binding-and-error-prefix` 归档，`extract_subquery_table_names` 声明限定符化〔别名优先 + 基表名并列保留的用户豁免裁定〕消除幻影相关参数源；规格 `sql-table-alias-resolution` +1 Requirement） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R45: ISS17 EXISTS 内层带别名静默错误结果（空集/按位截断/全放行/全拒）
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS17-exists-aliased-inner-silent-wrong-results.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS17-exists-aliased-inner-silent-wrong-results.md`
 - **版本或日期**: 2026-10-15
 - **用途**: `EXISTS` 内层表带别名时四种静默错误形态（非相关谓词非首列恒空集、谓词首列按内层存活行数截断外层、相关经非 PK 列全放行，评测主库同形状全拒）的缺陷台账；与 ISS16/ISS18 同属子查询别名/参数绑定面，同批调查输入
-- **状态**: closed（2026-10-15 fixed → 同 change，`extract_subquery_table_names` 声明限定符化 + 三执行器绑参未命中点名报错加固；同批覆盖缺口审计四形状〔NOT EXISTS/NOT IN 别名全放行、EXISTS JOIN 双臂别名恒空集、EXISTS Derived 别名截断〕一并修复并由形状覆盖矩阵钉住） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-15 fixed → 同 change，`extract_subquery_table_names` 声明限定符化 + 三执行器绑参未命中点名报错加固；同批覆盖缺口审计四形状〔NOT EXISTS/NOT IN 别名全放行、EXISTS JOIN 双臂别名恒空集、EXISTS Derived 别名截断〕一并修复并由形状覆盖矩阵钉住） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R46: ISS18 IN 内层带别名 ∧ 索引谓词静默恒空集
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS18-in-aliased-inner-index-predicate-silent-empty.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS18-in-aliased-inner-index-predicate-silent-empty.md`
 - **版本或日期**: 2026-10-15
 - **用途**: `IN` 子查询「内层别名 ∧ 二级索引服务谓词」合取触发恒空集的缺陷台账（别名无索引、无别名有索引均正确）；IN 反连接 × 索引自动服务交叉面的正确性输入
-- **状态**: closed（2026-10-15 fixed → 同 change，`extract_subquery_table_names` 声明限定符化后别名谓词不再走幻影相关路径；矩阵 `in_alias_with_secondary_index_predicate` + e2e 见证钉住） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-15 fixed → 同 change，`extract_subquery_table_names` 声明限定符化后别名谓词不再走幻影相关路径；矩阵 `in_alias_with_secondary_index_predicate` + e2e 见证钉住） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R47: ISS19 执行器错误文案双层前缀（ISS11 同族残余）
 
 - **类型**: issue
-- **路径**: `.agents/issues/archive/ISS19-execution-error-double-prefix.md`
+- **路径**: `git show 9b94cbf:.agents/issues/archive/ISS19-execution-error-double-prefix.md`
 - **版本或日期**: 2026-10-15
 - **用途**: 执行器子查询路径 `Execution error: execution error:` 双层前缀文案缺陷台账（ISS11 修复 parse/plan 漏斗后的执行器漏网点）；错误面断言校准与顺手收敛输入
-- **状态**: closed（2026-10-15 fixed → 同 change T3，`StorageError::ExecutionError` Display 去 thiserror 前缀、单层 `Execution error: ` 由 pipeline 漏斗唯一赋予；锚点 `subquery_test.rs:632` 校准 + e2e 端到端断言） [ARCHIVED 2026-10-15]
+- **状态**: closed（2026-10-15 fixed → 同 change T3，`StorageError::ExecutionError` Display 去 thiserror 前缀、单层 `Execution error: ` 由 pipeline 漏斗唯一赋予；锚点 `subquery_test.rs:632` 校准 + e2e 端到端断言） [ARCHIVED 2026-10-15] [ARCHIVED 2026-11-25]
 
 ## R48: M19 分批全量回归执行配方 Runbook
 
@@ -793,4 +793,12 @@ Database → Pipeline → Executor Tree
 - **路径**: `.agents/analysis/multi-file-owner-commit.md`
 - **版本或日期**: 2026-11-24（revision `6824b3a6e77fbf980b2636f5d6de6cde3398273d`，静态读码与公开文档核对，未运行测试）
 - **用途**: 检索「一个所有者打开的多个文件同一次提交、崩溃后一起留下或一起没有、调用方停下时仍可停止的操作也停下」这一讨论方向，以及当前打开、附加库提交、取消和函数注册的事实边界。
+- **状态**: active
+
+## R88: ISS44 旧三段计时出口仍与统一诊断并存
+
+- **类型**: issue
+- **路径**: `.agents/issues/ISS44-legacy-three-stage-profiling-exit.md`
+- **版本或日期**: 2026-11-25（revision `9b94cbf`，对照已验收规格，未新跑测试）
+- **用途**: 检索「`RTSQL_PROFILING` 的三段计时表仍与统一诊断并存，留待去掉这条旧出口」这一未关闭缺陷。五个旧子指标已在阶段树里，不在本条范围内。
 - **状态**: active
