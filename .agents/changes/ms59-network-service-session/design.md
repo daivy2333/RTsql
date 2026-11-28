@@ -6,7 +6,7 @@
 
 - `Server`（`src/network/server.rs`）：`TcpListener::bind(addr)` → 每连接 `tokio::spawn`，任务内 `Semaphore::acquire_owned` 限流（连接排队不拒绝），`shutdown_token()`（`CancellationToken`）取消后 accept 循环 break。活动连接任务**不被等待**——停机后任务在后台继续跑完。`ConnectionHandler<P: Protocol>` 驱动 parse → execute → write 循环。
 - `PgProtocol`（`pg_protocol.rs`）：Startup（严格 3.0 版本检查）→ Ready，只接受 `Q`（Simple Query）与 `X`（Terminate，返回 `Ok(None)` 后循环再阻塞读，客户端断开时以 EOF 错误收场）。响应经 `write_buf` 批写。`Protocol` trait 的 `Request`/`Response` 词表由 Simple/JSON 共用；`SqlHandler::execute` 调 `Database::execute_sql`（单语句）。
-- `to_response`（`protocol.rs`）把 `SqlOutcome` 转协议响应；行值经 `value_to_json` 再由 `PgProtocol::json_to_value` 转回 `Value`——**Bool 在此往返中丢失为 NULL**（`json_to_value` 的 `_ => Value::Null` 回退臂），Simple 路径既有缺陷（见「范围外缺陷候选」）。
+- `to_response`（`protocol.rs`）把 `SqlOutcome` 转协议响应；行值经 `value_to_json` 再由 `PgProtocol::json_to_value` 转回 `Value`——**Bool 在此往返中丢失为 NULL**（`json_to_value` 的 `_ => Value::Null` 回退臂），Simple 路径既有缺陷（已登记 `.agents/issues/ISS45-simple-query-bool-json-roundtrip-null.md`，2026-11-28 经用户指令并入本 change 为增补 Iteration 001 修复，见 D16）。
 - 库面参数绑定与预编译（MS31）：`pipeline::execute_with_params`（`?` 占位符编号 → 个数校验 → 计划 → `materialize_params` 注入）；`Database::prepare` / `PreparedStatement`（自持计划 + schema 版本戳透明 re-plan + 同语句 `exec_gate` 串行）；行游标 `RowCursor::next_batch(max)` 公共。计划级列描述助手已存在：`is_row_producing`、`PlanBuilder::get_plan_output_columns`、`plan_type_slots` + `resolve_type_slots` + `declared_column_metadata`（pipeline.rs 内 crate 私有）。
 - 库入口拒绝面：BEGIN/COMMIT/ROLLBACK 与 ATTACH 在 `build_plan` 计划期点名拒绝（仅 CLI 会话消费）——网络路径天然无事务、无附加库。
 - CLI 分派（`src/cli/mod.rs`）：`execute_command` 顶部集中校验（空钥、busy-timeout、WAL/查询内存 env、`:memory:` 与 `--readonly` 子命令拒绝、口令解析）→ `Command` 分派臂。`resolve_main_db_path` / `open_with_env` / `finish` 是主命令两入口共用的开库与收尾单点；`session::os_signal` 提供一对 SIGINT/SIGTERM 信号源。
@@ -159,6 +159,19 @@ Startup 处理入口按 payload 首个 i32 分支：`80877103`（SSLRequest）�
 - 单元：`--lib --bins` 批（基线 506 passed / 1 ignored / 22.06s）。
 
 不跑全量套件：不改页格式、伴生文件格式、锁与生命周期原语、公共执行面；新增面独立；clippy all-targets 类型闭合。理由与 MS58 同型。
+
+### D16 ISS45 修复：`json_to_value` 补 Bool 识别臂（Iteration 001 增补，2026-11-28）
+
+Simple Query 路径的行值装配是两跳转换：`to_response`（`src/network/protocol.rs:70`）逐值 `value_to_json`（`src/result.rs:82`，Bool → JSON `true`，本跳正确）→ `PgProtocol::write_response`（`src/network/pg_protocol.rs:294`）经 `json_to_value`（`src/network/pg_protocol.rs:232`）转回 `Value` 再渲染。第二跳的 `_ => Value::Null` 回退臂（:244）把 JSON boolean 丢成 NULL——ISS45（`.agents/issues/ISS45-simple-query-bool-json-roundtrip-null.md`，登记于主仓库 master）的缺陷。可观察现状：BOOL 列经 'Q' 一律 DataRow NULL（长度 -1）、RowDescription 样本值 OID 0 / size 0。
+
+修复：`json_to_value` 新增识别臂 `serde_json::Value::Bool(b) => Value::Bool(b)`，回退臂注释同步收窄（去掉 bool 字样）。下游渲染全部复用既有实现，零新增渲染逻辑：`pg_messages::data_row` 的 Bool 臂 → 文本 `t`/`f`、`row_description` 的 sample-value Bool 臂 → OID 16 / size 1（Extended 路径已在用同表）。
+
+被替代方案：
+
+- Simple 路径原生 `Value` 直出（`Response::QueryResult` 载荷改 `Vec<Vec<Value>>`）——`Response` 是与 `JsonProtocol` 共用的序列化公共面，载荷类型更换会改变 JSON 帧字节（引擎 `Value` 的 serde 表示 ≠ `value_to_json` 的渲染形态），直接违背「JSON 帧逐字节不变」Non-goal；且 D12 已让 Extended 路径与该往返隔离，缺陷只剩 Simple 一跳，无需重构载荷类型。
+- 在 `value_to_json` 侧把 Bool 渲染为 `"t"`/`"f"` 字符串——JSON CLI 通道的 Bool 值会变成字符串，破坏 JSON 客户端语义（`tests/sql_differential_test.rs` 的 `JsonVal::Bool` 归一化即锚定 JSON 通道 Bool 语义）。
+
+行为变化边界（R11/S20）：仅 Simple PG 响应中 JSON boolean 值的渲染——DataRow NULL → `t`/`f`、RowDescription 样本 OID 0 → 16（当首行样本为 Bool）；NULL 值仍为 NULL；非 Bool 值的 Simple 响应字节逐字节不变。守护面核查结论（2026-11-28 逐文件实读）：S1 的 62 字节见证例查询 `SELECT 1`（Int），`pg_protocol_test` 行映射用例用 Number（`json!(1..4)`），`pg_integration_test` 全部为错误分类与 startup，`pg_messages_test` 为 builder 字节——现有 network 测试批没有任何 Bool Simple 字节断言，无守护用例需改写，S1 见证例在修复后继续逐字节成立。同一函数的相邻缺陷（Number 臂把非整型 Float 截断为 Int，如 Float 1.5 → "1"）不在 ISS45 登记范围，本修复不触碰——按范围外实质缺陷作为 Issue 候选报告，不并入本 Iteration。
 
 ## 风险
 

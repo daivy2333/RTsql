@@ -1,0 +1,99 @@
+# Iteration 001 / Cycle 000: ISS45 Simple Query Bool 保真
+
+## Plan Context
+
+- Status: ready
+- Cycle Type: initial
+
+**Cycle Scope**
+
+- Change tasks: T10
+- Inherited scope: 需求 R11 与场景 S20（`proposal.md` 2026-11-28 增补）；设计 D16（`design.md`）；change 级约束——可归因质量门（D14）、验证分级（D15）、测试串行（M19）、`proposal.md`「明确不做」全表（含 Simple/JSON 行为行的 ISS45 收窄）。
+- Excluded scope: Extended Query 路径（`pg_extended.rs`）、JSON 协议通道（`JsonProtocol` 与 `Response`/`Request` 词表）、ISS45 之外的往返缺陷（Float 非整型截断、Decimal/Blob/Date 的 RowDescription OID 样本退化等）、serve 入口与停机（Iteration 002）、ISS45 Issue 文件本身的关闭（Recorder 职责，change 收尾后处理）。
+
+**Objective**
+
+BOOL 列经 PG Simple Query（'Q'）读回正确形态：DataRow 文本 `t`/`f`（NULL 仍 NULL）、RowDescription 样本值 Bool → OID 16 / size 1——ISS45 缺陷关闭；非 Bool 值的 Simple 响应字节逐字节不变（既有见证批全绿）；JSON 协议与 Extended Query 路径零变化。受影响回归集全绿。
+
+**Investigation Facts**
+
+- Starting point: 分支 `changes/ms59-network-service-session` @ `5957001`，工作树干净；产品代码与 `e060d16`（Iteration 000 最终 Act Response）逐字节相同（`git diff e060d16..5957001 -- src/ tests/` 为空，本增补已核实）。Linux x86_64（WSL2），cargo/rustc 1.99.1；构建一律 `-j 2`，测试一律 `-- --test-threads=1`（M19）。变更前验证结论沿用 Iteration 000 Act Response（2026-11-28 当次真实运行，同一产品代码，覆盖未变化）：lib+bins 540 passed / 0 failed / 1 ignored；network 批 `pg_extended_test`/`pg_messages_test`/`pg_protocol_test`/`pg_integration_test`/`connection_limit_test`/`network_protocol_test` = 6/14/11/6/3/5 全 0 failed；clippy all-targets 退出码 0（`pipeline.rs:301` 基线 1 条，`pg_protocol.rs`/`pg_extended_test.rs` 0 条）；fmt 基线 `pg_protocol.rs` 0、`pg_extended_test.rs` 0。
+- Current-State Evidence:
+
+**缺陷链（全部逐文件实读，行号对应 `5957001`）**
+
+1. 引擎 BOOL 列 SELECT 产出 `Value::Bool`：`src/result.rs:82` `value_to_json` 有 `Value::Bool(b) => serde_json::Value::Bool(b)` 臂（:99 附近），且 `tests/sql_differential_test.rs:94` 的 `JsonVal::Bool(b) => NormVal::Num(...)` 归一化规则证明 JSON 通道返回 Bool 值——JSON `Bool` 只能来自引擎 `Value::Bool`，引擎产出已证实。
+2. 第一跳正确：`to_response`（`src/network/protocol.rs:70`）把 `SqlOutcome::Rows` 逐值 `value_to_json`（:72–77）——Bool → JSON `true`，本跳无损。
+3. 第二跳丢型：`PgProtocol::write_response`（`src/network/pg_protocol.rs:294`）的 QueryResult 臂把 JSON 值经 `json_to_value`（`src/network/pg_protocol.rs:232`）转回 `Value` 再渲染——RowDescription 列样本取 `rows[0]` 逐值转换（:307–317），DataRow 逐值转换（:319–323）。`json_to_value` 只识别 Number / String / Null，`_ => Value::Null` 回退臂（:244，注释点名 bool）把 JSON boolean 丢成 `Value::Null`。
+4. 渲染结果：`pg_messages::data_row` 的 Null 臂 → 长度 -1（应得 Bool 臂 `t`/`f`）；`pg_messages::row_description` sample-value 的 Null 臂 → OID 0 / size 0（应得 Bool 臂 OID 16 / size 1）。
+5. `json_to_value` 是 `PgProtocol` 私有 fn，全仓唯一消费者是 `write_response` 的上述两处——新增识别臂的影响面严格限于 Simple PG 路径。
+6. Extended 路径隔离（design D12）：`pg_extended.rs` 用 `SqlOutcome::Rows` 的原生 `Value` 直出 `data_row`，不经 `value_to_json`/`json_to_value` 往返，Bool 已保真——本缺陷只在 Simple 路径。
+7. 守护面核查（逐文件实读，2026-11-28）：S1 见证例 `simple_query_bytes_unchanged_and_terminate_closes_cleanly`（`tests/pg_extended_test.rs:213`）62 字节断言的查询是 `SELECT 1`（Int）；`pg_protocol_test` 行映射用例用 Number（`json!(1..4)`）；`pg_integration_test` 全部为错误分类与 startup；`pg_messages_test` 为 builder 字节。tests/ 全目录 grep 无任何 Bool Simple 字节断言——**修复不要求改写任何既有守护用例，S1 的 62 字节见证在修复后继续逐字节成立**（Bool 修复只改变含 JSON boolean 值的 Simple 响应）。
+
+**Code and Critical Path**
+
+修复点单臂单函数：`json_to_value`（`pg_protocol.rs:232–246`）新增 `serde_json::Value::Bool(b) => Value::Bool(b)` 识别臂（置于 `_` 回退臂之前），回退臂注释同步收窄。下游全部复用既有实现：`pg_messages::data_row` Bool 臂 → 文本 `t`/`f`；`pg_messages::row_description` sample-value Bool 臂 → OID 16 / size 1（Extended 路径已在用同表）。数据流：引擎 `Value::Bool` → `to_response`/`value_to_json`（JSON `true`，不动）→ `json_to_value`（新增臂）→ `Value::Bool` → 既有渲染。无状态、无并发、无错误路径变化。
+
+**Task Definitions**
+
+### T10: Simple Query Bool 经 JSON 往返保真（ISS45）
+
+- Requirement/Scenario: R11 / S20
+- Depends on: None
+- Targets: `src/network/pg_protocol.rs::json_to_value`（新增 Bool 识别臂、回退臂注释收窄）；`tests/pg_extended_test.rs` 新增 `simple_query_bool_column_returns_t_f_over_tcp`（端口 15539，该段在文件头注释已声明）
+- Current behavior: BOOL 列经 Simple Query 'Q'：DataRow 值一律 NULL（长度 -1），RowDescription 样本值 OID 0 / size 0（`json_to_value` `_` 回退臂丢型，ISS45）。
+- Required behavior: `json_to_value` 识别 `serde_json::Value::Bool` → `Value::Bool`；DataRow 渲染 `t`/`f`、RowDescription 样本 OID 16 / size 1（复用 pg_messages 既有 Bool 臂）；NULL 输入仍 NULL（DataRow 长度 -1、样本 OID 0，不被修复成 `f`）；除 Bool 值渲染外 Simple 响应字节逐字节不变；JSON 协议与 Extended 路径零变化。
+- Preserve: `json_to_value` 的 Number / String / Null 臂行为不变（含 Number 臂对非整型 Float 的现状截断——ISS45 外缺陷不动）；`Response`/`Request` 词表、`to_response`、`value_to_json`、`JsonProtocol` 不动；`pg_messages` 既有 builder 字节不动；`pg_extended.rs` 不动；SQLSTATE/错误路径、启动协商、库执行语义不动。
+- Forbidden: `json_to_value` 之外的产品行为变更；ISS45 之外的往返缺陷修复（Float 截断、Decimal/Blob/Date 样本 OID 退化等）；Simple 路径任何非 Bool 值的字节变化；Extended Query 路径与 JSON 协议的任何改动。
+- First test: `tests/pg_extended_test.rs::simple_query_bool_column_returns_t_f_over_tcp`（沿用文件既有 `start_test_server` / `spawn_server` / `simple_query` / `read_message` 助手）：建表 `b(id INT PRIMARY KEY, flag BOOL)` + INSERT (1, TRUE) / (2, FALSE) / (3, NULL)（Simple 通道）→ 对 id=1/2/3 各发 `Q` `SELECT flag FROM b WHERE id = N` → 断言 id=1 DataRow `t` + RowDescription 样本 OID 16 / size 1、id=2 `f` + OID 16、id=3 DataRow 长度 -1 + 样本 OID 0 → `X` 干净断开。命令 `cargo test -j 2 --test pg_extended_test -- --test-threads=1`：先写后跑，现状 RED（DataRow -1 ≠ 期望 `t`/`f`、OID 0 ≠ 16），既有 6 例通过。
+- GREEN condition: 同命令 7 passed / 0 failed（基线 6 + 新增 1）；`cargo test -j 2 --lib --bins -- --test-threads=1` 540 passed / 0 failed / 1 ignored；network 批 6 目标全 0 failed（`pg_extended_test` 7）；clippy all-targets 退出码 0；`pg_protocol.rs` / `pg_extended_test.rs` fmt 0 差异。
+- Verification: 见下方 Verification 表。
+- Stop when: 修复需要改动 `json_to_value` 之外的产品代码（`Response` 词表、`value_to_json`、`pg_messages`）才能满足断言；引擎 BOOL 列 SELECT 不产出 `Value::Bool`（与 `sql_differential_test` 的 `JsonVal::Bool` 归一化矛盾——说明调查有误）；既有 network 测试批出现失败（说明存在未识别的 Bool 字节依赖，守护面核查有误）。
+
+**Invariants**
+
+- 非 Bool 值的 Simple 响应字节逐字节不变：S1 62 字节见证例（`SELECT 1`）与 `pg_protocol_test` / `pg_integration_test` / `pg_messages_test` 既有断言全部继续成立。
+- NULL 语义不变：NULL 值 DataRow 仍长度 -1、RowDescription 样本仍 OID 0。
+- JSON 协议通道与 `Response`/`Request` 词表零变化；Extended Query 路径零变化。
+- SQLSTATE/错误路径、启动协商、库执行语义零变化；`json_to_value` 除新增 Bool 臂外其余臂行为不变。
+- M13（异步执行原则）、M15（命名）、M19（测试串行）不变；不新增任何性能观察面；不引入身份证明机制或判定层。
+
+**Acceptance**
+
+1. S20：BOOL 列经 'Q' 读回 `t`/`f`/NULL，RowDescription 样本 Bool → OID 16 / size 1、NULL → OID 0。映射 R11、T10、`tests/pg_extended_test.rs::simple_query_bool_column_returns_t_f_over_tcp`。
+2. 非 Bool Simple 字节不变：既有 network 批全绿（含 S1 62 字节逐字节断言）。映射 R11 边界、Invariants、`pg_integration_test` / `pg_protocol_test` / `pg_messages_test` / `pg_extended_test` 既有 6 例。
+3. JSON 与 Extended 零变化：`network_protocol_test` 5 例、`connection_limit_test` 3 例全绿；`pg_extended.rs` 与 `JsonProtocol` 无 diff。映射 Invariants。
+4. 质量门：clippy all-targets 退出码 0；所涉文件 fmt 不高于基线（`pg_protocol.rs` 0、`pg_extended_test.rs` 0）；无 TODO/FIXME/unimplemented 残留。映射 D14、Invariants。
+
+**Verification**
+
+全部命令串行执行，带 `-- --test-threads=1`；构建一律 `-j 2`。
+
+| 目的 | 命令 | 通过条件 |
+|---|---|---|
+| T10 RED | `cargo test -j 2 --test pg_extended_test -- --test-threads=1`（新增用例后） | 新用例失败（现状 DataRow NULL / OID 0），既有 6 例通过 |
+| T10 GREEN | 同命令 | 7 passed / 0 failed |
+| 库单元批 | `cargo test -j 2 --lib --bins -- --test-threads=1` | 退出码 0，failed 0（基线 540 passed / 1 ignored） |
+| network 批 | `cargo test -j 2 --test pg_extended_test --test pg_messages_test --test pg_protocol_test --test pg_integration_test --test connection_limit_test --test network_protocol_test -- --test-threads=1` | 退出码 0，各目标 failed 0（`pg_extended_test` 7、其余 14/11/6/3/5） |
+| 调用点闭合 | `cargo clippy -j 2 --offline --locked --all-targets --message-format=short` | 退出码 0 |
+| clippy/fmt 不新增 | 上一条输出接 `grep -E '^src/(network/|result)\.'`；`rustfmt --check --edition 2021 src/network/pg_protocol.rs tests/pg_extended_test.rs` | clippy 仅 `pipeline.rs:301` 基线 1 条；两文件 fmt 0 差异 |
+| 残留检查 | `grep -rn 'TODO\|FIXME\|unimplemented' src/network tests/pg_extended_test.rs` | 无输出 |
+
+**Gate 2 Readiness**
+
+PASS（2026-11-28）。计划审查 11 项逐条通过（无 TBD；无未批准裁剪；tasks/design/Cycle 三者一致；Current-State Evidence 来自 `5957001` 逐文件实读与 Iteration 000 Act Response 的当次基线运行〔产品代码相同，只读 git 核对 `git diff e060d16..5957001 -- src/ tests/` 为空〕；T10 含完整执行依据；调用者〔`json_to_value` 私有、唯一消费点 `write_response`〕、影响范围〔仅 Simple 路径含 JSON boolean 值的响应〕与测试入口〔`pg_extended_test` 端口 15539〕已定位；无关范围未触碰；Iteration Plan 覆盖全部任务〔T10 → 001，T6–T9 → 002〕并通过平衡审计〔单一缺陷修复为一个内聚可验收结果〕；新 Act 只读公共规则与本 Cycle 即可建立先行测试〔缺陷链、行号、RED 形态、命令齐备〕；非实质未知项留在 Risks；验证直接证明目标行为、scenario 走真实 TCP，无身份证明机制与判定层）；RTM 无 Missing / 无 Simplified（R11 → T10 → `simple_query_bool_column_returns_t_f_over_tcp`）；设计闭合（D16：修复臂、行为变化边界、两个被替代方案）；Persisted Evidence 省略（none，Act Response 足以承载）。批准来源：autopilot goal 注入——用户追加指令「那个iss可以在当前change新开iter进行解决」（goal「那就继续计划实施ms59吧」同一会话）。SKIPPED：仓库级 `cargo fmt --check` 与 deny clippy（基点既红，D14 可归因质量门替代，授权来源同 Iteration 000 Gate 2）。无 BLOCKED。
+
+**Risks and Notes**
+
+- 相邻缺陷维持现状：`json_to_value` Number 臂把非整型 Float 截断为 Int（如 Float 1.5 → "1"）、Decimal/Blob/Date/Timestamp 经字符串往返后 RowDescription 样本 OID 退化为 25——均为 ISS45 登记范围之外的往返缺陷，本 Cycle 不触碰；已按公共规则作为 Issue 候选在计划交付中报告（只报告不登记，Recorder 职责），见 `design.md` D16 与 tasks.md T10 摘要。
+- RowDescription 样本值语义（现状即如此，非本修复引入）：Simple 路径列类型 OID 由首行样本决定——单行查询时即该行的值；引擎列强类型，无混合类型行集，Bool 样本 OID 16 是修复后的正确形态。
+- 留给 Act 的非实质选择：Bool 识别臂在 match 中的书写位置（`_` 之前即可）；TCP 测试断言的构造方式（复用文件内 frame / read_message 助手）；INSERT 语句的书写形态。
+- 变更前验证沿用来源：Iteration 000 Act Response（2026-11-28 当次真实运行 @ `e060d16`，产品代码与本 Cycle 起点 `5957001` 相同，只读 git 核对）——lib 540/0/1、network 批 6/14/11/6/3/5、clippy all-targets exit 0、fmt 基线。T10 触碰的 `pg_protocol.rs` / `pg_extended_test.rs` 在该结论产生后未变化，沿用合法；GREEN 后按 Verification 表重跑受影响批。
+
+## Act Response
+
+- Status: (待 Act)
+
+## Plan Review
+
+- Review Result: pending

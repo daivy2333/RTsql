@@ -24,6 +24,7 @@
 | R8 | 错误响应与 skip-until-Sync。SQL 执行错误的 ErrorResponse 消息与 SQLSTATE 逐字节沿用 `SqlError` 现有分类；协议帧与状态错误沿用现有 `NetworkError` → SQLSTATE 映射（42000）。批内任一错误后进入跳过态：丢弃后续扩展消息（P/B/D/E/C/H）的字节直到 Sync；Sync 发 ReadyForQuery 并恢复正常；跳过期间简单查询 'Q' 正常处理、Terminate('X') 终止。连接级不可恢复错误（EOF、未知帧）断开连接（现状）。 |
 | R9 | 启动协商与简单查询不变。SSLRequest（80877103）与 GSSENCRequest（80877104）回应单字节 'N'，连接保持、后续明文握手继续；CancelRequest（80877102）关闭连接；协议版本非 3.0 维持现有拒绝；简单查询 'Q' 的响应字节逐字节不变；Terminate('X') 干净断开连接（不再有随后的 EOF 错误行）。 |
 | R10 | 用户文档与 `--help` 反映 `rtsql serve`（README、README.zh-CN、`rtsql-docs/SKILL.md`、子命令 help）。 |
+| R11 | ISS45 修复（2026-11-28 增补，用户指令「那个iss可以在当前change新开iter进行解决」）：Simple Query 路径 Bool 值经 JSON 往返保真——BOOL 列经简单查询 'Q' 读回 DataRow 文本 `t`/`f`（NULL 仍为 NULL），RowDescription 样本值为 Bool 时 OID 16 / size 1；除 Bool 值渲染外 Simple 响应字节逐字节不变；JSON 协议通道（`JsonProtocol`）与 Extended Query 路径行为零变化。权威缺陷记录：`.agents/issues/ISS45-simple-query-bool-json-roundtrip-null.md`（主仓库 master）。 |
 
 ## 场景缺口决策
 
@@ -143,6 +144,15 @@ goal 派发语境（autopilot 注入，2026-11-28）：Think Before Coding 的�
 **S19 文档与 `--help`**（R10）
 - 结果：README、README.zh-CN、`rtsql-docs/SKILL.md` 有 `rtsql serve` 用法（监听、停机、限流）；`rtsql serve --help` 说明参数。
 
+### ISS45 修复（2026-11-28 增补）
+
+**S20 Simple Query Bool 保真**（Sad → 修复；R11）
+- 前置：已建库，表 `b(id INT PRIMARY KEY, flag BOOL)` 含 TRUE / FALSE / NULL 三行，Server 监听。
+- 动作：TCP 连接 → 3.0 握手 → `Q` `SELECT flag FROM b WHERE id = N`（N = 1 / 2 / 3 各一条）→ `X`。
+- 结果：id=1 → DataRow 值 `t`、RowDescription 样本 OID 16 / size 1；id=2 → `f`；id=3 → DataRow NULL（长度 -1）、RowDescription 样本 OID 0；`X` 干净断开。
+- 边界（行为变化仅限 Bool 值渲染）：非 Bool 查询的 Simple 响应字节与现状逐字节一致——S1 的 62 字节见证例（`SELECT 1`，Int）不受影响，现有 network 测试批无任何 Bool Simple 字节断言，无需改写守护用例；NULL 不被修复为 `f`；JSON 协议通道 Bool 仍序列化为 `true`（`JsonProtocol` 不经 `json_to_value`）；Extended Query 路径原生 `Value` 直出不变（design D12）。
+- 失败边界（修复前现状，即 RED 依据）：BOOL 列经 'Q' 一律 DataRow NULL（长度 -1）、RowDescription 样本 OID 0——`to_response` 逐值 `value_to_json`（Bool → JSON `true`，本跳正确）后 `json_to_value` 的 `_` 回退臂丢型。
+
 ## 明确不做
 
 - 以真实 `psql` 客户端做验收（2026-11-27 用户裁定：只用 TCP 测试验收）。
@@ -151,7 +161,7 @@ goal 派发语境（autopilot 注入，2026-11-28）：Think Before Coding 的�
 - 服务连接上的附加库会话与跨库查询（ATTACH 在库入口计划期拒绝，现状继承）。
 - 网络路径的显式事务（BEGIN/COMMIT/ROLLBACK 在库入口计划期拒绝，现状继承；批次级原子性见 A6，留待后续服务形态）。
 - 跨文件一次提交（I098，里程碑 `MS60-cross-file-commit.md`）。
-- 更换 Simple Protocol 与 JSON 协议的现有行为（简单查询与 JSON 帧逐字节不变；`ConnectionHandler<P>` 与 `JsonProtocol` 保持为既有库能力）。
+- 除 ISS45 Bool 修复（R11，2026-11-28 增补）外，不更换 Simple Protocol 与 JSON 协议的现有行为：简单查询与 JSON 帧除 Bool 值渲染修复外逐字节不变；`ConnectionHandler<P>` 与 `JsonProtocol` 保持为既有库能力；同一往返链上 ISS45 之外的缺陷（如 Simple 路径 Float 非整型截断为 Int）不在本 change 修复。
 - REPL 与行编辑历史（CLI 侧事项，MS58 域）。
 - SSL/TLS 真实加密（只回应协商 'N' 明文继续）。
 - 二进制格式参数与二进制结果（点名拒绝）。
@@ -165,3 +175,4 @@ goal 派发语境（autopilot 注入，2026-11-28）：Think Before Coding 的�
 ## Gate 记录
 
 - Gate 1：PASS（2026-11-28）。批准来源：autopilot goal 注入——用户 goal 原文「那就继续计划实施ms59吧」构成 MS59 范围内阶段推进的显式授权，Gate 1 的用户批准检查点在注入范围内视为已批准，检查标准不降低：BDD 缺口扫描（Happy / Sad / Edge / 组合 / 错误取消超时兼容）已完成，场景缺口按 goal 注入的授权以默认假设 A1–A10 记录（全局最优替代逐条询问），场景草图 S1–S19 齐备，Non-goals 逐条继承里程碑裁定。无跳过项。
+- Gate 1 增补修订（2026-11-28）：用户追加指令「**那个iss可以在当前change新开iter进行解决**」（goal「那就继续计划实施ms59吧」同一会话）——把 ISS45 修复并入本 change 增补 Iteration 属已批准范围。按此修订 R11（新增）、S20（新增）与「明确不做」的 Simple/JSON 行为行（收窄为「除 ISS45 Bool 修复外」），批准来源与指令原文记录如上。增补部分 BDD 扫描照常完成（S20 含 Happy/边界/失败边界与不变式边界）；无新增场景缺口——修复目标行为以 ISS45 登记内容与 PG 既有 Bool 渲染约定 `t`/`f` 为准（`pg_messages::data_row` 的 Bool 臂已实现该约定，Extended 路径在用），无需新增默认假设（A1–A10 不变）。
