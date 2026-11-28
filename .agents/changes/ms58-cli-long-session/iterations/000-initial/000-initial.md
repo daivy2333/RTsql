@@ -226,32 +226,41 @@ Acceptance 覆盖：1↔`cli_main_profiling_test`（6 用例，含 stdout/退出
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-<基于代码、diff 和验证证据的发现；区分阻塞 Acceptance 与非阻塞 Minor finding，偏差原因（Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据）并入本节>
+Review 范围是 `git diff 8dbf41f 0887ee3` 的完整 diff（21 个文件，188 行新增、507 行删除）与 HEAD `0887ee3` 上的代码。Plan 独立阅读的结论：Act Response「实际改动」一节与代码一致。下表的发现都不阻塞 Acceptance。
 
-**Acceptance Gaps**
+| # | 发现 | 偏差原因 | 阻塞 |
+|---|---|---|---|
+| F1 | Task Definition 的 Forbidden 把 `src/cli/lifecycle.rs` 整个列为禁区，但这个文件有 6 处被改签名的调用（`select_all_rows` 2 处、`restore` 2 处、`fetch_table_rows` 2 处）。Act 只去掉了末位实参，diff 里没有逻辑变化。禁区要表达的是「不改逻辑」，写成整文件是 Plan 的错误 | Plan 错误 | 否 |
+| F2 | Targets 与 Current-State Evidence 漏列三类调用点：`src/cli/lifecycle.rs` 6 处、`src/pipeline.rs` 文件内单元测试 11 处、`src/pipeline.rs` 非测试代码 3 处（`execute_in_tx_with_params`、`plan_prepared`、`prepare_cursor_plan`）。编译错误清单把它们补齐，改动都是去参 | Plan 遗漏 | 否 |
+| F3 | `cli_test` 在产品代码改完后的首跑是 161 passed / 1 failed，失败的用例名被 Act 的过滤管道丢掉了。随后一次单独复核是 162 / 0，格式修正后的整批重跑也是 162 / 0，按偶发复核条款计为通过。diff 里找不到与它的因果链：`RTSQL_PROFILING` 未设置时旧分支本来就不执行，删除它不改变任何行为。候选是既有的信号与时序类用例。没有证据，不登记 Issue | 新证据 | 否 |
+| F4 | Act Response 写「其余 7 个签名受影响测试文件共 10 处」，diff 实际是 11 处：`cross_db_dml_test` 4 处，`insert_select_test` 2 处，其余 5 个文件各 1 处。只是叙述计数有偏差，不影响结论 | Act 偏离（叙述） | 否 |
 
-<未满足的既有 Acceptance 及证据；没有则整节删除，不写"无">
+表面质量的终审：
+
+- 没有死代码。`submetric_start` 与 `record_measured_submetric` 变薄了但都还有调用点，计划允许保留。`count_marker`、`tables_in_order` 随最后的使用者一起删除。
+- 没有遗留的过时注释，`src/` 内不再有 `profiling`、旧开关、旧表的字样。
+- `run_sql` 里手工排版的 `ready` 块与 rustfmt 的形态一致。
+- 没有引入身份证明机制或判定层。
 
 **Evidence**
 
-<文件、符号、命令和输出；沿用 Act Response 未失效结论时注明来源>
+- diff：`git diff 8dbf41f 0887ee3`，逐文件阅读。
+- 残留检查由 Plan 在 HEAD `0887ee3` 上独立执行：`grep -rn 'RTSQL_PROFILING\|profiling::\|is_profiling_enabled\|record_time\|print_timings\|with_profiling_scope\|PROFILING_DATA' src` 无输出；`src/profiling.rs` 已不存在，`src/lib.rs` 没有该模块。
+- 测试与质量门的结论沿用 Act Response「验证」（2026-11-28，同一提交 `0887ee3`），覆盖范围未失效：库单元测试 486 passed / 0 failed / 1 ignored；五个集成目标批全部 0 failed；`cargo clippy --all-targets` 退出码 0，所涉文件的诊断条数与文本同基线；格式差异位置数不多于基线。Plan 没有重跑这些验证。
+- Acceptance 对照：1 由 `cli_main_profiling_test` 的 6 个翻转用例承担；2 由 `diagnostics_statement_test` 的三个 `import_*` 用例承担；3 由同两个文件的未设置分支、`cli_test` 与 `import_input_surface_test` 承担；4 由四个 diagnostics 测试目标承担；5 由残留检查与 clippy 的全部目标类型检查承担。五项都有当次运行的证据。
 
 **Follow-up Decision**
 
-<为何接受、为何留在当前 Cycle 修复、为何创建 rework Cycle，或为何必须重新规划>
-
-**Iteration Plan Update**
-
-<仅 `replan-required` 填写目标、范围、依赖、验证方式或验收边界变化；没有则整节省略>
+Acceptance 1–5 都已满足，没有阻塞项。四项发现里，两项是 Plan 自己的调查清单与禁区表述缺陷，编译器清单已经兜住；一项是没有证据的偶发失败；一项是叙述计数。都不需要 Act 回到当前 Cycle，也不改变目标、范围、依赖或验证方式。结论为 `accepted`，Iteration 000 完成。
 
 **Next Cycle**
 
-<`rework-required` 或 `replan-required` 创建的同一 Iteration 后继 Cycle；当前 Cycle 修复或没有后继时写 None>
+None
 
 **Next Iteration**
 
-<仅在当前 Iteration 被接受后记录下一逻辑 Iteration 路径；没有则写 None>
+`.agents/changes/ms58-cli-long-session/iterations/001-session-core/000-initial.md`

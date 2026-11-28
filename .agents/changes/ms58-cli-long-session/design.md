@@ -63,23 +63,25 @@ pub(super) enum Boundary {
     Skippable { end: usize },
     /// 整个缓冲只有空白与注释，或为空。
     Blank,
-    /// 有语句内容但没有顶层 `;`。
+    /// 有语句内容但没有顶层 `;`，或者分词器报了错而出错前没有分号。
     Open,
-    /// 分词出错，且出错位置不在缓冲末尾。
-    Malformed,
 }
 ```
 
 判定步骤（`sqlparser 0.44.0`）：
 
 1. `Tokenizer::new(&GenericDialect{}, buffer).tokenize_with_location_into_buf(&mut tokens)`。出错时 `tokens` 保留出错前的全部记号。
-2. 在 `tokens` 里找第一个 `Token::SemiColon`。它之前有非空白记号则为 `Statement`，否则为 `Skippable`。
-3. 没有分号时：没有出错则为 `Blank`（全部是 `Token::Whitespace`）或 `Open`。
-4. 出错且之前没有分号：错误位置 `TokenizerError.location` 等于缓冲末尾的行列（未终止的字符串、块注释、dollar 引号）时为 `Open`，等待后续输入；否则为 `Malformed`。
+2. 在 `tokens` 里找第一个 `Token::SemiColon`。它之前有非空白记号则为 `Statement`，否则为 `Skippable`。分词出错时这一步照常做：分号在前一条语句里，错误属于后面的文本。
+3. 没有分号时：没有出错则按记号是否全是 `Token::Whitespace` 分为 `Blank` 或 `Open`。
+4. 分词出错且之前没有分号：`Open`，等待后续输入。EOF 时整段交给 `parse_stage`，由它报出解析错误。
+
+第 4 步成立的依据：这个版本的分词器只有 8 种出错，全部是「某个构造没有闭合」，分别是未闭合的字符串、带引号的标识符、`E'…'` 形态的字符串、dollar 引号串及其标签不匹配的两个变体、多行注释。这些错误里有的把位置记在构造的起点而不是缓冲末尾（例如 `Unterminated string literal`），所以不能用「出错位置是否在末尾」来判断是否还没输完。交互模式下遇到标签不匹配这种无法靠继续输入修复的错误时，用户按 Ctrl-C 放弃这一段。
 
 分词器的行列换算成字节偏移：行号等于已过的 `\n` 数加 1，列号等于行内已过的字符数加 1，两者都按字符计。写一个按 `char_indices` 行走的十行级助手完成，不复制分词器以外的词法规则。
 
-sqlparser 依据：`Tokenizer::next_token` 是私有的，公开面只有 `tokenize*`；`State::next` 的列规则是「`\n` 进入下一行第 1 列，其他字符列号加一」；`TokenizerError { message, location: Location { line, column } }`。
+sqlparser 依据：`Tokenizer::next_token` 是私有的，公开面只有 `tokenize*`；`TokenWithLocation.location` 是记号起点的行列；`State::next` 的列规则是「`\n` 进入下一行第 1 列，其他字符列号加一」；出错构造点在 `tokenizer.rs` 的 `:742`、`:1108`、`:1130`、`:1142`、`:1149`、`:1206`、`:1272`、`:1299`。
+
+本节在展开 Iteration 001 时修正过：初稿有一个 `Malformed` 分支，靠出错位置是否在末尾来区分，与分词器的实际行为不符。
 
 ### D4 逐条语句执行器（one-shot 与会话共用）
 
@@ -173,7 +175,6 @@ pub(super) async fn run_session(
 |---|---|
 | `Statement { end }` | 取 `buffer[..end]` 为一条语句，`k` 加 1，经 D7 的信号竞争执行。出错按失败策略处理后继续或停止 |
 | `Skippable { end }` | 丢弃 `buffer[..end]`，无输出 |
-| `Malformed` | 取整个缓冲为一条语句，`k` 加 1，执行。`parse_stage` 会给出解析错误 |
 | `Blank` 且 `eof_seen` | 结束，返回 `Success` |
 | `Open` 且 `eof_seen` | 取整个缓冲为一条语句，`k` 加 1，执行后结束 |
 | `Blank` 或 `Open` 且未 EOF | 交互时写提示符（`Open` 用 `   -> `，否则 `rtsql> `），然后进入等待 |
@@ -212,7 +213,7 @@ pub(super) trait SignalSource: Send {
 ```
 
 - 产品实现包装 `tokio::signal::unix::Signal`。`cli/mod.rs` 新增工厂 `os_signal(kind) -> Box<dyn SignalSource>`：注册失败时返回永不触发的源，默认处置仍在，与 `sigint_future` 的现状一致。
-- 会话只创建一对信号源，贯穿打开阶段与整个循环。现有 one-shot 每个阶段各建一对的做法在阶段切换之间有处置恢复为默认的窗口，长会话不能沿用。
+- 会话只创建一对信号源，贯穿打开阶段与整个循环。tokio 注册的 libc 处理器一旦装上就不再注销（`tokio-1.53.1/src/signal/unix.rs` 的文档：Once a signal handler is registered with the process the underlying libc signal handler is never unregistered），进程不会因信号终止，信号只送到当时存在的 `Signal` 流。one-shot 每个阶段各建一对的做法，在两对流之间的间隙里到达的信号会丢失；长会话不能沿用。
 - `Signal::recv` 与 `UnboundedReceiver::recv` 都可以安全取消，`wait` 被丢弃不丢信号。
 
 **打开阶段**收到任一信号：与 one-shot 相同，返回 `Signaled(2 | 15)`，不关库。
@@ -232,6 +233,8 @@ pub(super) trait SignalSource: Send {
 | SIGINT | 清空缓冲（正在进行的多行语句作废），stdout 写一个换行，下一轮重新输出提示符 | 返回 `Signaled(2)` |
 
 元命令执行期间不与信号竞争（A11）。这期间到达的信号留在流里，在下一次等待输入时被消费：TTY 只多出一个提示符，非 TTY 按上表结束会话。
+
+本节的理由在展开 Iteration 001 时更正过。初稿写的是「one-shot 在阶段切换之间会把处置恢复为默认」，与 tokio 的实际行为不符；一对持久信号源的选择不变。
 
 ### D8 打开与收尾共用
 
