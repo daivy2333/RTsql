@@ -132,4 +132,37 @@ None（无满足白名单的新候选；相邻往返缺陷候选已由 Plan 交�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+复审对象：Cycle diff `b015b71..4cefba7`（3 文件：`src/network/pg_protocol.rs` +2/-1、`tests/pg_extended_test.rs` +99/-1、本 Cycle 文件 Act Response 区块 +37/-1），全部独立阅读，产品代码与测试逐行核对，不以 Act 自检代替独立检查。
+
+- 修复面（核实通过）：`json_to_value`（`src/network/pg_protocol.rs:232–247`）新增 Bool 识别臂 `serde_json::Value::Bool(b) => Value::Bool(*b)`（:243，行注释 `MS59 ISS45：Simple 路径 Bool 保真`）位于 `_` 回退臂（:245）之前；Number（:234–241，含非整型 Float 截断现状 :239）/ String（:242）/ Null（:244）三臂逐字节未动；回退臂注释按计划由 `(bool, object, array)` 收窄为 `(object, array)`。全部调用点（`write_response` 的 RowDescription 样本 :314 与 DataRow :321）不在 diff 中，未变。Plan Risks 报告的两个范围外候选——Number 臂 Float 截断、Decimal/Blob/Date/Timestamp 样本 OID 退化——未被触碰，无借机修复。偏差分类：无 Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据；Act 报告的两项留白落地（助手构造、INSERT `VALUES` 形态）与 rustfmt 执行细节均为计划明留的非实质选择，测试侧格式化、实现零变化。
+- R11 行为语义（独立读代码核实）：下游全部复用既有 `pg_messages` Bool 臂——`data_row` Bool → 文本 `t`/`f`、长度 1（`src/network/pg_messages.rs:170–175`），Null → 长度 -1（:192–195）；`row_description` 样本 Bool → OID 16 / size 1（:102/:116），Null → OID 0 / size 0（:103/:117）。S1 62 字节见证例 `simple_query_bytes_unchanged_and_terminate_closes_cleanly`（`tests/pg_extended_test.rs:214`，查询 `SELECT 1` 为 Int）不在 diff 中，逐字节断言继续成立。`pg_extended.rs`、`protocol.rs`（`to_response`）、`result.rs`（`value_to_json`）、`JsonProtocol` 均不在 diff——JSON 协议通道与 Extended Query 路径零变化。NULL 语义由 id=3 正向断言钉死（DataRow None + 样本 (0,0)），不会被修复成 `f`。
+- S20 先行测试真实性（独立核实 wire 形态）：`simple_query_bool_column_returns_t_f_over_tcp`（`tests/pg_extended_test.rs:518`）用端口 15539（文件头注释 :17 声明端口段 15533–15539，全仓 grep 无其他 15539 使用）；复用既有 `start_test_server`（:18）/ `spawn_server`（:26）/ `handshake`（:165）/ `simple_query`（:174，读到 ReadyForQuery，返回含 'T'/'D'/'C'/'Z'）/ `TERMINATE_MESSAGE`（:135）助手。两个新助手 `first_field_oid_size`/`single_column_value` 按 PG 3.0 布局独立解析，与 `pg_messages` builder 布局逐字段核对一致（RowDescription：字段名 cstr → table OID 4 → col attr 2 → type OID 4 → type size 2；DataRow：count 2 → len 4 → 文本字节），不引用实现代码。断言内容与 Plan Context S20 的 RED 依据一致：修复前 `_` 回退臂把 JSON boolean 丢成 Null，机械产生样本 (0,0) 与 DataRow -1，首个失败断言即 id=1 RowDescription (0,0) ≠ (16,1)——与 Act 报告的 RED 形态吻合；测试在 Bool 识别缺失时不可能通过，GREEN 无法因错误原因成立。断言三行形态（id=1 `t`+(16,1)、id=2 `f`+(16,1)、id=3 None+(0,0)）与 S20 场景、Acceptance 1 逐项对应。
+- 范围闭合（核实通过）：`git diff --name-only b015b71..4cefba7` 恰为 3 文件；Cycle 文件 diff 全部落在 Act Response 区块，Plan Context 与 Plan Review 区块未动；Iteration Map、proposal/design 正文、其他测试文件零触碰；既有 6 例零改写（测试 diff 为文档行 1 处修订 + 纯新增）。
+- 表面检查（Gate 3 面）：无死代码、无新增 TODO/FIXME/unimplemented、无身份证明机制或判定层（断言直接读真实 TCP 字节）；助手命名与文件内既有风格一致。
+- 未发现新的 change 范围外实质缺陷。Plan 交付时已报告的两个相邻往返缺陷候选（`json_to_value` Number 臂非整型 Float 截断；Decimal/Blob/Date/Timestamp 经字符串往返后 RowDescription 样本 OID 退化）维持只报告不登记状态，本 Cycle 无新证据，状态无变化。
+
+**Evidence**
+
+- 独立检查：diff `b015b71..4cefba7` 三文件全读；`json_to_value` 全函数与两处调用点、`pg_messages::row_description`/`data_row` 的 Bool/Null 臂、新测试全函数与五个助手、文件头端口声明逐行实读；端口 15539 全仓 grep 无冲突；只读 git 核对 HEAD = `4cefba7`、工作树干净（`git status --short` 无输出）。
+- 沿用 Act 验证（2026-11-28 当次真实运行于本分支同一代码状态 `4cefba7`，覆盖未变化）：T10 RED（新用例失败 `id=1 RowDescription left: (0, 0), right: (16, 1)`，既有 6 例通过）、GREEN `pg_extended_test` 7 passed / 0 failed、lib+bins 540 passed / 0 failed / 1 ignored、network 批 7/14/11/6/3/5 六目标全 0 failed（S1 62 字节见证例继续成立）、clippy all-targets 退出码 0（所涉文件 0 条，`pipeline.rs:301` 基线 1 条保留）、`pg_protocol.rs`/`pg_extended_test.rs` rustfmt 0 差异、TODO/FIXME/unimplemented grep 无输出。
+- 本 Review 未重跑测试套件：无结论与代码、diff 或其他证据矛盾，被覆盖代码在结论产生后未变化（HEAD = `4cefba7`，只读 git 核对），无公共规则 › 验证 列出的重跑情形。
+
+**Follow-up Decision**
+
+无。T10 按 Task Definition 完成，Acceptance 1–4（S20 行为语义、非 Bool Simple 字节不变、JSON/Extended 零变化、质量门）全部满足，无遗留 Acceptance gap，无需当前 Cycle 修复，无需 rework/replan。范围外实质缺陷候选维持 Plan 交付时的报告状态（见 Findings 末条），登记由 Recorder 按用户指令处理。
+
+**Iteration 001 完成判断**
+
+Iteration 001 既有 Acceptance 全部满足，Review Result 为 `accepted`，Iteration 001 完成。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`### Iteration 002: serve 入口、优雅停机与文档`（change `tasks.md` Iteration Map 既有，T6–T9）。按派发指令本 Review 不展开该目录与 Cycle 文件，不收尾 change，不更新 milestones/tasks/SNAPSHOT；展开与收尾属后继授权范围。
