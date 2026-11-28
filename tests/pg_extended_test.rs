@@ -2,7 +2,8 @@
 //!
 //! 协议行为经 lib `Server` 的真实 TCP 连接验收：简单查询字节不变与 Terminate
 //! 干净断开（S1）、扩展批全链（S4）、`Q` 与扩展批交错（S13）、并发连接写
-//! （S18）、启动协商 SSL/GSSENC/CancelRequest（S2/S3，T5）。
+//! （S18）、启动协商 SSL/GSSENC/CancelRequest（S2/S3，T5）、Simple Query
+//! Bool 保真（S20，ISS45）。
 
 #![cfg(feature = "network")]
 use std::sync::Arc;
@@ -480,4 +481,101 @@ async fn cancel_request_closes_connection() {
     // 服务继续可接受新连接（无崩溃、无 panic）
     let mut client = TcpStream::connect(addr).await.unwrap();
     handshake(&mut client).await;
+}
+
+// ── S20：Simple Query Bool 保真（ISS45）────────────────────────────────
+
+/// 单字段 RowDescription 载荷 → (type_oid, type_size)（按 PG 3.0 布局解析）。
+fn first_field_oid_size(payload: &[u8]) -> (i32, i16) {
+    let field_count = i16::from_be_bytes(payload[0..2].try_into().unwrap());
+    assert_eq!(field_count, 1, "single column expected");
+    // 字段名（cstr）
+    let mut pos = 2;
+    while payload[pos] != 0 {
+        pos += 1;
+    }
+    pos += 1;
+    // table OID (i32) + column attr (i16) + type OID (i32) + type size (i16)
+    let type_oid = i32::from_be_bytes(payload[pos + 6..pos + 10].try_into().unwrap());
+    let type_size = i16::from_be_bytes(payload[pos + 10..pos + 12].try_into().unwrap());
+    (type_oid, type_size)
+}
+
+/// 单列 DataRow 载荷 → Some(text)；NULL（长度 -1）→ None。
+fn single_column_value(payload: &[u8]) -> Option<String> {
+    let column_count = i16::from_be_bytes(payload[0..2].try_into().unwrap());
+    assert_eq!(column_count, 1, "single column expected");
+    let len = i32::from_be_bytes(payload[2..6].try_into().unwrap());
+    if len < 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&payload[6..6 + len as usize]).to_string())
+}
+
+/// S20（R11）：BOOL 列经 Simple Query 'Q' 读回 `t`/`f`/NULL，RowDescription
+/// 样本 Bool → OID 16 / size 1、NULL → OID 0（ISS45）。
+#[tokio::test]
+async fn simple_query_bool_column_returns_t_f_over_tcp() {
+    let (server, addr, _temp_file) = start_test_server(15539).await;
+    let _task = spawn_server(server).await;
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    handshake(&mut client).await;
+
+    // 建表与数据（全部走 Simple 通道）
+    simple_query(
+        &mut client,
+        "CREATE TABLE b (id INT PRIMARY KEY, flag BOOL)",
+    )
+    .await;
+    simple_query(&mut client, "INSERT INTO b VALUES (1, TRUE)").await;
+    simple_query(&mut client, "INSERT INTO b VALUES (2, FALSE)").await;
+    simple_query(&mut client, "INSERT INTO b VALUES (3, NULL)").await;
+
+    // id=1：DataRow `t` + RowDescription 样本 OID 16 / size 1
+    let responses = simple_query(&mut client, "SELECT flag FROM b WHERE id = 1").await;
+    let row_desc = responses.iter().find(|(t, _)| *t == b'T').unwrap();
+    let data_row = responses.iter().find(|(t, _)| *t == b'D').unwrap();
+    assert_eq!(
+        first_field_oid_size(&row_desc.1),
+        (16, 1),
+        "id=1 RowDescription"
+    );
+    assert_eq!(
+        single_column_value(&data_row.1).as_deref(),
+        Some("t"),
+        "id=1 DataRow"
+    );
+
+    // id=2：DataRow `f` + RowDescription 样本 OID 16 / size 1
+    let responses = simple_query(&mut client, "SELECT flag FROM b WHERE id = 2").await;
+    let row_desc = responses.iter().find(|(t, _)| *t == b'T').unwrap();
+    let data_row = responses.iter().find(|(t, _)| *t == b'D').unwrap();
+    assert_eq!(
+        first_field_oid_size(&row_desc.1),
+        (16, 1),
+        "id=2 RowDescription"
+    );
+    assert_eq!(
+        single_column_value(&data_row.1).as_deref(),
+        Some("f"),
+        "id=2 DataRow"
+    );
+
+    // id=3：DataRow 长度 -1（NULL）+ RowDescription 样本 OID 0 / size 0
+    let responses = simple_query(&mut client, "SELECT flag FROM b WHERE id = 3").await;
+    let row_desc = responses.iter().find(|(t, _)| *t == b'T').unwrap();
+    let data_row = responses.iter().find(|(t, _)| *t == b'D').unwrap();
+    assert_eq!(
+        first_field_oid_size(&row_desc.1),
+        (0, 0),
+        "id=3 RowDescription NULL sample"
+    );
+    assert_eq!(single_column_value(&data_row.1), None, "id=3 DataRow NULL");
+
+    // `X` 干净断开
+    client.write_all(TERMINATE_MESSAGE).await.unwrap();
+    let mut byte = [0u8; 1];
+    let n = client.read(&mut byte).await.unwrap();
+    assert_eq!(n, 0, "Terminate must close the connection cleanly");
 }

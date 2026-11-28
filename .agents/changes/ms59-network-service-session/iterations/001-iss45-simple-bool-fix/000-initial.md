@@ -92,7 +92,43 @@ PASS（2026-11-28）。计划审查 11 项逐条通过（无 TBD；无未批准�
 
 ## Act Response
 
-- Status: (待 Act)
+- Status: reported
+
+### 实际改动
+
+T10 完成，Objective 与 Acceptance 1–4 逐项落地；Persisted Evidence 按计划省略（none）。
+
+- `src/network/pg_protocol.rs`（T10）：`json_to_value` 在 `_` 回退臂之前新增 `serde_json::Value::Bool(b) => Value::Bool(*b)` 识别臂（行注释 `MS59 ISS45：Simple 路径 Bool 保真`）；`_` 回退臂注释由 `(bool, object, array)` 收窄为 `(object, array)`。Number / String / Null 三臂逐字节未动；函数其余部分与全部调用点（`write_response` 的 RowDescription 样本与 DataRow 两处）未动。
+- `tests/pg_extended_test.rs`（T10）：新增 S20 验收 `simple_query_bool_column_returns_t_f_over_tcp`（端口 15539）——真实 TCP：3.0 握手 → Simple 通道建表 `b(id INT PRIMARY KEY, flag BOOL)` + INSERT (1, TRUE)/(2, FALSE)/(3, NULL) → 对 id=1/2/3 各发 `Q` `SELECT flag FROM b WHERE id = N` → 断言 id=1 DataRow `t` + RowDescription 样本 OID 16 / size 1、id=2 `f` + OID 16、id=3 DataRow 长度 -1 + 样本 OID 0 / size 0 → `X` 干净断开（EOF）。新增两个载荷解析助手 `first_field_oid_size` / `single_column_value`（按 PG 3.0 布局独立解析，不引用实现代码，沿 S1 62 字节见证例同风格）；文件头模块文档补 S20（ISS45）条目。既有 6 例零改写。
+
+### 与计划的偏差
+
+- 无实质偏差。计划留白项落地：TCP 断言构造方式（新增两个载荷解析助手，Risks 明确留给 Act）；INSERT 语句用 `VALUES` 形态（计划同样留白）。
+- 执行细节（非实质）：新增测试初稿有超长行，`rustfmt --edition 2021 tests/pg_extended_test.rs` 就地格式化后复验（fmt 0 差异），GREEN 在格式化后代码上重跑确认（该文件格式化前本就 0 差异，rustfmt 只触及本次新增行）。
+
+### 自检
+
+- Gate 3（T10）：修复单臂单函数，全量 diff 仅 Targets 两文件；`Response`/`Request` 词表、`to_response`、`value_to_json`、`JsonProtocol`、`pg_messages`、`pg_extended.rs` 零触碰（diff 证实）；Number 臂对非整型 Float 的现状截断保持原样（ISS45 外缺陷不动，Forbidden 遵守）；NULL 语义有正向断言钉死（id=3：DataRow None + 样本 (0,0)），不会被修复成 `f`；非 Bool Simple 字节不变由 S1 62 字节见证例与 network 批全绿证明；先行测试 RED 形态与计划预测一致（id=1 RowDescription (0,0) ≠ (16,1)），测试只会在 Bool 识别存在时通过——GREEN 无法因错误原因成立。
+- 无自检修复项，无遗留 Minor 问题；未发现 change 范围外的实质缺陷（Risks 中已由 Plan 交付报告的相邻往返缺陷维持现状，本 Cycle 无新发现）。
+- 全量 diff 自检：`git diff` 显示 2 个文件——产品代码 1 行新增 + 1 行注释收窄，测试纯新增（约 100 行）+ 文件头 1 句文档；无计划外修改、无孤儿、无新增 TODO/FIXME/unimplemented、无身份证明机制或判定层（断言直接读真实 TCP 字节）。
+
+### 验证
+
+全部命令串行（`-j 2` / `--test-threads=1`），在分支 `changes/ms59-network-service-session` 本 worktree 真实运行；变更前基线沿用 Iteration 000 Act Response（2026-11-28 当次真实运行，产品代码相同、覆盖未变化，Plan Context 已注明沿用合法性）。
+
+| 目的 | 结果 |
+|---|---|
+| T10 RED（新增用例后、修复前） | `cargo test -j 2 --test pg_extended_test -- --test-threads=1`：新用例 FAILED（`id=1 RowDescription left: (0, 0), right: (16, 1)`），既有 6 例通过——与计划 RED 形态一致 |
+| T10 GREEN | 同命令：`7 passed; 0 failed`（格式化后复跑仍 7 passed，结论锚定最终代码状态） |
+| 库单元批 | `cargo test -j 2 --lib --bins -- --test-threads=1`：`540 passed; 0 failed; 1 ignored`（与基线一致），退出码 0 |
+| network 批 | `cargo test -j 2 --test pg_extended_test --test pg_messages_test --test pg_protocol_test --test pg_integration_test --test connection_limit_test --test network_protocol_test -- --test-threads=1`：7 / 14 / 11 / 6 / 3 / 5，六目标全 `0 failed`，退出码 0（S1 62 字节见证例继续逐字节成立） |
+| clippy | `cargo clippy -j 2 --offline --locked --all-targets --message-format=short`：退出码 0；过滤 `^src/(network/|result)\.` 为 0 条（所涉文件 0 条，不高于基线）；`pipeline.rs:301` 基线 1 条保留 |
+| fmt | `rustfmt --check --edition 2021 src/network/pg_protocol.rs tests/pg_extended_test.rs`：0 差异 |
+| 残留 | `grep -rn 'TODO\|FIXME\|unimplemented' src/network tests/pg_extended_test.rs`：无输出 |
+
+### Experience Candidates
+
+None（无满足白名单的新候选；相邻往返缺陷候选已由 Plan 交付报告，非本 Act 新发现）。
 
 ## Plan Review
 

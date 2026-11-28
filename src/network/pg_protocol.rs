@@ -240,8 +240,9 @@ impl PgProtocol {
                 }
             }
             serde_json::Value::String(s) => Value::String(s.clone()),
+            serde_json::Value::Bool(b) => Value::Bool(*b), // MS59 ISS45：Simple 路径 Bool 保真
             serde_json::Value::Null => Value::Null,
-            _ => Value::Null, // Fallback for other types (bool, object, array)
+            _ => Value::Null, // Fallback for other types (object, array)
         }
     }
 }
