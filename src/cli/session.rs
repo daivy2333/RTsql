@@ -208,12 +208,13 @@ enum SignalOutcome {
     Int,
 }
 
-/// 会话主循环（design D6 / D7）：逐条读取以 `;` 结尾的语句并执行，事务与
-/// 附加库注册跨语句保持；失败走 D6 的失败策略（TTY 渲染后继续，非 TTY 先
-/// 回滚再停止），EOF 结束时回滚未提交事务；语句执行与等待输入期间与信号
-/// 竞争（D7 两张表）。参数达 10 个（design D6 的会话级通道：库、附加注册、
-/// 口令、锁预算、格式、交互标志与四个接缝）——均为调用方直传的独立通道，
-/// bundling 只会引入间接层，按项目先例 allow。
+/// 会话主循环（design D6 / D7 / R7）：逐条读取以 `;` 结尾的语句并执行，
+/// 事务与附加库注册跨语句保持。循环体跑到达任何退出条件即返回状态；结束
+/// 回滚由 `run_session` 对所有退出路径统一收口（D6 总则：每一条退出路径在
+/// 返回前，只要显式事务还开着就先回滚——失败策略与信号路径已回滚的，到这里
+/// 事务已关，不重复输出提示）。参数达 10 个（design D6 的会话级通道：库、
+/// 附加注册、口令、锁预算、格式、交互标志与四个接缝）——均为调用方直传的
+/// 独立通道，bundling 只会引入间接层，按项目先例 allow。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_session(
     db: &Database,
@@ -227,13 +228,9 @@ pub(super) async fn run_session(
     sigterm: &mut dyn SignalSource,
     io: &mut (dyn CliStreams + Send),
 ) -> ExitStatus {
-    // 状态（design D6）：未执行的输入、EOF 标记、会话事务、语句序号
-    // （从 1 起；空白与 Skippable 输入不计数）。语句级上下文按会话构建一次
-    // （design D4：会话级上下文贯穿语句之间）。
-    let mut buffer = String::new();
-    let mut eof_seen = false;
+    // 会话事务与语句级上下文按会话构建一次（design D4：会话级上下文贯穿
+    // 语句之间）。
     let mut tx_session = TransactionSession::new();
-    let mut k = 0usize;
     let mut ctx = StatementContext {
         db,
         kind,
@@ -241,6 +238,38 @@ pub(super) async fn run_session(
         lock_wait,
         attach_session: &mut *attach_session,
     };
+    let status = session_loop(
+        &mut ctx,
+        interactive,
+        input,
+        sigint,
+        sigterm,
+        &mut tx_session,
+        io,
+    )
+    .await;
+    rollback_at_exit(db, &mut tx_session, io).await;
+    status
+}
+
+/// 会话主循环体（design D6 / D7）：逐条读取以 `;` 结尾的语句并执行；失败
+/// 走 D6 的失败策略（TTY 渲染后继续，非 TTY 先回滚再停止）；语句执行与
+/// 等待输入期间与信号竞争（D7 两张表）。结束回滚不在本函数——见
+/// `run_session` 的统一收口。
+async fn session_loop(
+    ctx: &mut StatementContext<'_>,
+    interactive: bool,
+    input: &mut UnboundedReceiver<InputEvent>,
+    sigint: &mut dyn SignalSource,
+    sigterm: &mut dyn SignalSource,
+    tx_session: &mut TransactionSession,
+    io: &mut (dyn CliStreams + Send),
+) -> ExitStatus {
+    // 状态（design D6）：未执行的输入、EOF 标记、语句序号（从 1 起；
+    // 空白与 Skippable 输入不计数）。
+    let mut buffer = String::new();
+    let mut eof_seen = false;
+    let mut k = 0usize;
     loop {
         match split_statement(&buffer) {
             Boundary::Statement { end } => {
@@ -254,7 +283,7 @@ pub(super) async fn run_session(
                     biased;
                     _ = sigterm.wait() => SignalOutcome::Term,
                     _ = sigint.wait() => SignalOutcome::Int,
-                    result = execute_text(&mut ctx, &text, k, &mut tx_session, &mut *io) => {
+                    result = execute_text(&mut *ctx, &text, k, &mut *tx_session, &mut *io) => {
                         SignalOutcome::Done(result)
                     }
                 };
@@ -262,12 +291,12 @@ pub(super) async fn run_session(
                     SignalOutcome::Done(Ok(())) => {}
                     SignalOutcome::Done(Err(failure)) => {
                         if let Some(status) = apply_failure_policy(
-                            db,
-                            &mut tx_session,
-                            kind,
+                            ctx.db,
+                            &mut *tx_session,
+                            ctx.kind,
                             interactive,
                             failure,
-                            io,
+                            &mut *io,
                         )
                         .await
                         {
@@ -277,17 +306,17 @@ pub(super) async fn run_session(
                     SignalOutcome::Term => {
                         // 回滚未提交事务后返回（两种模式同语义）；回滚失败由
                         // `rollback_session` 报告。
-                        rollback_session(db, &mut tx_session, io).await;
+                        rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
                         return ExitStatus::Signaled(15);
                     }
                     SignalOutcome::Int if !interactive => {
-                        rollback_session(db, &mut tx_session, io).await;
+                        rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
                         return ExitStatus::Signaled(2);
                     }
                     SignalOutcome::Int => {
                         // TTY：回滚未提交事务，stdout 写一个换行，stderr 提示，
                         // 回到提示符，会话继续。
-                        let in_tx = rollback_session(db, &mut tx_session, io).await;
+                        let in_tx = rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
                         let _ = io.stdout_raw("\n");
                         if in_tx {
                             io.stderr(
@@ -302,10 +331,7 @@ pub(super) async fn run_session(
             Boundary::Skippable { end } => {
                 buffer.drain(..end);
             }
-            Boundary::Blank if eof_seen => {
-                rollback_at_exit(db, &mut tx_session, io).await;
-                return ExitStatus::Success;
-            }
+            Boundary::Blank if eof_seen => return ExitStatus::Success,
             Boundary::Open if eof_seen => {
                 let text = std::mem::take(&mut buffer);
                 k += 1;
@@ -314,7 +340,7 @@ pub(super) async fn run_session(
                     biased;
                     _ = sigterm.wait() => SignalOutcome::Term,
                     _ = sigint.wait() => SignalOutcome::Int,
-                    result = execute_text(&mut ctx, &text, k, &mut tx_session, &mut *io) => {
+                    result = execute_text(&mut *ctx, &text, k, &mut *tx_session, &mut *io) => {
                         SignalOutcome::Done(result)
                     }
                 };
@@ -322,12 +348,12 @@ pub(super) async fn run_session(
                     SignalOutcome::Done(Ok(())) => {}
                     SignalOutcome::Done(Err(failure)) => {
                         if let Some(status) = apply_failure_policy(
-                            db,
-                            &mut tx_session,
-                            kind,
+                            ctx.db,
+                            &mut *tx_session,
+                            ctx.kind,
                             interactive,
                             failure,
-                            io,
+                            &mut *io,
                         )
                         .await
                         {
@@ -335,15 +361,15 @@ pub(super) async fn run_session(
                         }
                     }
                     SignalOutcome::Term => {
-                        rollback_session(db, &mut tx_session, io).await;
+                        rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
                         return ExitStatus::Signaled(15);
                     }
                     SignalOutcome::Int if !interactive => {
-                        rollback_session(db, &mut tx_session, io).await;
+                        rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
                         return ExitStatus::Signaled(2);
                     }
                     SignalOutcome::Int => {
-                        let in_tx = rollback_session(db, &mut tx_session, io).await;
+                        let in_tx = rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
                         let _ = io.stdout_raw("\n");
                         if in_tx {
                             io.stderr(
@@ -354,7 +380,6 @@ pub(super) async fn run_session(
                         }
                     }
                 }
-                rollback_at_exit(db, &mut tx_session, io).await;
                 return ExitStatus::Success;
             }
             boundary @ (Boundary::Blank | Boundary::Open) => {
@@ -374,7 +399,7 @@ pub(super) async fn run_session(
                     biased;
                     _ = sigterm.wait() => {
                         // 等待输入期间的 SIGTERM：回滚未提交事务后返回。
-                        rollback_session(db, &mut tx_session, io).await;
+                        rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
                         return ExitStatus::Signaled(15);
                     }
                     _ = sigint.wait() => {
@@ -384,7 +409,7 @@ pub(super) async fn run_session(
                             buffer.clear();
                             let _ = io.stdout_raw("\n");
                         } else {
-                            rollback_session(db, &mut tx_session, io).await;
+                            rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
                             return ExitStatus::Signaled(2);
                         }
                     }
@@ -602,6 +627,30 @@ mod tests {
     fn channel_source() -> (UnboundedSender<()>, ReceiverSource) {
         let (tx, rx) = unbounded_channel();
         (tx, ReceiverSource { rx })
+    }
+
+    /// 提示符写入失败的输出汇：`stdout_raw` 从第 3 次调用起返回 Err——
+    /// 两次成功恰好让 BEGIN 与 INSERT 都进入事务，失败时事务仍开着。
+    #[derive(Default)]
+    struct FailRawAfterTwo {
+        inner: SharedStreams,
+        raw_calls: usize,
+    }
+
+    impl CliStreams for FailRawAfterTwo {
+        fn stdout(&mut self, text: &str) -> Result<(), String> {
+            self.inner.stdout(text)
+        }
+        fn stdout_raw(&mut self, text: &str) -> Result<(), String> {
+            self.raw_calls += 1;
+            if self.raw_calls >= 3 {
+                return Err("write to stdout failed: broken".to_string());
+            }
+            self.inner.stdout_raw(text)
+        }
+        fn stderr(&mut self, message: &str) {
+            self.inner.stderr(message)
+        }
     }
 
     /// 输入全是空白与注释行：读到 EOF 返回 `Success`，无输出。这些行在
@@ -1093,6 +1142,152 @@ mod tests {
             "stdout: {:?}",
             io.stdout_text()
         );
+    }
+
+    // ---- Review F1：退出路径的结束回滚 ----
+
+    /// stdin 读失败的退出路径在返回前回滚未提交事务（Review F1a）。
+    #[tokio::test]
+    async fn read_failure_rolls_back_open_transaction() {
+        use crate::executor::Value;
+        use crate::result::SqlOutcome;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("app.db");
+        let db = Database::open(&db_path).await.unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.execute_sql("INSERT INTO t VALUES (1)").await.unwrap();
+
+        let (_int_tx, mut sigint) = channel_source();
+        let (_term_tx, mut sigterm) = channel_source();
+        let (input_tx, mut input) = unbounded_channel();
+        let mut attach = AttachSession::default();
+        let mut io = SharedStreams::default();
+        input_tx
+            .send(InputEvent::Line("BEGIN;".to_string()))
+            .unwrap();
+        input_tx
+            .send(InputEvent::Line("INSERT INTO t VALUES (2);".to_string()))
+            .unwrap();
+        input_tx
+            .send(InputEvent::ReadFailed("boom".to_string()))
+            .unwrap();
+
+        let status = run_session(
+            &db,
+            &mut attach,
+            None,
+            None,
+            OutputKind::Json,
+            false,
+            &mut input,
+            &mut sigint,
+            &mut sigterm,
+            &mut io,
+        )
+        .await;
+        assert!(
+            matches!(&status, ExitStatus::General(m) if m == "failed to read stdin: boom"),
+            "expected General naming the read failure"
+        );
+        assert!(
+            io.stderr_text()
+                .contains("uncommitted transaction was rolled back at exit"),
+            "stderr: {:?}",
+            io.stderr_text()
+        );
+        db.close().await.unwrap();
+        drop(db);
+        let reopened = Database::open(&db_path).await.unwrap();
+        match reopened
+            .execute_sql("SELECT count(*) FROM t")
+            .await
+            .unwrap()
+        {
+            SqlOutcome::Rows { rows, .. } => {
+                assert_eq!(
+                    rows[0][0],
+                    Value::Int(1),
+                    "uncommitted insert must be rolled back"
+                )
+            }
+            other => panic!("count failed: {other:?}"),
+        }
+        reopened.close().await.unwrap();
+    }
+
+    /// 交互模式下提示符写入失败的退出路径在返回前回滚未提交事务
+    /// （Review F1b）。
+    #[tokio::test]
+    async fn prompt_write_failure_rolls_back_open_transaction() {
+        use crate::executor::Value;
+        use crate::result::SqlOutcome;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("app.db");
+        let db = Database::open(&db_path).await.unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.execute_sql("INSERT INTO t VALUES (1)").await.unwrap();
+
+        let (_int_tx, mut sigint) = channel_source();
+        let (_term_tx, mut sigterm) = channel_source();
+        let (input_tx, mut input) = unbounded_channel();
+        let mut attach = AttachSession::default();
+        let mut io = FailRawAfterTwo::default();
+        input_tx
+            .send(InputEvent::Line("BEGIN;".to_string()))
+            .unwrap();
+        input_tx
+            .send(InputEvent::Line("INSERT INTO t VALUES (2);".to_string()))
+            .unwrap();
+        input_tx.send(InputEvent::Eof).unwrap();
+
+        let status = run_session(
+            &db,
+            &mut attach,
+            None,
+            None,
+            OutputKind::Json,
+            true,
+            &mut input,
+            &mut sigint,
+            &mut sigterm,
+            &mut io,
+        )
+        .await;
+        assert!(
+            matches!(status, ExitStatus::General(_)),
+            "expected General on prompt write failure"
+        );
+        assert!(
+            io.inner
+                .stderr_text()
+                .contains("uncommitted transaction was rolled back at exit"),
+            "stderr: {:?}",
+            io.inner.stderr_text()
+        );
+        db.close().await.unwrap();
+        drop(db);
+        let reopened = Database::open(&db_path).await.unwrap();
+        match reopened
+            .execute_sql("SELECT count(*) FROM t")
+            .await
+            .unwrap()
+        {
+            SqlOutcome::Rows { rows, .. } => {
+                assert_eq!(
+                    rows[0][0],
+                    Value::Int(1),
+                    "uncommitted insert must be rolled back"
+                )
+            }
+            other => panic!("count failed: {other:?}"),
+        }
+        reopened.close().await.unwrap();
     }
 
     // ---- split_statement：期望值来自分词器事实表（Plan Context） ----

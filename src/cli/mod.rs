@@ -755,10 +755,10 @@ fn resolve_main_db_path(db: &str, readonly: bool) -> Result<(PathBuf, bool), Exi
     Ok((db_path, memory))
 }
 
-/// ms58 T2（design D8）：会话入口。与 one-shot 共用路径解析（D8 的
+/// ms58（design D8）：会话入口。与 one-shot 共用路径解析（D8 的
 /// `resolve_main_db_path`）、打开（`open_with_env`）与收尾（`finish`）；
-/// 信号源一对贯穿打开阶段与整个循环（design D7）。本任务的会话骨架只把
-/// stdin 读到 EOF，不执行语句。
+/// 信号源一对贯穿打开阶段与整个循环（design D7），会话循环在
+/// `session::run_session`（design D6）。
 async fn execute_session_command(
     db: &str,
     args: &CliArgs,

@@ -1,7 +1,7 @@
 //! ms58 会话集成测试 —— 通过真二进制（`CARGO_BIN_EXE_rtsql`）以管道 stdin
-//! 驱动 `rtsql <db>` 会话形态，验证打开选项、存在性检查、口令通道、锁冲突
-//! 与 `:memory:` 会话与 one-shot 同面（T2）；逐条执行、失败策略与信号由
-//! 后续任务追加用例。
+//! 驱动 `rtsql <db>` 会话形态，验证打开选项、存在性检查、口令通道、锁冲突、
+//! `:memory:` 会话与 one-shot 同面，以及逐条执行、事务跨语句保持、失败策略、
+//! 结束回滚与信号（ms58 Iteration 001 全部任务）。
 //!
 //! 每个 spawn 都以独立 TempDir 为 CWD，并把 `RTSQL_HOME` 指向该 TempDir；
 //! stdin/stdout/stderr 均非 TTY，因此默认格式为 JSON。
@@ -96,9 +96,14 @@ fn spawn_cli_stdin(dir: &Path, args: &[&str]) -> Child {
 /// 向 stdin 管道写入输入后等待退出。子进程若在读 stdin 前退出，写入以
 /// EPIPE 失败属预期（退出码断言承载结果），不视为夹具错误。
 fn run_cli_stdin(dir: &Path, args: &[&str], input: &str) -> CliOutput {
+    run_cli_stdin_bytes(dir, args, input.as_bytes())
+}
+
+/// 按字节写入 stdin 的夹具（非法 UTF-8 序列用例无法经 `&str` 表达）。
+fn run_cli_stdin_bytes(dir: &Path, args: &[&str], input: &[u8]) -> CliOutput {
     let mut child = spawn_cli_stdin(dir, args);
     let mut stdin = child.stdin.take().unwrap();
-    let _ = stdin.write_all(input.as_bytes());
+    let _ = stdin.write_all(input);
     drop(stdin); // 关闭写端，子进程读到 EOF
     wait_cli(child)
 }
@@ -193,8 +198,8 @@ fn existing_db_with_empty_stdin_exits_zero() {
         out.stdout,
         out.stderr
     );
-    assert_eq!(out.stdout, "", "session skeleton must not print");
-    assert_eq!(out.stderr, "", "session skeleton must not print");
+    assert_eq!(out.stdout, "", "session must not print on empty input");
+    assert_eq!(out.stderr, "", "session must not print on empty input");
 }
 
 /// 不带任何参数：usage 提到会话形态。
@@ -294,8 +299,8 @@ fn memory_session_with_empty_stdin_exits_without_files() {
         !dir.path().join(":memory:").exists(),
         ":memory: session must not create a file"
     );
-    assert_eq!(out.stdout, "", "session skeleton must not print");
-    assert_eq!(out.stderr, "", "session skeleton must not print");
+    assert_eq!(out.stdout, "", "session must not print on empty input");
+    assert_eq!(out.stderr, "", "session must not print on empty input");
 }
 
 // ---- T3：输入、语句终止与逐条执行 ----
@@ -794,7 +799,7 @@ fn sigterm_at_prompt_exits_143() {
     );
 }
 
-/// S12：语句执行期间的 SIGINT——ATTACH 等锁时信号到达，exit 130。
+/// S11：语句执行期间的 SIGINT——ATTACH 等锁时信号到达，exit 130。
 #[tokio::test]
 async fn sigint_during_lock_wait_exits_130() {
     let dir = fixture();
@@ -831,4 +836,44 @@ async fn sigint_during_lock_wait_exits_130() {
         out.stderr
     );
     drop(holder);
+}
+
+// ---- Review F1：stdin 读失败退出路径的结束回滚 ----
+
+/// stdin 读失败（非法 UTF-8 字节）时回滚未提交事务：exit 1，stderr 含读
+/// 失败文案与回滚提示，重开后未提交的行不可见。
+#[test]
+fn stdin_read_failure_rolls_back_open_transaction() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[1]);
+
+    let out = run_cli_stdin_bytes(
+        dir.path(),
+        &["app"],
+        b"BEGIN;\nINSERT INTO t VALUES (2);\n\xff",
+    );
+    assert_eq!(
+        out.code,
+        Some(1),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("failed to read stdin"),
+        "stderr: {:?}",
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("uncommitted transaction was rolled back at exit"),
+        "stderr: {:?}",
+        out.stderr
+    );
+    let out = run_cli(dir.path(), &["app", "SELECT id FROM t ORDER BY id"]);
+    assert_eq!(
+        out.stdout, "{\"columns\":[\"id\"],\"rows\":[[1]]}\n",
+        "stdout: {:?}",
+        out.stdout
+    );
 }
