@@ -4,23 +4,29 @@
 
 | 内容 | 路径 | 写入者 |
 |---|---|---|
-| 公共规则 | `AGENTS.md` | 人工或 `openspec-init` |
-| 当前项目描述 | `.agents/docs/SNAPSHOT.md` | `openspec-docs-maintainer` |
-| Milestone roadmap | `.agents/docs/tasks.md` | `openspec-milestone-planner` |
-| 全局任务和状态 | `.agents/docs/tasks.md` | `openspec-docs-maintainer` |
-| 项目模型 | `.agents/memory/project-model.md` | `openspec-docs-maintainer` |
-| 参考 | `.agents/memory/references.md` | `openspec-docs-maintainer` |
-| 改进 | `.agents/memory/improvements.md` | `openspec-docs-maintainer` |
-| 行为规格 | `openspec/specs/<domain>/spec.md` | `openspec-docs-maintainer` 收尾合并 |
-| 活跃变更 | `openspec/changes/` | plan、act |
-| Change Evidence | `openspec/changes/<change>/evidence/` | `openspec-act` |
-| 分析文档 | `.agents/analysis/` | `openspec-explorer` |
-| Runbook | `.agents/runbooks/` | `openspec-experience-recorder` |
-| Issue（缺陷台账） | `.agents/issues/` | `openspec-experience-recorder` |
+| 公共规则 | `AGENTS.md` | 人工或 `init` |
+| 当前项目描述 | `.agents/docs/SNAPSHOT.md` | `docs-maintainer` |
+| Milestone 条目 | `.agents/docs/milestones/MSxx-<topic>.md` | `milestone-planner` |
+| 路线叙述与依赖图 | `.agents/docs/tasks.md` | `milestone-planner` |
+| 全局任务和状态 | `.agents/docs/tasks.md` 与 milestone 条目的 Status | `docs-maintainer` |
+| 项目模型 | `.agents/memory/project-model/Mxx-<topic>.md` | `docs-maintainer` |
+| 参考（外部指针） | `.agents/memory/references.md` | `docs-maintainer` |
+| 改进 | `.agents/memory/improvements/Ixx-<topic>.md` | `docs-maintainer` |
+| 活跃变更 | `.agents/changes/` | plan、act |
+| Change Evidence | `.agents/changes/<change>/evidence/` | `act` |
+| 分析文档 | `.agents/analysis/` | `explorer` |
+| Runbook | `.agents/runbooks/` | `experience-recorder` |
+| Issue（缺陷记录） | `.agents/issues/` | `experience-recorder` |
+
+## 检索
+
+- 用 `ls` 取目录内容：`ls .agents/changes/` 取活跃 change，`ls .agents/docs/milestones/` 取里程碑，`ls .agents/memory/project-model/ .agents/memory/improvements/` 取 M 和 I，`ls .agents/analysis/ .agents/runbooks/ .agents/issues/` 取产物。
+- 按主题和状态用 `grep`：条目文件以字段行开头，例如 `grep -l 'Status: active' .agents/docs/milestones/*.md`、`grep -rl '<关键词>' .agents/memory/`。
+- references 只保存目录树之外的外部指针，不登记项目内产物。
 
 ## 读取顺序
 
-- 新会话：assistant 读取 AGENTS.md → SNAPSHOT → tasks → active changes，并按问题补充相关 M/R/I 和持久化产物。
+- 新会话：assistant 读取 AGENTS.md → SNAPSHOT → tasks 与 milestones → active changes，并按问题补充相关 M/I、references 和持久化产物。
 - 当前会话中来源明确、细节仍可用且读取后未变化的信息直接复用；Skill 切换本身不触发重复读取。
 - 后续 Skill 只补读当前任务缺失的信息和实际操作对象。只有概括而缺少所需细节、来源可能变化或需要新的运行证据时，才重新读取对应权威来源。
 - Assistant 只恢复体系文档上下文，不替代 Explorer 的代码调查、Plan 的实现调查或各 Skill 对实际操作对象的检查。
@@ -29,7 +35,7 @@
 - 实施：当前 Iteration 的最新 Cycle → 目标代码和测试 → 按需 Evidence → act；不回读 Assistant 或 Explorer 来重建计划。
 - 实现 Review：当前 Cycle → 实际代码、Act Response 和要求的 Evidence → plan。
 - 操作任务：相关 Runbook。
-- 缺陷查询与复盘：issues → analysis → project-model → specs → improvements/change。
+- 缺陷查询与复盘：issues → analysis → project-model → improvements/change。
 - 查询：assistant。
 - goal 自动推进：autopilot 读产物状态并派发子代理，读取顺序同 assistant。
 - 路线规划：milestone-planner。
@@ -37,33 +43,30 @@
 
 ## Skill 职责
 
-- `openspec-assistant`：只读。
-- `openspec-milestone-planner`：规划 `MSxx` 路线，平衡工作量、验证边界和诊断边界；不创建 change。
-- `openspec-plan`：需求、BDD、实现调查、逻辑 Iteration 规划、Cycle 创建和实施 Review。
-- `openspec-act`：TDD、实施、任务自检、全量 diff Review、验证、按需 Evidence、经验候选和 Act Response。
-- `openspec-experience-recorder`：根据已发生且有证据的过程创建、更新或恢复 Runbook、Issue。
-- `openspec-docs-maintainer`：显式维护状态、M/R/I，收尾时合并行为规格，同步指定 change 结果，收尾最终 Review Result 为 `accepted` 的 change，并处理限定 R 登记。
-- `openspec-explorer`：宏观或微观探索；输出即时回答或 `.agents/analysis/`。
-- `openspec-compressor`：原地压缩，不改变状态。
-- `openspec-archivist`：清理无法满足正常收尾条件的 change，并处理其他生命周期清理和归档墓碑。
-- `openspec-autopilot`：goal 驱动调度；只读产物状态并派发白名单子代理推进工作流，自身不写入。
+- `assistant`：只读。
+- `milestone-planner`：规划 `MSxx` 路线，平衡工作量、验证边界和诊断边界；不创建 change。
+- `plan`：需求、BDD、实现调查、逻辑 Iteration 规划、Cycle 创建和实施 Review。
+- `act`：TDD、实施、任务自检、全量 diff Review、验证、按需 Evidence、经验候选和 Act Response。
+- `experience-recorder`：根据已发生且有证据的过程创建、更新或恢复 Runbook、Issue。
+- `docs-maintainer`：显式维护状态、M/I 条目和外部指针，同步指定 change 结果，收尾最终 Review Result 为 `accepted` 的 change。
+- `explorer`：宏观或微观探索；输出即时回答或 `.agents/analysis/`。
+- `compressor`：原地压缩，不改变状态。
+- `archivist`：清理无法满足正常收尾条件的 change，并处理其他生命周期清理和归档墓碑。
+- `autopilot`：goal 驱动调度；只读产物状态并派发白名单子代理推进工作流，自身不写入。
 
 ## 阶段边界
 
 - Skill 完成不构成下一阶段授权。
-- Milestone Planner 写入 roadmap 后终止，不调用 Explorer、Plan、Act 或 Maintainer。
+- Milestone Planner 写入 milestones 与路线叙述后终止，不调用 Explorer、Plan、Act 或 Maintainer。
 - Plan 完成后终止，等待用户审计和 Act 指令。
 - Act 写入反馈和 Experience Candidates 后终止，不创建经验产物、不归档、不维护全局状态。
 - Plan Review 后终止，不自动调用 Act 或 Maintainer。
-- Explorer 即时回答后终止，不调用 Maintainer。
-- Explorer 生成分析文档后，可自动调用 Maintainer 登记对应 R 引用。
-- Recorder 生成、更新或恢复 Runbook、Issue 后，可自动调用 Maintainer 创建或更新对应 R。
-- 上述自动授权只覆盖对应 R，不覆盖 M、I、tasks 或 change。
-- Maintainer 由用户直接调用时刷新 SNAPSHOT；Explorer、Recorder 的限定 R 登记不刷新 SNAPSHOT。
-- Maintainer 直接调用时除 SNAPSHOT 外只修改用户点名内容；限定 R 登记只修改 references。
+- Explorer 交付后终止，不调用其他 Skill。
+- Recorder 交付后终止，不调用其他 Skill。
+- Maintainer 由用户直接调用时刷新 SNAPSHOT；直接调用时除 SNAPSHOT 外只修改用户点名内容。
 - Act 完成不构成 Recorder 授权；只有用户单独请求或预先明确授权串联时才执行 Recorder。
 - Autopilot 接收 goal 指令即构成目标范围内阶段推进的显式授权：授权随派发注入，白名单技能的用户批准检查点在注入范围内视为批准且不降低检查标准，超出 goal 范围视为未批准。
-- Autopilot 自身不写入；子代理间的自动调用（Explorer、Recorder 的限定 R 登记）由 Autopilot 中转派发。
+- Autopilot 自身不写入，只派发子代理；子代理之间不互相调用。
 - 除上述例外，用户明确授权串联时才可继续下一阶段。
 - Explorer 的结论是 Plan 可复用的调查输入。Plan 负责检查适用性、补齐缺口并把必要事实写入当前 Cycle；Act 不沿引用链回读 Explorer Analysis。
 
@@ -72,37 +75,41 @@
 - 不改变系统可观察行为（功能语义）的修改不建 change、不开分支：默认直接在主分支执行，完成后提交，用户请求即为授权；用户要求时仍可走完整流程。
 - 改变系统可观察行为的修改必须建 change，经 plan、act 和 Review 完成；用户坚持跳过时保留原话和风险后执行。
 - 例外：简易缺陷修复满足以下全部条件时不建 change，与轻量修改同路径执行：
-  - 修复后的行为与 `openspec/specs/` 既有规格一致，修复使实现回到规格，不确立新行为语义。
   - 先建立复现测试并观察 RED，修复后 GREEN。
   - 修改限于单一目标文件和符号。
   - 活跃 change 的变更范围不涉及目标文件；涉及时按 change 处理。
-- 修复后行为偏离既有规格，或规格未覆盖该行为时，不属于简易缺陷修复，必须建 change 经 delta 合并规格。
 - 简易缺陷修复条件不满足时，缺陷按最小成本路径进入 change：同域缺陷并入活跃 change 增补 Iteration，异域缺陷或无活跃 change 时并入或新建 fix-batch change；能用既有产物承载不新建，能一个 Iteration 完成不建新 change。
 - 功能语义的判定沿用 › Plan 调查 的实质问题定义：影响行为、接口、错误语义、状态所有权、架构、范围、测试策略或 Acceptance 即改变功能语义。
-- specs 是功能语义的权威记录，直接修改 `openspec/specs/` 不属于轻量工作。
 - 纯文档、注释和格式修改无从建立先行测试，不适用"没有先行测试不变更"；涉及代码的轻量修改按 TDD 的重构分支执行：改前 GREEN，改后 GREEN；简易缺陷修复按 Bug 分支执行：复现 RED，修复 GREEN。
 
 ## 通用能力
 
-流程描述使用能力语义——任务追踪（记录 Phase、Task、Gate、状态和跳过原因）、用户决策（对需求、风险和不可逆动作取得明确选择）、文件读取（完整读取所选规则和引用）、精准编辑、命令执行（保留命令与实际结果）、并行委托（环境支持且任务可独立时使用）、变更文件操作（经 OpenSpec 集成完成 change 生命周期）。平台工具名只是适配，不改变上述语义。
+流程描述使用能力语义，平台工具名只是适配，不改变下列语义：
+
+- 任务追踪：记录 Phase、Task、Gate、状态和跳过原因。
+- 用户决策：对需求、风险和不可逆动作取得明确选择。
+- 文件读取：完整读取所选规则和引用。
+- 精准编辑：只修改相关片段。
+- 命令执行：保留命令与实际结果。
+- 并行委托：环境支持且任务可独立时使用。
+- 变更文件操作：用目录与 git 操作完成 change 生命周期。
 
 ## 信息路由
 
 - SNAPSHOT 只描述项目现在是什么：项目身份、组成、支持范围和仓库现场。
-- SNAPSHOT 不保存工作状态、操作流程、约束、原因或历史记录，也不复制其他文档的内容清单（如规格域列表、任务清单、条目摘要）；此类信息只在各自权威文档，SNAPSHOT 最多留链接。
+- SNAPSHOT 不保存工作状态、操作流程、约束、原因或历史记录，也不复制其他文档的内容概要（如任务列表、条目摘要）；此类信息只在各自权威文档，SNAPSHOT 最多留链接。
 - 其他文档只引用 SNAPSHOT，不复制当前项目描述。
-- 项目路线、稳定结果和阶段边界写 tasks，编号 `MSxx`；完成叙事只写对应 `MSxx` 的 Status 一处，不设文件级汇总段。
-- 已承诺工作写 tasks 或 change。
-- 项目规范写 project-model，编号 `Mxx`：用户发布、约束 agent 在本项目工作方式与倾向的规则；速查索引、路径表等检索元数据属 R，不设 M。
+- 项目路线、稳定结果和阶段边界写 milestones 的单条目文件，编号 `MSxx`，路线叙述与依赖图写 tasks；完成叙事只写对应 `MSxx` 的 Status 一处，不设文件级汇总段。
+- 已承诺工作写 milestone 条目、tasks 或 change。
+- 项目规范写 project-model 的条目文件，编号 `Mxx`：用户发布、约束 agent 在本项目工作方式与倾向的规则；速查路径和路径表属 R，不设 M。
 - 长期选择及其理由写 change 的 `design.md`，随 change 归档。
-- 系统当前行为写 specs 规格库；maintainer 在 change 收尾时合并增量规格。
-- 指针和检索元数据写 references，编号 `Rxx`。
-- 用户提供且未承诺的方向写 improvements，编号 `Ixx`。
+- 目录树之外的外部指针写 references，编号 `Rxx`。
+- 用户提供且未承诺的方向写 improvements 的条目文件，编号 `Ixx`。
 - 可复用的构建、测试和其他命令行操作流程写入 Runbook。
-- 已验证且可重复或高风险的操作由 Recorder 写入 Runbook，并登记 R。
-- 实施或探索中发现的实质缺陷由 Recorder 登记为 Issue，并登记 R。
+- 已验证且可重复或高风险的操作由 Recorder 写入 Runbook。
+- 实施或探索中发现的实质缺陷由 Recorder 登记为 Issue。
 - 缺陷状态与处置的权威在 issues/，调查正文留在 analysis 和 change 产物，不复制。
-- 详细调查、实验和评估写 analysis，并登记 R。
+- 详细调查、实验和评估写 analysis。
 - Cycle 的持久化日志和数据按 Iteration/Cycle 层级写入 change 内 Evidence。
 
 一项信息只有一个权威位置。其他文档使用编号或路径引用，不复制正文。
@@ -111,11 +118,12 @@ Analysis、Iteration、Cycle、Act Response、Evidence 和 Issue 可以保留采
 
 ## 记录边界
 
-- Model 只保存用户发布的现行项目规范，不保存选择历史、行为描述或检索索引。
-- tasks 的进行中、待办和阻塞由 MSxx Status 与活跃 change 表达，不设独立状态段；完成叙事只保留在对应 `MSxx` 的 Status。
-- 规格库只保存验收过的行为；计划外的已验证结论保留在 analysis，可表达为行为要求的事实随下一个 change 进入规格库。
-- Reference 不复制目标正文。
-- Improvement 只保存用户提供的未承诺方向；批准后纳入 change 或 milestone，标记 `promoted`。
+- Model 只保存用户发布的现行项目规范，不保存选择历史或行为描述。
+- tasks 的进行中、待办和阻塞由 milestone 条目的 Status 与活跃 change 表达，不设独立状态段；完成叙事只保留在对应 `MSxx` 的 Status。
+- 计划外的已验证结论保留在 analysis；可重复操作写 Runbook，缺陷写 Issue。
+- Reference 只登记外部指针，不登记项目内产物，不复制目标正文。
+- 条目文件以固定字段行开头，作为 `grep` 的检索关键词；条目归档即删除文件，git 历史保全全文。
+- Improvement 只保存用户提供的未承诺方向；批准后纳入 change 或 milestone，状态改 `promoted`。
 - Milestone Planner 创建和调整 `planned`、`ready` 的 `MSxx`；Maintainer 只同步运行状态和 change 引用。
 - Tasks 不保存未批准想法。
 - 普通测试失败、预期 RED 和 Minor finding 不创建 Issue；Issue 只收录实质缺陷（› Plan 调查）。
@@ -131,7 +139,7 @@ Analysis、Iteration、Cycle、Act Response、Evidence 和 Issue 可以保留采
 - 多种解释会改变结果时请求用户决定。
 - 不隐藏不确定性。
 - 发现比用户指示更简、更稳或成本更低的方案，且会改变范围、验收边界或用户可观察结果时，先提出方案、理由和影响，由用户选择；等价实现路径，以及 › Scope Control 方案优先序足以决定的选择，不适用本条。
-- 影响实现的假设在最近的用户决策点汇总为显式清单，供用户否决；已在场景缺口决策中批准的默认假设不重复询问。
+- 影响实现的假设在最近的用户决策点逐条列出，供用户否决；已在场景缺口决策中批准的默认假设不重复询问。
 - goal 派发语境下，以上两条由全局最优解替代：goal 范围和当前执行依据内的方案选择直接按 › Scope Control 方案优先序取全局最优，在对应产物中记录所选方案、理由和被替代方案；改变 goal 范围或验收边界的更优方案视为扩大范围，停止并回报。
 
 **Scope Control**
@@ -189,7 +197,6 @@ Plan 在制定任务前读取实际代码并记录：
 - 入口、目标符号、调用者和被调用者。
 - 数据流、状态变化、错误和并发边界。
 - 现有测试、验证命令和已有验证结果；Explorer 或前序 Iteration 已实际运行且覆盖范围未变化的结果直接引用，只在缺少可沿用的结论时运行变更前验证。
-- 相关域行为可引用 `openspec/specs/` 规格库；规格库与实际代码矛盾时记入未知项。
 - 当前行为、目标行为和影响范围。
 
 影响行为、接口或错误语义、状态所有权、架构、范围、测试策略或 Acceptance 的问题属于实质问题；局部命名、辅助函数拆分、等价控制流、可直接定位的路径变化和非阻塞 Minor finding 不属于实质问题。Plan 通过 Gate 2 阻塞实质未知项，非实质选择可留给 Act。
@@ -215,7 +222,7 @@ Plan 在制定任务前读取实际代码并记录：
 
 - Gate 1：需求、BDD、场景、范围和 change 获批。
 - Gate 2：调查、设计、任务分轮、追踪和当前轮验证均达到执行就绪；非实质未知项不阻塞。
-- Gate 3：每任务即时 Review，拦住 spec 偏离和会蔓延的缺陷；表面质量由 Plan Review 终审。
+- Gate 3：每任务即时 Review，拦住需求偏离和会蔓延的缺陷；表面质量由 Plan Review 终审。
 - Gate 4：Task Definition 的验证全部满足，完成声明基于真实运行或沿用未失效结论。
 - Gate 5：阻塞即停；三次失败后反思。
 
@@ -243,12 +250,12 @@ agent 可执行的测试和 Review 不形成边界。验证失败时保留当前
 
 ## Iteration 与 Cycle 线程
 
-- Iteration 是 change Map 中的逻辑工作单元；Cycle 是该 Iteration 内的一次 Plan、Act、Review 执行闭环。
+- Iteration 是 change Map 中的逻辑工作单元；Cycle 是该 Iteration 内一次 Plan、Act、Review 的完整执行。
 - change 目录创建时同步建立并切换到分支 `changes/<change-name>`，change 的全部产物和代码只在分支上演进；基点默认主分支，依赖另一活跃 change 时由用户显式决定。
 - 在 change 分支上写入产物的角色，交付时把本次写入提交到该分支；Act 在 Act Response 状态确定后提交本 Cycle 的全部改动。
-- Maintainer 在 change 分支上完成规格合并、归档和状态同步后，以 `--no-ff` merge 合回主分支并删除该分支；收尾授权覆盖 merge 动作。
-- 无法正常收尾的 change，Archivist 只把 change 文档取到主分支归档，再删除该分支；代码不进入主分支，提交由用户完成。
-- analysis、Runbook、Issue、M/R/I 以及 tasks 和 SNAPSHOT 均为项目级产物，其独立写入发生在主分支；change 分支上只写 change 自身产物与收尾同步。
+- Maintainer 在 change 分支上同步状态并提交收尾改动，`git rm -r .agents/changes/<name>` 提交删除后，以 `--no-ff` merge 合回主分支并删除该分支；收尾授权覆盖 merge 动作。change 目录由此退出主分支，全文保留在 merge 提交的第二父中（`git show <merge>^2:.agents/changes/<name>/<file>`）。
+- 无法正常收尾的 change，Archivist 分支仍在时先把 change 文档取到主分支，再删除该分支；内容留在 git 历史中，代码不进入主分支，提交由用户完成。
+- analysis、Runbook、Issue、M/I 条目，以及 tasks、milestones 和 SNAPSHOT，均为项目级产物，其独立写入发生在主分支；change 分支上只写 change 自身产物与收尾同步。
 - 分支操作不使用 rebase、force-push 等历史改写。
 - Plan 在 change `tasks.md` 中把全部任务分配到工作量适中、可独立验证和诊断的 Iteration，只展开当前 Iteration 目录和当前 Cycle。
 - 每个 change 从 `iterations/000-initial/000-initial.md` 开始；每个后续 Iteration 也从本目录的 `000-initial.md` 开始。
@@ -268,7 +275,7 @@ agent 可执行的测试和 Review 不形成边界。验证失败时保留当前
 - Act Response 记录有证据的 Runbook、Issue 候选；没有则写 `None`。
 - 当前 change 范围外的实质缺陷，Plan 在 Plan Review 或计划交付中、Act 在 Act Response 中作为 Issue 候选报告，只报告不登记；Issue 的建立、关闭与重开由 Recorder 按用户指令执行。
 - Act Response 状态为 `reported` 或 `blocked`；blocked 经用户解除后继续，完成时改为 `reported`。
-- 计划偏差或 `required` Evidence 不再满足白名单、必要性或可采集性时，Act 写阻塞交接，将 Response 改为 `blocked`，并按需保存 `act-added / BLOCKED` Evidence。
+- 计划偏差或 `required` Evidence 不再满足白名单要求、必要性不成立或当前采集不到时，Act 写阻塞交接，将 Response 改为 `blocked`，并按需保存 `act-added / BLOCKED` Evidence。
 - 用户解决阻塞并要求继续时，Act 追加阻塞恢复，保留原阻塞交接，再恢复当前 Cycle。
 - Review 保持 `pending` 且没有后继 Cycle 时，Plan 和 Act 可分别覆盖自己的区域为最新完整状态；得出最终结论或创建后继 Cycle 后，Cycle 冻结。Plan Context 始终不可改写。
 - Act 只在用户明确要求、结果无法低成本复现、一次性环境即将消失、Issue/Blocker 需要保留现场，或摘要会丢失决定性结构时创建 `evidence/<iteration>/<cycle>/`。
@@ -320,7 +327,7 @@ Persisted Evidence 默认省略（`none`，无需论证）。设为 `required` �
 
 禁止使用“应该、大概、基本完成”替代证据。
 
-change 结构自检覆盖：tasks 状态与实际完成一致，specs、design 与已实现行为一致，Iteration 与 Cycle 文件齐全，`Review Result` 与流程状态一致。
+change 结构自检覆盖：tasks 状态与实际完成一致，design 与已实现行为一致，Iteration 与 Cycle 文件齐全，`Review Result` 与流程状态一致。
 
 ## 三次失败
 

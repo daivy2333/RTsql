@@ -1,4 +1,0 @@
-schema: spec-driven
-created: 2026-11-25
-goal: 派生密钥可以在限期内免重复输入，并能查看、写入和删除。--password-file 与现有 --key、RTSQL_KEY
-  一样可以打开加密库。页加密格式不变。

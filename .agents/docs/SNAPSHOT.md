@@ -4,6 +4,10 @@
 
 RTsql（**v0.2.0**）— 异步协程驱动的高性能嵌入式关系型数据库。以 Tokio 无栈协程为调度核心，实现轻量、便捷、高效的现代数据库系统。
 
+- **用途**：以单库文件承载关系型数据，提供 one-shot CLI、生命周期子命令、嵌入式库 API 与可选的 PG/JSON 网络协议。
+- **范围**：SQL 解析与计划、火山执行器、B-Tree 与数据页存储、MVCC 事务与 WAL 恢复、catalog 持久化与 DDL 演进、二级索引、跨库 ATTACH、可选加密、统一分级诊断。不是分布式数据库，不提供多写者并发模型。
+
+
 ## 技术栈
 
 - **语言**: Rust 2021 edition
@@ -60,7 +64,6 @@ RTsql（**v0.2.0**）— 异步协程驱动的高性能嵌入式关系型数据�
 - **写盘失败状态**：被驱逐页内容已落盘或仍在池内可取回；写盘失败按页记录，并在该页后续一次成功写入后移出失败集合。
 - **旧格式与 dump 兼容**：按目录行布局代际（G1/G2/G3）支持旧库打开、查询与写入；旧 dump 可恢复到当前库且行数据等价；范围外输入给出定位到语句的拒绝与迁移路径。
 - **可选加密**：Argon2id 密钥派生与页级 AES-256-GCM；`--key`、`--password-file` 与 `RTSQL_KEY`，以及派生密钥限期缓存和 `key set/remove/status`。加密库新写入的 WAL 帧和 checkpoint 位点已密封；明文库的 `.wal` 与 `.checkpoint` 仍是明文。
-- **系统行为**：以 `openspec/specs/` 的行为规格为权威，本节只描述支持范围，不复制行为规格正文。
 
 ## 主要模块边界
 
@@ -92,37 +95,34 @@ RTsql（**v0.2.0**）— 异步协程驱动的高性能嵌入式关系型数据�
 - 集成测试: `tests/`（171 个 `tests/*.rs`；分批串行执行约束见 project-model M19）
 - 单元测试: 各文件内 `#[cfg(test)]`
 - 基准测试: `benches/`（12 套：micro / concurrent / cache / scale / index_key_encoding / sqlite_compare / data_scan / wal_group_commit / tx_id / visibility / buffer_pool_concurrency / pipeline_stages）
-- OpenSpec: `openspec/`（行为规格见 `openspec/specs/`）
 - 安装脚本: `install.sh`
 - 交叉构建脚本: `build-riscv64-musl.sh`（RISC-V 64 musl 固定 target；产物输出 `dist/`，Git 忽略）
 - 用户文档: `README.md`、`README.zh-CN.md`、`rtsql-docs/SKILL.md`
-- 状态文档: `.agents/docs/`
+- 状态文档: `.agents/docs/`（SNAPSHOT、tasks 与 milestones）
+- 项目模型: `.agents/memory/project-model/`（Mxx）
+- 外部指针与源码速查: `.agents/memory/references.md`（Rxx）
+- 未承诺方向: `.agents/memory/improvements/`（Ixx）
 - 分析: `.agents/analysis/`（按需）
 - Runbook: `.agents/runbooks/`（按需）
 - Issue: `.agents/issues/`（按需）
-- Legacy carrier: `.agents/legacy/`
 
 ## 支持平台
 
 - 当前开发与验证: Linux x86_64
 - 安装脚本目标: Linux / macOS
-- AI 平台: Claude Code、Codex、OpenCode
+- 交叉构建 target: RISC-V 64 musl
 
 ## 仓库现场
 
 - **分支**: master
-- **提交基线**: 71801a0ccfbda8e6d662a9f762b508233224da60
-- **ahead of origin**: 24
-- **工作区**: 干净。`openspec/changes/` 下无活跃 change。最新归档 `openspec/changes/archive/2026-11-25-ms57-key-cache-and-input/`。
-- **最新 tag**: 无
+- **工作区**: 无未提交改动。
 
 ## 权威文档
 
 - 公共规则：`AGENTS.md`。
-- 任务与路线：`.agents/docs/tasks.md`。
-- 项目规范：`.agents/memory/project-model.md`（Mxx）。
-- 检索元数据：`.agents/memory/references.md`（Rxx）。
-- 未承诺方向：`.agents/memory/improvements.md`（Ixx）。
-- 行为规格：`openspec/specs/`。
-- 变更：`openspec/changes/`（当前无活跃 change；已完成 change 在 `openspec/changes/archive/`）。
-- 历史迁移 carrier：`.agents/legacy/2026-08-25-openspec-init-migration/`。
+- 任务与路线：`.agents/docs/tasks.md`、`.agents/docs/milestones/`。
+- 项目模型：`.agents/memory/project-model/`（Mxx）。
+- 外部指针：`.agents/memory/references.md`（Rxx）。
+- 未承诺方向：`.agents/memory/improvements/`（Ixx）。
+- 运行手册：`.agents/runbooks/`。
+- 缺陷记录：`.agents/issues/`。
