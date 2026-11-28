@@ -966,18 +966,29 @@ async fn diagnostic_wal_parse() {
 
 // ---- T05 Iteration 000：入口子命令分发（MS10-T05） ----
 
-/// 主命令缺 SQL 参数：退出 2（T1 前由 clap 自动承接；T1 后由手动 usage
-/// 分支承接同一退出码——行为保持见证，非 RED 项）。
+/// ms58 T2：`rtsql <db>` 不带 SQL 进入会话。库不存在时按打开失败处理：
+/// exit 1，stderr 指引 `rtsql new`，不落库文件。stdin 为空设备，会话读
+/// 到 EOF 即退出（打开失败发生在读输入之前）。
 #[test]
-fn test_missing_sql_arg_exit_2() {
+fn db_without_sql_enters_session() {
     let dir = fixture();
     let out = run_cli(dir.path(), &["app"]);
     assert_eq!(
         out.code,
-        Some(2),
+        Some(1),
         "stdout: {:?} stderr: {:?}",
         out.stdout,
         out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("database 'app' does not exist; create it first with: rtsql new app"),
+        "stderr: {:?}",
+        out.stderr
+    );
+    assert!(
+        !dir.path().join("db/app.db").exists(),
+        "missing database must not be created"
     );
 }
 

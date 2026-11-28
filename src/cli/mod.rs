@@ -5,6 +5,7 @@ mod key_cache;
 pub mod lifecycle;
 pub mod render;
 pub mod resolve;
+mod session;
 
 use crate::database::Database;
 use crate::parser::planner::{
@@ -22,10 +23,11 @@ use crate::transaction::IsolationLevel;
 use crate::transaction::TransactionSession;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use render::{render, OutputKind, QueryPayload};
+use sqlparser::ast::Statement;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -273,22 +275,56 @@ enum FormatArg {
 pub async fn run() -> ExitCode {
     let args = CliArgs::parse();
     let status = execute_command(&args).await;
-    emit_error_status(args.format, &status);
+    render_error(&mut GlobalStreams, kind(args.format), &status);
     ExitCode::from(&status)
 }
 
-/// T7（change 2026-10-04-external-review-gaps R7/S27–S29）：错误终态渲染分叉。
-/// JSON 模式（`kind(format)` 既有单点判定）以**单行 JSON 对象**发射 stderr
+/// ms58 T2（design D5）：输出汇。one-shot 的工作 future 要求 `Send`，而
+/// `StdoutLock<'_>` 不是 `Send`，输出不能持锁跨 `.await`——每次写入短暂
+/// 加锁，与现有 `emit_stdout` / `emit_stderr` 行为相同。生命周期子命令与
+/// key_cache 继续直接用 `emit_stdout` / `emit_stderr`。
+trait CliStreams: Send {
+    /// 文本加换行写 stdout 并 flush；失败返回现状的错误文案。
+    fn stdout(&mut self, text: &str) -> Result<(), String>;
+    /// 文本原样写 stdout 并 flush，不加换行（提示符用）。
+    fn stdout_raw(&mut self, text: &str) -> Result<(), String>;
+    /// 消息加换行写 stderr，忽略写入错误。
+    fn stderr(&mut self, message: &str);
+}
+
+/// 产品实现：每次写入时短暂加锁。
+struct GlobalStreams;
+
+impl CliStreams for GlobalStreams {
+    fn stdout(&mut self, text: &str) -> Result<(), String> {
+        emit_stdout(text)
+    }
+    fn stdout_raw(&mut self, text: &str) -> Result<(), String> {
+        let mut stdout = std::io::stdout();
+        stdout
+            .write_all(text.as_bytes())
+            .and_then(|_| stdout.flush())
+            .map_err(|e| format!("write to stdout failed: {}", e))
+    }
+    fn stderr(&mut self, message: &str) {
+        emit_stderr(message);
+    }
+}
+
+/// ms58 T2（design D5）：错误终态渲染分叉，接管原 `emit_error_status` 的
+/// 正文（T7，change 2026-10-04-external-review-gaps R7/S27–S29）。
+/// JSON 模式（`kind` 既有单点判定）以**单行 JSON 对象**发射 stderr
 /// ——`{"error":"<消息文本，不含 suffix>","sqlstate":"<code>"}`，sqlstate
 /// 未知时省略字段；其余模式（table/csv/tsv 与未指定）文本行尾追加
 /// ` [SQLSTATE xxxx]`（存在时）。消息文本与退出码矩阵零变化；非错误输出
 /// （含 Signaled 无消息形态）不经本函数；生命周期子命令的运行中报告
-/// （dump 告警 / check 报告 / delete 报告）不经本通道。
-fn emit_error_status(format: Option<FormatArg>, status: &ExitStatus) {
+/// （dump 告警 / check 报告 / delete 报告）不经本通道。会话两种模式的失败
+/// 渲染都经本函数。
+fn render_error(io: &mut dyn CliStreams, output_kind: OutputKind, status: &ExitStatus) {
     let Some(message) = status.message() else {
         return;
     };
-    if matches!(kind(format), OutputKind::Json) {
+    if matches!(output_kind, OutputKind::Json) {
         let mut obj = serde_json::Map::new();
         obj.insert(
             "error".to_string(),
@@ -300,11 +336,11 @@ fn emit_error_status(format: Option<FormatArg>, status: &ExitStatus) {
                 serde_json::Value::String(code.to_string()),
             );
         }
-        emit_stderr(&serde_json::Value::Object(obj).to_string());
+        io.stderr(&serde_json::Value::Object(obj).to_string());
     } else if let Some(code) = status.sqlstate() {
-        emit_stderr(&format!("{message} [SQLSTATE {code}]"));
+        io.stderr(&format!("{message} [SQLSTATE {code}]"));
     } else {
-        emit_stderr(message);
+        io.stderr(message);
     }
 }
 
@@ -364,14 +400,15 @@ async fn execute_command(args: &CliArgs) -> ExitStatus {
         );
     }
     // 开库命令在 `new` 创建父目录和任何 open 之前解析口令。list、delete、
-    // completions、`key remove` 和 `key status` 不解析。主命令缺参时不读密码文件。
-    // `:memory:` 的密钥通道拒绝也在读文件之前，主命令与 import 共用同一判定。
+    // completions、`key remove` 和 `key status` 不解析。主命令缺库名时不读
+    // 密码文件；只给库名的会话形态照常解析（ms58 T2）。`:memory:` 的密钥
+    // 通道拒绝也在读文件之前，主命令（含会话形态）与 import 共用同一判定。
     let password = match &args.command {
         Some(Command::List | Command::Delete { .. } | Command::Completions { .. }) => None,
         Some(Command::Key {
             action: KeyCommand::Remove { .. } | KeyCommand::Status { .. },
         }) => None,
-        None if args.db.is_none() || args.sql.is_none() => None,
+        None if args.db.is_none() => None,
         None if args.db.as_deref() == Some(MEMORY_DB) && memory_key_channel_present(args) => {
             return memory_key_usage();
         }
@@ -528,7 +565,9 @@ fn resolve_password(
         Err(std::env::VarError::NotUnicode(_)) => Err(ExitStatus::General(
             "RTSQL_KEY is not valid Unicode".to_string(),
         )),
-        Ok(value) if value.is_empty() => Err(ExitStatus::Usage("key must not be empty".to_string())),
+        Ok(value) if value.is_empty() => {
+            Err(ExitStatus::Usage("key must not be empty".to_string()))
+        }
         Ok(value) => Ok(Some(value)),
     }
 }
@@ -624,54 +663,33 @@ fn lifecycle_db_target(command: &Command) -> Option<&str> {
     }
 }
 
-/// 主命令臂：db/sql 任一缺失 → 手动 usage（exit 2）；合法输入走既有全链路。
-/// `lock_wait` 由 `execute_command` 单点解析（flag > RTSQL_BUSY_TIMEOUT）传入，
-/// 本臂不再自行读取环境变量。
+/// 主命令臂：缺库名 → 手动 usage（exit 2）；只给库名（无 SQL）→ 会话
+/// （ms58 T2）；`db + sql` 走既有 one-shot 全链路。`lock_wait` 由
+/// `execute_command` 单点解析（flag > RTSQL_BUSY_TIMEOUT）传入，本臂不再
+/// 自行读取环境变量。
 async fn execute_main_command(
     args: &CliArgs,
     key: Option<&str>,
     lock_wait: Option<Duration>,
 ) -> ExitStatus {
-    let (db, sql) = match (&args.db, &args.sql) {
-        (Some(db), Some(sql)) => (db, sql),
-        _ => {
-            return ExitStatus::Usage(
-                "missing <db> and/or <sql>; usage: rtsql <db> <sql> (or `rtsql --help`)"
-                    .to_string(),
-            )
-        }
+    let db = match args.db.as_deref() {
+        Some(db) => db,
+        None => return ExitStatus::Usage(
+            "missing <db>; usage: rtsql <db> <sql> (or rtsql <db> for a session; or rtsql --help)"
+                .to_string(),
+        ),
     };
-    // MS26 T4（`in-memory-database` R1/R3）：`:memory:` 特判在名称解析之前——
-    // 该实参不解析为文件、不取文件锁、不产生任何伴生文件。密钥通道拒绝在
-    // `execute_command` 读密码文件之前完成；`--readonly`（只读语义面向文件库
-    // 的共享锁）仍在这里点名拒绝 exit 2。守卫早于 open，故拒绝路径零副作用。
-    let memory = db == MEMORY_DB;
-    if memory && args.readonly {
-        return ExitStatus::Usage(format!(
-            "{MEMORY_DB} does not support --readonly (read-only sessions open a file-backed database)"
-        ));
-    }
-    let db_path = if memory {
-        Path::new(MEMORY_DB).to_path_buf()
-    } else {
-        let path = match resolve::resolve_db_path(db) {
-            Ok(path) => path,
-            Err(e) => return ExitStatus::General(e),
-        };
-        // Iter 002 T10（change 2026-09-30-catalog-durability-and-cli-surface）：
-        // 主命令显式开库——路径解析后、打开前校验存在性，缺失 exit 1 并指引
-        // `rtsql new`，零文件创建（`FileStorage::open` 的 create 语义保持不变，
-        // lib 与生命周期子命令不受影响；`:memory:` 不解析为文件，天然豁免）。
-        if !path.exists() {
-            return ExitStatus::General(format!(
-                "database '{db}' does not exist; create it first with: rtsql new {db}"
-            ));
-        }
-        path
+    let sql = match args.sql.as_deref() {
+        Some(sql) => sql,
+        None => return execute_session_command(db, args, key, lock_wait).await,
+    };
+    let (db_path, memory) = match resolve_main_db_path(db, args.readonly) {
+        Ok(resolved) => resolved,
+        Err(status) => return status,
     };
     // sql/format/key 按值捕获：work future 拥有它们，满足 for<'a> 的 HRTB 工厂约束。
     // 口令已在分派前解析，ATTACH 捕获的是同一份，不再读环境变量或密码文件。
-    let sql = sql.clone();
+    let sql = sql.to_string();
     let format = args.format;
     let attach_key = key.map(str::to_owned);
     let readonly = args.readonly;
@@ -700,6 +718,92 @@ async fn execute_main_command(
         sigterm_future,
     )
     .await
+}
+
+/// ms58 T2（design D8）：主命令两条入口（one-shot 与会话）共用的库路径
+/// 解析——`:memory:` 与只读的互斥、名称解析、存在性检查，文案不变。
+/// 返回 `(路径, 是否内存库)`。
+fn resolve_main_db_path(db: &str, readonly: bool) -> Result<(PathBuf, bool), ExitStatus> {
+    // MS26 T4（`in-memory-database` R1/R3）：`:memory:` 特判在名称解析之前——
+    // 该实参不解析为文件、不取文件锁、不产生任何伴生文件。密钥通道拒绝在
+    // `execute_command` 读密码文件之前完成；`--readonly`（只读语义面向文件库
+    // 的共享锁）点名拒绝 exit 2。守卫早于 open，故拒绝路径零副作用。
+    let memory = db == MEMORY_DB;
+    if memory && readonly {
+        return Err(ExitStatus::Usage(format!(
+            "{MEMORY_DB} does not support --readonly (read-only sessions open a file-backed database)"
+        )));
+    }
+    let db_path = if memory {
+        Path::new(MEMORY_DB).to_path_buf()
+    } else {
+        let path = match resolve::resolve_db_path(db) {
+            Ok(path) => path,
+            Err(e) => return Err(ExitStatus::General(e)),
+        };
+        // Iter 002 T10（change 2026-09-30-catalog-durability-and-cli-surface）：
+        // 主命令显式开库——路径解析后、打开前校验存在性，缺失 exit 1 并指引
+        // `rtsql new`，零文件创建（`FileStorage::open` 的 create 语义保持不变，
+        // lib 与生命周期子命令不受影响；`:memory:` 不解析为文件，天然豁免）。
+        if !path.exists() {
+            return Err(ExitStatus::General(format!(
+                "database '{db}' does not exist; create it first with: rtsql new {db}"
+            )));
+        }
+        path
+    };
+    Ok((db_path, memory))
+}
+
+/// ms58 T2（design D8）：会话入口。与 one-shot 共用路径解析（D8 的
+/// `resolve_main_db_path`）、打开（`open_with_env`）与收尾（`finish`）；
+/// 信号源一对贯穿打开阶段与整个循环（design D7）。本任务的会话骨架只把
+/// stdin 读到 EOF，不执行语句。
+async fn execute_session_command(
+    db: &str,
+    args: &CliArgs,
+    key: Option<&str>,
+    lock_wait: Option<Duration>,
+) -> ExitStatus {
+    let (db_path, memory) = match resolve_main_db_path(db, args.readonly) {
+        Ok(resolved) => resolved,
+        Err(status) => return status,
+    };
+    // 一对持久信号源先于打开创建（design D7）：tokio 注册的 libc 处理器一旦
+    // 装上不再注销，打开阶段与循环共用同一对流，两对流之间的信号不丢失。
+    let mut sigint = session::os_signal(session::SignalKind::Interrupt);
+    let mut sigterm = session::os_signal(session::SignalKind::Terminate);
+    let mut input = session::spawn_stdin_reader();
+    let interactive = std::io::stdin().is_terminal();
+    let db = match open_with_env(&db_path, key, args.readonly, memory, lock_wait, async {
+        tokio::select! {
+            _ = sigterm.wait() => ExitStatus::Signaled(15),
+            _ = sigint.wait() => ExitStatus::Signaled(2),
+        }
+    })
+    .await
+    {
+        Ok(db) => db,
+        Err(status) => return status,
+    };
+    let mut attach_session = AttachSession::default();
+    let kind = kind(args.format);
+    let mut streams = GlobalStreams;
+    let io: &mut (dyn CliStreams + Send) = &mut streams;
+    let status = session::run_session(
+        &db,
+        &mut attach_session,
+        key,
+        lock_wait,
+        kind,
+        interactive,
+        &mut input,
+        &mut *sigint,
+        &mut *sigterm,
+        io,
+    )
+    .await;
+    finish(&db, &mut attach_session, status, io).await
 }
 
 /// 信号 future（SIGINT/SIGTERM）；每个 select 阶段生成新实例。
@@ -805,28 +909,18 @@ async fn execute_command_inner(
     .await
 }
 
-/// MS26 T1/T4：带打开模式的两阶段编排——`readonly` 为真时经
-/// `Database::open_readonly_with_key` 取 advisory 共享锁打开（缺失文件拒绝、
-/// WAL 未决拒绝）；`in_memory` 为真时经 `Database::open_in_memory` 打开（无文件、
-/// 无锁，`db_path` 只用于错误文案）；否则走既有 `open_with_key`（行为逐字节
-/// 不变）。参数达 8 个（MS28 busy-timeout 通道穿线后）——编排面参数均为
-/// 调用方直传的独立通道，bundling 只会引入间接层，按项目先例 allow。
-#[allow(clippy::too_many_arguments)]
-async fn execute_command_inner_mode(
+/// ms58 T2（design D8）：阶段 1 打开（与 `aborted` 竞争），成功后应用 WAL
+/// 水位与查询内存上限两个环境通道；失败走 `open_error_status`。one-shot 与
+/// 会话共用。取消安全与现状一致：打开阶段取消与 kill -9 mid-recovery 等价
+/// （恢复从不截断 WAL，位点重放收敛）。
+async fn open_with_env(
     db_path: &Path,
     key: Option<&str>,
     readonly: bool,
     in_memory: bool,
     lock_wait: Option<Duration>,
-    work: impl for<'a> FnOnce(&'a Database, &'a mut AttachSession) -> WorkFuture<'a> + Send,
-    signal_int: impl Fn() -> SignalFuture + Send,
-    signal_term: impl Fn() -> SignalFuture + Send,
-) -> ExitStatus {
-    // MS25 T11：阶段 1 的信号 future 在 select 之前构造——处理器安装发生在
-    // 构造期（`signal()` 同步注册），因而早于 `Database::open_with_key` 的第一次
-    // 轮询及其同步前缀（文件锁获取）。阶段 2 仍按工厂生成新实例。
-    let phase1_sigint = signal_int();
-    let phase1_sigterm = signal_term();
+    aborted: impl Future<Output = ExitStatus>,
+) -> Result<Database, ExitStatus> {
     // MS28 T1：`lock_wait` 预算穿线三 open 臂——独占与只读共享锁两侧同款
     // 等待（`database-file-lock` R1 MODIFIED）；memory 臂无文件锁，不消费。
     let open = async {
@@ -839,10 +933,9 @@ async fn execute_command_inner_mode(
     let db = tokio::select! {
         opened = open => match opened {
             Ok(db) => db,
-            Err(e) => return open_error_status(db_path, e),
+            Err(e) => return Err(open_error_status(db_path, e)),
         },
-        _ = phase1_sigint => return ExitStatus::Signaled(2),
-        _ = phase1_sigterm => return ExitStatus::Signaled(15),
+        status = aborted => return Err(status),
     };
 
     // MS26 T5/T6（`wal-auto-checkpoint` R2）：水位 env 通道的单点应用位——
@@ -860,26 +953,27 @@ async fn execute_command_inner_mode(
         db.set_query_memory_limit(bytes);
     }
 
-    // MS20-T02（design D3）：附加库注册表由取消边界外的编排器持有——work 只
-    // 借用。正常结束、SQL/输出错误与信号取消三条退出路径都在此处统一关闭
-    // 全部已注册附加库，再走原主库 close；此前提前 return 绕过尾部关闭的
-    // 缺陷随之闭合（一期只读无脏页时零工作守卫使 close 无操作）。
-    let mut attach_session = AttachSession::default();
+    Ok(db)
+}
 
-    let mut status = tokio::select! {
-        result = work(&db, &mut attach_session) => result,
-        _ = signal_int() => ExitStatus::Signaled(2),
-        _ = signal_term() => ExitStatus::Signaled(15),
-    };
-
+/// ms58 T2（design D8）：收尾共用——关闭全部已注册附加库，再关主库，
+/// 退出码映射与现状一致。one-shot 与会话共用；收尾期间的 stderr 报告经
+/// 输出汇（文案不变）。
+async fn finish(
+    db: &Database,
+    attach_session: &mut AttachSession,
+    status: ExitStatus,
+    io: &mut (dyn CliStreams + Send),
+) -> ExitStatus {
     // 关闭全部已注册附加库：逐个 await，任何一次失败不跳过后续。首个失败
     // 成为退出消息（执行成功 → exit 1，点名别名）；已有 SQL/锁/密钥/信号
     // 状态保留其退出码，关闭失败仅 stderr 报告。
-    if let Some(message) = close_attached_databases(&mut attach_session).await {
+    let mut status = status;
+    if let Some(message) = close_attached_databases(attach_session, io).await {
         status = match status {
             ExitStatus::Success => ExitStatus::General(message),
             other => {
-                emit_stderr(&message);
+                io.stderr(&message);
                 other
             }
         };
@@ -892,7 +986,7 @@ async fn execute_command_inner_mode(
         Err(e) => match status {
             ExitStatus::Success => ExitStatus::General(format!("close failed: {}", e)),
             ExitStatus::Signaled(signum) => {
-                emit_stderr(&format!("close failed: {}", e));
+                io.stderr(&format!("close failed: {}", e));
                 ExitStatus::Signaled(signum)
             }
             other => other,
@@ -900,15 +994,70 @@ async fn execute_command_inner_mode(
     }
 }
 
+/// MS26 T1/T4：带打开模式的两阶段编排——`readonly` 为真时经
+/// `Database::open_readonly_with_key` 取 advisory 共享锁打开（缺失文件拒绝、
+/// WAL 未决拒绝）；`in_memory` 为真时经 `Database::open_in_memory` 打开（无文件、
+/// 无锁，`db_path` 只用于错误文案）；否则走既有 `open_with_key`（行为逐字节
+/// 不变）。打开与收尾经 D8 的 `open_with_env` / `finish`（ms58 T2）。
+/// 参数达 8 个（MS28 busy-timeout 通道穿线后）——编排面参数均为
+/// 调用方直传的独立通道，bundling 只会引入间接层，按项目先例 allow。
+#[allow(clippy::too_many_arguments)]
+async fn execute_command_inner_mode(
+    db_path: &Path,
+    key: Option<&str>,
+    readonly: bool,
+    in_memory: bool,
+    lock_wait: Option<Duration>,
+    work: impl for<'a> FnOnce(&'a Database, &'a mut AttachSession) -> WorkFuture<'a> + Send,
+    signal_int: impl Fn() -> SignalFuture + Send,
+    signal_term: impl Fn() -> SignalFuture + Send,
+) -> ExitStatus {
+    // MS25 T11：阶段 1 的信号 future 在 select 之前构造——处理器安装发生在
+    // 构造期（`signal()` 同步注册），因而早于 `Database::open_with_key` 的第一次
+    // 轮询及其同步前缀（文件锁获取）。阶段 2 仍按工厂生成新实例。
+    let phase1_sigint = signal_int();
+    let phase1_sigterm = signal_term();
+    let db = match open_with_env(db_path, key, readonly, in_memory, lock_wait, async move {
+        tokio::select! {
+            _ = phase1_sigint => ExitStatus::Signaled(2),
+            _ = phase1_sigterm => ExitStatus::Signaled(15),
+        }
+    })
+    .await
+    {
+        Ok(db) => db,
+        Err(status) => return status,
+    };
+
+    // MS20-T02（design D3）：附加库注册表由取消边界外的编排器持有——work 只
+    // 借用。正常结束、SQL/输出错误与信号取消三条退出路径都由 `finish` 统一
+    // 关闭全部已注册附加库，再走原主库 close。
+    let mut attach_session = AttachSession::default();
+
+    let status = tokio::select! {
+        result = work(&db, &mut attach_session) => result,
+        _ = signal_int() => ExitStatus::Signaled(2),
+        _ = signal_term() => ExitStatus::Signaled(15),
+    };
+
+    let mut streams = GlobalStreams;
+    let io: &mut (dyn CliStreams + Send) = &mut streams;
+    finish(&db, &mut attach_session, status, io).await
+}
+
 /// MS20-T02（design D3）：关闭全部已注册附加库（逐个 await，全部尝试）。
 /// 返回首个关闭失败的点名消息（含别名与原错误），无失败返回 `None`。
-async fn close_attached_databases(session: &mut AttachSession) -> Option<String> {
+/// 后续失败只经输出汇写 stderr（ms58 T2：文案不变）。
+async fn close_attached_databases(
+    session: &mut AttachSession,
+    io: &mut (dyn CliStreams + Send),
+) -> Option<String> {
     let mut first_failure: Option<String> = None;
     for (alias, attached) in session.dbs.iter() {
         if let Err(e) = attached.close().await {
             let message = format!("close failed: attached database '{alias}': {e}");
             match &first_failure {
-                Some(_) => emit_stderr(&message),
+                Some(_) => io.stderr(&message),
                 None => first_failure = Some(message),
             }
         }
@@ -1012,6 +1161,148 @@ fn attach_open_failure(path: &Path, e: StorageError) -> AttachFailure {
     }
 }
 
+/// ms58 T4（design D4）：单条语句执行所需的会话级上下文。
+struct StatementContext<'a> {
+    db: &'a Database,
+    kind: OutputKind,
+    key: Option<&'a str>,
+    lock_wait: Option<Duration>,
+    attach_session: &'a mut AttachSession,
+}
+
+/// ms58 T4（design D4）：单条语句的失败分类。文案由调用方按各自的失败
+/// 策略包装；本枚举不携带语句定位。
+enum StatementFailure {
+    /// 错误文本（不带语句定位）与 SQLSTATE。
+    Sql(String, Option<String>),
+    Locked(String),
+    InvalidKey(String),
+    /// stdout 写入失败。
+    Output(String),
+}
+
+/// ms58 T4（design D4）：单条语句的执行与渲染——ATTACH、事务语句、普通
+/// 语句三分派与渲染从 `run_sql` 循环体原样提取，one-shot 与会话共用。
+/// 不回滚事务，也不包装失败文案——回滚与包装是调用方的失败策略。
+/// 返回该语句是否经过语句管道：普通语句为 true，ATTACH 与事务语句为 false。
+async fn execute_statement(
+    ctx: &mut StatementContext<'_>,
+    stmt: &Statement,
+    tx_session: &mut TransactionSession,
+    io: &mut (dyn CliStreams + Send),
+) -> Result<bool, StatementFailure> {
+    // MS20 T1：ATTACH 会话注册臂——不经 `TransactionSession`，与 MS11-T02
+    // 三分派互斥（非 ATTACH 语句恒 `Ok(None)`），既有分派逐字节不变。
+    match classify_attach_statement(stmt) {
+        Ok(Some(info)) => {
+            return match attach_database(
+                ctx.attach_session,
+                &info,
+                ctx.key,
+                ctx.db.is_readonly(),
+                ctx.lock_wait,
+            )
+            .await
+            {
+                Ok(()) => {
+                    // D4 同构：注册语句无行集，渲染 Affected(0)
+                    io.stdout(&render(ctx.kind, &[], &QueryPayload::Affected(0)))
+                        .map_err(StatementFailure::Output)?;
+                    Ok(false)
+                }
+                Err(failure) => match failure {
+                    // ATTACH 打开失败无 SQLSTATE 分类（既有文本面）。
+                    AttachFailure::Sql(text) => Err(StatementFailure::Sql(text, None)),
+                    AttachFailure::Locked(text) => Err(StatementFailure::Locked(text)),
+                    AttachFailure::InvalidKey(text) => Err(StatementFailure::InvalidKey(text)),
+                },
+            };
+        }
+        Ok(None) => {}
+        Err(e) => {
+            // T7：ATTACH 分类错误携 SQLSTATE（PlanError 分类面）。
+            return Err(StatementFailure::Sql(
+                e.to_string(),
+                Some(e.sqlstate().to_string()),
+            ));
+        }
+    }
+
+    match classify_transaction_statement(stmt) {
+        Ok(Some(tx_kind)) => {
+            let outcome = match tx_kind {
+                TxStatementKind::Begin => tx_session.begin(ctx.db).await,
+                TxStatementKind::Commit => tx_session.commit(ctx.db).await,
+                TxStatementKind::Rollback => tx_session.rollback(ctx.db).await,
+            };
+            return match outcome {
+                // D4：事务语句无行集，直接渲染 Affected(0)（与 DDL 同构形状）
+                Ok(()) => {
+                    io.stdout(&render(ctx.kind, &[], &QueryPayload::Affected(0)))
+                        .map_err(StatementFailure::Output)?;
+                    Ok(false)
+                }
+                // 会话事务操作失败为纯文本，无 SQLSTATE 分类。
+                Err(message) => Err(StatementFailure::Sql(message, None)),
+            };
+        }
+        Ok(None) => {}
+        Err(e) => {
+            // T7：事务语句分类错误携 SQLSTATE（PlanError 分类面）。
+            return Err(StatementFailure::Sql(
+                e.to_string(),
+                Some(e.sqlstate().to_string()),
+            ));
+        }
+    }
+
+    // MS20 T2：跨库路由上下文随语句穿线——计划期判定哪些限定名
+    // 解析到附加库，执行期据此取库。注册表为空时与既有路径等价。
+    let route = AttachRoute::new(ctx.attach_session.dbs.clone());
+    let mut routed = RoutedTables::new();
+    let statement_text = stmt.to_string();
+    let (columns, response) =
+        match plan_stage_routed(ctx.db, &statement_text, stmt, Some(&route), &mut routed).await {
+            Ok(plan) => {
+                let columns = PlanBuilder::new().get_plan_output_columns(&plan);
+                let response = match tx_session.tx_id() {
+                    Some(tx_id) => execute_stage_in_tx_routed(ctx.db, plan, tx_id, &routed).await,
+                    None => execute_stage_routed(ctx.db, plan, &routed).await,
+                };
+                (columns, response)
+            }
+            Err(error) => {
+                // T7：计划失败携 SQLSTATE（PlanFailure 分类面）。
+                return Err(StatementFailure::Sql(
+                    error.to_string(),
+                    Some(error.sqlstate.to_string()),
+                ));
+            }
+        };
+    match response {
+        Ok(SqlOutcome::Rows { rows, .. }) => {
+            // MS31-T01：类型化结果携原生 `Value` 行——渲染面消费
+            // JSON 值，边界转换用与既有执行链同源的 `value_to_json`
+            // （逐字节一致）。
+            let json_rows: Vec<Vec<serde_json::Value>> = rows
+                .into_iter()
+                .map(|row| row.into_iter().map(value_to_json).collect())
+                .collect();
+            io.stdout(&render(ctx.kind, &columns, &QueryPayload::Rows(json_rows)))
+                .map_err(StatementFailure::Output)?;
+        }
+        Ok(SqlOutcome::AffectedRows(count)) => {
+            io.stdout(&render(ctx.kind, &[], &QueryPayload::Affected(count)))
+                .map_err(StatementFailure::Output)?;
+        }
+        Err(error) => {
+            // T7：响应错误透传 SQLSTATE（25006/42601/42P01 等）。
+            return Err(StatementFailure::Sql(error.message, error.sqlstate));
+        }
+    }
+    Ok(true)
+}
+
 async fn run_sql(
     db: &Database,
     sql: &str,
@@ -1034,191 +1325,55 @@ async fn run_sql(
     // MS11-T02：事务语句（BEGIN/COMMIT/ROLLBACK）驱动本调用的会话事务态；
     // 事务开启后的普通语句经 execute_stage_in_tx 执行（不再逐条 auto-commit），
     // 收尾与失败路径显式回滚会话事务（design D5）。
-    let mut session = TransactionSession::new();
     // MS20 T1/T2：附加库注册表与 `TransactionSession` 正交（注册面不碰主库
     // 数据，活跃事务内亦允许 attach）；MS20-T02 起其所有权在
     // `execute_command_inner_mode` 的取消边界之外，本函数只借用。
+    // ms58 T4（design D4）：单条语句的分派与渲染经 `execute_statement`；
+    // 回滚与失败包装仍是本调用方的策略。输出汇由本函数自建（design D5）。
+    let kind = kind(format);
+    let mut streams = GlobalStreams;
+    let io: &mut (dyn CliStreams + Send) = &mut streams;
+    let mut tx_session = TransactionSession::new();
 
     let total = statements.len();
     for (index, stmt) in statements.iter().enumerate() {
         let statement_text = stmt.to_string();
-        // MS20 T1：ATTACH 会话注册臂——不经 `TransactionSession`，与 MS11-T02
-        // 三分派互斥（非 ATTACH 语句恒 `Ok(None)`），既有分派逐字节不变。
-        match classify_attach_statement(stmt) {
-            Ok(Some(info)) => {
-                match attach_database(attach_session, &info, key, db.is_readonly(), lock_wait).await
-                {
-                    Ok(()) => {
-                        // D4 同构：注册语句无行集，渲染 Affected(0)
-                        if let Err(e) =
-                            emit_stdout(&render(kind(format), &[], &QueryPayload::Affected(0)))
-                        {
-                            rollback_session(db, &mut session).await;
-                            return ExitStatus::General(e);
-                        }
-                        continue;
-                    }
-                    Err(failure) => {
-                        // 失败路径与既有三分派同型：先回滚活跃会话事务（ATTACH 不改
-                        // 主库数据，但保持失败收口单一），再按语义类映射退出码。
-                        let in_tx = rollback_session(db, &mut session).await;
-                        let k = index + 1;
-                        return match failure {
-                            AttachFailure::Sql(text) => {
-                                // ATTACH 打开失败无 SQLSTATE 分类（既有文本面）。
-                                sql_failure_status(k, total, &text, &statement_text, in_tx, None)
-                            }
-                            AttachFailure::Locked(text) => ExitStatus::Locked(sql_failure_message(
-                                k,
-                                total,
-                                &text,
-                                &statement_text,
-                                in_tx,
-                            )),
-                            AttachFailure::InvalidKey(text) => ExitStatus::InvalidKey(
-                                sql_failure_message(k, total, &text, &statement_text, in_tx),
-                            ),
-                        };
-                    }
+        let mut ctx = StatementContext {
+            db,
+            kind,
+            key,
+            lock_wait,
+            attach_session: &mut *attach_session,
+        };
+        if let Err(failure) = execute_statement(&mut ctx, stmt, &mut tx_session, &mut *io).await {
+            // 失败路径与既有三分派同型：先回滚活跃会话事务（ATTACH 不改
+            // 主库数据，但保持失败收口单一），再按语义类映射退出码与文案。
+            let in_tx = rollback_session(db, &mut tx_session, &mut *io).await;
+            let k = index + 1;
+            return match failure {
+                StatementFailure::Sql(text, sqlstate) => {
+                    sql_failure_status(k, total, &text, &statement_text, in_tx, sqlstate)
                 }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                return sql_failure_status(
-                    index + 1,
+                StatementFailure::Locked(text) => {
+                    ExitStatus::Locked(sql_failure_message(k, total, &text, &statement_text, in_tx))
+                }
+                StatementFailure::InvalidKey(text) => ExitStatus::InvalidKey(sql_failure_message(
+                    k,
                     total,
-                    &e.to_string(),
+                    &text,
                     &statement_text,
-                    rollback_session(db, &mut session).await,
-                    // T7：ATTACH 分类错误携 SQLSTATE（PlanError 分类面）。
-                    Some(e.sqlstate().to_string()),
-                );
-            }
-        }
-
-        match classify_transaction_statement(stmt) {
-            Ok(Some(tx_kind)) => {
-                let outcome = match tx_kind {
-                    TxStatementKind::Begin => session.begin(db).await,
-                    TxStatementKind::Commit => session.commit(db).await,
-                    TxStatementKind::Rollback => session.rollback(db).await,
-                };
-                match outcome {
-                    // D4：事务语句无行集，直接渲染 Affected(0)（与 DDL 同构形状）
-                    Ok(()) => {
-                        if let Err(e) =
-                            emit_stdout(&render(kind(format), &[], &QueryPayload::Affected(0)))
-                        {
-                            rollback_session(db, &mut session).await;
-                            return ExitStatus::General(e);
-                        }
-                    }
-                    Err(message) => {
-                        return sql_failure_status(
-                            index + 1,
-                            total,
-                            &message,
-                            &statement_text,
-                            // 会话事务操作失败为纯文本，无 SQLSTATE 分类。
-                            rollback_session(db, &mut session).await,
-                            None,
-                        );
-                    }
-                }
-            }
-            Ok(None) => {
-                // MS20 T2：跨库路由上下文随语句穿线——计划期判定哪些限定名
-                // 解析到附加库，执行期据此取库。注册表为空时与既有路径等价。
-                let route = AttachRoute::new(attach_session.dbs.clone());
-                let mut routed = RoutedTables::new();
-                let ready =
-                    match plan_stage_routed(db, &statement_text, stmt, Some(&route), &mut routed)
-                        .await
-                    {
-                        Ok(plan) => {
-                            let columns = PlanBuilder::new().get_plan_output_columns(&plan);
-                            let response = match session.tx_id() {
-                                Some(tx_id) => {
-                                    execute_stage_in_tx_routed(db, plan, tx_id, &routed).await
-                                }
-                                None => execute_stage_routed(db, plan, &routed).await,
-                            };
-                            Ok((columns, response))
-                        }
-                        Err(error) => Err(error),
-                    };
-                let (columns, response) = match ready {
-                    Ok(ready) => ready,
-                    Err(error) => {
-                        return sql_failure_status(
-                            index + 1,
-                            total,
-                            &error.to_string(),
-                            &statement_text,
-                            rollback_session(db, &mut session).await,
-                            // T7：计划失败携 SQLSTATE（PlanFailure 分类面）。
-                            Some(error.sqlstate.to_string()),
-                        );
-                    }
-                };
-                match response {
-                    Ok(SqlOutcome::Rows { rows, .. }) => {
-                        // MS31-T01：类型化结果携原生 `Value` 行——渲染面消费
-                        // JSON 值，边界转换用与既有执行链同源的 `value_to_json`
-                        // （逐字节一致）。
-                        let json_rows: Vec<Vec<serde_json::Value>> = rows
-                            .into_iter()
-                            .map(|row| row.into_iter().map(value_to_json).collect())
-                            .collect();
-                        if let Err(e) = emit_stdout(&render(
-                            kind(format),
-                            &columns,
-                            &QueryPayload::Rows(json_rows),
-                        )) {
-                            rollback_session(db, &mut session).await;
-                            return ExitStatus::General(e);
-                        }
-                    }
-                    Ok(SqlOutcome::AffectedRows(count)) => {
-                        if let Err(e) =
-                            emit_stdout(&render(kind(format), &[], &QueryPayload::Affected(count)))
-                        {
-                            rollback_session(db, &mut session).await;
-                            return ExitStatus::General(e);
-                        }
-                    }
-                    Err(error) => {
-                        return sql_failure_status(
-                            index + 1,
-                            total,
-                            &error.message,
-                            &statement_text,
-                            rollback_session(db, &mut session).await,
-                            // T7：响应错误透传 SQLSTATE（25006/42601/42P01 等）。
-                            error.sqlstate,
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                return sql_failure_status(
-                    index + 1,
-                    total,
-                    &e.to_string(),
-                    &statement_text,
-                    rollback_session(db, &mut session).await,
-                    // T7：事务语句分类错误携 SQLSTATE（PlanError 分类面）。
-                    Some(e.sqlstate().to_string()),
-                );
-            }
+                    in_tx,
+                )),
+                StatementFailure::Output(e) => ExitStatus::General(e),
+            };
         }
     }
 
     // D5：调用收尾不允许残留未提交会话事务——显式回滚 + stderr 提示，退出码仍为 0。
-    if session.is_active() {
-        match session.rollback(db).await {
-            Ok(()) => emit_stderr("uncommitted transaction was rolled back at exit"),
-            Err(e) => emit_stderr(&format!("uncommitted transaction rollback failed: {}", e)),
+    if tx_session.is_active() {
+        match tx_session.rollback(db).await {
+            Ok(()) => io.stderr("uncommitted transaction was rolled back at exit"),
+            Err(e) => io.stderr(&format!("uncommitted transaction rollback failed: {}", e)),
         }
     }
     // MS20-T02（design D3）：附加库关闭由 `execute_command_inner_mode` 在
@@ -1228,13 +1383,18 @@ async fn run_sql(
 
 /// D5 错误路径收尾：会话事务仍开启时先显式回滚再返回（回滚自身失败仅
 /// stderr 记录，不掩盖原始错误）；返回是否处于事务上下文，供
-/// `sql_failure_status` 区分前序语句生效状态后缀。
-async fn rollback_session(db: &Database, session: &mut TransactionSession) -> bool {
+/// `sql_failure_status` 区分前序语句生效状态后缀。ms58 T4：stderr 经
+/// 输出汇（design D5，文案不变）。
+async fn rollback_session(
+    db: &Database,
+    session: &mut TransactionSession,
+    io: &mut (dyn CliStreams + Send),
+) -> bool {
     if !session.is_active() {
         return false;
     }
     if let Err(e) = session.rollback(db).await {
-        emit_stderr(&format!("session rollback failed: {}", e));
+        io.stderr(&format!("session rollback failed: {}", e));
     }
     true
 }

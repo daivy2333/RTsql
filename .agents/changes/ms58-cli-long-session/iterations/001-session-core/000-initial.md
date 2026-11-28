@@ -284,15 +284,44 @@ PASS（2026-11-28）。审查项全部通过，没有 BLOCKED 或 SKIPPED。用�
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
-<实际完成内容；含修改的文件、符号和作用>
+T2 → T4 → T3 → T5 → T6 全部完成，每个任务先观察 RED 再实现 GREEN。
+
+**`src/cli/session.rs`（新文件，约 1100 行）**
+
+- 输入接缝（design D2）：`InputEvent { Line, Eof, ReadFailed }`、`spawn_stdin_reader`（独占 stdin 的读线程，`Interrupted` 重试，EOF / 读错误后结束）。
+- 信号接缝（design D7）：`SignalSource` trait（`wait`，流关闭后永久挂起）、`OsSignalSource` / `NeverSignal`、`SignalKind`、`os_signal` 工厂；测试实现 `ReceiverSource` 在 `#[cfg(test)]`。
+- 语句终止（design D3）：`Boundary` 四变体、`split_statement`（sqlparser 0.44 分词器，`tokenize_with_location_into_buf`，事实表逐例覆盖）、`location_to_offset`（行列→字节偏移，按字符计）。
+- 主循环（design D6/D7）：`run_session`（10 参数，状态 buffer/eof_seen/TransactionSession/k + 会话级 `StatementContext`）；Statement 与 Open+EOF 两臂经 `tokio::select!`（`biased`，信号分支在前）与两信号源竞争，分支体只产出 `SignalOutcome` 枚举，回滚与输出在 select 之后；等待臂同款竞争；TTY/非 TTY 的信号语义按 D7 两张表。
+- 失败策略（design D6/R6）：`TextFailure`（Parse / Statement{k, statement_text, failure}）、`session_failure_message`（`statement {k} failed: …` + 200 字符截断 + 非 TTY 前序语句说明）、`apply_failure_policy`（TTY 渲染后继续；非 TTY 回滚后上抛）、`rollback_at_exit`（EOF 回滚提示）。
+- 执行（design D6）：`execute_text`（`parse_stage` → 逐条共用 `execute_statement`）。
+
+**`src/cli/mod.rs`**
+
+- 输出汇（design D5）：`CliStreams` trait（`stdout`/`stdout_raw`/`stderr`）+ `GlobalStreams`；`emit_error_status` 正文迁入 `render_error(io, kind, status)`，`run()` 改调它。
+- 打开与收尾共用（design D8）：`open_with_env`（打开 + 信号竞争 + 两个环境通道）、`finish`（附加库关闭 + 主库 close + 退出码映射）、`close_attached_databases` 经输出汇；`execute_command_inner_mode` 改为调用两者，既有 4 个单元测试断言不变。
+- 路径解析共用：`resolve_main_db_path`（`:memory:`×`--readonly` 互斥、名称解析、存在性检查，文案不变）。
+- 会话入口：`execute_session_command`（解析 → 持久信号源对 → 读线程 → 交互判定 → `open_with_env` → `run_session` → `finish`）；口令分派臂改为只在 `args.db.is_none()` 时跳过；`(Some(db), None)` 进入会话，`(None, _)` 用法文案更新。
+- 语句执行器（design D4）：`StatementContext`、`StatementFailure`、`execute_statement`（三分派与渲染自 `run_sql` 原样提取）；`run_sql` 改为整段 parse + 逐条调用，失败先 `rollback_session`（多一个输出汇参数）再按现状包装；`sql_failure_status`/`sql_failure_message` 未改。
+
+**`tests/cli_test.rs`**：`test_missing_sql_arg_exit_2` → `db_without_sql_enters_session`（exit 1 + 存在性文案 + 不建文件）。
+
+**`tests/cli_session_test.rs`（新文件，23 用例）**：T2 打开面 6、T3 输入与执行 8、T5 失败策略 6（含 crypto 门 1）、T6 信号 3；夹具含行读取线程、带 deadline 取行/等待、锁持有锚点。
 
 ### 与计划的偏差
 
-<偏差、原因和影响；没有则整节省略>
+1. **非 TTY 失败的渲染点**（请 Plan Review 判定）：design D6/D5 字面要求「非 TTY 先回滚、再 `render_error`、后返回状态」，但 `run()` 对返回状态也会调 `render_error`，字面实现会输出两行 stderr，与 S8/T5 的「stderr 是一行 JSON」冲突。实现取：TTY 在会话内 `render_error` 后继续；非 TTY 回滚后上抛状态，由 `run()` 的 `render_error` 单次渲染。两种模式的错误都经同一个 `render_error` 函数，各恰一次；退出码与文案不变。
+2. `execute_session_command` 首参多了 `db: &str`（Task Definition 签名为 `(args, key, lock_wait)`）——避免函数内重复解包 `args.db`；行为不变。
+3. 质量门驱动的小改：`SignalSource` 加 `#[allow(clippy::double_must_use)]`（async-trait 0.1.89 为每个 async 方法注入无消息 `#[must_use]`，返回的 boxed Future 形态本身已视为 must_use）；`run_session` 加 `#[allow(clippy::too_many_arguments)]`（10 参数为 design D6 签名，沿 `execute_command_inner_mode` 先例）；`execute_text` 由 9 参数改为接收会话级 `StatementContext`（5 参数），上下文在 `run_session` 构建一次贯穿会话——与 D4「会话级上下文」一致。
+4. 单元测试命名：T2 清单的 `skeleton_reports_stdin_read_failure` 与 T5 清单的 `read_failure_returns_general` 是同一行为，按后者命名；另两个 `skeleton_*` 测试保留原名（空白/注释输入在完整主循环下仍成立）。T3 的 `k` 过渡期未读警告由 T5 的失败文案消费消除；T2 的 `Line`/`stdout_raw` 过渡期 dead-code 警告由 T3 消费消除——最终状态 0 新增警告。
+5. 测试夹具细节（Task Definition 留给 Act 的自由度）：`seed_int_table` 参数化库名/表名；管道用例用行读取线程 + deadline 取行；信号单元测试中后继输入在信号之后发送（否则排队事件会让 EOF 先于信号被消费——`interactive_sigint_clears_pending_input` 首版因此失败后修正）。
+
+### 阻塞交接
+
+（正常完成，整节省略）
 
 ### 阻塞交接
 
@@ -310,23 +339,45 @@ PASS（2026-11-28）。审查项全部通过，没有 BLOCKED 或 SKIPPED。用�
 
 ### 自检
 
-<自检发现、已修复内容和遗留 Minor 问题；没有发现则整节省略>
+- clippy 归因门首轮发现新文件 5 条诊断：`session.rs` 3 条（`double_must_use`、`run_session` 与 `execute_text` 的 `too_many_arguments`）、`cli_session_test.rs` 2 条（测试内多余 `mut`）。全部修复（偏差 3），修复触及产品代码后按验证纪律重跑全部受影响验证（lib、集成批、41 目标回归批、`cli_test`、C2/C3、clippy、rustfmt），全部重绿。
+- 测试夹具缺陷一次（非产品代码）：`seed_int_table` 库名写死导致 S22 预置串库，测试内修复；`interactive_sigint_clears_pending_input` 首版事件全量预排队使 EOF 先于信号被消费，改为信号后发送后通过。
+- `split_statement` 与分词器事实表逐例一致；`location_to_offset` 对多字节/CRLF 的事实表用例通过。
+- 不变量核对：改动面只有 `src/cli/mod.rs`、`src/cli/session.rs` 与两个测试文件（git diff 核对）；lib 公共接口未变（Iteration 000 的签名变更之外）；async 路径无跨 `.await` 持锁；会话自身输出全部经 `CliStreams`，无 `println!`/`eprintln!`；无身份证明机制或判定层；one-shot 输出逐字节不变（162 用例 + 41 目标回归全绿）。
+- 遗留 Minor 问题：无。
 
 ### 验证
 
-<命令或操作、实际结果、支持的 Acceptance 和结论；沿用既有结论时注明来源>
+全部串行（`--test-threads=1`，`-j 2` 仅构建并行）。最终代码状态下的收尾运行：
+
+| 命令 | 实际结果 | 支持的 Acceptance |
+|---|---|---|
+| `cargo test -j 2 --lib --bins -- --test-threads=1` | 501 passed / 0 failed / 1 ignored | 会话单元面（split_statement 事实表、提示符、TTY 失败继续、TTY 信号中断与清缓冲、非 TTY SIGTERM 回滚重开）与既有 4 个编排单元测试；S10 经 `attached_close_failure_preserves_primary_status` |
+| `cargo test -j 2 --test cli_session_test --test attach_session_test --test tx_statement_test --test busy_timeout_test --test readonly_session_test --test import_input_surface_test -- --test-threads=1` | 6 目标 23/11/21/18/15/12 全部 0 failed | S1–S8、S21–S25 的真实入口面（会话脚本/多行/分号/空输入/管道、事务跨语句与回滚、跨库读写、失败策略、附加失败、信号 130/143） |
+| `cargo test -j 2 --test cli_test -- --test-threads=1` | 162 passed / 2 ignored（与基线同量） | one-shot 输出逐字节不变（R5）+ `db_without_sql_enters_session`（R1/S2） |
+| 其余真二进制目标 4 批（执行时按 `grep -l 'CARGO_BIN_EXE_rtsql' tests/*.rs \| sort` 枚举，41 目标，每批 ≤11） | 11+11+11+8 目标全部 `test result: ok`，无 FAILED | T4 重构后 one-shot 全回归 |
+| `cargo check -j 2 --offline --locked --no-default-features --features cli,network --lib --bins` | 退出码 0 | 组合门 C2 |
+| `cargo check -j 2 --offline --locked --no-default-features --features network,crypto --lib` | 退出码 0（5 条警告均为 `database.rs`/`file_storage.rs` 非 cli 构建下的既有 key-cache 死代码） | 组合门 C3 |
+| `cargo test -j 2 --offline --locked --no-default-features --features network,crypto --test cli_session_test -- --test-threads=1` | 运行 0 个用例 | 新测试文件门 |
+| `cargo clippy -j 2 --offline --locked --all-targets --message-format=short` | 退出码 0；`src/cli/*`、`tests/cli_session_test.rs` 0 条诊断 | 归因质量门 |
+| `rustfmt --check --edition 2021 src/cli/session.rs tests/cli_session_test.rs` | 无输出（0 处差异） | 归因质量门 |
+| `rustfmt --check --edition 2021 src/cli/mod.rs`（级联子模块） | 3 处，全部为 `key_cache.rs` 既有基线（≤4） | 归因质量门 |
+| `rustfmt --check --edition 2021 tests/cli_test.rs` | 26 处（= 基线） | 归因质量门 |
+
+RED 记录：`db_without_sql_enters_session`（改前 exit 2 + 旧文案）、`non_tty_stops_at_first_failure`（改前 stderr 无语句序号）、`interactive_sigint_interrupts_statement_and_rolls_back`（改前 ATTACH 等满 3 秒后报错、SIGINT 在下一次等待输入被消费、返回 `Signaled(2)`）——与 Plan Context 预期一致。
+
+过渡期说明：clippy 收尾运行在 T2→T6 全部落地的最终状态执行；T2/T3 中间态出现过的 dead-code/未读赋值警告均由后续任务消费消除（偏差 4）。
 
 ### Persisted Evidence
 
-<默认整节省略；设为 required 时写 `../../evidence/001-session-core/000-initial/README.md` 及所列文件>
+（默认省略；本 Cycle 未设 required 项）
 
 ### Experience Candidates
 
-<没有候选时整节省略，不写 None；有候选时记录类型、主题、证据和满足产物门槛的原因>
+（无满足门槛的候选：本 Cycle 的操作路径均有仓库先例，未发现 change 范围外的实质缺陷）
 
 ### 未解决问题
 
-<未解决问题；没有则整节省略>
+（无）
 
 ## Plan Review
 
