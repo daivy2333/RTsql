@@ -18,7 +18,7 @@
 | R2 | 信号触发的优雅停机。打开阶段 SIGINT / SIGTERM 沿用既有两阶段（`Signaled`，130 / 143）；运行阶段 SIGINT / SIGTERM：停止接受新连接、中止活动连接任务（语句按引擎取消合同取消：提交前取消不提交）、等待任务结束、`close()`（checkpoint）后 exit 0；close 失败在原本成功时 exit 1，已有失败码保留。 |
 | R3 | 连接间调度沿用现有 Server：每个连接一个任务、共用一个 `Arc<Database>` 句柄、Semaphore 按最大连接数限流（超限连接在 TCP 层排队等待，不被拒绝）。 |
 | R4 | Extended Query 消息面。Ready 状态接受 Parse(P)、Bind(B)、Describe(D)、Execute(E)、Sync(S)、Close(C)、Flush(H)。响应：Parse → ParseComplete('1')；Bind → BindComplete('2')；Describe(S) → ParameterDescription('t') + RowDescription('T') 或 NoData('n')；Describe(P) → RowDescription 或 NoData；Execute → DataRow* + CommandComplete('C') 或 PortalSuspended('s')；Sync → ReadyForQuery('Z')；Close → CloseComplete('3')；Flush → 冲刷。命令完成标签沿用现有协议映射（AffectedRows → `INSERT <n>`，Rows → `SELECT <n>`）。行描述列名与类型 OID 来自 `ColumnMeta`（列名真实、`column_type` 缺失时 OID 0）。 |
-| R5 | 参数绑定。Bind 参数以文本格式（format code 0）解码：Parse 声明的参数类型 OID 优先（int2 21 / int4 23 / int8 20 → Int；float4 700 / float8 701 → Float；bool 16 → Bool `t`/`f`/`true`/`false`；date 1082；timestamp 1114；numeric 1700 → Decimal；bytea 17 → Blob `\x` 十六进制；text 25 / unknown 705 / 未声明 0 → 内容嗅探 Int → Float → Bool → Date → Timestamp → String）；长度 -1 → NULL；解码失败点名义参数序号与目标形态，SQLSTATE 22P02；参数个数与语句占位符不符沿用 `parameter_count_mismatch`（42601）；二进制格式参数（format code 1）点名拒绝（0A000）；结果格式码非 0 点名拒绝（0A000）。 |
+| R5 | 参数绑定。占位符形态：扩展协议语句使用 PG 位置式 `$N`（N 从 1 起，可重复引用同一序号，参数个数 = 出现的最大 N）——占位符模块新增显式索引形态，裸 `?` 保留为 lib 通道既有形态，同一语句混用两种形态点名拒绝（42601），DDL 内占位符与 `?N` / `:name` / `@name` 的既有拒绝面不变。Bind 参数以文本格式（format code 0）解码：Parse 声明的参数类型 OID 优先（int2 21 / int4 23 / int8 20 → Int；float4 700 / float8 701 → Float；bool 16 → Bool `t`/`f`/`true`/`false`；date 1082；timestamp 1114；numeric 1700 → Decimal；bytea 17 → Blob `\x` 十六进制；text 25 / unknown 705 / 未声明 0 → 内容嗅探 Int → Float → Bool → Date → Timestamp → String）；长度 -1 → NULL；解码失败点名义参数序号与目标形态，SQLSTATE 22P02；参数个数与语句占位符不符沿用 `parameter_count_mismatch`（42601）；二进制格式参数（format code 1）点名拒绝（0A000）；结果格式码非 0 点名拒绝（0A000）。 |
 | R6 | 预编译语句生命周期。Parse 按名存储（未命名为 `""`，每次 Parse 替换同名）；语句连接级存储、跨 Sync 存活；Close(S) 关闭；Bind 时参数个数校验；执行期 schema 版本戳不匹配透明 re-plan（沿用库面 `PreparedStatement` 语义）。 |
 | R7 | portal 生命周期。Bind 创建 portal（未命名为 `""`，重 Bind 替换同名）；Execute 首次完整执行语句（查询物化全部行、DML 执行一次），按 `max_rows` 分块发送：余量 > 0 → PortalSuspended 且 portal 保留余量，耗尽 → CommandComplete；`max_rows = 0` 全量发送；已消费的 portal 再 Execute 点名拒绝（24000）；Sync 关闭全部 portal、Close(P) 关闭对应 portal；未知 portal / 未知语句点名拒绝（42000）；`max_rows < 0` 拒绝（42000）。 |
 | R8 | 错误响应与 skip-until-Sync。SQL 执行错误的 ErrorResponse 消息与 SQLSTATE 逐字节沿用 `SqlError` 现有分类；协议帧与状态错误沿用现有 `NetworkError` → SQLSTATE 映射（42000）。批内任一错误后进入跳过态：丢弃后续扩展消息（P/B/D/E/C/H）的字节直到 Sync；Sync 发 ReadyForQuery 并恢复正常；跳过期间简单查询 'Q' 正常处理、Terminate('X') 终止。连接级不可恢复错误（EOF、未知帧）断开连接（现状）。 |
@@ -39,7 +39,8 @@ goal 派发语境（autopilot 注入，2026-11-28）：Think Before Coding 的�
 | A4 | 停机时中止活动连接任务而非等待客户端自愿断开。 | 等待会在 idle 客户端上无限挂起，不可验收。语句取消安全性由引擎取消合同保证（提交前取消不提交，提交完成未送达视为已提交）。 |
 | A5 | serve 只开文件库；`:memory:` 沿用生命周期子命令拒绝（exit 2）。 | 与既有 `:memory:` 纪律同型；服务进程持排他锁是 R3 单写者形态的自然结果。被替代：`:memory:` serve（新增常驻内存服务形态，超出「沿用现有打开选项」）。 |
 | A6 | Execute 每语句 auto-commit；ReadyForQuery 恒 'I'；portal 在 Sync 关闭（无跨 Sync portal）。 | 网络路径无显式事务是库入口现状（BEGIN/COMMIT/ROLLBACK 计划期拒绝、仅 CLI 会话支持，调查事实）；Simple 'Q' 现状同为每语句 auto-commit。被替代：批次级隐式事务（Sync 提交）——需要库面新增批次事务通道，超出 MS59 scope「参数绑定、预编译语句与 portal 的生命周期」；批次原子性留待后续服务形态能力（milestone Stable result 的落点）。 |
-| A7 | 未声明类型参数的内容嗅探序 Int → Float → Bool → Date → Timestamp → String。 | 无上下文类型推断能力时的确定性规则；数字样文本进 TEXT 列会被嗅探为 Int 而报类型门错误，此为已定义边界（客户端可经 Parse 的参数 OID 声明 text 25 规避）。被替代：一律 String（int/float/date 等类型列的参数化比较与写入普遍失败， worse）；引擎槽位类型推断（改动引擎类型门语义，范围外）。 |
+| A7 | 未声明类型参数的内容嗅探序 Int → Float → Bool → Date → Timestamp → String。 | 无上下文类型推断能力时的确定性规则；数字样文本进 TEXT 列会被嗅探为 Int 而报类型门错误，此为已定义边界（客户端可经 Parse 的参数 OID 声明 text 25 规避）。被替代：一律 String（int/float/date 等类型列的参数化比较与写入普遍失败，worse）；引擎槽位类型推断（改动引擎类型门语义，范围外）。 |
+| A7b | `$N` 位置式占位符在引擎占位符模块新增为显式索引形态（此前点名拒绝）。 | PG 协议的参数引用语法就是 `$N`，「参数绑定、驱动可持续使用」的必要条件——没有它 Extended Query 的参数面只是 lib 通道的 `?` 换壳，任何真实驱动都无法绑定。改动集中在 `placeholder.rs` 的 walker（`$N` → `__param_{N-1}` 显式编号、计数 = 最大 N、混用拒绝），`?N`/`:name`/`@name` 与 DDL 拒绝面不变，lib `?` 通道行为零变化。被替代：网络层文本改写 `$N` → `?`（需自研 SQL 分词，脆弱且重复占位符遍历）；只支持 `?`（见上，违背 Outcome）。 |
 | A8 | 命令完成标签沿用现有 `Response` 映射（DML 一律 `INSERT <n>`，含 DDL 的 `INSERT 0`）。 | 与 Simple 路径逐字一致，两条协议路径不发散。被替代：按语句种类产出 `UPDATE`/`DELETE`/`DDL` 标签（需要语句种类新面，收益仅是标签美观，与现状不一致）。 |
 | A9 | 新增边界 SQLSTATE：22P02（参数文本解码失败）、24000（portal 状态违规）；未知语句 / portal 名与 `max_rows < 0` 用既有协议词汇 42000；二进制格式拒绝用既有能力词汇 0A000。 | SQL 执行错误分类零变化；协议边界新状态无既有类可沿用，按最近标准类收敛且只用两个新码。被替代：全部收进 42000（把数据值错误与游标状态错误混入语法类，驱动侧难以区分）；26000 / 34000 / 08P01 全套标准码（三个新类，超出「沿用现有分类」的收敛意图）。 |
 | A10 | 验证分级：协议行为经 lib Server 真实 TCP 连接验收；`serve` 入口与信号经 spawn 二进制的真实 TCP 端到端验收；两批 TCP 在同一 change 内完成（split signal 不触发）。 | 两类验收共用同一批真实 TCP 连接形态（spawn 二进制的 serve 进程同样跑 Extended Query 用例）；既有 `pg_integration_test` / `connection_limit_test` 已是该形态先例。 |
@@ -68,9 +69,10 @@ goal 派发语境（autopilot 注入，2026-11-28）：Think Before Coding 的�
 
 **S4 绑定查询全链**（Happy；R4 R5 R6 R7）
 - 前置：表 `t(id INT PRIMARY KEY, name TEXT)` 有 1 行。
-- 动作：Parse("SELECT name FROM t WHERE id = $1" — 位置式 `?` 形态按占位符通道) + Bind("portal-1" 带文本参数 "1") + Describe(S) + Describe(P) + Execute(max_rows 0) + Sync。
+- 动作：Parse("SELECT name FROM t WHERE id = $1") + Bind("portal-1" 带文本参数 "1") + Describe(S) + Describe(P) + Execute(max_rows 0) + Sync。
 - 结果：ParseComplete、BindComplete、ParameterDescription（个数 1）、RowDescription（真实列名 `name`）、DataRow（值正确）、CommandComplete(`SELECT 1`)、ReadyForQuery('I')，消息顺序与数量符合 R4。
 - 失败边界：参数 "abc" 绑进 INT 占位符 → ErrorResponse 22P02 点名义参数序号。
+- 边界：`$2` 无 `$1`（稀疏）→ 参数个数按最大 N 校验；同一语句混用 `?` 与 `$N` → 42601 点名。
 
 **S5 参数解码矩阵**（Edge；R5）
 - 动作：对 int / float / bool / date / timestamp / numeric / bytea / text 列的占位符分别以声明 OID 与未声明（0）绑定文本值；NULL 用长度 -1。
