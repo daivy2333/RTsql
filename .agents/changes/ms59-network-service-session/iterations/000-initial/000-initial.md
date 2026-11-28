@@ -259,28 +259,43 @@ T1–T5 全部完成，`Plan Context` 的 Objective 与 Acceptance 1–10 逐项
 
 **Findings**
 
-<基于代码、diff 和验证证据的发现；区分阻塞 Acceptance 与非阻塞 Minor finding，偏差原因（Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据）并入本节>
+Review 对象：完整 diff `77e00a7..6f22ff4`（12 文件全部独立阅读，含新增 `pg_extended.rs` 与两测试文件）。Act Response 报告的 1 项自检修复与 4 项偏差逐项核实；独立检查另发现 2 项 Act 未报告的缺陷（F1、F2）。
+
+- F1（Act 偏离，阻塞 Acceptance 3）：二进制格式 NULL 参数未被拒绝。`src/network/pg_extended.rs` `handle_bind` 参数循环（:252–291）中 `let Some(bytes) = raw else { params.push(Value::Null); continue; }`（:259）位于 `if format != 0`（:263）之前——生效格式码为 1 且长度 -1 的参数被接受为 NULL 并返回 BindComplete。R5「二进制格式参数（format code 1）点名拒绝（0A000）」、D6 矩阵「二进制格式参数/结果 → 0A000」与 T3 Task Definition「format code 1 → 0A000」均为无条件拒绝，无 NULL 例外；libpq 系驱动以二进制格式绑定 NULL 时正是 format=1 + length=-1 形态。
+- F2（Act 偏离，不阻塞既有 Acceptance 项，列入当前 Cycle 修复）：Bind/Parse payload 负数 count 触发 capacity overflow panic。`read_bind_payload`（:630，format_count :634 / param_count :639 / result_count :653）与 `PayloadReader::read_oid_list`（:619）的 count 均为 `read_i16()? as usize`——负 i16（如 0xFFFF）符号扩展成约 1.8e19，紧接的 `Vec::with_capacity` 触发 `capacity overflow` panic：单元路径测试直接失败，生产路径经 tokio 任务边界捕获后连接被丢弃（stderr panic 行），而非 Act 自己建立的「invalid payload → 42000 + skip-until-Sync 可恢复」路径。R8 把连接级不可恢复错误穷举为「EOF、未知帧」——帧完整、payload 畸形的消息应走可恢复 ErrorResponse。畸形 payload 不在任何编号场景内，故不单独阻塞 Acceptance；与 F1 同文件同循环，并入修复批。
+- F3（非阻塞 Minor，观察项，不修复）：`read_payload`（:123）按声明长度分配 payload——声明约 4 GiB 长度会一次性分配等量内存。与既有 Simple 路径按声明长度读取同型（本变更未引入新模式），与 Risks and Notes 已接受的「语句/portal 表无上限」同一无上限风险类；单连接单任务 + 限流语境下接受，不加帧长上限。
+- F4（非阻塞；Act Response 4 项偏差逐项定性——全部核实为 Plan 侧措辞问题，实现正确）：
+  1. 「数字样文本进 TEXT 列报类型门错误」（A7 / Risks / design 风险条）＝Plan 错误。实证：`coerce_decimal_blob_write`（`src/executor/value.rs:192`）只对 DECIMAL/BLOB 列设写入门（`_ => Ok(value.clone())` 其余放行）；STRING 列嗅探 Int 后是严格跨类型比较不匹配——0 行、不报错。测试 `undeclared_numeric_text_binds_as_int_not_string` 按真实行为钉死。design/proposal 正文本 Review 不改写，修正以此处与 Act Response 的记录为准。
+  2. 「声明 text 25 规避嗅探」（A7）与 R5「text 25 / 705 / 0 → 内容嗅探」矛盾＝Plan 错误。按 R5 实现（`decode_parameter` 的 `_` 臂覆盖 25/705/0）正确，requirement 优先。
+  3. 「多语句（42601）」注记不准确＝Plan 措辞错误。实证：`multi_statement_rejected`（`src/pipeline.rs:826`）`sqlstate: None` → 扩展路径回落 58000，与 Simple 路径同口径；Empty SQL 确为 42601。测试以「与库面 SqlError 逐字段相同 + 回落」断言。
+  4. S6 的 DELETE 参数化不可达＝Plan 遗漏 + 现状。实证：「DELETE requires primary key equality in WHERE clause」为既有库面计划期拒绝（`src/parser/planner/ddl_dml.rs:2375`）。扩展路径如实透传该拒绝；Acceptance 4「DML 绑定执行写库可读回」由 INSERT/UPDATE 绑定参数 + DELETE 字面量 PK WHERE 见证（`dml_bind_execution_persists_and_reads_back`）。
+- F5（核实通过）：Act 自检修复「Execute Rows 续传丢 head 行」正确落地——余量切片统一经 `send_rows`（:501）先发 head 行再收尾 Completed/PortalSuspended，`consumed_portal_execute_rejected_24000_and_cleared_by_sync` 覆盖；`is_in_startup` 死代码确已删除（grep 0 命中）；`grep -rn 'TODO\|FIXME\|unimplemented' src/network src/parser/placeholder.rs` 0 输出（本 Review 独立重跑）。
+- F6（不变量独立核对，全部成立）：Simple 'Q' 路径字节不变——`handle_query`/`write_response` 主体零改动（diff 只改可见性与文档注释），`read_message_type` 与旧 trait 的 1 字节读取同型，新分派 fallback 文案 `"Unexpected message type '{}' in Ready state"` 与旧 Ready 臂逐字相同；`pg_protocol_test` 11、`pg_integration_test` 6、`connection_limit_test` 3、`network_protocol_test` 5 与 Starting point 例数一致（Act 当次运行，沿用）。`$N` 拒绝面——`$0`/混用（两种出现顺序）/`?N`/`:name` 拒绝与文案有单元钉死，DDL 拒绝臂未动，裸 `?` 语义零变化；`count_placeholders` 对 `$N` 取最大 N 与分配模式同源，plan cache 判定（`count == 0`）无可观察变化（`$N` 语句新旧计数均非 0，且旧实现下该类语句 prepare 必败）。SQLSTATE 矩阵——新增面仅 22P02/24000 两类 + 既有 0A000/42000/42601 词汇，SQL 错误 `SqlError` 透传 + None → 58000，`map_error_to_sqlstate` 未动。portal 生命周期——Sync 清空全部、Completed → 24000、未知 → 42000、`max_rows < 0` → 42000、`max_rows = 0` 全量、suspend 续传均有单元；RFQ 恒 'I'。skip-until-Sync——跳过态按帧长读尽丢弃 P/B/D/E/C/H、Sync 复位、'Q'/'X' 由连接循环处理，与 R8 一致。启动协商——SSL/GSSENC → 'N' + flush 保持 Startup（`run_startup` 循环）、CancelRequest 干净关闭、非 3.0 维持现状文案、3.0 握手字节不变、trait Startup 臂映射回 `Ok(None)` 契约不变；`server.rs` 只换 handler 构造，Semaphore/permit 时序未动。范围闭合——9 个既有文件 diff 全部落在 Task Definition Targets 内；`cli/mod.rs`、`protocol.rs`（JSON）、计划面消费逻辑、`open_rows`、plan cache、`SqlOutcome`/`Response` 词表未触碰。
 
 **Acceptance Gaps**
 
-<未满足的既有 Acceptance 及证据；没有则整节删除，不写"无">
+- Acceptance 3（S4/S5 的 0A000 拒绝面）未完整满足：见 F1——生效 format code 1 且值为 NULL（长度 -1）的参数被接受（BindComplete），R5/D6/T3 的无条件拒绝条款要求 0A000 点名拒绝。
+- 其余 Acceptance 1–2、4–10 逐项核对满足（证据见 F5/F6 与 Act Response 验证记录）。
 
 **Evidence**
 
-<文件、符号、命令和输出；沿用 Act Response 未失效结论时注明来源>
+- 独立检查：diff `77e00a7..6f22ff4` 全读；定向只读核查——`multi_statement_rejected` 的 `sqlstate: None`（`src/pipeline.rs:826`）、DELETE 参数化既有拒绝（`src/parser/planner/ddl_dml.rs:2375`）、`coerce_decimal_blob_write` 仅 DECIMAL/BLOB 设门（`src/executor/value.rs:192`）、Simple 分派 fallback 文案与旧 Ready 臂逐字相同（`src/network/pg_protocol.rs`）、`from_hex_text` 与 Bind 侧 `\x` 剥前缀配合正确（`src/executor/value.rs:124`）、`is_in_startup` 0 命中、TODO/FIXME grep 0 输出（本 Review 独立重跑）。
+- 沿用 Act Response 的验证（2026-11-28 当次真实运行于本分支同一代码状态 `6f22ff4`，工作树干净，覆盖未变化）：lib+bins 537/0/1；network 批 pg_extended 6 / pg_messages 14 / pg_protocol 11 / pg_integration 6 / connection_limit 3 / network_protocol 5 全 0 failed；clippy all-targets exit 0；fmt 不高于 D14 基线；T1–T5 的 RED/GREEN 序列。新测试例数与实现核对一致（lib 新增 8 + 3 + 20 = 31，506 基线 + 31 = 537）。
+- 本 Review 未重跑测试套件：无结论与代码矛盾、被覆盖代码在结论产生后未变化（只读 git 核对）；F1/F2 两项修复的 RED 由 Act 恢复时当次运行观察。
 
 **Follow-up Decision**
 
-<为何接受、为何留在当前 Cycle 修复、为何创建 rework Cycle，或为何必须重新规划>
+有限修复仍受当前 Cycle 执行依据约束（T3 Task Definition 的 Bind 解码与 0A000 条款、R8 错误路径语义、D6 矩阵），不需要新的 Current-State Evidence、repair item 或 Gate 2——保持 `Review Result: pending`，要求 Act 恢复当前 Cycle 修复以下两项（不创建后继 Cycle，Iteration Plan 不变）：
 
-**Iteration Plan Update**
+1. F1（R5/D6）：`src/network/pg_extended.rs` `handle_bind` 参数循环把生效格式码检查移到 NULL 捷径之前——生效 format code 为 1 的参数一律 `0A000` 点名序号拒绝（现文案 `binary parameter format is not supported (parameter {n})` 保留），值是否为 NULL 不影响拒绝。先行测试（RED）：新增 Bind `formats=[1]` + `params=[NULL（长度 -1）]` 用例，断言 ErrorResponse 0A000——现状返回 BindComplete（'2'），RED 可观察；GREEN 后入 `pg_extended.rs` 模块单元。
+2. F2（R8 错误路径）：`read_bind_payload` 的 format_count / param_count / result_count 与 `read_oid_list` 的 count——i16 计数为负时返回 `None`，走既有 `invalid Bind message payload` / `invalid Parse message payload`（42000）路径。先行测试（RED）：Bind 帧 payload 的 param_count 写 0xFFFF（其余合法），断言 42000 且 Sync 后连接可继续——现状 capacity overflow panic，RED 可观察。
 
-<仅 `replan-required` 填写目标、范围、依赖、验证方式或验收边界变化；没有则整节省略>
+修复边界（不得扩大）：只触碰 `src/network/pg_extended.rs` 及其模块内测试；不动 Simple 路径、`pg_protocol.rs`、库面与 Iteration Map；不加帧长/消息大小上限（F3 维持观察）；不改 design/proposal 正文。修复后按 Verification 表重跑受影响回归集（`--lib --bins` 批 + network 批，质量门按 D14 只对触碰文件），覆盖 Act Response 为当前 Cycle 最新完整快照改 `reported`，Plan 重新 Review 后再定最终结论。
 
 **Next Cycle**
 
-<`rework-required` 或 `replan-required` 创建的同一 Iteration 后继 Cycle；当前 Cycle 修复或没有后继时写 None>
+None
 
 **Next Iteration**
 
-<仅在当前 Iteration 被接受后记录下一逻辑 Iteration 路径；没有则写 None>
+None
