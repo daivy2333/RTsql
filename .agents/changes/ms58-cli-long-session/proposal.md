@@ -223,3 +223,4 @@
 - Gate 1：PASS（2026-11-28）。用户批准需求 R1–R13、裁定 D1–D3 与默认假设 A1–A14。用户另裁定不加「出错继续」开关元命令，已列入「明确不做」。BDD 缺口扫描、场景缺口处理和场景草图均已完成，无跳过项。
 - Gate 2：PASS（2026-11-28）。用户批准计划（`design.md`、`tasks.md` 与 `iterations/000-initial/000-initial.md`），并明确接受一项 SKIPPED：仓库级的 `cargo fmt --check` 与 deny clippy 在基点上为红，改用 `design.md` D14 的可归因质量门，仓库范围的清理另行安排。
 - Gate 2（Iteration 001 的 Cycle）：PASS（2026-11-28）。用户批准 `iterations/001-session-core/000-initial.md` 的计划，并同意随之修正的 `design.md` D3、D7 与 `tasks.md` 的任务依赖。用户同时裁定不对 Iteration 000 审计里那例未捕获用例名的 `cli_test` 偶发失败做独立复现。
+- Iteration 001 的 Review：首轮 `pending`（两条退出路径没有回滚未提交事务，重开后未提交的行可见），修复轮 `accepted`（2026-11-28）。

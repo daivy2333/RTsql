@@ -366,54 +366,42 @@ RED 记录：`db_without_sql_enters_session`（exit 2 + 旧文案）、`non_tty_
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-Review 范围是 `git diff ee054ef 0d3f0b7` 的完整 diff：`src/cli/mod.rs` 684 行变动，新文件 `src/cli/session.rs` 与 `tests/cli_session_test.rs`，`tests/cli_test.rs` 一处翻转。Act Response「实际改动」与代码一致，23 个集成用例与 15 个单元测试同各 Task Definition 的清单对应。有一项阻塞 Acceptance，要求 Act 在当前 Cycle 修复。
+本 Iteration 的 Review 分两轮。首轮的范围是 `git diff ee054ef 0d3f0b7` 的完整 diff，发现一项阻塞 Acceptance 的缺陷并要求 Act 在当前 Cycle 修复。修复轮的范围是 `git diff 93ffcd7 99ca485`：`src/cli/session.rs` 的退出收口重构、三个先行测试、F4 的文字清理，以及 `src/cli/mod.rs` 的一处文档注释。本节覆盖为最新完整审查，结论是接受。
 
-| # | 发现 | 偏差原因 | 阻塞 |
+| # | 发现 | 偏差原因 | 结果 |
 |---|---|---|---|
-| F1 | `run_session` 有两条退出路径在显式事务未提交时直接返回，没有先回滚：(a) 等待输入时 stdin 读失败（`src/cli/session.rs:401-403`）；(b) 交互模式下提示符写入失败（`:369-371`）。其余退出路径都回滚。后果是 `close()` 之后重开，未提交的行可见 | Plan 遗漏：T2 的骨架定义只写了「`ReadFailed` 返回 `General`」，D6 的结束回滚只列了 EOF、信号、失败停止三类；Act 按字面实现 | 是 |
-| F2 | 非 TTY 失败不在会话内渲染，改为回滚后返回状态、由 `run()` 渲染一次（Act 报告的偏差 1） | Plan 错误：D6 的字面序列会与 `run()` 的渲染叠加成两行 stderr，与 S8 冲突。Act 的判断正确，Plan 已更正 `design.md` 的 D5 与 D6 | 否 |
-| F3 | `SignalSource` 上的 `#[allow(clippy::double_must_use)]` 与 `run_session` 上的 `#[allow(clippy::too_many_arguments)]` | Act 选择。前者是 `async-trait` 给每个 async 方法注入 `#[must_use]` 的宏产物，后者有 `execute_command_inner_mode` 的先例且带说明。接受 | 否 |
-| F4 | 过时的文字：`execute_session_command` 的文档仍写「骨架只把 stdin 读到 EOF，不执行语句」；`tests/cli_session_test.rs` 的文件头与两处断言消息仍写骨架与「后续任务追加用例」；`sigint_during_lock_wait_exits_130` 的文档标成 S12，应为 S11；Act Response 里留着一个带模板占位符的「阻塞交接」小节 | Act 遗漏 | 否 |
-| F5 | `resolve_password` 里一处基线既有的格式差异被顺手改掉了（`cli/mod.rs`，单行 match 臂改成块） | Act 偏离，与需求无关，没有行为影响 | 否 |
+| F1 | `run_session` 有两条退出路径在显式事务未提交时直接返回，没有先回滚：等待输入时 stdin 读失败，以及交互模式下提示符写入失败。重开后未提交的行可见 | Plan 遗漏：T2 的骨架定义只写了「`ReadFailed` 返回 `General`」，D6 的结束回滚只列了三类；Act 按字面实现 | 已修复。主循环提为 `session_loop`，`run_session` 在它返回后统一调用 `rollback_at_exit`（`src/cli/session.rs:219-253`），每条退出路径都先回滚 |
+| F2 | 非 TTY 失败不在会话内渲染，改为回滚后返回状态、由 `run()` 渲染一次 | Plan 错误：D6 的字面序列会与 `run()` 的渲染叠加成两行 stderr。Act 的判断正确 | 接受。`design.md` 的 D5、D6 已由 Plan 更正 |
+| F3 | `SignalSource` 上的 `#[allow(clippy::double_must_use)]` 与 `run_session` 上的 `#[allow(clippy::too_many_arguments)]` | Act 选择。前者是 `async-trait` 注入的宏产物，后者有 `execute_command_inner_mode` 的先例且带说明 | 接受 |
+| F4 | 过时的文字：`execute_session_command` 的文档、测试文件头与断言消息还写着骨架；一处场景标号写错；Act Response 里留着模板占位小节 | Act 遗漏 | 已清理 |
+| F5 | `resolve_password` 里一处基线既有的格式差异被顺手改掉 | Act 偏离，与需求无关 | 接受，没有行为影响 |
 
-F1 的证据。Plan 在 HEAD `0d3f0b7` 对应的二进制上运行（2026-11-28；库 `app` 的 `t` 原有主键 1 一行）：
+F1 的首轮证据（Plan 在 `0d3f0b7` 对应的二进制上运行）：对照脚本以 EOF 结束，重开后 `count` 为 1；脚本在显式事务内出现一个 `0xFF` 字节，exit 1，重开得 `[[1],[2]]`；伪终端作 stdin、stdout 读端中途关闭，exit 1，重开得 `[[1],[2]]`。
 
-- 对照：`printf 'BEGIN;\nINSERT INTO t VALUES (2);\nSELECT count(*) FROM t;\n' | rtsql app` → exit 0，stderr 有 `uncommitted transaction was rolled back at exit`，重开后 `count` 为 1。
-- 路径 (a)：同样的脚本在末尾接一个 `0xFF` 字节 → stderr 为 `{"error":"failed to read stdin: stream did not contain valid UTF-8"}`，exit 1；重开后 `SELECT id FROM t ORDER BY id` 得 `[[1],[2]]`。
-- 路径 (b)：伪终端作 stdin（`script -qec`），stdout 的读端读完 36 字节后关闭（`head -c 36`）→ stderr 为 `{"error":"write to stdout failed: Broken pipe (os error 32)"}`，exit 1；重开后得 `[[1],[2]]`。
+F1 修复的核对（Plan 在 HEAD `99ca485` 对应的二进制上独立运行，2026-11-28）：
 
-表面质量：语句执行与信号竞争的 `select!` 块在 `Statement` 臂与 `Open` 加 EOF 臂各出现一次，结构相同，是可以接受的小重复。没有死代码。`execute_statement` 的提取与 `run_sql` 原循环体逐臂对应。没有新增诊断出口，也没有身份证明机制。
+- stdin 读失败：stderr 先是 `uncommitted transaction was rolled back at exit`，再是 `{"error":"failed to read stdin: stream did not contain valid UTF-8"}`，exit 1；重开后 `SELECT id FROM t ORDER BY id` 得 `[[1]]`。
+- 提示符写入失败：同样的伪终端实验连续六次都触发了写入失败（exit 1），每次都有回滚提示，重开后都得 `[[1]]`。Act 的验证只在单元层覆盖这条路径，真实入口形态由 Plan 补查。
 
-**Acceptance Gaps**
-
-- R7（会话结束时未提交的显式事务先回滚）在 stdin 读失败与提示符写入失败两条退出路径上不满足，对应 Acceptance 第 7 项。证据见 Findings 的 F1。
+修复轮没有新的发现。`session_loop` 的提取没有改变各分支的逻辑：`Blank` 加 EOF 臂与 `Open` 加 EOF 臂原来各自的结束回滚移到了统一收口，信号与失败路径先行的 `rollback_session` 保持不变，到这里时事务已关，不会重复输出提示。
 
 **Evidence**
 
-- diff 与代码：逐文件阅读。
-- F1 的三次运行见上。
-- 其余验证沿用 Act Response「验证」（2026-11-28，同一提交 `0d3f0b7`），覆盖范围未失效：库单元测试 501 passed / 0 failed / 1 ignored；六个集成目标全部 0 failed；`cli_test` 162 passed / 2 ignored；其余 41 个经二进制的目标分四批全部通过；C2、C3 构建门与新测试文件的门退出码 0；clippy 在 `src/cli/*` 与新测试文件上 0 条；新增两个文件格式无差异，`tests/cli_test.rs` 26 处与 `src/cli/key_cache.rs` 3 处同基线。Plan 没有重跑这些验证。
-- C3 的 `cargo check` 有 5 条告警，位于 `database.rs` 与 `file_storage.rs`，是没有 `cli` 的构建下既有的死代码，不是本 Iteration 引入的。
+- diff：两轮都逐文件阅读。
+- 修复轮沿用 Act Response「验证」（2026-11-28，提交 `99ca485`）：`cargo test -j 2 --lib --bins -- --test-threads=1` 503 passed / 0 failed / 1 ignored；`cli_session_test` 24 passed / 0 failed；`src/cli/session.rs` 与 `tests/cli_session_test.rs` rustfmt 无差异、clippy 0 条。
+- 修复轮没有触碰的路径沿用首轮结论（提交 `0d3f0b7`）：`cli_test` 162 passed / 2 ignored；其余 41 个经二进制的目标分四批全部通过；C3 构建门与新测试文件在 C3 下运行 0 个用例。
+- Plan 补跑的一条：`cargo check -j 2 --offline --locked --no-default-features --features cli,network --lib --bins` 退出码 0。`session.rs` 在首轮的 C2 检查之后又改过，修复轮没有重跑它。
+- Acceptance 对照：第 1 到 8 项分别由 T2 的六个打开面用例、T3 的八个输入与执行用例、T4 的 one-shot 回归、T5 的六个失败策略用例与三个单元测试、T6 的三个真实入口用例与三个单元测试承担；第 7 项的缺口由修复轮的三个回滚用例与上面的两次独立运行闭合。
 
 **Follow-up Decision**
 
-F1 是实质缺陷：未提交的数据在重开后可见。修复目标明确，仍受当前 Plan Context 的约束（T5 的结束回滚、R7、`design.md` D6），不需要新的执行上下文，所以留在当前 Cycle 修复。`Review Result` 保持 `pending`，不创建后继 Cycle，Iteration Plan 不变。
+首轮的 F1 是实质缺陷，已在当前 Cycle 内按 Review 给出的目标修复，并由 Plan 在真实入口上独立确认。其余四项发现都不需要 Act 处理。Acceptance 1–8 都有当次运行的证据，没有阻塞项，结论为 `accepted`，Iteration 001 完成。
 
-要求 Act 在当前 Cycle 完成下面这项修复：
-
-1. 让 `run_session` 的每一条退出路径在返回前，只要显式事务还开着就先回滚。推荐把主循环提为内部函数，`run_session` 在它返回后统一调用现有的 `rollback_at_exit`；已经回滚过的路径到这里时事务已关，不会重复输出提示。也可以只在 (a)、(b) 两处返回前补回滚。提示文案与 EOF 相同，退出状态与错误文案不变。
-2. 先行测试，先观察 RED：
-   - 单元 `read_failure_rolls_back_open_transaction`：文件库，`t` 原有 1 行。输入 `BEGIN;`、`INSERT INTO t VALUES (2);`、`ReadFailed("boom")` → 返回 `General("failed to read stdin: boom")`，stderr 含 `uncommitted transaction was rolled back at exit`；`close()` 后重开，`t` 仍是 1 行。
-   - 单元 `prompt_write_failure_rolls_back_open_transaction`：交互模式，输出汇的 `stdout_raw` 从第 3 次调用起返回 `Err`。输入 `BEGIN;`、`INSERT INTO t VALUES (2);` → 返回 `General`，stderr 含回滚提示；重开仍是 1 行。
-   - 真实入口 `tests/cli_session_test.rs::stdin_read_failure_rolls_back_open_transaction`：向会话 stdin 写 `BEGIN;\nINSERT INTO t VALUES (2);\n` 再接一个 `0xFF` 字节 → exit 1，stderr 含 `failed to read stdin` 与回滚提示；`SELECT id FROM t ORDER BY id` 只有 `[1]`。需要一个按字节写入的夹具，现有 `run_cli_stdin` 只收 `&str`。
-3. 验证：`cargo test -j 2 --lib -- --test-threads=1` 与 `cargo test -j 2 --test cli_session_test -- --test-threads=1` 全部 0 failed；`src/cli/session.rs` 与 `tests/cli_session_test.rs` 保持 rustfmt 无差异、clippy 0 条。one-shot 路径没有改动，不需要重跑它的回归批。
-4. F4 的过时文字可以在同一轮顺手更正，也可以留着，不影响结论。
-
-F2、F3、F5 不需要 Act 处理。
+这一轮暴露了 Plan 自身的两处缺陷，都已写入 `design.md`：骨架定义漏掉了两条退出路径的回滚，渲染点写成了会重复输出的序列。后续 Iteration 展开时，凡是「结束」「退出」「收口」一类的要求，都按「列出全部路径」来写。
 
 **Next Cycle**
 
@@ -421,4 +409,4 @@ None
 
 **Next Iteration**
 
-None。当前 Iteration 尚未被接受。
+`.agents/changes/ms58-cli-long-session/iterations/002-meta-commands-and-docs/000-initial.md`

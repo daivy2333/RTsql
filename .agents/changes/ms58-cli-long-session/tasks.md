@@ -2,7 +2,7 @@
 
 - 状态：已闭合，Gate 2 已通过（2026-11-28 用户批准计划）。Iteration 001 展开时修正了 T2–T5 的依赖与归属，见「任务清单」下的说明。
 - 需求与场景：`proposal.md`。设计：`design.md`。
-- 当前展开的 Iteration：001（`iterations/001-session-core/000-initial.md`）。Iteration 000 已被接受。
+- 当前展开的 Iteration：002（`iterations/002-meta-commands-and-docs/000-initial.md`）。Iteration 000 与 001 已被接受。
 
 ## 任务清单
 

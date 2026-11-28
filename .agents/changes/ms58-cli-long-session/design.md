@@ -327,7 +327,7 @@ one-shot 不进入 `with_statement_summary`，也没有配置诊断的入口，�
 | `.help` | 无参数 | 向 stdout 写下表 8 行 | — |
 | `.mode NAME` | NAME 为 `table`、`json`、`csv`、`tsv` 之一 | 设置当前输出格式，不输出确认 | — |
 | `.tables` | 无参数 | 每行一个表名。主库用户表在前，然后按别名字典序列出各附加库的用户表，写作 `别名.表名`。视图不列 | 目录扫描失败：`failed to scan catalog: {e}` |
-| `.schema [NAME]` | 0 或 1 个参数 | 不带参数输出主库与各附加库（按别名字典序）全部用户表的 DDL。带参数只输出该表：`别名.表名` 取附加库，否则取主库。DDL 复用 `lifecycle::create_table_sql`，与 `rtsql schema` 相同，不含分号 | 表不存在：`no such table: {NAME}`；目录扫描失败同上 |
+| `.schema [NAME]` | 0 或 1 个参数 | 不带参数输出主库与各附加库（按别名字典序）全部用户表的 DDL。带参数只输出该表：`别名.表名` 取附加库，否则取主库。DDL 复用 `lifecycle::create_table_sql`，与 `rtsql schema` 的输出逐字相同，末尾带分号 | 表不存在：`no such table: {NAME}`；目录扫描失败同上 |
 | `.databases` | 无参数 | 每行 `<名称> <路径>`。主库为 `main`，内存库路径为 `:memory:`；附加库按别名字典序 | — |
 | `.timer on\|off` | 1 个参数，`on` 或 `off` | 见 D9 | — |
 | `.detach NAME` | 1 个参数 | 见 D11 | 见 D11 |
