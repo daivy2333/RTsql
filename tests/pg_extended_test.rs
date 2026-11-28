@@ -3,7 +3,7 @@
 //! 协议行为经 lib `Server` 的真实 TCP 连接验收：简单查询字节不变与 Terminate
 //! 干净断开（S1）、扩展批全链（S4）、`Q` 与扩展批交错（S13）、并发连接写
 //! （S18）、启动协商 SSL/GSSENC/CancelRequest（S2/S3，T5）、Simple Query
-//! Bool 保真（S20，ISS45）。
+//! Bool 保真（S20，ISS45）、停机 drain 活动连接关闭（S15，T6）。
 
 #![cfg(feature = "network")]
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// 端口段 15533–15539（既有 pg_integration_test 用 15433 段；测试串行 M19）。
+/// 端口段 15533–15540（既有 pg_integration_test 用 15433 段；测试串行 M19）。
 async fn start_test_server(port: u16) -> (Server, std::net::SocketAddr, NamedTempFile) {
     let temp_file = NamedTempFile::new().unwrap();
     let database = Arc::new(Database::open(temp_file.path()).await.unwrap());
@@ -578,4 +578,35 @@ async fn simple_query_bool_column_returns_t_f_over_tcp() {
     let mut byte = [0u8; 1];
     let n = client.read(&mut byte).await.unwrap();
     assert_eq!(n, 0, "Terminate must close the connection cleanly");
+}
+
+// ── S15（服务端面）：停机 drain——活动连接 socket 关闭（T6）────────────
+
+/// S15（R2/R3，服务端面）：shutdown 取消后 run 返回，此时全部活动连接的
+/// socket 已关闭（客户端读得 EOF）。现状 run 只 break accept 循环、连接
+/// 任务 detached——客户端 read 挂起至超时。
+#[tokio::test]
+async fn shutdown_aborts_active_connections() {
+    let (server, addr, _temp_file) = start_test_server(15540).await;
+    let token = server.shutdown_token();
+    let handle = spawn_server(server).await;
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    handshake(&mut client).await;
+
+    token.cancel();
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+    assert!(completed.is_ok(), "run must return after shutdown cancel");
+
+    // run 返回后客户端必须立即读到 EOF（drain 完成 = socket 全关）。
+    let mut byte = [0u8; 1];
+    let read =
+        tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut byte)).await;
+    let n = read
+        .expect("client read must not hang after shutdown")
+        .expect("read error");
+    assert_eq!(
+        n, 0,
+        "active connection socket must be closed after shutdown"
+    );
 }

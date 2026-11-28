@@ -212,7 +212,60 @@ RTM 复核：R1 → T7、T8；R2 → T6、T8；R3 → T4（000）、T6；R10 →
 
 ## Act Response
 
-- Status: pending
+- Status: reported
+
+### 实际改动
+
+T6–T9 完成，Objective 与 Acceptance 1–7 逐项落地；Persisted Evidence 按计划省略（none）。全程串行（`-j 2` / `--test-threads=1`），分支 `changes/ms59-network-service-session` 本 worktree。
+
+- `src/network/server.rs`（T6）：`Server::run` 的连接收集由 detached `tokio::spawn` 改为 `tokio::task::JoinSet<()>`（`connections.spawn`，任务仍拥有 handler/stream/permit，排队时序与 permit 获取点不变）；`shutdown.cancelled()` 分支保持两行输出与 break，其后新增 drain——`connections.abort_all()` + `while connections.join_next().await.is_some() {}` 收割后返回 `Ok(())`。`Server::new`/`shutdown_token()` 签名、bind 失败 `?` 上抛、accept 错误 `result?`、`PgConnectionHandler` 零触碰。
+- `src/cli/mod.rs`（T7/T9）：`Command` 枚举新增 `Serve { db, listen: Option<String>, max_connections: Option<usize> }` 变体（变体不带 cfg，clap 文档注释含监听缺省、排队语义与 SIGINT/SIGTERM 停机语义——about 一次成形，T9 核对）；`lifecycle_db_target` 的 `Some(db)` 臂加入 `Command::Serve { db, .. }`（`:memory:` 拒绝名单自动覆盖）；`execute_command` 分派新增 Serve 臂调 `dispatch_serve`；`dispatch_serve` 双形态（`#[cfg(feature = "network")]` 调 `serve::run_serve` / `#[cfg(not(feature = "network"))]` 返回 `ExitStatus::General("network is not available in this build")`，`dispatch_key` 先例形态）；模块声明 `#[cfg(feature = "network")] mod serve;`（按 rustfmt 序插在 `mod session;` 前）。顶部校验序列、口令解析 `_` 臂、`open_with_env`/`open_error_status`/`finish` 零触碰。
+- `src/cli/serve.rs`（新文件，T7/T8）：`pub(super) async fn run_serve(db, listen, max_connections, password, lock_wait) -> ExitStatus`——`resolve_main_db_path(db, false)` → 参数校验（`SocketAddr::from_str` 失败 → `Usage` 回显非法值；缺省 `127.0.0.1:5432`（A1）；`--max-connections` 缺省 16（A2）、0 → `Usage`）→ 一对持久信号源 `session::os_signal` 先于 open 创建（先例 `execute_session_command`）→ `open_with_env`（aborted = `sigterm.wait() ⇒ Signaled(15)` / `sigint.wait() ⇒ Signaled(2)` select）→ `Server::new` → 取 `shutdown_token()` → `tokio::spawn(server.run())` → 运行阶段 select 三分支（`result = &mut run_handle` 完成 / 两信号分支 `shutdown.cancel()`）→ 汇合点 `(&mut run_handle).await` 等待 drain 完成 → run Err 统一映射 `General("failed to serve on {listen_addr}: {e}")`（点名地址 + io 原文；JoinError 防御性映射 `serve task failed`）→ `finish(&database, AttachSession::default(), status, io)`（close = checkpoint）。
+- `tests/pg_extended_test.rs`（T6）：新增 `shutdown_aborts_active_connections`（端口 15540）——lib `Server` + `shutdown_token()` + `spawn_server` → 客户端握手 → `token.cancel()` → run 在 5s 内返回 → 客户端 2s 内读得 EOF（`Ok(0)`）。文件头模块文档与端口声明行 15533–15539 → 15533–15540（测试文档行修订，001 先例）。既有 7 例零改写。
+- `tests/serve_test.rs`（新文件，T7/T8/T9，`#![cfg(feature = "network")]`，端口段 15633–15650 声明于文件头）：17 例全 spawn 真实二进制 + 真实 TCP + libc 信号 + 退出码 + 重开库文件。S14 正路径 `serve_starts_and_accepts_pg_handshake`（15633，握手 + `Q SELECT 1` 响应 T/D/C/Z + tag，SIGKILL 兜底停机）；S14 矩阵 8 例——missing exit 1（文案指引 `rtsql new`）、wrong key exit 5、locked exit 4（holder `try_lock`）、`:memory:` exit 2、`--max-connections 0` exit 2、`--listen not-an-addr` exit 2 回显、`--readonly` exit 2、bind 失败 exit 1 点名地址（测试内先 bind 占口）；S17 `serve_max_connections_one_queues_second_handshake`（15647：`--max-connections 1` 下 B 握手 2s 超时、A 断开后到达）；S18 `serve_extended_query_full_chain_and_concurrent_writes`（15648：双连接交错扩展批 INSERT ×4 全可见 + Parse/Bind/Describe(S)/Describe(P)/Execute/Sync 全链 [1,2,t,T,T,D,C,Z]）；S15 `sigterm/sigint_graceful_shutdown_exits_zero`（15642/15643：活动连接 EOF + exit 0 + stdout 含 `Server shutting down` + 重开数据完好）；打开阶段守护 `sigterm/sigint_during_open_phase_maps_to_143/130`（15644/15645：holder 持锁 + 500ms 锚定 + WAL > 2048 字节未 close）；S16 `shutdown_cancels_in_flight_statement`（15646：20k 行源表慢 DML `INSERT INTO t2 SELECT id FROM t` 启动后约 1s SIGTERM → exit 0 + 重开 `t2` 计数 [[0]]）；S19 `serve_help_documents_flags`（`serve --help` 含 `--listen`/`--max-connections`/SIGINT/SIGTERM）。助手（spawn_cli/wait_child/fixture/wait_for_listen、帧构造、try_handshake 等）为 cli_test/connection_limit_test/pg_extended_test 同型独立实现，不跨文件引用。
+- `README.md` / `README.zh-CN.md` / `rtsql-docs/SKILL.md`（T9）：三文档各新增 serve 命令表行 + 专节（英文 "Database server" / 中文「数据库服务」/ SKILL.md "Serve the database over TCP"），覆盖监听地址与缺省、`--max-connections` 排队语义、打开选项与退出码矩阵、SIGINT/SIGTERM 优雅停机（打开阶段 130/143 无 close、运行阶段 drain + checkpoint + exit 0）；明示不执行客户端认证、无 TLS、单库单进程单写者——不承诺 SSL、认证、psql 兼容。既有段落零触碰。
+
+### 与计划的偏差
+
+- **打开阶段守护用例的改前状态与计划预测不符（Plan 分类错误，非实质，已按 RED→GREEN 执行）**：计划记「T7 现状下默认处置同为 143（改前 GREEN）」。实测 T7 骨架下 SIGTERM 默认处置为**信号死亡**，`std::process::ExitStatus::code()` 为 `None`（cli_test 的 SIGKILL 用例同型观测），143 是 shell 显示层的映射——spawn 观测物不存在 143。守护用例因此按行为变更分支先观察 RED（`left: None`），接线后 GREEN 143/130。Required behavior（打开阶段映射路径 143/130、无 close）不变且已验证；TDD 先测后改满足。
+- **运行阶段 select 形态**：计划指引「信号分支体内 `token.cancel()` 后 `run_handle.await`」。实测该字面形态在 tokio `select!` 展开下与其他分支的 `&mut run_handle` future 产生借用冲突；等价控制流改为——信号分支体只 `shutdown.cancel()`，select 汇合后统一 `(&mut run_handle).await`（select 语句结束时临时值含分支 future 已 drop，新借用电安全）。语义与执行依据逐条一致：run 必须 spawn（select 直接持有 run future 的禁止形态未出现）、信号分支结束后 drain 在 run 内完成、close 在 run 返回之后。
+- **`--readonly` 用例参数位置（夹具细节）**：`--readonly` 非 global flag（cli/mod.rs `#[arg(long)]` 无 `global = true`），置于子命令之后被 clap 以未知参数拒绝（exit 2、文案不同）；置于子命令之前（cli_test :6322 先例 `["--format", "json", "--readonly", "new", "x.db"]` 同型）才达 :407 既有守卫。测试已按后者修正；S14 断言（exit 2 + 既有守卫文案）不变。
+- **T9 的 clap about 无需补全**：Serve 变体文档注释在 T7 建定义时一次写全（`--listen`/`--max-connections` 说明 + SIGINT/SIGTERM 停机语义），`serve_help_documents_flags` 守护用例随 T7 即 GREEN；T9 对其复核通过，无 RED 补全环节。
+
+### 自检
+
+- Gate 3（T6）：全量 diff 仅 `server.rs` 一处分支改写 + 收割段（12 行）；`Server` 公开 API、bind/accept 路径、`Server listening`/`Server shutting down` 两行输出、排队语义（`connection_limit_test` 3 例 GREEN）、`PgConnectionHandler`/`ExtendedSession`/协议面/Simple 路径零触碰（diff 证实）；RED（客户端 read 挂起超时）→ GREEN（EOF）只能由 abort 收割产生，测试无法因错误原因通过。
+- Gate 3（T7）：S14 矩阵 8 例 + 正路径 + S17 + S18 + help 共 12 例 RED（clap exit 2 / 不监听 / help 缺条目）→ GREEN；每个拒绝用例同时断言退出码与文案内容（clap 的 unexpected-argument 消息不会撞上断言子串）；`execute_command` 顶部校验、口令 `_` 臂、`lifecycle_db_target` 既有条目与 `:memory:` 文案、`open_with_env`/`finish` 签名行为零变化（cli_test 162 例全绿为回归见证）。
+- Gate 3（T8）：接线只改 `serve.rs` 内部（模块文档 + 信号源构造 + aborted select + spawn/select/汇合/映射）；S14 全矩阵同批继续 GREEN；打开阶段守护断言 WAL > 2048（子进程未开库，若信号路径错误执行 close 或守卫失效开库即失败）；S16 断言 `t2 == 0` + exit 0 + 连接 EOF，且 GREEN 依赖 T6 的 abort 语义（无 drain 时进程默认处置死亡 exit `None`，RED 已证）；SIGKILL 无处理器注册、二次信号无特判逻辑（代码零新增分支）。
+- Gate 3（T9）：三文档新增段只描述已实现行为（监听/缺省值/排队/退出码矩阵/两阶段信号/无认证无 TLS/单写者），无 SSL、认证、psql 兼容或 psql 验收表述；既有命令条目与段落零触碰（diff 证实各 16 行纯新增）；`serve_help_documents_flags` GREEN。
+- Gate 4：Verification 表 12 行全部真实运行满足（见下表），完成声明基于当次运行。
+- change 结构自检：本 Cycle 文件 Plan Context 未动、Plan Review 保持 `pending`、仅本 Response 区块写入；`tasks.md` 未动（Iteration 002 状态行由 Plan Review 更新，001 先例）；Iteration Map 无改动；无孤儿文件（新文件 serve.rs/serve_test.rs 均为 Targets 声明产物）；无新增 TODO/FIXME/unimplemented；无身份证明机制或判定层（全部断言读真实进程退出码、真实 TCP 字节与真实库文件重开）。
+
+### 验证
+
+全部命令串行（`-j 2` / `--test-threads=1`）在本 worktree 真实运行；所有结论均产生于最终代码状态（fmt 收敛之后）。
+
+| 目的 | 结果 |
+|---|---|
+| T6 RED（新增用例后、修复前） | `cargo test -j 2 --test pg_extended_test -- --test-threads=1`：`shutdown_aborts_active_connections` FAILED（`client read must not hang after shutdown: Elapsed(())`），既有 7 例通过——与计划 RED 形态一致 |
+| T6 GREEN | 同命令：`8 passed; 0 failed` |
+| T6 排队见证 | `cargo test -j 2 --test connection_limit_test -- --test-threads=1`：`3 passed; 0 failed` |
+| T7 RED（先测后改） | `cargo test -j 2 --test serve_test -- --test-threads=1`（S14+S17+S18+help 批）：`12 failed`——矩阵例 clap `unexpected argument '--listen'` exit 2、spawn 例 `serve never started listening ... within 10s`、help 缺条目，全部与计划 RED 形态一致 |
+| T8 RED（先测后改） | 同命令（信号 5 例加入后）：运行阶段 3 例 FAILED（exit `None` ≠ 0，无 drain 无 close）、打开阶段 2 例 FAILED（`None` ≠ 143/130——计划预测改前 GREEN 有误，见偏差）、T7 的 12 例通过 |
+| serve_test GREEN（最终状态） | 同命令：`17 passed; 0 failed`（S14 矩阵 + S15 信号 + S16 + S17 + S18 + help） |
+| 库单元批 | `cargo test -j 2 --lib --bins -- --test-threads=1`：`540 passed; 0 failed; 1 ignored`（与基线一致，新增面不含 lib），退出码 0 |
+| network 批 | `cargo test -j 2 --test pg_extended_test --test pg_messages_test --test pg_protocol_test --test pg_integration_test --test connection_limit_test --test network_protocol_test -- --test-threads=1`：8 / 14 / 11 / 6 / 3 / 5，六目标全 `0 failed`（pg_extended 8 = 基线 7 + T6 新增 1；ISS45 的 S20 用例继续 GREEN） |
+| cli 分派面回归 | `cargo test -j 2 --test cli_test -- --test-threads=1`：`162 passed; 0 failed; 2 ignored`（与基线一致，121.67s） |
+| 调用点闭合 | `cargo clippy -j 2 --offline --locked --all-targets --message-format=short`：退出码 0 |
+| clippy 不新增 | 上条输出 `grep -E '^src/(network/server|cli/mod|cli/serve)\.'`：0 条（输出中其余警告均在未触碰文件——diagnostics/table_stats/file_storage/buffer_pool/value/query/planner/join_reorder_test 等既有面；`pipeline.rs:301` 基线保留；`Command` 为 cli 私有枚举、全部 match 已在本文件闭合，本改动无法向他文件引入新警告） |
+| no-network 门控 | `cargo check -j 2 --offline --locked --no-default-features --features cli,crypto --lib --bins`：退出码 0（cfg(network) 守卫编译闭合，runbook C1 组合形态） |
+| fmt 不新增 | `rustfmt --check --edition 2021 src/network/server.rs src/cli/serve.rs tests/serve_test.rs tests/pg_extended_test.rs`：全部 0 差异（serve.rs/serve_test.rs 为新文件，就地 rustfmt 后复验 0）；`rustfmt --check --edition 2021 src/cli/mod.rs` 差异位置 3——与 HEAD 基线逐条同位（key_cache.rs :314/:339/:426，经模块树拉入；mod.rs 本身 0，本 Cycle 引入的 2 处已修复） |
+| 文档计数 | `grep -c 'rtsql serve' README.md README.zh-CN.md rtsql-docs/SKILL.md`：4 / 4 / 4（各 ≥ 1） |
+| 残留检查 | `grep -rn 'TODO\|FIXME\|unimplemented' src/cli/serve.rs src/network/server.rs tests/serve_test.rs`：无输出 |
+
+### Experience Candidates
+
+None（无满足白名单的新候选：未发现 change 范围外实质缺陷；本 Cycle 的命令均为一次性验证执行，无可登记的重复高风险操作路径）。
 
 ## Plan Review
 

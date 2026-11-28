@@ -5,6 +5,8 @@ mod key_cache;
 pub mod lifecycle;
 pub mod render;
 pub mod resolve;
+#[cfg(feature = "network")]
+mod serve;
 mod session;
 
 use crate::database::Database;
@@ -219,6 +221,19 @@ enum Command {
         /// top-k 上限调整（默认 5，上限 20）
         #[arg(long)]
         top: Option<usize>,
+    },
+    /// 启动 PostgreSQL 3.0 常量服务：常驻监听 TCP，读写打开主库，语句经引擎
+    /// 单写者串行执行。SIGINT/SIGTERM 优雅停机——关闭全部连接、checkpoint
+    /// 后退出 0；打开阶段的信号按 130/143 退出（不执行 close）。
+    Serve {
+        /// 裸名或含 `/` 的文件路径
+        db: String,
+        /// 监听地址（默认 127.0.0.1:5432）
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<String>,
+        /// 最大并发连接数（默认 16；超限连接在 TCP 层排队等待，不被拒绝）
+        #[arg(long, value_name = "N")]
+        max_connections: Option<usize>,
     },
     /// 写入、删除或查看派生密钥限期缓存
     Key {
@@ -473,6 +488,11 @@ async fn execute_command(args: &CliArgs, session_kind: &mut Option<OutputKind>) 
         Some(Command::Profile { db, table, top }) => {
             lifecycle::profile(db, table, *top, args.format, password, lock_wait).await
         }
+        Some(Command::Serve {
+            db,
+            listen,
+            max_connections,
+        }) => dispatch_serve(db, listen.as_deref(), *max_connections, password, lock_wait).await,
         Some(Command::Completions { shell }) => {
             let mut command = CliArgs::command();
             let mut stdout = std::io::stdout();
@@ -510,6 +530,32 @@ async fn dispatch_key(
     let _ = (action, format, password, lock_wait);
     std::future::ready(()).await;
     ExitStatus::General("encryption is not available in this build".to_string())
+}
+
+/// MS59 T7：`serve` 分派——常驻 PG 服务的执行依据在 `serve::run_serve`。
+/// 无 network 构建保持文案臂（`dispatch_key` 先例形态）。
+#[cfg(feature = "network")]
+async fn dispatch_serve(
+    db: &str,
+    listen: Option<&str>,
+    max_connections: Option<usize>,
+    password: Option<&str>,
+    lock_wait: Option<Duration>,
+) -> ExitStatus {
+    serve::run_serve(db, listen, max_connections, password, lock_wait).await
+}
+
+#[cfg(not(feature = "network"))]
+async fn dispatch_serve(
+    db: &str,
+    listen: Option<&str>,
+    max_connections: Option<usize>,
+    password: Option<&str>,
+    lock_wait: Option<Duration>,
+) -> ExitStatus {
+    let _ = (db, listen, max_connections, password, lock_wait);
+    std::future::ready(()).await;
+    ExitStatus::General("network is not available in this build".to_string())
 }
 
 const ENV_RTSQL_KEY: &str = "RTSQL_KEY";
@@ -660,7 +706,8 @@ fn lifecycle_db_target(command: &Command) -> Option<&str> {
         | Command::Restore { db, .. }
         | Command::Delete { db, .. }
         | Command::Checkpoint { db }
-        | Command::Check { db } => Some(db.as_str()),
+        | Command::Check { db }
+        | Command::Serve { db, .. } => Some(db.as_str()),
         Command::Key {
             action: KeyCommand::Set { db } | KeyCommand::Remove { db } | KeyCommand::Status { db },
         } => Some(db.as_str()),
