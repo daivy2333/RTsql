@@ -59,7 +59,7 @@ fn error_msg(resp: Response) -> String {
 async fn plan_of(db: &Database, sql: &str) -> PhysicalPlan {
     let stmts = parse_stage(sql).await.expect("parse should succeed");
     let stmt = stmts.first().expect("one statement");
-    plan_stage(db, sql, stmt, false)
+    plan_stage(db, sql, stmt)
         .await
         .expect("plan should succeed")
 }

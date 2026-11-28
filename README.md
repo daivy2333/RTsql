@@ -171,6 +171,7 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 | Command | Purpose |
 |---|---|
 | `rtsql <db> <sql>` | Execute one SQL statement or a semicolon-separated script |
+| `rtsql <db>` | Enter an interactive session, reading statements from stdin |
 | `rtsql new <target>` | Create an empty named database or path |
 | `rtsql list` | List databases in the centralized storage directory |
 | `rtsql schema <db>` | Print user-table DDL (column types render as standard names: `INTEGER`, `TEXT`, `FLOAT`, `BOOLEAN`, `DATE`, `TIMESTAMP`) |
@@ -185,13 +186,30 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 | `rtsql profile <db> <table> [--top n]` | Profile columns and frequent String values; default top count is 5, maximum 20 |
 | `rtsql completions <bash\|zsh\|fish>` | Generate a completion script; this command is hidden from `--help` |
 
+### Interactive session
+
+`rtsql <db>` without SQL enters an interactive session that reads statements from standard input. Statements end with `;` and may span multiple lines. From a pipe or a file (`rtsql <db> < script.sql`) statements execute in order and the session stops at the first failure, with the same exit codes as one-shot. In a terminal Ctrl-C interrupts the current statement or clears the current input, and EOF or `.quit` exits; an uncommitted transaction is rolled back at exit. There is no line editing or history.
+
+Eight meta commands are available. They are not SQL, need no `;`, and one line is one command:
+
+| Command | Purpose |
+|---|---|
+| `.quit` | Leave the session |
+| `.help` | Show the command list |
+| `.mode table\|json\|csv\|tsv` | Set the output format from here on |
+| `.tables` | List user tables of the main and attached databases |
+| `.schema [NAME]` | Show CREATE TABLE statements, for one table if NAME is given |
+| `.databases` | List the main and attached databases |
+| `.timer on\|off` | Print stage timing of each statement on stderr |
+| `.detach NAME` | Detach an attached database |
+
 ### Read-only sessions
 
 `rtsql --readonly <db> <sql>` opens the database with an advisory shared lock instead of the default exclusive lock, so many readers can observe one file at the same time while a writer still runs alone.
 
 - **Many readers, one writer:** read-only sessions share the lock with each other; a read-write session excludes readers and other writers, and a read-only session excludes a read-write one. A conflict waits out a configurable budget — `--busy-timeout <ms>` or `RTSQL_BUSY_TIMEOUT`, default 5000 ms; `0` waits only for an internal ~8 ms visibility floor — and exit code `4` is reported only when the budget is exhausted. The budget applies to every command that opens a database, for the exclusive and the shared lock alike; `:memory:` accepts and ignores it, and the `delete` lock probe never waits.
 - **No pending WAL:** a read-only session runs no recovery, so an open is refused when the `.wal` still holds unreplayed records. The message names the read-write path that performs the recovery; the exit code is `1`.
-- **No writes at all:** recovery and checkpoint are skipped, and `INSERT` / `UPDATE` / `DELETE` / `UPSERT` / `REPLACE` and every DDL statement are refused at plan time with SQLSTATE `25006` (exit code `3`). `SELECT`, `ATTACH`, `DETACH`, and transaction statements are unaffected. The CLI renders the code: text formats end the stderr error line with ` [SQLSTATE 25006]`, and `--format json` reports the error as a single-line JSON object on stderr carrying a `sqlstate` field (omitted when the error has no class).
+- **No writes at all:** recovery and checkpoint are skipped, and `INSERT` / `UPDATE` / `DELETE` / `UPSERT` / `REPLACE` and every DDL statement are refused at plan time with SQLSTATE `25006` (exit code `3`). `SELECT`, `ATTACH`, and transaction statements are unaffected. The CLI renders the code: text formats end the stderr error line with ` [SQLSTATE 25006]`, and `--format json` reports the error as a single-line JSON object on stderr carrying a `sqlstate` field (omitted when the error has no class).
 - **Cross-database:** `ATTACH` inside a read-only session opens the attached database read-only as well.
 - **Encrypted databases:** pass `--key`, `--password-file`, or `RTSQL_KEY` as usual. A valid derived-key cache for the same canonical path also opens the database, and a wrong password still fails with exit code `5`.
 - **Main command only:** combining `--readonly` with a lifecycle or analysis subcommand is a usage error (exit code `2`) — those commands keep their read-write open.
@@ -217,6 +235,7 @@ rtsql app "ATTACH 'orders' AS o; \
 - **DDL stays local:** attached databases take queries and DML only — `CREATE TABLE`, `DROP TABLE`, `CREATE TABLE AS SELECT`, and other DDL on an attached target are refused at plan time.
 - **`INSERT ... SELECT`:** `INSERT INTO <existing table> SELECT ...` fully materializes the source rows, then writes them through the regular insert path. The source can join tables across databases, write back into its own target table (it consumes only the rows read before the statement began), and carry `ON CONFLICT DO NOTHING` / `DO UPDATE` or `REPLACE INTO`. An explicit column list maps by position, and omitted columns take their declared `DEFAULT` or `NULL`; a source that fails leaves the target untouched, and an empty source reports `affected_rows: 0`.
 - **Read-only sessions** open attached databases read-only, and every write is refused with SQLSTATE `25006` as usual.
+- **List and detach in a session:** `.databases` lists the main and attached databases with their paths, and `.detach <alias>` closes an attached database and releases its alias and file lock — refused while a transaction is in progress, and the alias can be reused afterwards. In a one-shot invocation attached databases stay registered until the invocation ends.
 
 ### Automatic checkpoint by WAL size
 
@@ -369,7 +388,7 @@ Reading the numbers: RTsql's per-statement insert path and index lookups are fas
 - Argon2id runs when an encrypted database is opened. A small dev-profile sample recorded on 2026-09-24 took about 0.35–0.39 seconds, versus sub-millisecond plaintext opens; this is an observation, not a benchmark guarantee.
 - Repeatable Read and Read Committed are available; serializable isolation is not.
 - Window functions, user-defined functions, time-zone types, `TIMESTAMPTZ`, and `INTERVAL` storage columns are not included.
-- There is no interactive REPL, multi-user role model, or remote access control.
+- There is no multi-user role model or remote access control.
 - CI, packaged releases, `cargo install` publication, and generated man pages are not part of this repository's current delivery surface.
 
 ## Documentation

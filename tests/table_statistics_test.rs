@@ -254,7 +254,6 @@ async fn analyze_attached_table_is_rejected() {
         &main,
         sql,
         &statements[0],
-        false,
         Some(&route),
         &mut RoutedTables::new(),
     )

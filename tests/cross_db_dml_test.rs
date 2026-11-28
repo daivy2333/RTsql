@@ -1019,7 +1019,7 @@ async fn routed_write_rejections_carry_sqlstate() {
     let route = AttachRoute::new(dbs);
 
     let (plan, routed) = routed_plan(&ro, &route, "INSERT INTO o.u VALUES (5, 'z')").await;
-    let resp = to_response(execute_stage_routed(&ro, plan, false, &routed).await);
+    let resp = to_response(execute_stage_routed(&ro, plan, &routed).await);
     match resp {
         Response::Error { message, sqlstate } => {
             assert_eq!(sqlstate.as_deref(), Some("25006"), "sqlstate: {message}");
@@ -1238,10 +1238,10 @@ async fn routed_exec(main: &Database, route: &AttachRoute, sql: &str) -> Respons
     let stmts = parse_sql(sql).expect("parse routed sql");
     let stmt = stmts.first().expect("one statement");
     let mut routed = RoutedTables::new();
-    let plan = plan_stage_routed(main, sql, stmt, false, Some(route), &mut routed)
+    let plan = plan_stage_routed(main, sql, stmt, Some(route), &mut routed)
         .await
         .unwrap_or_else(|e| panic!("plan {sql}: {e}"));
-    to_response(execute_stage_routed(main, plan, false, &routed).await)
+    to_response(execute_stage_routed(main, plan, &routed).await)
 }
 
 /// 计划期路由判定（不执行）：返回计划与路由表，供需要显式选择执行入口
@@ -1254,7 +1254,7 @@ async fn routed_plan(
     let stmts = parse_sql(sql).expect("parse routed sql");
     let stmt = stmts.first().expect("one statement");
     let mut routed = RoutedTables::new();
-    let plan = plan_stage_routed(main, sql, stmt, false, Some(route), &mut routed)
+    let plan = plan_stage_routed(main, sql, stmt, Some(route), &mut routed)
         .await
         .unwrap_or_else(|e| panic!("plan {sql}: {e}"));
     (plan, routed)

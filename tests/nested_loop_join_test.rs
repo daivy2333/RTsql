@@ -56,7 +56,7 @@ fn sort_rows_i64(mut rows: Vec<Vec<serde_json::Value>>) -> Vec<Vec<serde_json::V
 async fn plan_of(db: &Database, sql: &str) -> PhysicalPlan {
     let stmts = parse_stage(sql).await.expect("parse should succeed");
     let stmt = stmts.first().expect("one statement");
-    plan_stage(db, sql, stmt, false)
+    plan_stage(db, sql, stmt)
         .await
         .expect("plan should succeed")
 }

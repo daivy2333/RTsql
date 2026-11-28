@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rtsql::database::Database;
 use rtsql::pipeline::{execute_stage, parse_stage, plan_stage};
-use rtsql::profiling::is_profiling_enabled;
 use rtsql::{PhysicalPlan, SqlError, SqlOutcome, Value};
 
 static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -92,8 +91,6 @@ fn assert_missing_table(error: &SqlError) {
 
 #[tokio::test]
 async fn allocator_stage_counts_and_sql_results() {
-    assert!(!is_profiling_enabled());
-
     let db = Database::open_in_memory().await.expect("open memory database");
     db.execute_sql("CREATE TABLE l (k INT PRIMARY KEY, name TEXT)")
         .await
@@ -114,14 +111,12 @@ async fn allocator_stage_counts_and_sql_results() {
     let stmt = parsed.first().expect("one statement");
 
     let (plan_before_allocs, plan_before_bytes) = load_counts();
-    let plan = plan_stage(&db, SELECT_SQL, stmt, false)
-        .await
-        .expect("plan");
+    let plan = plan_stage(&db, SELECT_SQL, stmt).await.expect("plan");
     let (plan_after_allocs, plan_after_bytes) = load_counts();
     let root_is_nested_loop = matches!(&plan, PhysicalPlan::NestedLoopJoin(_));
 
     let (execute_before_allocs, execute_before_bytes) = load_counts();
-    let staged = execute_stage(&db, plan, false).await.expect("execute");
+    let staged = execute_stage(&db, plan).await.expect("execute");
     let (execute_after_allocs, execute_after_bytes) = load_counts();
 
     let parse_allocs = parse_after_allocs - parse_before_allocs;

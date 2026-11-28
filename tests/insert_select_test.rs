@@ -665,10 +665,10 @@ async fn routed_exec(main: &Database, route: &AttachRoute, sql: &str) -> Respons
     let stmts = parse_sql(sql).expect("parse routed sql");
     let stmt = stmts.first().expect("one statement");
     let mut routed = RoutedTables::new();
-    let plan = plan_stage_routed(main, sql, stmt, false, Some(route), &mut routed)
+    let plan = plan_stage_routed(main, sql, stmt, Some(route), &mut routed)
         .await
         .unwrap_or_else(|e| panic!("plan {sql}: {e}"));
-    to_response(execute_stage_routed(main, plan, false, &routed).await)
+    to_response(execute_stage_routed(main, plan, &routed).await)
 }
 
 async fn query(db: &Database, sql: &str) -> Vec<Vec<serde_json::Value>> {

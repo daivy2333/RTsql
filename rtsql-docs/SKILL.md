@@ -11,7 +11,7 @@ metadata:
 
 [English README](../README.md) | [简体中文 README](../README.zh-CN.md)
 
-Use this skill to operate an RTsql database from a shell or an automated agent. RTsql is a one-shot CLI: each invocation opens a database, performs the requested work, closes the database, and exits. It has no interactive REPL or database server.
+Use this skill to operate an RTsql database from a shell or an automated agent. RTsql is a CLI without a database server: `rtsql <db> <sql>` opens a database, performs the requested work, closes the database, and exits (one-shot), and `rtsql <db>` without SQL enters an interactive session that reads statements from standard input.
 
 ## Operating rules
 
@@ -218,6 +218,10 @@ rtsql schema demo
 
 Without an explicit transaction, each semicolon-separated statement is committed independently. If a later statement fails, earlier statements may already be committed. The error identifies the failed statement.
 
+### Session and piped input
+
+`rtsql <db>` without SQL enters a session that reads statements from standard input; `rtsql <db> < script.sql` and every other pipe use the same path. Statements end with `;` and may span lines. Statements run in order and the session stops at the first failure — earlier statements stay committed — and the exit codes are the one-shot codes (`0` success, `3` SQL error, `4` lock conflict, `5` key error). An uncommitted transaction is rolled back at exit and reported on stderr. In a terminal the session also accepts eight meta commands (`.help`, `.quit`, `.mode`, `.tables`, `.schema`, `.databases`, `.timer`, `.detach`; run `.help` for the list); there is no line editing or history.
+
 ### Transactions
 
 Keep the complete transaction in one invocation:
@@ -244,7 +248,7 @@ rtsql demo "ATTACH 'orders' AS o; \
   SELECT COUNT(*) FROM o.recent"
 ```
 
-Writes on `alias.table` execute against that file with its own transaction and WAL, and each file commits independently — a later failing statement does not undo earlier per-file commits. Writes to an attached target inside `BEGIN` are refused with SQLSTATE `0A000` before any row is touched; main-database writes keep the full transaction semantics, DDL on an attached target is refused at plan time, and a `--readonly` session opens attached databases read-only. `INSERT ... SELECT` materializes the source rows first, so it can join across databases or write back into its own target, support `ON CONFLICT` / `REPLACE INTO`, and reports `affected_rows: 0` for an empty source. There is no `DETACH`: attached databases stay registered until the invocation ends, which is one reason to keep a multi-database job in a single invocation.
+Writes on `alias.table` execute against that file with its own transaction and WAL, and each file commits independently — a later failing statement does not undo earlier per-file commits. Writes to an attached target inside `BEGIN` are refused with SQLSTATE `0A000` before any row is touched; main-database writes keep the full transaction semantics, DDL on an attached target is refused at plan time, and a `--readonly` session opens attached databases read-only. `INSERT ... SELECT` materializes the source rows first, so it can join across databases or write back into its own target, support `ON CONFLICT` / `REPLACE INTO`, and reports `affected_rows: 0` for an empty source. In a one-shot invocation attached databases stay registered until the invocation ends, which is one reason to keep a multi-database job in a single invocation; in an interactive session the `.databases` meta command lists the registered files and the `.detach <alias>` meta command closes an attached database and releases its alias and file lock.
 
 ### SQL capability surface
 

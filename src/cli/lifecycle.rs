@@ -550,7 +550,7 @@ async fn select_all_rows(
         )));
     };
     let stmt_text = stmt.to_string();
-    let plan = match plan_stage(db, &stmt_text, stmt, false).await {
+    let plan = match plan_stage(db, &stmt_text, stmt).await {
         Ok(plan) => plan,
         Err(e) => {
             return Err(ExitStatus::General(format!(
@@ -559,7 +559,7 @@ async fn select_all_rows(
             )))
         }
     };
-    match execute_stage(db, plan, false).await {
+    match execute_stage(db, plan).await {
         // MS31-T01：查询结果携原生 `Value` 行——dump 的 SQL 字面量面消费 JSON
         // 值，边界转换用与既有执行链同源的 `value_to_json`（逐字节一致）。
         Ok(SqlOutcome::Rows { rows, .. }) => Ok(rows
@@ -668,7 +668,7 @@ pub(super) async fn restore(
                 let total = statements.len();
                 for (index, stmt) in statements.iter().enumerate() {
                     let statement_text = stmt.to_string();
-                    let plan = match plan_stage(db, &statement_text, stmt, false).await {
+                    let plan = match plan_stage(db, &statement_text, stmt).await {
                         Ok(plan) => plan,
                         Err(e) => {
                             return super::sql_failure_status(
@@ -683,7 +683,7 @@ pub(super) async fn restore(
                     };
                     // restore 不渲染：dump 文本面只有 CREATE/INSERT，
                     // 其余结果静默忽略
-                    if let Err(error) = execute_stage(db, plan, false).await {
+                    if let Err(error) = execute_stage(db, plan).await {
                         return super::sql_failure_status(
                             index + 1,
                             total,
@@ -1149,10 +1149,10 @@ async fn fetch_table_rows(
         ));
     };
     let stmt_text = stmt.to_string();
-    let plan = plan_stage(db, &stmt_text, stmt, false)
+    let plan = plan_stage(db, &stmt_text, stmt)
         .await
         .map_err(|e| format!("failed to fetch rows from {table}: {e}"))?;
-    match execute_stage(db, plan, false).await {
+    match execute_stage(db, plan).await {
         Ok(SqlOutcome::Rows { rows, .. }) => Ok((
             col_pairs,
             rows.into_iter()

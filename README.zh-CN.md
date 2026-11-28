@@ -171,6 +171,7 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 | 命令 | 用途 |
 |---|---|
 | `rtsql <db> <sql>` | 执行一条 SQL 或分号分隔的 SQL 脚本 |
+| `rtsql <db>` | 进入交互会话，从标准输入读语句 |
 | `rtsql new <target>` | 创建空的裸名数据库或路径数据库 |
 | `rtsql list` | 列出集中存储目录中的数据库 |
 | `rtsql schema <db>` | 输出用户表 DDL（列类型渲染标准长名：`INTEGER`、`TEXT`、`FLOAT`、`BOOLEAN`、`DATE`、`TIMESTAMP`） |
@@ -185,13 +186,30 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 | `rtsql profile <db> <table> [--top n]` | 输出列画像和 String 高频值；默认 top 为 5，最大 20 |
 | `rtsql completions <bash\|zsh\|fish>` | 生成补全脚本；该命令不出现在 `--help` 中 |
 
+### 交互会话
+
+`rtsql <db>` 不带 SQL 时进入交互会话，从标准输入逐条读语句。语句以 `;` 结尾、可以跨行。经管道或文件（`rtsql <db> < script.sql`）输入时逐条执行、遇错即停，退出码与 one-shot 相同。终端里 Ctrl-C 中断当前语句或清空当前输入，EOF 或 `.quit` 退出；未提交的事务在退出时回滚。没有行编辑与历史。
+
+会话里有八个元命令。它们不是 SQL，不需要 `;`，一行一条：
+
+| 命令 | 用途 |
+|---|---|
+| `.quit` | 结束会话 |
+| `.help` | 列出命令 |
+| `.mode table\|json\|csv\|tsv` | 设置之后的输出格式 |
+| `.tables` | 列出主库与附加库的用户表 |
+| `.schema [NAME]` | 输出 CREATE TABLE 语句，带 NAME 时只输出该表 |
+| `.databases` | 列出主库与附加库 |
+| `.timer on\|off` | 在 stderr 输出每条语句的阶段耗时 |
+| `.detach NAME` | 卸下附加库 |
+
 ### 只读会话
 
 `rtsql --readonly <db> <sql>` 以 advisory 共享锁打开数据库（默认读写打开为独占锁），因此多个只读会话可以同时观察同一个文件，而写会话仍然独占。
 
 - **多读单写**：只读会话之间共享锁；读写会话排除只读者与其他写者，只读会话也排除读写会话。锁冲突按可配置预算等待——`--busy-timeout <毫秒>` 或 `RTSQL_BUSY_TIMEOUT`，默认 5000 ms；`0` 仅等待内部 ~8 ms 可见性下限窗口——预算耗尽后才以退出码 `4` 拒绝。该预算对全部开库命令生效，独占锁与只读共享锁同侧；`:memory:` 接受并忽略，`delete` 的锁探测永不等待。
 - **无未决 WAL**：只读会话不执行恢复，因此 `.wal` 中仍有未重放记录时拒绝打开，错误文案点名需以读写模式完成恢复，退出码为 `1`。
-- **零写入**：不运行恢复也不 checkpoint，`INSERT` / `UPDATE` / `DELETE` / `UPSERT` / `REPLACE` 与全部 DDL 在计划期以 SQLSTATE `25006` 拒绝（退出码 `3`）；`SELECT`、`ATTACH`、`DETACH` 与事务语句不受限。CLI 输出会点名该代码：文本格式在 stderr 错误行尾附加 ` [SQLSTATE 25006]`，`--format json` 以 stderr 单行 JSON 对象报告错误并携带 `sqlstate` 字段（错误无分类时省略字段）。
+- **零写入**：不运行恢复也不 checkpoint，`INSERT` / `UPDATE` / `DELETE` / `UPSERT` / `REPLACE` 与全部 DDL 在计划期以 SQLSTATE `25006` 拒绝（退出码 `3`）；`SELECT`、`ATTACH` 与事务语句不受限。CLI 输出会点名该代码：文本格式在 stderr 错误行尾附加 ` [SQLSTATE 25006]`，`--format json` 以 stderr 单行 JSON 对象报告错误并携带 `sqlstate` 字段（错误无分类时省略字段）。
 - **跨库**：只读会话内的 `ATTACH` 将附加库也以只读模式打开。
 - **加密库**：照常传入 `--key`、`--password-file` 或 `RTSQL_KEY`。同一规范路径上的有效派生密钥缓存也可以打开，口令错误仍为退出码 `5`。
 - **仅主命令**：`--readonly` 与生命周期或分析子命令组合是用法错误（退出码 `2`）——这些子命令维持读写打开。
@@ -217,6 +235,7 @@ rtsql app "ATTACH 'orders' AS o; \
 - **DDL 仅限主库**：附加库只接受查询与 DML——对附加目标的 `CREATE TABLE`、`DROP TABLE`、`CREATE TABLE AS SELECT` 及其他 DDL 在计划期点名拒绝。
 - **`INSERT ... SELECT`**：`INSERT INTO <既有表> SELECT ...` 先完整物化源行，再走常规插入路径写入。源可以跨库 JOIN、写回自身目标表（只消费语句开始前读到的行），并支持 `ON CONFLICT DO NOTHING` / `DO UPDATE` 或 `REPLACE INTO`。显式列清单按位置映射，省略列取声明的 `DEFAULT` 或 `NULL`；源失败则目标零变化，空源报告 `affected_rows: 0`。
 - **只读会话**以只读模式打开附加库，所有写入照常以 SQLSTATE `25006` 拒绝。
+- **会话内查看与卸下**：`.databases` 列出主库与附加库及其路径；`.detach <别名>` 关闭附加库并释放别名与文件锁——显式事务进行中拒绝，之后同一别名可以复用。one-shot 调用中附加库保持注册到调用结束。
 
 ### 按 WAL 大小自动 checkpoint
 
@@ -369,7 +388,7 @@ CLI 级资源占用（一次性进程，加载 2,000 行后执行 `SELECT COUNT(
 - 打开加密数据库时会执行 Argon2id。2026-09-24 记录的一次小库 dev profile 样本约为 0.35–0.39 秒，明文打开低于 1 毫秒；该数字仅是现场观察，不是基准保证。
 - 支持 Repeatable Read 和 Read Committed，不支持 serializable。
 - 不包含窗口函数、自定义函数、时区类型、`TIMESTAMPTZ` 和 `INTERVAL` 存储列。
-- 不提供交互式 REPL、多用户角色模型或远程访问控制。
+- 不提供多用户角色模型或远程访问控制。
 - 当前交付面不包含 CI、预编译 Release、`cargo install` 发布和生成的 man page。
 
 ## 文档

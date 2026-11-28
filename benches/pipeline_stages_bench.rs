@@ -44,7 +44,7 @@ fn bench_plan_stage(c: &mut Criterion) {
             let sql = format!("SELECT * FROM bench WHERE id = {}", 42);
             let stmts = parse_stage(&sql).await.unwrap();
             let stmt = stmts.first().unwrap();
-            let _ = plan_stage(&db, &sql, stmt, false).await;
+            let _ = plan_stage(&db, &sql, stmt).await;
         });
     });
     group.finish();
@@ -65,7 +65,7 @@ fn bench_execute_stage(c: &mut Criterion) {
     let plan: PhysicalPlan = rt.block_on(async {
         let stmts = parse_stage(SELECT_SQL).await.unwrap();
         let stmt = stmts.first().unwrap();
-        plan_stage(&db, SELECT_SQL, stmt, false).await.unwrap()
+        plan_stage(&db, SELECT_SQL, stmt).await.unwrap()
     });
 
     let mut group = c.benchmark_group("pipeline_stage_execute");
@@ -73,7 +73,7 @@ fn bench_execute_stage(c: &mut Criterion) {
         b.to_async(&rt).iter(|| async {
             // Clone the plan so execute_stage can consume it; PhysicalPlan
             // derives Clone, and cloning is cheap for scan-class plans.
-            let _ = execute_stage(&db, plan.clone(), false).await;
+            let _ = execute_stage(&db, plan.clone()).await;
         });
     });
     group.finish();

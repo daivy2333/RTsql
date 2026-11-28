@@ -466,12 +466,12 @@ fn wait_cli(mut child: Child) -> CliOutput {
     }
 }
 
-/// 需求 8 / S4：`RTSQL_PROFILING` 决定旧计时表——CLI 真实子进程入口执行
-/// SQL（`rtsql import` 的自动建表 DDL 与逐行 INSERT 都经
-/// `Database::execute_sql`）；变量设置且会话保持默认配置时 stderr 含
-/// parse / plan / execute 三段计时表，未设置时同一入口无该表。
+/// 需求 8 / S4：主命令与 import 忽略 `RTSQL_PROFILING`——CLI 真实子进程入口
+/// 执行 SQL（`rtsql import` 的自动建表 DDL 与逐行 INSERT 都经
+/// `Database::execute_sql`）；变量设置与未设置两种形态下 stderr 都没有
+/// parse / plan / execute 旧三段计时表，且会话保持默认配置时无诊断输出。
 #[test]
-fn legacy_profiling_table_follows_env_var() {
+fn import_ignores_profiling_env() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("legacy.db");
     let db_str = db_path.to_str().unwrap().to_string();
@@ -483,7 +483,7 @@ fn legacy_profiling_table_follows_env_var() {
     let out = wait_cli(spawn_cli(dir.path(), &["new", &db_str], None));
     assert_eq!(out.code, Some(0), "rtsql new must succeed: {}", out.stderr);
 
-    // 设置 RTSQL_PROFILING：import 的建表与插入语句都产生旧计时表。
+    // 设置 RTSQL_PROFILING：import 的建表与插入语句都不产生旧计时表。
     let import_args = &[
         "import",
         db_str.as_str(),
@@ -499,16 +499,9 @@ fn legacy_profiling_table_follows_env_var() {
         out.stdout,
         out.stderr
     );
-    for stage in ["parse", "plan", "execute"] {
-        assert!(
-            out.stderr.contains(stage),
-            "the profiling table must contain the {stage} stage: {}",
-            out.stderr
-        );
-    }
     assert!(
-        out.stderr.contains("Total"),
-        "the profiling table has a Total row: {}",
+        !out.stderr.contains("Time (µs)"),
+        "no legacy table with RTSQL_PROFILING: {}",
         out.stderr
     );
     // 会话保持默认配置（采集全关）：同一子进程不产生新诊断输出。
@@ -518,7 +511,7 @@ fn legacy_profiling_table_follows_env_var() {
         out.stderr
     );
 
-    // 同一入口、变量未设置：stderr 无计时表。（新值 CSV——自动建表的键唯一
+    // 同一入口、变量未设置：同样无计时表。（新值 CSV——自动建表的键唯一
     // 性使同键二次导入报 Duplicate key，与本断言的判定无关。）
     let csv_path_2 = dir.path().join("data2.csv");
     std::fs::write(&csv_path_2, "id\n2\n").unwrap();
@@ -539,21 +532,20 @@ fn legacy_profiling_table_follows_env_var() {
     );
     assert!(
         !out.stderr.contains("Time (µs)"),
-        "no profiling table without RTSQL_PROFILING: {}",
+        "no legacy table without RTSQL_PROFILING: {}",
         out.stderr
     );
 }
 
-/// 需求「既有计时出口和 stderr 告警保持」/ 场景「执行阶段之前的失败路径不
-/// 输出旧的三段计时表」：`RTSQL_PROFILING` 已设置时，执行阶段之前失败的
-/// 语句不输出旧的三段计时表。
+/// 需求「退出码与错误文案不变」/ 场景「执行阶段之前的失败路径」：
+/// `RTSQL_PROFILING` 已设置时，成功导入与执行阶段之前失败的语句都不输出
+/// 旧的三段计时表；失败退出码与错误文案不变。
 ///
 /// 观察面是 CLI 真实子进程的 stderr（库入口的 `eprintln!` 被测试框架捕获，
 /// 进程内读不回）。失败形状取 `rtsql import` 的自动建表 DDL 规划期拒绝
-/// （重复列名）——失败发生在 execute 阶段之前。用例先用一次成功导入证明
-/// stderr 观测面有效（该次导入打出旧表）。
+/// （重复列名）——失败发生在 execute 阶段之前。
 #[test]
-fn legacy_table_absent_before_execute_stage() {
+fn import_prints_no_table_before_execute_stage_failure() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("legacy_absent.db");
     let db_str = db_path.to_str().unwrap().to_string();
@@ -561,7 +553,7 @@ fn legacy_table_absent_before_execute_stage() {
     let out = wait_cli(spawn_cli(dir.path(), &["new", &db_str], None));
     assert_eq!(out.code, Some(0), "rtsql new must succeed: {}", out.stderr);
 
-    // 正例：成功导入 → 旧表出现（本次 stderr 观测面有效）。
+    // 正例：成功导入 → 无旧表（变量已设置）。
     let csv_ok = dir.path().join("ok.csv");
     std::fs::write(&csv_ok, "id\n1\n").unwrap();
     let out = wait_cli(spawn_cli(
@@ -583,8 +575,8 @@ fn legacy_table_absent_before_execute_stage() {
         out.stderr
     );
     assert!(
-        out.stderr.contains("Time (µs)"),
-        "the successful import prints the legacy table: {}",
+        !out.stderr.contains("Time (µs)"),
+        "the successful import prints no legacy table: {}",
         out.stderr
     );
 
@@ -621,15 +613,13 @@ fn legacy_table_absent_before_execute_stage() {
     );
 }
 
-/// 需求「既有计时出口和 stderr 告警保持」/ 场景「失败路径也输出旧的三段
-/// 计时表」（执行阶段被触达的那一半）：进入执行阶段后失败的语句仍输出
-/// 旧表。
+/// 需求「退出码与错误文案不变」/ 场景「执行阶段被触达的失败路径」：
+/// 进入执行阶段后失败的语句同样不输出旧的三段计时表。
 ///
 /// 失败形状取预置同键行后 `rtsql import` 的逐行 INSERT 执行期拒绝
-/// （Duplicate key）——失败发生在 execute 阶段内。该次导入只执行一条语句，
-/// 所以子进程 stderr 里的这张表只能是失败的那条 INSERT 打出的。
+/// （Duplicate key）——失败发生在 execute 阶段内。
 #[test]
-fn legacy_table_present_on_execute_stage_failure() {
+fn import_prints_no_table_on_execute_stage_failure() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("legacy_present.db");
     let db_str = db_path.to_str().unwrap().to_string();
@@ -637,7 +627,7 @@ fn legacy_table_present_on_execute_stage_failure() {
     let out = wait_cli(spawn_cli(dir.path(), &["new", &db_str], None));
     assert_eq!(out.code, Some(0), "rtsql new must succeed: {}", out.stderr);
 
-    // 主命令不经语句管道（不在旧表的观察面内）：只用来预置同键行。
+    // 主命令只用来预置同键行。
     let out = wait_cli(spawn_cli(
         dir.path(),
         &[db_str.as_str(), "CREATE TABLE t (id INT PRIMARY KEY)"],
@@ -689,8 +679,8 @@ fn legacy_table_present_on_execute_stage_failure() {
         out.stderr
     );
     assert!(
-        out.stderr.contains("Time (µs)"),
-        "a failure inside the execute stage still prints the legacy table: {}",
+        !out.stderr.contains("Time (µs)"),
+        "a failure inside the execute stage prints no legacy table: {}",
         out.stderr
     );
 }

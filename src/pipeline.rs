@@ -1,7 +1,7 @@
 use crate::database::Database;
 use crate::diagnostics::{
     close_stage, finish_delivered_rows, note_first_delivered_row, open_stage, record_stage,
-    stage_instant, Module,
+    stage_instant, Module, Summary,
 };
 use crate::executor::query_budget::{row_bytes, QueryBudget, SharedBudget};
 use crate::executor::{
@@ -20,9 +20,6 @@ use crate::executor::{
 use crate::parser::placeholder::{assign_placeholder_indices, count_placeholders, PARAM_PREFIX};
 use crate::parser::planner::ViewDef;
 use crate::parser::{parse_sql, PlanBuilder, PlanError};
-use crate::profiling::{
-    init_profiling, is_profiling_enabled, print_timings, record_time, with_profiling_scope,
-};
 use crate::result::{ColumnMeta, RowCursor, SqlError, SqlOutcome};
 use crate::storage::page_format::ColumnType as StorageColumnType;
 use crate::storage::{Result, StorageError};
@@ -121,20 +118,10 @@ pub async fn execute_with_params(
     sql: &str,
     params: &[Value],
 ) -> std::result::Result<SqlOutcome, SqlError> {
-    let profiling = is_profiling_enabled();
-    // MS44 Iter001（T2）：会话采集打开时建立语句阶段绑定（profiling.rs 同款
-    // task-local 机制；绑定点单一——无参与参数化入口都经过这里）。采集全关
-    // 不建立——默认配置零成本。
+    // MS44 Iter001（T2）：会话采集打开时建立语句阶段绑定（task-local 机制；
+    // 绑定点单一——无参与参数化入口都经过这里）。采集全关不建立——默认配置
+    // 零成本。
     let diagnostics = database.diagnostics_collecting();
-
-    if profiling {
-        // Wrap entire execution in profiling scope for task-local storage
-        let fut = execute_inner(database, sql, params);
-        if diagnostics {
-            return with_profiling_scope(crate::diagnostics::with_statement_stages(fut)).await;
-        }
-        return with_profiling_scope(fut).await;
-    }
 
     if diagnostics {
         return crate::diagnostics::with_statement_stages(execute_inner(database, sql, params))
@@ -200,24 +187,13 @@ impl From<PlanError> for PlanFailure {
 /// DDL 变体走 `PlanBuilder::new().build_plan`（不注册表，不做 table_metadata_lookup）。
 /// 其余变体走 `register_table` → `build_plan` → 对可缓存语句（仅 SELECT）`put`。
 ///
-/// 旧开关或语句阶段绑定存在时，`table_metadata_lookup` 用同一次测量记录：
-/// 仅旧开关调用 `record_time`，并 `record_stage`。
+/// 语句阶段绑定存在时，`table_metadata_lookup` 用同一次测量记录 `record_stage`。
 pub async fn plan_stage(
     database: &Database,
     sql: &str,
     stmt: &Statement,
-    profiling: bool,
 ) -> std::result::Result<PhysicalPlan, PlanFailure> {
-    plan_stage_impl(
-        database,
-        sql,
-        stmt,
-        profiling,
-        None,
-        &mut RoutedTables::new(),
-        true,
-    )
-    .await
+    plan_stage_impl(database, sql, stmt, None, &mut RoutedTables::new(), true).await
 }
 
 /// MS31 Iteration 002（T10）：预编译语句的计划面——与 [`plan_stage`] 同序
@@ -230,18 +206,8 @@ pub async fn plan_stage_uncached(
     database: &Database,
     sql: &str,
     stmt: &Statement,
-    profiling: bool,
 ) -> std::result::Result<PhysicalPlan, PlanFailure> {
-    plan_stage_impl(
-        database,
-        sql,
-        stmt,
-        profiling,
-        None,
-        &mut RoutedTables::new(),
-        false,
-    )
-    .await
+    plan_stage_impl(database, sql, stmt, None, &mut RoutedTables::new(), false).await
 }
 
 /// MS20 T2：带跨库路由上下文的 `plan_stage`（既有签名为委托壳，lib 路径恒
@@ -254,29 +220,20 @@ pub async fn plan_stage_routed(
     database: &Database,
     sql: &str,
     stmt: &Statement,
-    profiling: bool,
     route: Option<&AttachRoute>,
     routed: &mut RoutedTables,
 ) -> std::result::Result<PhysicalPlan, PlanFailure> {
-    plan_stage_impl(database, sql, stmt, profiling, route, routed, true).await
+    plan_stage_impl(database, sql, stmt, route, routed, true).await
 }
 
-/// 子指标的唯一起点。旧开关打开时取 `Instant::now()`，否则用阶段绑定的
-/// 起点；两者都不在时为 `None`，调用点不记录。
-fn submetric_start(profiling: bool) -> Option<Instant> {
-    if profiling {
-        Some(Instant::now())
-    } else {
-        stage_instant()
-    }
+/// 子指标的唯一起点。语句阶段绑定的起点；绑定不在时为 `None`，调用点不记录。
+fn submetric_start() -> Option<Instant> {
+    stage_instant()
 }
 
-/// 把已经取到的时长写入旧表和当前语句阶段树。不再另取 `Instant`。
-fn record_measured_submetric(profiling: bool, module: Module, name: &'static str, start: Instant) {
+/// 把已经取到的时长写入当前语句阶段树。不再另取 `Instant`。
+fn record_measured_submetric(module: Module, name: &'static str, start: Instant) {
     let elapsed = start.elapsed();
-    if profiling {
-        record_time(name, elapsed);
-    }
     record_stage(module, name, elapsed);
 }
 
@@ -286,7 +243,6 @@ async fn plan_stage_impl(
     database: &Database,
     sql: &str,
     stmt: &Statement,
-    profiling: bool,
     route: Option<&AttachRoute>,
     routed: &mut RoutedTables,
     cache_put: bool,
@@ -296,19 +252,14 @@ async fn plan_stage_impl(
         // 拒绝），物化源经 `register_table` 走跨库路由（可读附加库）。`CTAS`
         // 不是 `Statement::Query`，不进 plan cache（DDL/DML 既有纪律）。
         Statement::CreateTable { query: Some(_), .. } => {
-            let table_lookup_start = submetric_start(profiling);
+            let table_lookup_start = submetric_start();
             let mut plan_builder = PlanBuilder::new();
             if let Some(route) = route {
                 mark_attached_ddl_targets(&mut plan_builder, stmt, route);
             }
             register_table(database, &mut plan_builder, stmt, route, routed).await?;
             if let Some(start) = table_lookup_start {
-                record_measured_submetric(
-                    profiling,
-                    Module::Pipeline,
-                    "table_metadata_lookup",
-                    start,
-                );
+                record_measured_submetric(Module::Pipeline, "table_metadata_lookup", start);
             }
             plan_builder.build_plan(stmt).map_err(PlanFailure::from)
         }
@@ -332,22 +283,17 @@ async fn plan_stage_impl(
         // 检查与 T5-c 展开钩子消费）+ 定义表名视图感知注册（附加库引用点名
         // 拒绝、既有视图引用合法）。DDL 不进 plan cache。
         Statement::CreateView { .. } => {
-            let table_lookup_start = submetric_start(profiling);
+            let table_lookup_start = submetric_start();
             let mut plan_builder = PlanBuilder::new();
             plan_builder.set_views(current_view_defs(database).await);
             register_view_definition_tables(database, &mut plan_builder, stmt, route).await?;
             if let Some(start) = table_lookup_start {
-                record_measured_submetric(
-                    profiling,
-                    Module::Pipeline,
-                    "table_metadata_lookup",
-                    start,
-                );
+                record_measured_submetric(Module::Pipeline, "table_metadata_lookup", start);
             }
             plan_builder.build_plan(stmt).map_err(PlanFailure::from)
         }
         Statement::Analyze { table_name, .. } => {
-            let table_lookup_start = submetric_start(profiling);
+            let table_lookup_start = submetric_start();
             let mut plan_builder = PlanBuilder::new();
             plan_builder.set_views(current_view_defs(database).await);
             let parts = crate::parser::ast::object_name_parts(table_name);
@@ -364,17 +310,12 @@ async fn plan_stage_impl(
                 }
             }
             if let Some(start) = table_lookup_start {
-                record_measured_submetric(
-                    profiling,
-                    Module::Pipeline,
-                    "table_metadata_lookup",
-                    start,
-                );
+                record_measured_submetric(Module::Pipeline, "table_metadata_lookup", start);
             }
             plan_builder.build_plan(stmt).map_err(PlanFailure::from)
         }
         _ => {
-            let table_lookup_start = submetric_start(profiling);
+            let table_lookup_start = submetric_start();
             let mut plan_builder = PlanBuilder::new();
             // MS21 Iter005 (T5-c/D12)：语句级视图通道注入——FROM/JOIN 展开钩子
             // 与 register_table 视图豁免的共同消费面（`Database.views` 快照；
@@ -417,12 +358,7 @@ async fn plan_stage_impl(
             }
             register_table(database, &mut plan_builder, stmt, route, routed).await?;
             if let Some(start) = table_lookup_start {
-                record_measured_submetric(
-                    profiling,
-                    Module::Pipeline,
-                    "table_metadata_lookup",
-                    start,
-                );
+                record_measured_submetric(Module::Pipeline, "table_metadata_lookup", start);
             }
             // 查询和 EXPLAIN 在书写装配成功后可能按这份快照更换左深叶序。
             // ANALYZE 的计划臂不读取它。
@@ -491,14 +427,13 @@ pub(crate) fn commit_table_stats(
 /// - DML（Insert / Update / Delete）：`begin → prefetch abort meta → create_executor(tx_id) → execute → commit/abort`
 /// - 其余（Query 路径）：`create_executor(None) → execute`
 ///
-/// 旧开关或语句阶段绑定存在时，`executor_creation` 与 `executor_execution`
-/// 各用同一次测量记录：仅旧开关调用 `record_time`，并 `record_stage`。
+/// 语句阶段绑定存在时，`executor_creation` 与 `executor_execution`
+/// 各用同一次测量记录 `record_stage`。
 pub async fn execute_stage(
     database: &Database,
     plan: PhysicalPlan,
-    profiling: bool,
 ) -> std::result::Result<SqlOutcome, SqlError> {
-    execute_stage_routed(database, plan, profiling, &RoutedTables::new()).await
+    execute_stage_routed(database, plan, &RoutedTables::new()).await
 }
 
 /// MS20 T2：带路由上下文的 `execute_stage`（既有签名为委托壳，lib 路径恒空
@@ -506,7 +441,6 @@ pub async fn execute_stage(
 pub async fn execute_stage_routed(
     database: &Database,
     plan: PhysicalPlan,
-    profiling: bool,
     routed: &RoutedTables,
 ) -> std::result::Result<SqlOutcome, SqlError> {
     // MS26 T2：只读拒绝面——6 个执行入口（`execute` / `execute_stage` /
@@ -608,7 +542,7 @@ pub async fn execute_stage_routed(
         PhysicalPlan::CreateTableAsSelect(node) => {
             // MS20 T4：CTAS 是混合面（SELECT 物化 + 建表 + 落行），没有单一
             // executor —— 走 `execute_ctas_routed`。缓存清理与 DDL 臂同款。
-            let response = execute_ctas_routed(database, node, profiling, routed, &budget).await;
+            let response = execute_ctas_routed(database, node, routed, &budget).await;
             bump_schema_version(database);
             response
         }
@@ -639,10 +573,7 @@ pub async fn execute_stage_routed(
                     })
                 }
             };
-            Box::pin(execute_stage_routed(
-                database, normalized, profiling, routed,
-            ))
-            .await
+            Box::pin(execute_stage_routed(database, normalized, routed)).await
         }
         PhysicalPlan::Insert(_)
         | PhysicalPlan::Upsert(_)
@@ -693,7 +624,7 @@ pub async fn execute_stage_routed(
                 .ok()
                 .map(|tm| HashMap::from([(local_name.to_string(), tm)]));
 
-            let executor_creation_start = submetric_start(profiling);
+            let executor_creation_start = submetric_start();
             let executor =
                 match create_executor_from_plan(plan, database, Some(tx_id), None, routed, &budget)
                     .await
@@ -716,13 +647,13 @@ pub async fn execute_stage_routed(
                     }
                 };
             if let Some(start) = executor_creation_start {
-                record_measured_submetric(profiling, Module::Pipeline, "executor_creation", start);
+                record_measured_submetric(Module::Pipeline, "executor_creation", start);
             }
 
-            let exec_start = submetric_start(profiling);
+            let exec_start = submetric_start();
             let response = execute_executor(executor).await;
             if let Some(start) = exec_start {
-                record_measured_submetric(profiling, Module::Pipeline, "executor_execution", start);
+                record_measured_submetric(Module::Pipeline, "executor_execution", start);
             }
 
             match &response {
@@ -768,7 +699,7 @@ pub async fn execute_stage_routed(
             // default RepeatableRead path stays `None` (byte-for-byte
             // unchanged).
             let statement_snapshot = database.statement_snapshot(None).await;
-            let executor_creation_start = submetric_start(profiling);
+            let executor_creation_start = submetric_start();
             let executor = match create_executor_from_plan(
                 plan,
                 database,
@@ -783,13 +714,13 @@ pub async fn execute_stage_routed(
                 Err(e) => return Err(executor_creation_error(e)),
             };
             if let Some(start) = executor_creation_start {
-                record_measured_submetric(profiling, Module::Pipeline, "executor_creation", start);
+                record_measured_submetric(Module::Pipeline, "executor_creation", start);
             }
 
-            let exec_start = submetric_start(profiling);
+            let exec_start = submetric_start();
             let response = execute_executor(executor).await;
             if let Some(start) = exec_start {
-                record_measured_submetric(profiling, Module::Pipeline, "executor_execution", start);
+                record_measured_submetric(Module::Pipeline, "executor_execution", start);
             }
             // MS31-T01：查询臂装配列元数据（列名单源同 CLI 表头）。
             Ok(attach_column_metadata(
@@ -996,7 +927,6 @@ fn normalize_insert_select(
 async fn execute_ctas_routed(
     database: &Database,
     node: &CreateTableAsSelectNode,
-    profiling: bool,
     routed: &RoutedTables,
     budget: &SharedBudget,
 ) -> std::result::Result<SqlOutcome, SqlError> {
@@ -1022,7 +952,7 @@ async fn execute_ctas_routed(
 
     // 1. 物化源 SELECT（语句级快照，与查询路径同款；源可指向附加库）。
     let statement_snapshot = database.statement_snapshot(None).await;
-    let create_start = submetric_start(profiling);
+    let create_start = submetric_start();
     let mut select = match create_executor_from_plan(
         *node.select.clone(),
         database,
@@ -1037,10 +967,10 @@ async fn execute_ctas_routed(
         Err(e) => return Err(executor_creation_error(e)),
     };
     if let Some(start) = create_start {
-        record_measured_submetric(profiling, Module::Pipeline, "executor_creation", start);
+        record_measured_submetric(Module::Pipeline, "executor_creation", start);
     }
 
-    let exec_start = submetric_start(profiling);
+    let exec_start = submetric_start();
     let mut rows: Vec<Vec<Value>> = Vec::new();
     // MS32 Iter003（design D5）：CTAS 源行在写入前整段驻留——逐行入账，
     // 物化完成后整段出账（与 `materialize_insert_select_source` 同型）。
@@ -1068,7 +998,7 @@ async fn execute_ctas_routed(
     }
     budget.release(charged);
     if let Some(start) = exec_start {
-        record_measured_submetric(profiling, Module::Pipeline, "executor_execution", start);
+        record_measured_submetric(Module::Pipeline, "executor_execution", start);
     }
 
     // 2. 类型推导（数据依赖）——不可行混合在此点名拒绝，catalog 仍零副作用。
@@ -1345,7 +1275,7 @@ pub async fn execute_in_tx_with_params(
     if placeholder_count != params.len() {
         return Err(parameter_count_mismatch(placeholder_count, params.len()));
     }
-    let mut plan = match plan_stage(database, sql, stmt, false).await {
+    let mut plan = match plan_stage(database, sql, stmt).await {
         Ok(p) => p,
         Err(failure) => {
             return Err(SqlError {
@@ -1522,54 +1452,82 @@ pub async fn execute_stage_in_tx_routed(
     }
 }
 
+/// 统一诊断的统一 stderr 出口（ms58 T8 / design D9 / M22）：按会话 Detail
+/// 渲染一条摘要，非空写一次 stderr。库入口 `execute_inner` 与会话包装
+/// `with_statement_summary` 共用这一份——`pipeline.rs` 不新增第二个出口，
+/// `cli` 不直接写诊断。
+fn render_statement_summary(database: &Database, summary: &Summary) {
+    let text = database
+        .diagnostics_session()
+        .render_with_session_detail(summary);
+    if !text.is_empty() {
+        eprintln!("{text}");
+    }
+}
+
+/// 会话路径的语句摘要包装（ms58 T8 / design D9）：采集关闭时直接运行
+/// `run`，原样返回。采集打开时绑定语句阶段并先开根作用域，所以语句总耗时
+/// 包含解析。`run` 返回 `Ok(false)` 表示这条文本没有经过语句管道（ATTACH、
+/// 事务语句、元命令），丢弃摘要；`Ok(true)` 与 `Err` 各按成败形成摘要并写
+/// 一次 stderr。one-shot 不进入本函数（A13）。只供会话路径（cli）使用。
+#[cfg(feature = "cli")]
+pub(crate) async fn with_statement_summary<F, E>(
+    database: &Database,
+    sql: &str,
+    run: F,
+) -> std::result::Result<bool, E>
+where
+    F: std::future::Future<Output = std::result::Result<bool, E>>,
+{
+    if !database.diagnostics_collecting() {
+        return run.await;
+    }
+    crate::diagnostics::with_statement_stages(async {
+        let scope = database.diagnostics_session().enter_statement(sql);
+        let result = run.await;
+        if let Some(scope) = scope {
+            match &result {
+                Ok(false) => scope.discard(),
+                Ok(true) => {
+                    if let Some(summary) = scope.end_ok() {
+                        render_statement_summary(database, &summary);
+                    }
+                }
+                Err(_) => {
+                    if let Some(summary) = scope.end_err() {
+                        render_statement_summary(database, &summary);
+                    }
+                }
+            }
+        }
+        result
+    })
+    .await
+}
+
 async fn execute_inner(
     database: &Database,
     sql: &str,
     params: &[Value],
 ) -> std::result::Result<SqlOutcome, SqlError> {
-    let profiling = is_profiling_enabled();
-
     // MS44 Iter001（T2）：任务内阶段绑定存在时开根作用域（含 SQL 文本）——
     // Ok / Err 显式结束（end_ok / end_err），语句 future 被放弃时随 future
-    // 析构按 Dropped 记录。开根先于 total_start：旧表的计时窗口内容不变。
+    // 析构按 Dropped 记录。
     let statement_scope = database.diagnostics_session().enter_statement(sql);
 
-    if profiling {
-        init_profiling();
-    }
-
-    let total_start = if profiling {
-        Some(Instant::now())
-    } else {
-        None
-    };
-
-    let response = execute_staged(
-        database,
-        sql,
-        params,
-        profiling,
-        profiling || statement_scope.is_some(),
-        total_start,
-    )
-    .await;
+    let response = execute_staged(database, sql, params, statement_scope.is_some()).await;
 
     // MS44 Iter001（T2）：Result 确定后结束根作用域形成摘要；按会话 Detail
     // 渲染本语句摘要，非空写一次 stderr（design D2）。默认配置（采集全关）
     // 无摘要、`Detail::Off` 渲染为空——结构性不写；诊断投递在语句执行过程
-    // 中不写 stderr。
+    // 中不写 stderr。渲染与 stderr 写入经 D9 的统一出口。
     if let Some(scope) = statement_scope {
         let summary = match &response {
             Ok(_) => scope.end_ok(),
             Err(_) => scope.end_err(),
         };
         if let Some(summary) = summary {
-            let text = database
-                .diagnostics_session()
-                .render_with_session_detail(&summary);
-            if !text.is_empty() {
-                eprintln!("{text}");
-            }
+            render_statement_summary(database, &summary);
         }
     }
 
@@ -1578,22 +1536,13 @@ async fn execute_inner(
 
 /// 语句的缓存查找与 parse / plan / execute 分段（原 `execute_inner` 主体）。
 ///
-/// MS44 Iter001（T2）：`stage_timers`（旧开关或会话采集任一打开）为真时每段
-/// 取一次测量——同一次测量同时喂旧表（`record_time`，仅旧开关打开时调用）
-/// 与诊断阶段上报（绑定不存在时 no-op）：每个阶段只测一次。
-///
-/// 旧表打印（`total_start` 计时窗口的起点在缓存查找之前，与基点一致）随
-/// 返回路径走：缓存命中路径在 `execute_stage` 返回后打印，未命中路径在
-/// execute 阶段之后打印——execute 成功与失败都打印。执行阶段之前的六个
-/// 早退（parse 失败、多语句拒绝、无语句、占位符编号失败、参数个数不匹配、
-/// plan 失败）不打印。
+/// MS44 Iter001（T2）：`stage_timers`（会话采集打开）为真时每段取一次测量，
+/// 上报诊断阶段（绑定不存在时 no-op）：每个阶段只测一次。
 async fn execute_staged(
     database: &Database,
     sql: &str,
     params: &[Value],
-    profiling: bool,
     stage_timers: bool,
-    total_start: Option<Instant>,
 ) -> std::result::Result<SqlOutcome, SqlError> {
     // Step 1: cache lookup (cache_hit_check 子指标保持)
     let cache_hit_check_start = if stage_timers {
@@ -1610,11 +1559,8 @@ async fn execute_staged(
     };
     if let Some(start) = cache_hit_check_start {
         let elapsed = start.elapsed();
-        if profiling {
-            record_time("cache_hit_check", elapsed);
-        }
         // 命中路径 cache_hit_check 同时是诊断阶段；未命中路径不作为诊断阶段
-        //（design D4），仍只由旧开关记录。
+        //（design D4）。
         if cached_plan.is_some() {
             record_stage(Module::Pipeline, "cache_hit_check", elapsed);
         }
@@ -1628,16 +1574,11 @@ async fn execute_staged(
             None
         };
         // MS44 Iter001（T2）：execute 开为 open 阶段——`Database::commit` 在此
-        // 期间把 commit 记为其子阶段。旧开关的命中路径不记 execute（既有
-        // 行为保持）；诊断照记 execute 阶段。
+        // 期间把 commit 记为其子阶段。诊断照记 execute 阶段。
         open_stage(Module::Pipeline, "execute");
-        let response = execute_stage(database, plan, profiling).await;
+        let response = execute_stage(database, plan).await;
         if let Some(start) = execute_start {
             close_stage("execute", start.elapsed());
-        }
-        // 旧表：缓存命中路径在 execute 返回后打印（基点位置）。
-        if let Some(start) = total_start {
-            print_timings(start.elapsed());
         }
         return response;
     }
@@ -1657,11 +1598,7 @@ async fn execute_staged(
     }
     let parse_outcome = parse_stage(sql).await;
     if let Some(start) = parse_start {
-        let elapsed = start.elapsed();
-        if profiling {
-            record_time("parse", elapsed);
-        }
-        close_stage("parse", elapsed);
+        close_stage("parse", start.elapsed());
     }
     let mut statements = match parse_outcome {
         Ok(s) => s,
@@ -1715,13 +1652,9 @@ async fn execute_staged(
     if plan_start.is_some() {
         open_stage(Module::Pipeline, "plan");
     }
-    let plan_outcome = plan_stage(database, sql, stmt, profiling).await;
+    let plan_outcome = plan_stage(database, sql, stmt).await;
     if let Some(start) = plan_start {
-        let elapsed = start.elapsed();
-        if profiling {
-            record_time("plan", elapsed);
-        }
-        close_stage("plan", elapsed);
+        close_stage("plan", start.elapsed());
     }
     let mut plan = match plan_outcome {
         Ok(p) => p,
@@ -1746,20 +1679,11 @@ async fn execute_staged(
         None
     };
     // MS44 Iter001（T2）：execute 开为 open 阶段（隐式 DML 提交的 commit 挂
-    // 其下）；收尾用同一次测量喂旧表与 close。
+    // 其下）。
     open_stage(Module::Pipeline, "execute");
-    let response = execute_stage(database, plan, profiling).await;
+    let response = execute_stage(database, plan).await;
     if let Some(start) = execute_start {
-        let elapsed = start.elapsed();
-        if profiling {
-            record_time("execute", elapsed);
-        }
-        close_stage("execute", elapsed);
-    }
-    // 旧表：未命中路径在 execute 阶段之后打印（基点位置）——execute 成功
-    // 与失败都打印；执行阶段之前的早退不经此处。
-    if let Some(start) = total_start {
-        print_timings(start.elapsed());
+        close_stage("execute", start.elapsed());
     }
     response
 }
@@ -1806,7 +1730,7 @@ pub(crate) async fn plan_prepared(
             });
         }
     };
-    let plan = match plan_stage_uncached(database, sql, stmt, false).await {
+    let plan = match plan_stage_uncached(database, sql, stmt).await {
         Ok(p) => p,
         Err(failure) => {
             return Err(SqlError {
@@ -1947,7 +1871,7 @@ async fn prepare_cursor_plan(
     if placeholder_count != params.len() {
         return Err(parameter_count_mismatch(placeholder_count, params.len()));
     }
-    let mut plan = match plan_stage(database, sql, stmt, false).await {
+    let mut plan = match plan_stage(database, sql, stmt).await {
         Ok(plan) => plan,
         Err(failure) => {
             return Err(SqlError {
@@ -4296,7 +4220,7 @@ mod tests {
             open_db_with_table("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR)").await;
         let stmts = parse_stage("SELECT * FROM t").await.unwrap();
         let stmt = stmts.first().unwrap();
-        let plan = plan_stage(&db, "SELECT * FROM t", stmt, false)
+        let plan = plan_stage(&db, "SELECT * FROM t", stmt)
             .await
             .expect("plan should succeed for known table");
         // SELECT on a simple table is built as either Scan or DataScan depending
@@ -4313,7 +4237,7 @@ mod tests {
         let (db, _dir) = open_db_with_table("CREATE TABLE t (id INT PRIMARY KEY)").await;
         let stmts = parse_stage("SELECT * FROM missing").await.unwrap();
         let stmt = stmts.first().unwrap();
-        let err = plan_stage(&db, "SELECT * FROM missing", stmt, false)
+        let err = plan_stage(&db, "SELECT * FROM missing", stmt)
             .await
             .expect_err("plan should fail for unknown table");
         assert!(
@@ -4330,7 +4254,7 @@ mod tests {
         let select_sql = "SELECT * FROM t";
         let stmts = parse_stage(select_sql).await.unwrap();
         let stmt = stmts.first().unwrap();
-        let _ = plan_stage(&db, select_sql, stmt, false).await.unwrap();
+        let _ = plan_stage(&db, select_sql, stmt).await.unwrap();
         assert_eq!(
             db.plan_cache_len(),
             1,
@@ -4341,7 +4265,7 @@ mod tests {
         let insert_sql = "INSERT INTO t (id, name) VALUES (1, 'a')";
         let stmts = parse_stage(insert_sql).await.unwrap();
         let stmt = stmts.first().unwrap();
-        let _ = plan_stage(&db, insert_sql, stmt, false).await.unwrap();
+        let _ = plan_stage(&db, insert_sql, stmt).await.unwrap();
         assert_eq!(
             db.plan_cache_len(),
             1,
@@ -4377,7 +4301,7 @@ mod tests {
 
         // 命中附加库：路由表非空 -> 跳过 cache 写
         let mut routed = RoutedTables::new();
-        let plan = plan_stage_routed(&db, select_sql, stmt, false, Some(&route), &mut routed)
+        let plan = plan_stage_routed(&db, select_sql, stmt, Some(&route), &mut routed)
             .await
             .unwrap();
         assert_eq!(
@@ -4394,7 +4318,7 @@ mod tests {
         // 同一 SQL 文本在无注册表会话：按既有路径写 cache
         db.plan_cache.clear();
         let mut no_route = RoutedTables::new();
-        let _plan = plan_stage_routed(&db, select_sql, stmt, false, None, &mut no_route).await;
+        let _plan = plan_stage_routed(&db, select_sql, stmt, None, &mut no_route).await;
         assert_eq!(
             db.plan_cache_len(),
             0,
@@ -4415,7 +4339,7 @@ mod tests {
         let stmts = parse_stage(plain_sql).await.unwrap();
         let stmt = stmts.first().unwrap();
         let mut plain = RoutedTables::new();
-        plan_stage_routed(&db, plain_sql, stmt, false, Some(&route), &mut plain)
+        plan_stage_routed(&db, plain_sql, stmt, Some(&route), &mut plain)
             .await
             .unwrap();
         assert!(plain.is_empty(), "main-db table must not route");
@@ -4530,15 +4454,13 @@ mod tests {
             .await;
         let stmts = parse_stage("SELECT * FROM t").await.unwrap();
         let stmt = stmts.first().unwrap();
-        let plan = plan_stage(&db, "SELECT * FROM t", stmt, false)
-            .await
-            .unwrap();
+        let plan = plan_stage(&db, "SELECT * FROM t", stmt).await.unwrap();
 
         // Drain cache to ensure execute_stage alone, not the orchestrator, is tested.
         db.plan_cache.clear();
         assert_eq!(db.plan_cache_len(), 0);
 
-        let resp = execute_stage(&db, plan, false).await;
+        let resp = execute_stage(&db, plan).await;
         match resp {
             Ok(SqlOutcome::Rows { rows, .. }) => assert_eq!(rows.len(), 1),
             other => panic!("Expected Rows, got {:?}", other),
@@ -4560,10 +4482,10 @@ mod tests {
             .await
             .unwrap();
         let stmt = stmts.first().unwrap();
-        let plan = plan_stage(&db, "CREATE TABLE t2 (id INT PRIMARY KEY)", stmt, false)
+        let plan = plan_stage(&db, "CREATE TABLE t2 (id INT PRIMARY KEY)", stmt)
             .await
             .unwrap();
-        let resp = execute_stage(&db, plan, false).await;
+        let resp = execute_stage(&db, plan).await;
         assert!(
             !matches!(resp, Err(SqlError { .. })),
             "DDL execution should succeed: {:?}",
