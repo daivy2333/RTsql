@@ -146,7 +146,7 @@ struct GlobalStreams;
 
 - `rollback_session`、`close_attached_databases` 和收尾函数（D8）改为经 `CliStreams` 输出，文案不变。`lifecycle.rs` 与其他现有调用点继续用 `emit_stdout` / `emit_stderr`。
 - `emit_error_status(format, status)` 拆成 `render_error(io, kind, status)`：JSON 格式写单行对象，否则写文本并在行尾追加 ` [SQLSTATE …]`，文案不变。`run()` 用 `GlobalStreams` 调用它。
-- 会话失败的渲染：TTY 与非 TTY 都经 `render_error`。TTY 渲染后继续，非 TTY 渲染后停止。
+- 会话失败的渲染只经 `render_error` 一个函数，每个错误恰一次：TTY 在会话内渲染后继续；非 TTY 回滚后把失败状态返回，由 `run()` 对返回状态渲染一次。会话内不再为非 TTY 渲染，否则同一错误会输出两行。
 
 ### D6 会话循环
 
@@ -192,15 +192,19 @@ pub(super) async fn run_session(
 **失败策略**（R6）：
 
 - TTY：`render_error` 写 stderr 后继续，显式事务保持打开。
-- 非 TTY：先 `rollback_session`（失败时输出 `session rollback failed: …`），再 `render_error`，返回该失败的 `ExitStatus`。退出码分类与 one-shot 相同：SQL 3、锁 4、密钥 5、其余 1。
+- 非 TTY：先 `rollback_session`（失败时输出 `session rollback failed: …`），返回该失败的 `ExitStatus`，由 `run()` 渲染一次。退出码分类与 one-shot 相同：SQL 3、锁 4、密钥 5、其余 1。
 
 **结束时的回滚**（R7、A10）：
 
+- 总则：`run_session` 的每一条退出路径在返回前，只要显式事务还开着就先回滚。实现上把主循环提为内部函数，`run_session` 在它返回后统一做一次结束回滚；已经回滚过的路径到这里时事务已关，不重复输出提示。
 - EOF 或 `.quit` 时事务仍开着：回滚。成功输出 `uncommitted transaction was rolled back at exit`，失败输出 `uncommitted transaction rollback failed: {e}`，退出码仍为 `Success`。
 - 信号退出：回滚，不输出成功提示；回滚失败输出 `session rollback failed: {e}`。返回 `Signaled`。
 - 失败停止：事务已在失败策略里回滚。
+- stdin 读失败（`ReadFailed`）与交互模式下提示符写入失败：回滚并输出与 EOF 相同的提示，再返回原来的 `General` 状态。
 
 TTY 会话里出过错不影响退出码，正常结束仍为 0。
+
+本节在 Iteration 001 的 Review 中更正过两处：初稿要求非 TTY 在会话内 `render_error`，会与 `run()` 的渲染叠加成两行；初稿的结束回滚只列了 EOF、信号与失败停止三类，漏掉了 stdin 读失败与提示符写入失败两条路径，实测这两条路径会让未提交的行在重开后可见。
 
 ### D7 信号
 
