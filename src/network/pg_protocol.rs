@@ -20,6 +20,16 @@ enum ProtocolState {
     Querying,
 }
 
+/// Startup 阶段一条消息的处理结果（MS59 T5，design D11）。
+pub(crate) enum StartupOutcome {
+    /// 3.0 握手完成，进入 Ready。
+    Ready,
+    /// SSLRequest / GSSENCRequest 已回应 'N'，保持 Startup 继续读。
+    Continue,
+    /// CancelRequest——干净关闭连接（不算错误）。
+    Close,
+}
+
 /// PostgreSQL protocol handler
 pub struct PgProtocol {
     state: ProtocolState,
@@ -57,6 +67,15 @@ impl PgProtocol {
         self.secret_key
     }
 
+    /// MS59 T4：Ready 态读取 1 字节消息类型（连接循环分派点）。
+    pub(crate) async fn read_message_type(
+        &mut self,
+        stream: &mut TcpStream,
+    ) -> Result<u8, NetworkError> {
+        self.read_exact(stream, 1).await?;
+        Ok(self.buffer[0])
+    }
+
     /// Read exact number of bytes
     async fn read_exact(&mut self, stream: &mut TcpStream, n: usize) -> Result<(), NetworkError> {
         self.buffer.clear();
@@ -65,11 +84,13 @@ impl PgProtocol {
         Ok(())
     }
 
-    /// Handle StartupMessage in Startup state
+    /// Handle StartupMessage in Startup state（MS59 T5：startup 入口按首个
+    /// i32 分派——SSLRequest / GSSENCRequest 回 'N' 保持 Startup，CancelRequest
+    /// 关闭连接，其余维持「非 3.0 拒绝」现状文案；3.0 握手响应字节不变。）
     async fn handle_startup(
         &mut self,
         stream: &mut TcpStream,
-    ) -> Result<Option<Request>, NetworkError> {
+    ) -> Result<StartupOutcome, NetworkError> {
         // Read length (4 bytes)
         self.read_exact(stream, 4).await?;
         let length = u32::from_be_bytes([
@@ -85,30 +106,53 @@ impl PgProtocol {
             self.read_exact(stream, rest_len).await?;
         }
 
-        // Verify protocol version (first 4 bytes of payload)
-        let version = u32::from_be_bytes([
+        // Startup 阶段首个 i32：协议版本或协商请求码
+        let code = u32::from_be_bytes([
             self.buffer[0],
             self.buffer[1],
             self.buffer[2],
             self.buffer[3],
         ]);
 
-        // PostgreSQL 3.0 = 196608 (protocol major=3, minor=0)
-        if version != 196608 {
-            return Err(NetworkError::ProtocolParse(format!(
+        match code {
+            // SSLRequest (80877103) / GSSENCRequest (80877104)：
+            // 回单字节 'N'（明文回退信号），连接保持、继续读下一条。
+            80877103 | 80877104 => {
+                stream.write_all(b"N").await?;
+                stream.flush().await?;
+                Ok(StartupOutcome::Continue)
+            }
+            // CancelRequest (80877102)：直接关闭连接（正常结束，不算错误）。
+            80877102 => Ok(StartupOutcome::Close),
+            // PostgreSQL 3.0 = 196608 (protocol major=3, minor=0)
+            196608 => {
+                // Send startup response
+                self.send_startup_response(stream).await?;
+
+                // Transition to Ready state
+                self.state = ProtocolState::Ready;
+                Ok(StartupOutcome::Ready)
+            }
+            other => Err(NetworkError::ProtocolParse(format!(
                 "Unsupported protocol version: {}",
-                version
-            )));
+                other
+            ))),
         }
+    }
 
-        // Send startup response
-        self.send_startup_response(stream).await?;
-
-        // Transition to Ready state
-        self.state = ProtocolState::Ready;
-
-        // No query yet
-        Ok(None)
+    /// MS59 T5：Startup 阶段循环——协商请求继续读下一条，3.0 完成进入
+    /// Ready，CancelRequest 干净关闭。返回 `false` 表示连接应正常结束。
+    pub(crate) async fn run_startup(
+        &mut self,
+        stream: &mut TcpStream,
+    ) -> Result<bool, NetworkError> {
+        loop {
+            match self.handle_startup(stream).await? {
+                StartupOutcome::Ready => return Ok(true),
+                StartupOutcome::Continue => continue,
+                StartupOutcome::Close => return Ok(false),
+            }
+        }
     }
 
     /// Send startup response messages
@@ -136,8 +180,9 @@ impl PgProtocol {
         Ok(())
     }
 
-    /// Handle Query message in Ready state
-    async fn handle_query(
+    /// Handle Query message in Ready state（MS59 T4：连接循环复用同一读取，
+    /// Simple 路径字节不变。）
+    pub(crate) async fn handle_query(
         &mut self,
         stream: &mut TcpStream,
     ) -> Result<Option<Request>, NetworkError> {
@@ -171,8 +216,9 @@ impl PgProtocol {
         Ok(Some(Request::Query { sql }))
     }
 
-    /// Handle Terminate message in Ready state
-    async fn handle_terminate(
+    /// Handle Terminate message in Ready state（MS59 T4：读取定长头后由
+    /// 连接循环干净 break。）
+    pub(crate) async fn handle_terminate(
         &mut self,
         stream: &mut TcpStream,
     ) -> Result<Option<Request>, NetworkError> {
@@ -213,7 +259,14 @@ impl Protocol for PgProtocol {
         stream: &mut TcpStream,
     ) -> Result<Option<Request>, NetworkError> {
         match self.state {
-            ProtocolState::Startup => self.handle_startup(stream).await,
+            ProtocolState::Startup => {
+                // trait 契约不变：startup 不产出请求（Ok(None) = 继续）。
+                match self.handle_startup(stream).await? {
+                    StartupOutcome::Ready | StartupOutcome::Continue | StartupOutcome::Close => {
+                        Ok(None)
+                    }
+                }
+            }
             ProtocolState::Ready => {
                 // Read message type (1 byte)
                 self.read_exact(stream, 1).await?;

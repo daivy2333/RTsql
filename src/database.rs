@@ -5,7 +5,7 @@
 
 use crate::executor::{PhysicalPlan, Value};
 use crate::plan_cache::PlanCache;
-use crate::result::{RowCursor, SqlError, SqlOutcome};
+use crate::result::{ColumnMeta, RowCursor, SqlError, SqlOutcome};
 #[cfg(feature = "crypto")]
 use crate::storage::crypto::PageCipher;
 #[cfg(feature = "crypto")]
@@ -1288,6 +1288,15 @@ impl std::fmt::Debug for PreparedStatement {
     }
 }
 
+/// MS59 T2（design D5）：预编译语句 describe 的结果。
+pub struct PreparedDescription {
+    /// 语句占位符个数（当前计划）。
+    pub param_count: usize,
+    /// 行语句的输出列描述（列名 + 声明类型；类型不可得的槽为 `None`）。
+    /// 非行语句为 `None`（协议面产 NoData）。
+    pub columns: Option<Vec<ColumnMeta>>,
+}
+
 impl PreparedStatement {
     /// 带参执行一次预编译语句。
     ///
@@ -1347,6 +1356,21 @@ impl PreparedStatement {
             state.schema_version = version_before_replan;
         }
         Ok((plan, param_count))
+    }
+
+    /// MS59 T2（design D5）：读取计划级描述——参数个数与输出列。
+    ///
+    /// 与 [`PreparedStatement::execute`] 同源的 [`PreparedStatement::resolve_plan`]
+    /// （版本戳命中复用自持计划，失配透明 re-plan）。只读计划快照、不执行
+    /// 语句，不取 `exec_gate`；写回仅发生在 re-plan 路径，与既有 state Mutex
+    /// 的并发窗口同现状（批内消息串行处理，无新增竞争面）。
+    pub async fn describe(&self) -> std::result::Result<PreparedDescription, SqlError> {
+        let (plan, param_count) = self.resolve_plan().await?;
+        let columns = crate::pipeline::describe_plan_columns(&self.db, &plan).await;
+        Ok(PreparedDescription {
+            param_count,
+            columns,
+        })
     }
 }
 
@@ -1478,5 +1502,58 @@ mod tests {
         assert_eq!(error.sqlstate.as_deref(), Some("53200"));
         assert_eq!(db.schema_version(), version);
         assert!(db.table_stats_snapshot().is_empty());
+    }
+
+    /// MS59 T2（design D5）：describe 报告参数个数与 plan 级列描述（列名 +
+    /// 声明类型，`open_rows` 同一条链）。
+    #[tokio::test]
+    async fn prepared_statement_describe_reports_param_count_and_columns() {
+        let db = memory_db(&[
+            "CREATE TABLE t (id INT PRIMARY KEY, name STRING)",
+            "INSERT INTO t VALUES (1, 'a')",
+        ])
+        .await;
+        let prepared = db
+            .prepare("SELECT name FROM t WHERE id = $1")
+            .await
+            .unwrap();
+        let description = prepared.describe().await.unwrap();
+        assert_eq!(description.param_count, 1);
+        let columns = description
+            .columns
+            .expect("row-producing statement must have columns");
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].name, "name");
+        assert!(
+            matches!(columns[0].column_type, Some(ColumnType::String(_))),
+            "got: {:?}",
+            columns[0].column_type
+        );
+    }
+
+    /// MS59 T2：非行语句 describe——`columns: None`，参数个数仍可用。
+    #[tokio::test]
+    async fn prepared_statement_describe_non_row_statement_has_no_columns() {
+        let db = memory_db(&["CREATE TABLE t (id INT PRIMARY KEY)"]).await;
+        let prepared = db.prepare("INSERT INTO t VALUES ($1)").await.unwrap();
+        let description = prepared.describe().await.unwrap();
+        assert_eq!(description.param_count, 1);
+        assert!(description.columns.is_none());
+    }
+
+    /// MS59 T2：类型不可得的表达式列——`column_type: None` 诚实表示
+    /// （D12 的 OID 0 路径来源）。
+    #[tokio::test]
+    async fn prepared_statement_describe_unknown_type_slot_is_none() {
+        let db = memory_db(&["CREATE TABLE t (id INT PRIMARY KEY)"]).await;
+        let prepared = db
+            .prepare("SELECT COUNT(*) FROM t WHERE id = $1")
+            .await
+            .unwrap();
+        let description = prepared.describe().await.unwrap();
+        assert_eq!(description.param_count, 1);
+        let columns = description.columns.unwrap();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].column_type, None);
     }
 }

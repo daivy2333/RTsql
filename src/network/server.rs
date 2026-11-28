@@ -1,8 +1,6 @@
 use crate::database::Database;
-use crate::network::connection::ConnectionHandler;
+use crate::network::connection::PgConnectionHandler;
 use crate::network::error::NetworkError;
-use crate::network::handler::SqlHandler;
-use crate::network::pg_protocol::PgProtocol;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -43,10 +41,9 @@ impl Server {
                     // Disable Nagle's algorithm for lower latency interactive PG protocol
                     stream.set_nodelay(true)?;
 
-                    let mut handler = ConnectionHandler::new(
-                        PgProtocol::new(),
-                        SqlHandler::new(self.database.clone()),
-                    );
+                    // MS59 T4：PG 专用连接处理器（Simple + Extended 同一连接循环；
+                    // 限流排队与 `Arc<Database>` 共用不变）。
+                    let mut handler = PgConnectionHandler::new(self.database.clone());
 
                     let sem = conn_semaphore.clone();
 
