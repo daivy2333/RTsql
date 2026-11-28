@@ -3,13 +3,11 @@
 use crate::diagnostics::{record_stage, stage_instant, Module};
 use crate::executor::apply_projection;
 use crate::executor::{ExecResult, Executor};
-use crate::profiling::{is_profiling_enabled, record_time};
 use crate::storage::btree::IndexManager;
 use crate::storage::page_format::{deserialize_row, ColumnType, RowId};
 use crate::storage::{read_tuple_from_data_page, BufferPool, Result, TableMeta};
 use crate::transaction::Snapshot;
 use std::sync::Arc;
-use std::time::Instant;
 
 pub struct IndexScanAllExecutor {
     table_meta: Arc<TableMeta>,
@@ -84,19 +82,10 @@ impl Executor for IndexScanAllExecutor {
                 .index
                 .as_ref()
                 .unwrap_or(&self.table_meta.index_manager);
-            let profiling = is_profiling_enabled();
-            let start = if profiling {
-                Some(Instant::now())
-            } else {
-                stage_instant()
-            };
+            let start = stage_instant();
             self.row_ids = search_tree.search_all(&self.key).await?;
             if let Some(start) = start {
-                let elapsed = start.elapsed();
-                if profiling {
-                    record_time("index_manager_search_all", elapsed);
-                }
-                record_stage(Module::Index, "index_manager_search_all", elapsed);
+                record_stage(Module::Index, "index_manager_search_all", start.elapsed());
             }
             self.initialized = true;
         }

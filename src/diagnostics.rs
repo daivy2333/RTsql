@@ -661,9 +661,8 @@ fn collect_samples(nodes: &[StageNode], modules: &ModuleSet, out: &mut Vec<Trace
 // ---------- 任务内阶段绑定（MS44 Iteration 001 / T2）----------
 
 task_local! {
-    /// 当前语句的阶段树（`pipeline::execute_with_params` 的绑定点建立，
-    /// `profiling.rs` 的 `PROFILING_DATA` 同款机制）。采集全关的语句不建立
-    /// 绑定——默认配置零成本。
+    /// 当前语句的阶段树（`pipeline::execute_with_params` 的绑定点建立）。
+    /// 采集全关的语句不建立绑定——默认配置零成本。
     static STATEMENT_STAGES: Arc<Mutex<StageStack>>;
 }
 

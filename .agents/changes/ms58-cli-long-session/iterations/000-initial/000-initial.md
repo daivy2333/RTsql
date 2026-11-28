@@ -155,49 +155,74 @@ PASS（2026-11-28）。除一项已被接受的 SKIPPED 外审查项全部通过
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
-<实际完成内容；含修改的文件、符号和作用>
+**删除旧出口本体**
+
+- `src/profiling.rs` 整文件删除（65 行：`PROFILING_DATA`、`init_profiling`、`record_time`、`get_timings`、`print_timings`、`is_profiling_enabled`、`with_profiling_scope`）。
+- `src/lib.rs`：删除 `pub mod profiling;`。
+
+**`src/pipeline.rs`**
+
+- 删除 `use crate::profiling::{…}` 导入。
+- `execute_with_params`：删除 `profiling` 开关与 `with_profiling_scope` 分支，只剩「采集打开就 `with_statement_stages`，否则直接 `execute_inner`」。
+- 公共签名少一个形参：`plan_stage`、`plan_stage_uncached`、`plan_stage_routed`、`execute_stage`、`execute_stage_routed`；`plan_stage_impl`、`execute_ctas_routed`、`execute_staged` 随之调整。
+- `submetric_start()` 改为直接返回 `stage_instant()`；`record_measured_submetric` 只剩 `record_stage`（两个私有函数保留，调用点数量与位置不变——按计划留给 Act 的选择保留）。
+- `execute_inner`：删除 `init_profiling`、`total_start`；`execute_staged` 少 `profiling` 与 `total_start` 两个形参，`stage_timers` 只看 `statement_scope.is_some()`；`cache_hit_check` 只在命中时 `record_stage`；parse/plan/execute 三段只 `close_stage`；旧表两处 `print_timings` 删除。
+- 四臂 `table_metadata_lookup` 与 DML/查询/CTAS 臂的 `executor_creation`/`executor_execution` 测量点全部只走诊断阶段上报；注释中旧开关叙述同步改写。
+- 文件内 `#[cfg(test)]` 单元测试的 11 处调用点随签名去掉末位 `false` 实参（断言与用例逻辑未动）。
+
+**其他源文件**
+
+- `src/executor/index_scan.rs`：删除 profiling 导入与 `Instant` 导入；`IndexScanExecutor::next` 起点只取 `stage_instant()`，有值时 `record_stage`。
+- `src/executor/index_scan_all.rs`：同型；`IndexScanAllExecutor::next` 的首次初始化里 `index_manager_search_all` 阶段同改。
+- `src/database.rs`：`PreparedStatement::execute` 的 `execute_stage` 调用去掉第三实参。
+- `src/cli/mod.rs`：删除 profiling 导入、`Instant` 导入（`Duration` 保留）；`run_sql` 删除开关读取、整段 parse 计时、`with_profiling_scope` 分支，语句循环只剩原「关闭分支」路径（`plan_stage_routed`/`execute_stage_in_tx_routed`/`execute_stage_routed` 不带 `false`）。
+- `src/cli/lifecycle.rs`：`dump`/`restore`/`fetch_table_rows` 的 6 处 `plan_stage`/`execute_stage` 调用随签名去掉末位 `false` 实参（无任何逻辑改动）。
+- `src/diagnostics.rs:663-666`：`STATEMENT_STAGES` 的文档注释删去对 `profiling.rs` 的指涉。
+
+**测试与基准**
+
+- `tests/cli_main_profiling_test.rs`：6 个「表存在」用例翻转为 `assert_omits(&out.stderr, "Time (µs)")` 并改名（`main_command_pk_scan_ignores_profiling_env`、`main_command_secondary_scan_ignores_profiling_env`、`main_command_count_without_index_lookup_ignores_profiling_env`、`main_command_duplicate_key_keeps_error_without_table`、`main_command_transaction_pk_scan_ignores_profiling_env`、`main_command_two_statements_ignore_profiling_env`）；结果、退出码与错误文案断言保持；`count_marker` 与 `tables_in_order` 辅助函数随使用者清零删除；文件头注释改写。
+- `tests/diagnostics_statement_test.rs`：三个 `legacy_*` 用例翻转并改名（`import_ignores_profiling_env`、`import_prints_no_table_before_execute_stage_failure`、`import_prints_no_table_on_execute_stage_failure`）；退出码与错误文案断言保持；文档注释改写。
+- `tests/ms53_allocator_measure.rs`：删除 `is_profiling_enabled` 导入与断言；两处调用随签名去参。
+- 其余 7 个签名受影响测试文件共 10 处、`benches/pipeline_stages_bench.rs` 3 处：调用随签名去参，断言未动。
 
 ### 与计划的偏差
 
-<偏差、原因和影响；没有则整节省略>
-
-### 阻塞交接
-
-<正常完成整节省略；blocked 时填写：>
-
-- Discovered at: <task / repair item / step / Gate>
-- Expected vs Actual: <Plan 预期与实际情况>
-- Impact: <为何不能按当前 Cycle 继续>
-- Remaining work: <已完成与未开始任务、工作区状态一行>
-- Resume condition: <当前 Cycle 可恢复的条件；需 Review 时说明>
-
-### 阻塞恢复
-
-<常规出路是 Plan Review（rework/replan）。仅当用户直接给出事实、办法或接受风险并明确要求继续当前 Cycle 时追加：记录用户指令、恢复点和需重跑的验证；保留原阻塞交接>
+- 调查清单漏列两类调用点，均由编译错误清单补齐（Invariants「公共函数少一个形参」的机械后果，无逻辑改动）：`src/cli/lifecycle.rs` 6 处、`src/pipeline.rs` 文件内单元测试 11 处。Plan 的 Forbidden 将 `src/cli/lifecycle.rs` 列为禁区、并将测试断言改动限定在 10 个测试文件内；本偏差不触碰两者意图——lifecycle.rs 无逻辑改动（`git diff` 仅末位实参消失），文件内单元测试只去实参、不改任何断言。Plan 遗漏，非阻塞。
+- Investigation Facts 记 `execute_in_tx_with_params` 内 1 处 `plan_stage(database, sql, stmt, false)`，实际为 2 处（`execute_in_tx` 同款）另加 `plan_prepared` 1 处 `plan_stage_uncached(..., false)`；同批由编译器枚举补齐。非阻塞。
 
 ### 自检
 
-<自检发现、已修复内容和遗留 Minor 问题；没有发现则整节省略>
+- 格式：新写行初稿在 `src/pipeline.rs`（4 处）、`src/executor/index_scan_all.rs`（1 处）、`src/cli/mod.rs` ready 块（1 处）、`tests/ms53_allocator_measure.rs`（1 处）产生新差异，已按 rustfmt 期望形态手改，最终各所涉文件差异位置数回到基线（`src/database.rs` 2、`src/cli/mod.rs` 1、`tests/diagnostics_statement_test.rs` 4、`tests/ms53_allocator_measure.rs` 1，其余 0；均为基线既有位置）。基线既有差异未触碰。
+- clippy：所涉文件诊断与基线相同（`src/pipeline.rs` 1 条 `match expression looks like matches!`、`src/diagnostics.rs` 3 条，文本逐字一致）；未触碰文件（`table_stats.rs`、`file_storage.rs`、`buffer_pool.rs`、`executor/value.rs`、`parser/planner/query.rs`、`tests/join_reorder_test.rs`）的既有告警在 `--all-targets` 输出中出现，不在比对范围。
+- 遗留 Minor：无。
 
 ### 验证
 
-<命令或操作、实际结果、支持的 Acceptance 和结论；沿用既有结论时注明来源>
+全部命令串行（`--test-threads=1`），改动后完整重跑四批 + 静态门（格式修正后受覆盖代码变化，按定向复验重跑）：
 
-### Persisted Evidence
+| 目的 | 命令 | 实际结果 |
+|---|---|---|
+| 先行测试 RED | `cargo test -j 2 --test cli_main_profiling_test -- --test-threads=1` | 改断言后 6 failed / 4 passed，失败信息含旧表输出 ✓ |
+| 先行测试 GREEN | 同上 | 10 passed / 0 failed ✓ |
+| 库单元测试 | `cargo test -j 2 --lib --bins -- --test-threads=1` | 486 passed / 0 failed / 1 ignored，exit 0（与基线一致）✓ |
+| 被改断言与诊断 | `cargo test -j 2 --test cli_main_profiling_test --test diagnostics_statement_test --test ms53_allocator_measure --test diagnostics_wait_test --test diagnostics_facade_test --test diagnostics_comparison_test -- --test-threads=1` | 10/14/1/6/10/8 passed，全部 0 failed ✓ |
+| 签名受影响目标 | `cargo test -j 2 --test cross_db_dml_test --test insert_select_test --test nested_loop_join_test --test pushdown_test --test outer_join_test --test keyless_eq_routing_test --test table_statistics_test -- --test-threads=1` | 17/10/14/9/16/16/12 passed，全部 0 failed ✓ |
+| one-shot 真实入口 | `cargo test -j 2 --test cli_test --test attach_session_test --test tx_statement_test --test import_input_surface_test --test busy_timeout_test --test readonly_session_test -- --test-threads=1` | 162(2 ignored)/11/21/12/15/18 passed，全部 0 failed ✓ |
+| 调用点闭合 | `cargo clippy -j 2 --offline --locked --all-targets --message-format=short` | exit 0 ✓ |
+| clippy 不新增 | 同上输出过滤所涉文件 | `src/pipeline.rs` 1 条、`src/diagnostics.rs` 3 条，文本与基线相同；其余所涉文件 0 条 ✓ |
+| 格式不新增 | `rustfmt --check --edition 2021`（逐文件，剔除模块根递归误计） | 各文件位置数不多于基线 ✓ |
+| 残留检查 | `grep -rn 'RTSQL_PROFILING\|profiling::\|is_profiling_enabled\|record_time\|print_timings\|with_profiling_scope\|PROFILING_DATA' src` | 无输出 ✓ |
 
-<默认整节省略；设为 required 时写 `../../evidence/000-initial/000-initial/README.md` 及所列文件>
-
-### Experience Candidates
-
-<没有候选时整节省略，不写 None；有候选时记录类型、主题、证据和满足产物门槛的原因>
+Acceptance 覆盖：1↔`cli_main_profiling_test`（6 用例，含 stdout/退出码/错误文案断言）；2↔`diagnostics_statement_test::import_*` 三出口；3↔未设置分支用例 + `cli_test` + `import_input_surface_test`；4↔四个 diagnostics 测试目标（阶段集合用例如 `insert_records_pipeline_submetrics`、`cache_hit_skips_parse_and_plan`、`primary_key_lookup_records_index_search`、`secondary_index_lookup_records_search_all` 全部通过）；5↔残留检查 + clippy `--all-targets` 编译闭合。
 
 ### 未解决问题
 
-<未解决问题；没有则整节省略>
+- `cli_test` 在产品代码改完后的首跑出现 1 例失败（161 passed / 1 failed），失败用例名未被捕获（输出经过滤管道丢弃）；紧接的单独复核 162 passed / 0 failed，其后格式修正后的整批重跑同样全绿，按公共规则 › 验证 的偶发复核条款按通过处理。疑点指向本批内的信号/时序类用例，无证据，不登记 Issue；如复现，按定向审计取证。
 
 ## Plan Review
 

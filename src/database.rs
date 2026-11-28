@@ -1306,8 +1306,7 @@ impl PreparedStatement {
         if !params.is_empty() {
             crate::pipeline::materialize_params(&mut plan, params);
         }
-        crate::pipeline::execute_stage(&self.db, plan, crate::profiling::is_profiling_enabled())
-            .await
+        crate::pipeline::execute_stage(&self.db, plan).await
     }
 
     /// 在既有显式事务内带参执行一次预编译语句。
