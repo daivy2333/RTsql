@@ -256,10 +256,9 @@ impl ExtendedSession {
             } else {
                 bind.formats[index.min(bind.formats.len() - 1)]
             };
-            let Some(bytes) = raw else {
-                params.push(Value::Null);
-                continue;
-            };
+            // 生效格式码 1 一律 0A000 点名拒绝，先于 NULL 捷径——R5/D6 的
+            // 二进制拒绝不以值为条件（libpq 系驱动以二进制绑定 NULL 正是
+            // format=1 + 长度 -1 形态）。
             if format != 0 {
                 return self
                     .send_error(
@@ -272,6 +271,10 @@ impl ExtendedSession {
                     )
                     .await;
             }
+            let Some(bytes) = raw else {
+                params.push(Value::Null);
+                continue;
+            };
             let text = match std::str::from_utf8(&bytes) {
                 Ok(text) => text,
                 Err(_) => {
@@ -615,9 +618,20 @@ impl<'a> PayloadReader<'a> {
         Some(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
+    /// 读取非负 i16 计数；负数为畸形 payload（如 0xFFFF 符号扩展），返回
+    /// `None` 走既有 42000 invalid payload 路径，不做容量分配（R8：帧完整
+    /// 而 payload 畸形属可恢复错误）。
+    fn read_count(&mut self) -> Option<usize> {
+        let count = self.read_i16()?;
+        if count < 0 {
+            return None;
+        }
+        Some(count as usize)
+    }
+
     /// Parse 消息尾部的参数 OID 列表。
     fn read_oid_list(&mut self) -> Option<Vec<i32>> {
-        let count = self.read_i16()? as usize;
+        let count = self.read_count()?;
         let mut oids = Vec::with_capacity(count);
         for _ in 0..count {
             oids.push(self.read_i32()?);
@@ -627,16 +641,17 @@ impl<'a> PayloadReader<'a> {
 }
 
 /// Bind 消息 payload：portal 名、语句名、参数格式码、原始参数、结果格式码。
+/// 任一 count 位为负返回 `None`（调用方按 invalid payload 拒绝）。
 fn read_bind_payload(payload: &[u8]) -> Option<BindRequest> {
     let mut reader = PayloadReader::new(payload);
     let portal = reader.read_cstr()?;
     let statement = reader.read_cstr()?;
-    let format_count = reader.read_i16()? as usize;
+    let format_count = reader.read_count()?;
     let mut formats = Vec::with_capacity(format_count);
     for _ in 0..format_count {
         formats.push(reader.read_i16()?);
     }
-    let param_count = reader.read_i16()? as usize;
+    let param_count = reader.read_count()?;
     let mut params = Vec::with_capacity(param_count);
     for _ in 0..param_count {
         let length = reader.read_i32()?;
@@ -650,7 +665,7 @@ fn read_bind_payload(payload: &[u8]) -> Option<BindRequest> {
             params.push(Some(bytes.to_vec()));
         }
     }
-    let result_count = reader.read_i16()? as usize;
+    let result_count = reader.read_count()?;
     let mut result_formats = Vec::with_capacity(result_count);
     for _ in 0..result_count {
         result_formats.push(reader.read_i16()?);
@@ -842,6 +857,19 @@ mod tests {
             payload.extend_from_slice(&format.to_be_bytes());
         }
         frame(b'B', &payload)
+    }
+
+    /// Bind payload 变体：三个 count 位直接写字面量（负数 = 畸形计数），
+    /// 其余结构合法——负数计数用例的载荷构造（`bind_message` 的计数取自
+    /// 切片长度，写不出负数）。
+    fn bind_payload_with_counts(format_count: i16, param_count: i16, result_count: i16) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&cstr(""));
+        payload.extend_from_slice(&cstr(""));
+        payload.extend_from_slice(&format_count.to_be_bytes());
+        payload.extend_from_slice(&param_count.to_be_bytes());
+        payload.extend_from_slice(&result_count.to_be_bytes());
+        payload
     }
 
     fn describe_message(kind: u8, name: &str) -> Vec<u8> {
@@ -1557,6 +1585,38 @@ mod tests {
         assert_eq!(error_fields(&error_payload).0, "0A000");
     }
 
+    /// Plan Review F1：生效格式码 1 且值为 NULL（长度 -1）的参数同样
+    /// 0A000 点名拒绝——拒绝不以值为条件（R5/D6 无条件条款）。
+    #[tokio::test]
+    async fn binary_format_null_parameter_rejected_0a000() {
+        let db = test_database(&["CREATE TABLE t (i INT PRIMARY KEY)"]).await;
+        let (mut client, mut server) = create_stream_pair().await;
+        let mut session = ExtendedSession::new(db.clone());
+
+        client
+            .write_all(&parse_message("", "SELECT i FROM t WHERE i = $1", &[]))
+            .await
+            .unwrap();
+        drive(&mut session, &mut server).await.unwrap();
+        let _ = read_ok(&mut client).await;
+
+        client
+            .write_all(&bind_message("", "", &[1], &[None], &[]))
+            .await
+            .unwrap();
+        drive(&mut session, &mut server).await.unwrap();
+        let (error_type, error_payload) = read_message(&mut client).await;
+        assert_eq!(error_type, b'E');
+        let (code, message) = error_fields(&error_payload);
+        assert_eq!(code, "0A000");
+        assert!(message.contains("parameter 1"), "got: {message}");
+
+        client.write_all(SYNC_MESSAGE).await.unwrap();
+        drive(&mut session, &mut server).await.unwrap();
+        let messages = read_until_ready(&mut client).await;
+        assert_types(&messages, b"Z");
+    }
+
     /// 结果格式码含二进制 → 0A000 点名。
     #[tokio::test]
     async fn binary_result_format_rejected_0a000() {
@@ -1578,6 +1638,67 @@ mod tests {
         let (error_type, error_payload) = read_message(&mut client).await;
         assert_eq!(error_type, b'E');
         assert_eq!(error_fields(&error_payload).0, "0A000");
+    }
+
+    /// Plan Review F2：Bind 的三个 count 位为负（如 0xFFFF）是畸形
+    /// payload——走既有 invalid payload（42000）可恢复路径，Sync 后连接
+    /// 继续（现状负 i16 符号扩展触发 capacity overflow panic）。
+    #[tokio::test]
+    async fn negative_bind_counts_rejected_42000() {
+        let db = test_database(&["CREATE TABLE t (i INT PRIMARY KEY)"]).await;
+        let (mut client, mut server) = create_stream_pair().await;
+        let mut session = ExtendedSession::new(db.clone());
+
+        for (label, payload) in [
+            ("format_count", bind_payload_with_counts(-1, 0, 0)),
+            ("param_count", bind_payload_with_counts(0, -1, 0)),
+            ("result_count", bind_payload_with_counts(0, 0, -1)),
+        ] {
+            client.write_all(&frame(b'B', &payload)).await.unwrap();
+            drive(&mut session, &mut server).await.unwrap();
+            let (error_type, error_payload) = read_message(&mut client).await;
+            assert_eq!(error_type, b'E', "count {label}");
+            let (code, message) = error_fields(&error_payload);
+            assert_eq!(code, "42000", "count {label}");
+            assert!(
+                message.contains("invalid Bind message payload"),
+                "count {label}: {message}"
+            );
+
+            client.write_all(SYNC_MESSAGE).await.unwrap();
+            drive(&mut session, &mut server).await.unwrap();
+            let messages = read_until_ready(&mut client).await;
+            assert_types(&messages, b"Z");
+        }
+    }
+
+    /// Plan Review F2：Parse 的 OID 计数为负同样畸形 payload——42000
+    /// 可恢复（现状 capacity overflow panic）。
+    #[tokio::test]
+    async fn negative_parse_oid_count_rejected_42000() {
+        let db = test_database(&["CREATE TABLE t (i INT PRIMARY KEY)"]).await;
+        let (mut client, mut server) = create_stream_pair().await;
+        let mut session = ExtendedSession::new(db.clone());
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&cstr(""));
+        payload.extend_from_slice(&cstr("SELECT 1"));
+        payload.extend_from_slice(&(-1i16).to_be_bytes());
+        client.write_all(&frame(b'P', &payload)).await.unwrap();
+        drive(&mut session, &mut server).await.unwrap();
+        let (error_type, error_payload) = read_message(&mut client).await;
+        assert_eq!(error_type, b'E');
+        let (code, message) = error_fields(&error_payload);
+        assert_eq!(code, "42000");
+        assert!(
+            message.contains("invalid Parse message payload"),
+            "got: {message}"
+        );
+
+        client.write_all(SYNC_MESSAGE).await.unwrap();
+        drive(&mut session, &mut server).await.unwrap();
+        let messages = read_until_ready(&mut client).await;
+        assert_types(&messages, b"Z");
     }
 
     /// 格式码列表短于参数个数：空列表全 text；单项沿用到最后一个参数。

@@ -201,19 +201,28 @@ PASS（2026-11-28）。审查项全部通过，无 BLOCKED；一项 SKIPPED 已�
 
 ### 实际改动
 
-T1–T5 全部完成，`Plan Context` 的 Objective 与 Acceptance 1–10 逐项落地（下节「验证」给证据）。
+T1–T5 全部完成，`Plan Context` 的 Objective 与 Acceptance 1–10 逐项落地；Plan Review 的 F1/F2 两项当前 Cycle 修复已完成（见「Plan Review 修复轮」）。本 Response 为当前 Cycle 最新完整快照（`Plan Context` 不可改写）。
 
 - `src/parser/placeholder.rs`（T1）：`Walker` 新增 `saw_bare` / `saw_dollar` 字段；`handle_value` 新增 `$N` 分支——`dollar_positional_number` 解析 `$<digits>`，N ≥ 1 改写 `__param_{N-1}` 显式索引、计数取已见最大 N（分配与计数两模式同源）、`$0` 与裸 `?` 混用分配模式点名拒绝（`MIXED_PLACEHOLDER_FORMS` / start-at-1 文案）；`?N` / `:name` / `@name` 与 DDL 拒绝面不变；模块头文档更新；新增模块内 `#[cfg(test)]` 单元 8 例（先写后实现，RED 已观察）。
 - `src/database.rs`（T2）：新增 `pub struct PreparedDescription { param_count, columns: Option<Vec<ColumnMeta>> }` 与 `PreparedStatement::describe()`——复用 `resolve_plan`（版本戳命中复用、失配透明 re-plan），不取 `exec_gate`；新增 describe 单元 3 例。
 - `src/pipeline.rs`（T2）：新增 `pub(crate) async fn describe_plan_columns`——`open_rows` 同一条 plan 级列描述链（`is_row_producing` → `get_plan_output_columns` → `plan_type_slots` → `resolve_type_slots` → `declared_column_metadata`），非行语句返回 `None`，不构造执行器。
 - `src/network/pg_messages.rs`（T2）：新增 `parse_complete` / `bind_complete` / `parameter_description` / `no_data` / `portal_suspended` / `close_complete` / `row_description_from_meta`（`storage::ColumnType` → OID 映射与 sample-value 版同表，`column_type: None` → OID 0 / size 0）；既有 builder 未动；`pg_messages_test` 新增字节断言 5 例。
-- `src/network/pg_extended.rs`（T3，新文件）：`ExtendedSession` 状态机——`statements: HashMap<String, StatementEntry { prepared: Arc<PreparedStatement>, param_oids }>`、`portals: HashMap<String, Portal { statement, params, state }>`、`PortalState::{Ready, Rows { pending, total }, Completed}`、`skipping`；`handle_message(stream, msg_type)`（类型字节由连接循环消费，本层读定长头 + payload）；Parse（prepare + 同名替换 + ParseComplete）、Bind（未知名 42000、`describe()` 取参数个数、`parameter_count_mismatch` 透传、格式码短于参数沿用最后一个、format code 1 与结果格式码非 0 → 0A000、D4 解码矩阵 + 嗅探序、长度 -1 → NULL、22P02 点名序号与形态）、Describe('S'/'P'，ParameterDescription OID 取 Parse 声明 + RowDescription/NoData)、Execute（`max_rows < 0` → 42000、未知 portal 42000、Ready 首执行、Rows 缓冲分块 suspend/耗尽 `SELECT <总行数>`、Completed → 24000）、Sync（清空 portal + skipping 复位 + RFQ('I')）、Close（一律 CloseComplete）、Flush（no-op）；错误路径 `send_sql_error`（`SqlError` message+SQLSTATE 透传，None 回落 58000 与 Simple 同口径）+ skip-until-Sync（跳过态按帧长读尽丢弃）；模块内 stream-pair 单元 20 例。
+- `src/network/pg_extended.rs`（T3，新文件）：`ExtendedSession` 状态机——`statements: HashMap<String, StatementEntry { prepared: Arc<PreparedStatement>, param_oids }>`、`portals: HashMap<String, Portal { statement, params, state }>`、`PortalState::{Ready, Rows { pending, total }, Completed}`、`skipping`；`handle_message(stream, msg_type)`（类型字节由连接循环消费，本层读定长头 + payload）；Parse（prepare + 同名替换 + ParseComplete）、Bind（未知名 42000、`describe()` 取参数个数、`parameter_count_mismatch` 透传、格式码短于参数沿用最后一个、format code 1 与结果格式码非 0 → 0A000、D4 解码矩阵 + 嗅探序、长度 -1 → NULL、22P02 点名序号与形态）、Describe('S'/'P'，ParameterDescription OID 取 Parse 声明 + RowDescription/NoData)、Execute（`max_rows < 0` → 42000、未知 portal 42000、Ready 首执行、Rows 缓冲分块 suspend/耗尽 `SELECT <总行数>`、Completed → 24000）、Sync（清空 portal + skipping 复位 + RFQ('I')）、Close（一律 CloseComplete）、Flush（no-op）；错误路径 `send_sql_error`（`SqlError` message+SQLSTATE 透传，None 回落 58000 与 Simple 同口径）+ skip-until-Sync（跳过态按帧长读尽丢弃）；模块内 stream-pair 单元 20 例（Plan Review 修复轮后 23 例，见下节）。
 - `src/network/connection.rs`（T4）：新增 `PgConnectionHandler { protocol: PgProtocol, handler: SqlHandler, extended: ExtendedSession }`——startup（`run_startup`）后按 1 字节类型分派：`Q` → 既有 Simple 路径（`handle_query` + `SqlHandler::execute` + trait `write_response`）、`X` → 干净 break（EOF 噪声消除）、P/B/D/E/S/C/H → `ExtendedSession`、其他字节 → 现状 `ProtocolParse` 文案拒绝；泛型 `ConnectionHandler<P>` 与 `JsonProtocol` 原样保留。
 - `src/network/pg_protocol.rs`（T4/T5）：`handle_query` / `handle_terminate` / `read_message_type` 改 pub(crate)（Simple 复用点，trait `parse_request` 对外行为不变）；`handle_startup` 重构为按首个 i32 分派返回 `StartupOutcome::{Ready, Continue, Close}`（D11：SSLRequest 80877103 / GSSENCRequest 80877104 → 单字节 `b'N'` + flush 保持 Startup；CancelRequest 80877102 → 正常关闭；其余维持 `Unsupported protocol version` 现状文案；3.0 握手响应字节不变）+ `pub(crate) run_startup` 循环；trait Startup 臂映射回 `Ok(None)`（契约不变）。
 - `src/network/server.rs`（T4）：连接任务改构造 `PgConnectionHandler::new(self.database.clone())`；Semaphore 排队与 accept/shutdown 分支未动。
 - `src/network/mod.rs`（T3/T4）：登记 `pub mod pg_extended` 与 `PgConnectionHandler` / `ExtendedSession` 导出。
 - `tests/pg_extended_test.rs`（T4/T5，新文件）：lib Server 真实 TCP 验收 6 例（端口 15533–15538 段）——S1 简单查询 62 字节逐字节断言（按 PG 3.0 规范独立构造）+ `X` 干净断开 + 重连、S4 扩展批全链消息序列 + S12 TCP 层 42P01 透传、S13 `Q` 与扩展批交错、S18 双连接交错 INSERT、S2 SSL/GSSENC → 'N' 后明文握手继续、S3 CancelRequest → EOF 且服务存活。
 - `tests/pg_messages_test.rs`（T2）：builder 字节断言 5 例。
+
+### Plan Review 修复轮（F1/F2）
+
+修复边界遵守 Review 的 Follow-up Decision：只触碰 `src/network/pg_extended.rs` 及其模块内单元测试；不动 Simple 路径、`pg_protocol.rs`、库面与 Iteration Map；未加帧长/消息大小上限（F3 维持观察）；未改 design/proposal 正文。
+
+- F1（R5/D6；`handle_bind` 参数循环）：生效格式码检查移到 NULL 捷径之前——生效 format code 为 1 的参数一律 `0A000` 点名序号拒绝（文案 `binary parameter format is not supported (parameter {n})` 保留），值是否为 NULL 不影响拒绝。先行测试 `binary_format_null_parameter_rejected_0a000`（Bind `formats=[1]` + `params=[NULL 长度 -1]`，断言 0A000 点名 parameter 1 且 Sync 恢复）：RED 已观察——现状返回 BindComplete（'2'）。
+- F2（R8 错误路径；`PayloadReader`）：新增 `read_count` 助手——i16 计数为负返回 `None`；`read_oid_list` 的 OID 计数与 `read_bind_payload` 的 format_count / param_count / result_count 四个位全部改走该助手，负计数（如 0xFFFF）不再符号扩展进 `Vec::with_capacity`，走既有 `invalid Parse/Bind message payload`（42000）+ skip-until-Sync 可恢复路径。先行测试 `negative_bind_counts_rejected_42000`（三个 count 位逐个置 0xFFFF，各断言 42000 且 Sync 后 RFQ）与 `negative_parse_oid_count_rejected_42000`：RED 已观察——现状 `capacity overflow` panic。Follow-up Decision 点名的 RED 形态为 param_count = 0xFFFF；四个修复位按 TDD 铁律逐位补齐先行测试（同批补 format_count / result_count / Parse OID count），均在修复边界内。
+
+模块内单元 20 → 23 例。
 
 ### 与计划的偏差
 
@@ -227,13 +236,15 @@ T1–T5 全部完成，`Plan Context` 的 Objective 与 Acceptance 1–10 逐项
   3. 多语句拒绝的库面 `SqlError` 无 SQLSTATE（`sqlstate: None`）——计划「多语句……（42601）」的注记对多语句不准确（Empty SQL 确为 42601）。扩展路径与 Simple 路径同口径回落 58000，测试按「与库面错误逐字段相同 + 58000 回落」断言。
   4. S6 的 DELETE：DELETE WHERE 的参数化整体是既有库面拒绝（「DELETE requires primary key equality in WHERE clause」/定位键计划期物化），绑定式 DELETE 不可达——测试用字面量 PK 等值 WHERE 经扩展协议见证 DELETE 路径与 A8 标签（INSERT 1）。
 - D14 质量门执行细节：`rustfmt --check` 对 `mod.rs` 会递归展开子模块计数，逐文件检查一律针对叶子文件；`is_in_startup` 访问器在 `run_startup` 落地后成为死代码，已删除（不留未用面）。
+- 修复轮无计划偏差：F1/F2 按 Follow-up Decision 的用例形态、GREEN 条件与修复边界执行；上述「四个 count 位逐一先行测试」是测试覆盖面的非实质扩展，不改实现方案。
 
 ### 自检
 
 - Gate 3 逐任务执行：T1（`handle_value` 唯一分叉点、计划面未触碰、裸 `?` 语义有测试钉死）；T2（describe 复用 resolve_plan、不取 exec_gate、既有 builder 字节不动）；T3（Simple 路径与 JSON 未触碰、引擎执行语义零变化、错误透传见证）；T4（Simple 字节逐字节断言 + 既有 network 批全绿、`ConnectionHandler<P>` 可编译原样、限流语义由 connection_limit_test 沿用）；T5（D11 全分支、非 3.0 文案不变、无 TLS/GSSENC 实现）。
 - 自检修复：Execute 续传丢行缺陷（见偏差）；`read_bind_payload` 复杂类型改结构体；`&[b'Z']` → `b"Z"`；TCP 测试 3 处断言把 `read_until_ready` 尾部 'Z' 计入期望序列。
-- 遗留 Minor：无未修复的 Minor 问题；上述「引擎事实偏差 1–4」作为计划措辞修正候选提交 Plan Review。
+- 遗留 Minor：无未修复的 Minor 问题；「引擎事实偏差 1–4」已由 Plan Review F4 逐项定性为 Plan 侧措辞问题（实现正确），以 Review 记录为准。
 - 全量 diff 自检：9 个既有文件 diff 全部落在 Task Definition Targets 内；`cli/mod.rs` 未触碰；无计划外修改、无孤儿（`is_in_startup` 删除即本次改动产生的孤儿清理）。
+- 修复轮 Gate 3：diff 仅 `src/network/pg_extended.rs`（129 insertions / 8 deletions，全部落在 F1/F2 修复与模块测试）；F1 重排后 format=0 + NULL 仍走 Null 捷径、format=1 非 NULL 拒绝面不变（既有 `binary_parameter_format_rejected_0a000` 仍绿）；F2 非负计数路径字节不变；`read_i16` 仍被格式码元素读取使用，无孤儿；无新增 TODO/FIXME、无身份证明机制或判定层。
 
 ### 验证
 
@@ -244,7 +255,7 @@ T1–T5 全部完成，`Plan Context` 的 Objective 与 Acceptance 1–10 逐项
 - T3 RED：编译失败（`ExtendedSession` 不存在）；GREEN 后单元 20 passed，`--lib --bins` 537 passed / 0 failed / 1 ignored。
 - T4 RED：`cargo test -j 2 --test pg_extended_test -- --test-threads=1`——扩展字母按现状 `ProtocolParse` 断开，2 例失败（S1 用例的 Terminate-EOF 断言在现状挂起——现状 `X` 后服务端不关连接，正是 T4 修正的行为）；GREEN 后 3 passed。
 - T5 RED：同命令 `ssl_request_responds_n_and_continues` / `gssenc_request_responds_n` 失败（现状直接断开读不到 'N'）；GREEN 后 6 passed。
-- 库单元批（Verification 表）：`cargo test -j 2 --lib --bins -- --test-threads=1` → lib 537 passed / 0 failed / 1 ignored（22s），bins 0 tests，exit 0。基线 506 + 本 Cycle 新增 31。
+- 库单元批（Verification 表，首轮）：`cargo test -j 2 --lib --bins -- --test-threads=1` → lib 537 passed / 0 failed / 1 ignored（22s），bins 0 tests，exit 0。基线 506 + 本 Cycle 新增 31（修复轮后最新总数 540，见下方修复轮验证）。
 - network 批（Verification 表）：`cargo test -j 2 --test pg_extended_test --test pg_messages_test --test pg_protocol_test --test pg_integration_test --test connection_limit_test --test network_protocol_test -- --test-threads=1` → 6/14/11/6/3/5 passed，全部 0 failed，exit 0（`pg_protocol_test` / `pg_integration_test` / `connection_limit_test` 与 Starting point 基线例数一致——Simple 字节与限流不变的见证）。
 - 调用点闭合：`cargo clippy -j 2 --offline --locked --all-targets --message-format=short` → 退出码 0。
 - clippy 不新增：所涉文件仅 `src/pipeline.rs:301` 基线 1 条（`matches!`）；`placeholder.rs` / `database.rs` / `network/*.rs` / `cli/mod.rs` 0 条；新增文件 `pg_extended.rs` / `pg_extended_test.rs` 0 条（修复 `type_complexity` ×1、byte-str ×3、unused fn ×1 后达标）。
@@ -252,6 +263,19 @@ T1–T5 全部完成，`Plan Context` 的 Objective 与 Acceptance 1–10 逐项
 - 残留检查：`grep -rn 'TODO\|FIXME\|unimplemented' src/network src/parser/placeholder.rs` → 无输出。
 - 变更前基线沿用：Starting point 记录的当日真实运行（lib+bins 506/0/1、cli_test 162 passed 供 Iteration 001、clippy 基线）覆盖未变化的范围直接沿用；本 Cycle 触碰的文件与新增面均以上列当次运行覆盖。
 
+修复轮验证（2026-11-28 当次真实运行，串行；首轮的 T1–T5 RED/GREEN 序列与质量门记录仍为实施轮证据，修复后受影响回归集重跑如下）：
+
+- RED（修复前，`cargo test -j 2 --lib -- --test-threads=1 network::pg_extended::tests`）：`binary_format_null_parameter_rejected_0a000` 断言失败（响应 '2' BindComplete ≠ 期望 'E'，left 50 / right 69）；`negative_bind_counts_rejected_42000` 与 `negative_parse_oid_count_rejected_42000` 均 `capacity overflow` panic；既有 20 例通过——与 Plan Review 对 F1/F2 现状行为的预测一致。
+- GREEN（修复后同命令）：23 passed / 0 failed（0.13s）。
+- 库单元批：`cargo test -j 2 --lib --bins -- --test-threads=1` → lib 540 passed / 0 failed / 1 ignored（22.43s），bins 0 tests，exit 0（基线 506 + 首轮 31 + 修复轮 3）。
+- network 批：`cargo test -j 2 --test pg_extended_test --test pg_messages_test --test pg_protocol_test --test pg_integration_test --test connection_limit_test --test network_protocol_test -- --test-threads=1` → 6/14/11/6/3/5 passed，全部 0 failed，exit 0（例数与首轮、Starting point 基线一致——Simple 路径未触碰）。
+- clippy：`cargo clippy -j 2 --offline --locked --all-targets --message-format=short` → 退出码 0；所涉文件 grep 仅 `src/pipeline.rs:301` 基线 1 条（matches!），`pg_extended.rs` 0 条。
+- 格式：`rustfmt --check --edition 2021 src/network/pg_extended.rs` → 0 差异。
+- 残留检查：`grep -rn 'TODO\|FIXME\|unimplemented' src/network src/parser/placeholder.rs` → 无输出。
+
+### Experience Candidates
+
+None
 
 ## Plan Review
 
