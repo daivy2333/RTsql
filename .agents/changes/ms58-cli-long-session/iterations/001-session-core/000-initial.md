@@ -2,7 +2,7 @@
 
 ## Plan Context
 
-- Status: draft
+- Status: ready
 - Cycle Type: initial
 
 **Cycle Scope**
@@ -272,7 +272,7 @@ one-shot 的路径是 `run()` → `execute_command` → `execute_main_command` �
 
 **Gate 2 Readiness**
 
-PASS（2026-11-28）。审查项全部通过，没有 BLOCKED 或 SKIPPED。
+PASS（2026-11-28）。审查项全部通过，没有 BLOCKED 或 SKIPPED。用户已于 2026-11-28 批准本 Cycle 的计划。
 
 **Risks and Notes**
 
