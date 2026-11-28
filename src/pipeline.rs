@@ -1,7 +1,7 @@
 use crate::database::Database;
 use crate::diagnostics::{
     close_stage, finish_delivered_rows, note_first_delivered_row, open_stage, record_stage,
-    stage_instant, Module,
+    stage_instant, Module, Summary,
 };
 use crate::executor::query_budget::{row_bytes, QueryBudget, SharedBudget};
 use crate::executor::{
@@ -1452,6 +1452,59 @@ pub async fn execute_stage_in_tx_routed(
     }
 }
 
+/// 统一诊断的统一 stderr 出口（ms58 T8 / design D9 / M22）：按会话 Detail
+/// 渲染一条摘要，非空写一次 stderr。库入口 `execute_inner` 与会话包装
+/// `with_statement_summary` 共用这一份——`pipeline.rs` 不新增第二个出口，
+/// `cli` 不直接写诊断。
+fn render_statement_summary(database: &Database, summary: &Summary) {
+    let text = database
+        .diagnostics_session()
+        .render_with_session_detail(summary);
+    if !text.is_empty() {
+        eprintln!("{text}");
+    }
+}
+
+/// 会话路径的语句摘要包装（ms58 T8 / design D9）：采集关闭时直接运行
+/// `run`，原样返回。采集打开时绑定语句阶段并先开根作用域，所以语句总耗时
+/// 包含解析。`run` 返回 `Ok(false)` 表示这条文本没有经过语句管道（ATTACH、
+/// 事务语句、元命令），丢弃摘要；`Ok(true)` 与 `Err` 各按成败形成摘要并写
+/// 一次 stderr。one-shot 不进入本函数（A13）。只供会话路径（cli）使用。
+#[cfg(feature = "cli")]
+pub(crate) async fn with_statement_summary<F, E>(
+    database: &Database,
+    sql: &str,
+    run: F,
+) -> std::result::Result<bool, E>
+where
+    F: std::future::Future<Output = std::result::Result<bool, E>>,
+{
+    if !database.diagnostics_collecting() {
+        return run.await;
+    }
+    crate::diagnostics::with_statement_stages(async {
+        let scope = database.diagnostics_session().enter_statement(sql);
+        let result = run.await;
+        if let Some(scope) = scope {
+            match &result {
+                Ok(false) => scope.discard(),
+                Ok(true) => {
+                    if let Some(summary) = scope.end_ok() {
+                        render_statement_summary(database, &summary);
+                    }
+                }
+                Err(_) => {
+                    if let Some(summary) = scope.end_err() {
+                        render_statement_summary(database, &summary);
+                    }
+                }
+            }
+        }
+        result
+    })
+    .await
+}
+
 async fn execute_inner(
     database: &Database,
     sql: &str,
@@ -1467,19 +1520,14 @@ async fn execute_inner(
     // MS44 Iter001（T2）：Result 确定后结束根作用域形成摘要；按会话 Detail
     // 渲染本语句摘要，非空写一次 stderr（design D2）。默认配置（采集全关）
     // 无摘要、`Detail::Off` 渲染为空——结构性不写；诊断投递在语句执行过程
-    // 中不写 stderr。
+    // 中不写 stderr。渲染与 stderr 写入经 D9 的统一出口。
     if let Some(scope) = statement_scope {
         let summary = match &response {
             Ok(_) => scope.end_ok(),
             Err(_) => scope.end_err(),
         };
         if let Some(summary) = summary {
-            let text = database
-                .diagnostics_session()
-                .render_with_session_detail(&summary);
-            if !text.is_empty() {
-                eprintln!("{text}");
-            }
+            render_statement_summary(database, &summary);
         }
     }
 

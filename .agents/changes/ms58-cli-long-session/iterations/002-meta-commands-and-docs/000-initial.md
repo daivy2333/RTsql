@@ -277,35 +277,66 @@ PASS（2026-11-28）。审查项全部通过，没有 BLOCKED 或 SKIPPED。用�
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
-<实际完成内容；含修改的文件、符号和作用>
+T7 → T8 → T9 → T10 按序完成，每任务先行测试观察 RED 后实现 GREEN。
+
+**T7 元命令（R9 / S13、S14、S15、S26）**——`src/cli/session.rs`：
+
+- 新增 `WaitEvent`（Term/Int/Line/Eof/ReadFailed）：等待臂 `select!` 的三个分支体只产出枚举值，缓冲、回滚与输出移到 `select!` 之后处理；换行归一、Eof、ReadFailed 的语义逐条保持。
+- 新增 `MetaOutcome`（Quit/Continue/Failed）与 `run_meta_command`：一行去掉前导空白以 `.` 开头且该轮 `boundary` 为 `Blank` 时整行分派，不进缓冲、不计数、不与信号竞争。实现 `.quit`、`.help`（`HELP_LINES` 8 行）、`.mode`（table/json/csv/tsv 写 `ctx.kind`）、`.tables`、`.schema [NAME]`、`.databases`（辅助函数 `meta_list_tables`/`meta_schema`/`meta_list_databases`/`scan_user_table_rows`/`table_ddl_for_row`/`table_ddl_by_name`/`emit_user_tables`/`emit_user_table_ddl`/`sorted_attach_aliases`/`emit_meta_line`/`meta_usage_error`）。DDL 复用 `lifecycle::create_table_sql`，与 `rtsql schema` 输出逐字相同。
+- 失败策略四条退出路径：TTY `render_error(io, ctx.kind, &status)` 后继续；非 TTY 先 `rollback_session` 再返回状态（渲染由 `run()` 做一次）；stdout 写入失败按 `General`；`.quit` 立即返回 `Success`，未提交事务由 `run_session` 统一收口回滚。
+- `run_session` 返回值改为 `(ExitStatus, OutputKind)`（见偏差 2），单元测试调用点同步调整。
+
+**`src/cli/mod.rs`**：
+
+- `run()` 新增 `session_kind: Option<OutputKind>` 采集：渲染返回状态用会话结束时的当前格式（S13），one-shot 与子命令维持 `kind(args.format)`；`execute_command` / `execute_main_command` / `execute_session_command` 以 `&mut Option<OutputKind>` 穿线，私有签名变化，`run()` 公开签名不变。
+- `execute_statement` 普通语句臂在 plan 与 execute 两段各包一个 `StageTimer`（T8 一并落地）。
+- clap 文案：`about` 改为 `One-shot SQL execution or an interactive session against an RTsql database`；`[DB]` 说明加「不带 SQL 时进入会话」，`[SQL]` 说明加「省略时从标准输入读语句」。
+
+**T8 `.timer`（R10 / S16）**——`src/pipeline.rs`：`execute_inner` 的「渲染摘要、非空写一次 stderr」提为私有 `render_statement_summary`，与新增 `pub(crate) async fn with_statement_summary`（`#[cfg(feature = "cli")]`）共用同一 stderr 出口；采集关闭时直通，打开时 `with_statement_stages` 绑定并 `enter_statement`，`Ok(false)` 丢弃、`Ok(true)`/`Err` 按成败形成摘要渲染。`execute_inner` 行为逐字节不变。——`src/diagnostics.rs`：`StatementScope::discard`（`#[cfg(feature = "cli")]`）与 `StageTimer`（`start` 开 open 阶段并取起点，`finish` 同测量闭同名阶段；无绑定时空操作）。——`src/cli/session.rs`：`execute_text` 整体包进 `with_statement_summary`（`&Database` 先从 `ctx.db` 复制出来），parse 阶段用 `StageTimer`，各语句「是否经过语句管道」或运算为闭包结果；`.timer on|off` 只配置主库（`Collect { stats: true }` / `DiagnosticsConfig::default()`），非 on/off 按用法错误。
+
+**T9 `.detach`（R11 / S17、S18、S19）**——`src/cli/session.rs`：`run_meta_command` 增加 `tx_session` 参数与 `.detach` 臂。别名小写匹配；显式事务进行中拒绝（事务与注册都不动）；未注册拒绝；成功取出实例 `close()` 后对主库调 `pipeline::bump_schema_version`，失败把实例放回注册表并报 `close failed: attached database '<别名>': {e}`。
+
+**T10 文档与 `--help`（R13 / S27）**——`README.md` / `README.zh-CN.md`：命令表各加 `rtsql <db>` 一行；新增 `### Interactive session` / `### 交互会话`（语句以 `;` 结尾可跨行、非 TTY 逐条执行遇错即停退出码同 one-shot、终端 Ctrl-C/EOF/`.quit` 与退出回滚、八个元命令表、无行编辑与历史）；跨库会话一节各补 `.databases` 与 `.detach` 条目；已知限制去掉「没有交互式 REPL」保留其余；只读不受限语句列表去掉 `DETACH`。——`rtsql-docs/SKILL.md`：导语不再写 one-shot-only 与无 REPL；跨库段落改为说明 one-shot 内附加库保持注册、会话内 `.databases`/`.detach`；新增 `### Session and piped input`（`rtsql <db> < script.sql` 与管道语义、遇错即停、退出码）。——`tests/cli_session_test.rs` 新增 `help_mentions_the_session`。
+
+测试：`tests/cli_session_test.rs` +22 个集成用例（T7 11、T8 5、T9 5、T10 1）；`src/cli/session.rs` 测试模块 +4 个单元用例（`interactive_continues_after_meta_failure`、`interactive_detach_in_transaction_keeps_alias_and_transaction`、`detach_close_failure_keeps_alias`、既有用例签名适配）。
 
 ### 与计划的偏差
 
-<偏差、原因和影响；没有则整节省略>
+1. **T7 首测 GREEN 串缺少 design D6 规定的前序语句后缀**。Plan Context 的 `mode_csv_renders_rows_and_text_errors` 预期 stderr 为 `statement 2 failed: … [SQLSTATE 42P01]`（无后缀），但 design D6（A3）与 Iteration 001 既有行为（S8 用例、`session_failure_message`）规定非 TTY 且 k>1 时追加 `; previous statement(s) were committed`。按 Preserve（失败策略行为不变）与 design D6 保留后缀，测试期望补全为完整文案；同组 `mode_json_renders_error_object` 为 k=1，本就无后缀，与 Plan 一致。归因：Plan 笔误（GREEN 串转录遗漏），不阻塞。
+2. **新增 `.mode` 变更后的渲染 kind 传导机制**。S13 与两条 GREEN 用例的精确 stderr 要求 `run()` 的终态渲染使用 `.mode` 变更后的格式，但现行 `run()` 用 `kind(args.format)`，Plan 未写明传导机制。实现为：`run_session` 返回 `(ExitStatus, OutputKind)`，经 `execute_session_command` → `execute_main_command` → `execute_command` 以 `&mut Option<OutputKind>` 交给 `run()`；one-shot 与子命令不写它，渲染维持原格式。全部为 mod.rs 私有签名，lib 公开 API 不变，one-shot 输出逐字节不变。非 TTY 退出即失败时刻，终态 kind 即失败时刻 kind；交互模式返回 Success/Signaled（无消息，渲染空操作），不受影响。归因：Plan 实现机制缺项，按可直接定位路径处理。
+3. **T8 首测 RED 形态与 Plan 预测不同**。Plan 预测 RED 为 `.timer on` 被当作 SQL 报 `Parse error`——该预测针对 `99ca485` 基线；T8 在 T7 完成后执行，`.timer on` 已按元命令分派为用法错误（exit 1、无 `diagnostics ` 输出）。RED 的实质（无诊断输出、用例失败）成立。
+4. **T9 关闭失败注入时机**。Plan 写「会话开始前把 `db/other.checkpoint` 换成目录」，实测开库路径即写位点文件，目录先于 ATTACH 存在会使 ATTACH 以 `WAL IO error: Is a directory` 失败（exit 3）。注入改为 ATTACH 同步点之后、`.detach` 之前：集成用例经保持打开的管道在 `INSERT` 输出同步后注入；单元用例拆成两次 `run_session`（`AttachSession` 跨调用复用，第一次 ATTACH+插入后 EOF 结束，注入后第二次会话执行 `.detach`）。与先例 `attached_close_failure_preserves_primary_status` 的「打开后注入」一致。
+5. **C3 构建组合下新增 4 条 dead_code 警告**：`with_statement_summary`、`StageTimer`、`discard` 只被 cli 使用，no-cli 构建（C3）报 never used。按「不新增警告」处理，四项加 `#[cfg(feature = "cli")]`（新项本就只属会话路径，默认与全量构建不变）。
+6. `with_statement_summary` 的 `match scope { Some…, None => {} }` 触发 clippy `single_match`，改为等价 `if let`；rustfmt 对新代码的 5 处排版归一。均非行为变化。
 
 ### 自检
 
-<自检发现、已修复内容和遗留 Minor 问题；没有发现则整节省略>
+- Gate 3（逐任务）：等待臂重排后全部既有用例行为不变（24 个 Iteration 001 集成用例 + 506 lib 用例通过）；信号处理、换行归一、Eof/ReadFailed 返回值逐条比对未变。元命令退出路径四条逐一核对，无未回滚的返回。`.detach` 后 `finish` 对仍注册的附加库照常关闭（关闭失败时会话收尾再报一次，与 Risks and Notes 预测一致，stderr 断言用 contains）。one-shot 诊断面（`diagnostics_statement/wait/facade/comparison` 四目标）确认库入口阶段集合与渲染未变。
+- Gate 4（逐任务）：Task Definition 的 Verification 全部按最终代码真实运行通过（见验证节）。
+- 自检发现并修复：偏差 1–6。遗留 Minor：无。
 
 ### 验证
 
-<命令或操作、实际结果、支持的 Acceptance 和结论；沿用既有结论时注明来源>
+以下全部在最终代码状态真实运行（2026-11-28，worktree `ms58-cli-long-session`）；构建一律 `-j 2`，测试一律 `--test-threads=1`。基线沿用：Plan Context Investigation Facts 记录的 `99ca485` 验证结论（503 lib、24 cli_session、162 cli_test、C2/C3、clippy 与 rustfmt 归因基线）在覆盖未变化处直接引用，实际数值由下述运行刷新。
 
-### Persisted Evidence
+- `cargo test -j 2 --lib --bins -- --test-threads=1`：lib 506 passed / 0 failed / 1 ignored（含 3 个新单元用例），bins 0 用例，退出码 0。→ Acceptance 1–5 的进程内部分。
+- 经二进制全部 48 个目标分 5 批（11/11/11/11/4，枚举 `grep -l 'CARGO_BIN_EXE_rtsql' tests/*.rs | sort`），全部退出码 0、各目标 failed 0。其中 `cli_session_test` 46 passed（22 新 + 24 既有）、`cli_test` 162 passed / 2 ignored（one-shot 输出逐字节不变的守护，Acceptance 6）、`diagnostics_statement_test` 14 / `attach_session_test` 18 / `e2e_test` 27 等照常。
+- `cargo test -j 2 --test diagnostics_facade_test … --test ms53_allocator_measure`（验证表第 3 行 11 个目标）：11 个目标全部 `test result: ok`，退出码 0。→ 统一诊断在库入口不变（Acceptance 6 的诊断面）。
+- C2：`cargo check -j 2 --offline --locked --no-default-features --features cli,network --lib --bins` 退出码 0（唯一告警为宿主 `~/.cargo/config` deprecated，与代码无关）。C3：`--features network,crypto --lib` 退出码 0，5 条既有 crypto 组合 dead_code 警告，本次新增项已由 `#[cfg(feature = "cli")]` 消除。
+- 会话测试文件门：`cargo test -j 2 --offline --locked --no-default-features --features network,crypto --test cli_session_test -- --test-threads=1` → 运行 0 个用例，退出码 0。
+- `cargo clippy -j 2 --offline --locked --all-targets --message-format=short` 退出码 0；归因过滤后 `src/pipeline.rs` 恰 1 条（`match expression looks like matches!`，:301，文本与基线相同）、`src/diagnostics.rs` 恰 3 条（div_ceil :375、redundant closure :504、too many arguments :548，与基线相同）、`src/cli/*` 0 条、`tests/cli_session_test.rs` 0 条。
+- `rustfmt --check --edition 2021 src/cli/session.rs src/pipeline.rs src/diagnostics.rs tests/cli_session_test.rs` 无输出；`rustfmt --check --edition 2021 src/cli/mod.rs` 恰 3 处且全部在 `src/cli/key_cache.rs`（既有基线）。
+- T10 文档检查（最终状态复跑）：`grep -c 'interactive REPL' README.md README.zh-CN.md rtsql-docs/SKILL.md` → 0/0/0；`grep -c '交互式 REPL' README.zh-CN.md` → 0；`grep -c 'There is no .DETACH.' rtsql-docs/SKILL.md` → 0；`grep -c 'DETACH' 三文件` → 0/0/0；`grep -c -E '^### (Interactive session|交互会话)$' README.md README.zh-CN.md` → 1/1；`help_mentions_the_session` 通过（exit 0，stdout 含「进入会话」）。→ Acceptance 5。
 
-<默认整节省略；设为 required 时写 `../../evidence/002-meta-commands-and-docs/000-initial/README.md` 及所列文件>
-
-### Experience Candidates
-
-<没有候选时整节省略，不写 None；有候选时记录类型、主题、证据和满足产物门槛的原因>
+RED 记录：T7 `mode_csv_renders_rows_and_text_errors` RED（stdout 空，期望 `id\n7\n`）；T8 `timer_prints_stage_timing` RED（`.timer on` 用法错误，无 `diagnostics ` 输出）；T9 `detach_releases_alias_and_lock` RED（`.detach o` 用法错误停会话，取行超时）；T10 先行检查为 grep 基线（三文件 REPL/DETACH 计数非 0、小节标题 0）。
 
 ### 未解决问题
 
-<未解决问题；没有则整节省略>
+无。
 
 ## Plan Review
 

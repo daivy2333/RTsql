@@ -3,12 +3,15 @@
 //! 与终端只经四个接缝交互（design D1）：脚本化输入通道、输出汇 trait、
 //! 交互标志与信号源；管道 stdin 与单元测试共用同一个循环。
 
+use super::lifecycle::create_table_sql;
 use super::{
     execute_statement, render_error, rollback_session, AttachSession, CliStreams, ExitStatus,
     OutputKind, StatementContext, StatementFailure,
 };
 use crate::database::Database;
-use crate::pipeline::parse_stage;
+use crate::diagnostics::{Collect, DiagnosticsConfig, Module, StageTimer};
+use crate::pipeline::{bump_schema_version, parse_stage, with_statement_summary};
+use crate::storage::catalog::{CatalogKind, CatalogRow};
 use crate::transaction::TransactionSession;
 use sqlparser::dialect::GenericDialect;
 use sqlparser::tokenizer::{Token, TokenWithLocation, Tokenizer};
@@ -208,11 +211,38 @@ enum SignalOutcome {
     Int,
 }
 
+/// 等待臂事件（design D7 / D10）：三个分支体只产出枚举值——分支体运行时
+/// 循环状态仍被借用，缓冲、回滚与输出在 `select!` 之后处理。
+enum WaitEvent {
+    /// SIGTERM 到达。
+    Term,
+    /// SIGINT 到达。
+    Int,
+    /// 一行输入（保留原始文本，换行归一在处理时做）。
+    Line(String),
+    /// stdin 到 EOF。
+    Eof,
+    /// stdin 读失败，携带错误文本。
+    ReadFailed(String),
+}
+
+/// 元命令分派结果（design D10）：`Quit` 循环立即返回 `Success`（未提交事务
+/// 由 `run_session` 的统一收口回滚并提示）；`Continue` 继续会话；`Failed`
+/// 携带退出状态，由调用方按失败策略处理（TTY 渲染后继续，非 TTY 先回滚
+/// 再返回）。
+enum MetaOutcome {
+    Quit,
+    Continue,
+    Failed(ExitStatus),
+}
+
 /// 会话主循环（design D6 / D7 / R7）：逐条读取以 `;` 结尾的语句并执行，
 /// 事务与附加库注册跨语句保持。循环体跑到达任何退出条件即返回状态；结束
 /// 回滚由 `run_session` 对所有退出路径统一收口（D6 总则：每一条退出路径在
 /// 返回前，只要显式事务还开着就先回滚——失败策略与信号路径已回滚的，到这里
-/// 事务已关，不重复输出提示）。参数达 10 个（design D6 的会话级通道：库、
+/// 事务已关，不重复输出提示）。返回 `(状态, 当前输出格式)`——`.mode` 可在
+/// 会话中变更格式，非 TTY 的失败渲染由 `run()` 对返回状态做一次，用的是
+/// 失败时刻的当前格式（S13）。参数达 10 个（design D6 的会话级通道：库、
 /// 附加注册、口令、锁预算、格式、交互标志与四个接缝）——均为调用方直传的
 /// 独立通道，bundling 只会引入间接层，按项目先例 allow。
 #[allow(clippy::too_many_arguments)]
@@ -227,7 +257,7 @@ pub(super) async fn run_session(
     sigint: &mut dyn SignalSource,
     sigterm: &mut dyn SignalSource,
     io: &mut (dyn CliStreams + Send),
-) -> ExitStatus {
+) -> (ExitStatus, OutputKind) {
     // 会话事务与语句级上下文按会话构建一次（design D4：会话级上下文贯穿
     // 语句之间）。
     let mut tx_session = TransactionSession::new();
@@ -249,7 +279,7 @@ pub(super) async fn run_session(
     )
     .await;
     rollback_at_exit(db, &mut tx_session, io).await;
-    status
+    (status, ctx.kind)
 }
 
 /// 会话主循环体（design D6 / D7）：逐条读取以 `;` 结尾的语句并执行；失败
@@ -395,38 +425,69 @@ async fn session_loop(
                         return ExitStatus::General(e);
                     }
                 }
-                tokio::select! {
+                // 三个分支体只产出枚举值（design D7 / D10），缓冲、回滚、
+                // 元命令分派与输出都在 `select!` 之后处理。
+                let event = tokio::select! {
                     biased;
-                    _ = sigterm.wait() => {
+                    _ = sigterm.wait() => WaitEvent::Term,
+                    _ = sigint.wait() => WaitEvent::Int,
+                    event = input.recv() => match event {
+                        Some(InputEvent::Line(line)) => WaitEvent::Line(line),
+                        Some(InputEvent::Eof) | None => WaitEvent::Eof,
+                        Some(InputEvent::ReadFailed(e)) => WaitEvent::ReadFailed(e),
+                    },
+                };
+                match event {
+                    WaitEvent::Term => {
                         // 等待输入期间的 SIGTERM：回滚未提交事务后返回。
                         rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
                         return ExitStatus::Signaled(15);
                     }
-                    _ = sigint.wait() => {
-                        if interactive {
-                            // TTY：清空缓冲（正在进行的多行语句作废），写一个
-                            // 换行，下一轮重新输出提示符，会话继续。
-                            buffer.clear();
-                            let _ = io.stdout_raw("\n");
-                        } else {
-                            rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
-                            return ExitStatus::Signaled(2);
-                        }
+                    WaitEvent::Int if !interactive => {
+                        rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
+                        return ExitStatus::Signaled(2);
                     }
-                    event = input.recv() => match event {
-                        Some(InputEvent::Line(line)) => {
-                            // 去掉一个结尾 `\n`、再去掉一个结尾 `\r`，压入
-                            // 缓冲后补一个 `\n`（design D2）。
-                            let line = line.strip_suffix('\n').unwrap_or(&line);
-                            let line = line.strip_suffix('\r').unwrap_or(line);
+                    WaitEvent::Int => {
+                        // TTY：清空缓冲（正在进行的多行语句作废），写一个
+                        // 换行，下一轮重新输出提示符，会话继续。
+                        buffer.clear();
+                        let _ = io.stdout_raw("\n");
+                    }
+                    WaitEvent::Eof => eof_seen = true,
+                    WaitEvent::ReadFailed(e) => {
+                        return ExitStatus::General(format!("failed to read stdin: {e}"))
+                    }
+                    WaitEvent::Line(line) => {
+                        // 去掉一个结尾 `\n`、再去掉一个结尾 `\r`（design D2）。
+                        let line = line.strip_suffix('\n').unwrap_or(&line);
+                        let line = line.strip_suffix('\r').unwrap_or(line);
+                        // 元命令（design D10）：这一轮缓冲为 Blank 且该行去掉
+                        // 前导空白后以 `.` 开头时，整行是元命令——不进缓冲、
+                        // 不计数，分派不与信号竞争。其余情况压入缓冲后补一
+                        // 个 `\n`。
+                        if matches!(boundary, Boundary::Blank) && line.trim_start().starts_with('.')
+                        {
+                            match run_meta_command(&mut *ctx, line, &mut *tx_session, &mut *io)
+                                .await
+                            {
+                                MetaOutcome::Quit => return ExitStatus::Success,
+                                MetaOutcome::Continue => {}
+                                MetaOutcome::Failed(status) => {
+                                    if interactive {
+                                        render_error(io, ctx.kind, &status);
+                                    } else {
+                                        // 非 TTY：先回滚再返回该状态；渲染由
+                                        // run() 对返回状态做一次。
+                                        rollback_session(ctx.db, &mut *tx_session, &mut *io).await;
+                                        return status;
+                                    }
+                                }
+                            }
+                        } else {
                             buffer.push_str(line);
                             buffer.push('\n');
                         }
-                        Some(InputEvent::Eof) | None => eof_seen = true,
-                        Some(InputEvent::ReadFailed(e)) => {
-                            return ExitStatus::General(format!("failed to read stdin: {e}"))
-                        }
-                    },
+                    }
                 }
             }
         }
@@ -544,8 +605,282 @@ async fn rollback_at_exit(
     }
 }
 
-/// 一条文本的执行（design D6）：整段 `parse_stage`，成功后对每条语句经
-/// 共用的 `execute_statement` 执行。会话里一条文本最多一条语句。
+/// `.help` 的 8 行（design D10）。`.timer` 与 `.detach` 随 T8 / T9 落地，
+/// 帮助里先列出。
+const HELP_LINES: [&str; 8] = [
+    ".detach NAME       Detach an attached database",
+    ".databases         List the main and attached databases",
+    ".help              Show this help",
+    ".mode NAME         Set the output format: table, json, csv or tsv",
+    ".quit              Leave the session",
+    ".schema [NAME]     Show CREATE TABLE statements, for one table if NAME is given",
+    ".tables            List tables of the main and attached databases",
+    ".timer on|off      Print stage timing of each statement on stderr",
+];
+
+/// 元命令（design D10 / R9 / R11）：整行去首尾空白得到命令名与按空白切分
+/// 的参数。用法错误统一为一条文案；状态类错误都是 `General`。失败策略由
+/// 调用方处理（TTY 渲染后继续，非 TTY 先回滚再返回）。
+async fn run_meta_command(
+    ctx: &mut StatementContext<'_>,
+    line: &str,
+    tx_session: &mut TransactionSession,
+    io: &mut (dyn CliStreams + Send),
+) -> MetaOutcome {
+    let trimmed = line.trim();
+    let mut parts = trimmed.split_whitespace();
+    let name = parts.next().unwrap_or("");
+    let args: Vec<&str> = parts.collect();
+    match (name, args.as_slice()) {
+        (".quit", []) => MetaOutcome::Quit,
+        (".help", []) => match write_help_lines(io) {
+            Ok(()) => MetaOutcome::Continue,
+            Err(e) => MetaOutcome::Failed(ExitStatus::General(e)),
+        },
+        (".mode", [name]) => {
+            let kind = match *name {
+                "table" => OutputKind::Table,
+                "json" => OutputKind::Json,
+                "csv" => OutputKind::Csv,
+                "tsv" => OutputKind::Tsv,
+                _ => return meta_usage_error(trimmed),
+            };
+            ctx.kind = kind;
+            MetaOutcome::Continue
+        }
+        (".tables", []) => match meta_list_tables(ctx, io).await {
+            Ok(()) => MetaOutcome::Continue,
+            Err(status) => MetaOutcome::Failed(status),
+        },
+        (".schema", []) | (".schema", [_]) => {
+            match meta_schema(ctx, args.first().copied(), io).await {
+                Ok(()) => MetaOutcome::Continue,
+                Err(status) => MetaOutcome::Failed(status),
+            }
+        }
+        (".databases", []) => match meta_list_databases(ctx, io) {
+            Ok(()) => MetaOutcome::Continue,
+            Err(status) => MetaOutcome::Failed(status),
+        },
+        (".timer", [state]) => {
+            let config = match *state {
+                "on" => DiagnosticsConfig {
+                    collect: Collect {
+                        stats: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                "off" => DiagnosticsConfig::default(),
+                _ => return meta_usage_error(trimmed),
+            };
+            // 只配置主库（design D9 / A8）。
+            ctx.db.set_diagnostics(config);
+            MetaOutcome::Continue
+        }
+        (".detach", [alias]) => {
+            // 别名按小写匹配，与 ATTACH 注册一致（design D11）。
+            let alias = alias.to_lowercase();
+            // 显式事务进行中拒绝：不做别的，事务与注册都不动（design D11）。
+            if tx_session.is_active() {
+                return MetaOutcome::Failed(ExitStatus::General(format!(
+                    "cannot detach '{alias}' while a transaction is in progress; commit or roll back first"
+                )));
+            }
+            let Some(db) = ctx.attach_session.dbs.remove(&alias) else {
+                return MetaOutcome::Failed(ExitStatus::General(format!(
+                    "attach alias '{alias}' is not registered in this session"
+                )));
+            };
+            match db.close().await {
+                Ok(()) => {
+                    // 别名复用可能指向另一个文件：旧的 `别名.表` 统计不该
+                    // 留给新库，清计划缓存与会话统计（design D11）。
+                    bump_schema_version(ctx.db);
+                    MetaOutcome::Continue
+                }
+                Err(e) => {
+                    // 实例放回注册表，别名保持注册（design D11 / A7）。
+                    ctx.attach_session.dbs.insert(alias.clone(), db);
+                    MetaOutcome::Failed(ExitStatus::General(format!(
+                        "close failed: attached database '{alias}': {e}"
+                    )))
+                }
+            }
+        }
+        // 其余未知命令按用法错误。
+        _ => meta_usage_error(trimmed),
+    }
+}
+
+/// 用法错误（design D10）：统一文案，状态 `General`。
+fn meta_usage_error(trimmed: &str) -> MetaOutcome {
+    MetaOutcome::Failed(ExitStatus::General(format!(
+        "unknown command or invalid arguments: '{trimmed}'; enter .help for help"
+    )))
+}
+
+/// `.help`：向 stdout 写 8 行。
+fn write_help_lines(io: &mut (dyn CliStreams + Send)) -> Result<(), String> {
+    for line in HELP_LINES {
+        io.stdout(line)?;
+    }
+    Ok(())
+}
+
+/// 向 stdout 写一行；写入失败按元命令失败处理（状态 `General`）。
+fn emit_meta_line(io: &mut (dyn CliStreams + Send), line: &str) -> Result<(), ExitStatus> {
+    io.stdout(line).map_err(ExitStatus::General)
+}
+
+/// 附加库别名按字典序（design D10：`.tables` / `.schema` / `.databases`
+/// 的附加库顺序）。
+fn sorted_attach_aliases(ctx: &StatementContext<'_>) -> Vec<String> {
+    let mut aliases: Vec<String> = ctx.attach_session.dbs.keys().cloned().collect();
+    aliases.sort();
+    aliases
+}
+
+/// `.tables`（design D10 / S14）：主库用户表按 catalog 顺序每行一个；然后
+/// 按别名字典序，每个附加库的用户表写作 `别名.表名`。视图不列。
+async fn meta_list_tables(
+    ctx: &StatementContext<'_>,
+    io: &mut (dyn CliStreams + Send),
+) -> Result<(), ExitStatus> {
+    emit_user_tables(ctx.db, "", io).await?;
+    for alias in sorted_attach_aliases(ctx) {
+        let db = &ctx.attach_session.dbs[&alias];
+        emit_user_tables(db, &alias, io).await?;
+    }
+    Ok(())
+}
+
+/// 一个库的用户表逐行输出；带别名时写作 `别名.表名`。目录扫描或 stdout
+/// 写入失败按元命令失败处理。
+async fn emit_user_tables(
+    db: &Database,
+    alias: &str,
+    io: &mut (dyn CliStreams + Send),
+) -> Result<(), ExitStatus> {
+    let rows = scan_user_table_rows(db)
+        .await
+        .map_err(|e| ExitStatus::General(format!("failed to scan catalog: {e}")))?;
+    for row in &rows {
+        let line = if alias.is_empty() {
+            row.table_name.clone()
+        } else {
+            format!("{alias}.{}", row.table_name)
+        };
+        emit_meta_line(io, &line)?;
+    }
+    Ok(())
+}
+
+/// `.schema`（design D10 / S14）：不带参数输出主库与各附加库（按别名字典序）
+/// 全部用户表的 DDL，每表一行；带参数只输出该表——`别名.表名` 取附加库里
+/// 的表，否则取主库的表。DDL 复用 `lifecycle::create_table_sql`，与
+/// `rtsql schema` 的输出逐字相同，末尾带分号。
+async fn meta_schema(
+    ctx: &StatementContext<'_>,
+    name: Option<&str>,
+    io: &mut (dyn CliStreams + Send),
+) -> Result<(), ExitStatus> {
+    match name {
+        None => {
+            emit_user_table_ddl(ctx.db, io).await?;
+            for alias in sorted_attach_aliases(ctx) {
+                let db = &ctx.attach_session.dbs[&alias];
+                emit_user_table_ddl(db, io).await?;
+            }
+        }
+        Some(name) => {
+            let (db, table) = match name.split_once('.') {
+                Some((alias, table)) => match ctx.attach_session.dbs.get(&alias.to_lowercase()) {
+                    Some(db) => (&**db, table),
+                    None => (ctx.db, name),
+                },
+                None => (ctx.db, name),
+            };
+            match table_ddl_by_name(db, table).await {
+                Ok(Some(ddl)) => emit_meta_line(io, &ddl)?,
+                Ok(None) => {
+                    return Err(ExitStatus::General(format!("no such table: {name}")));
+                }
+                Err(e) => {
+                    return Err(ExitStatus::General(format!("failed to scan catalog: {e}")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `.databases`（design D10 / S14）：第一行 `main <主库路径>`；然后按别名
+/// 字典序，每行 `<别名> <路径>`。内存库路径为 `:memory:`（`Database::path`）。
+fn meta_list_databases(
+    ctx: &StatementContext<'_>,
+    io: &mut (dyn CliStreams + Send),
+) -> Result<(), ExitStatus> {
+    emit_meta_line(io, &format!("main {}", ctx.db.path().display()))?;
+    for alias in sorted_attach_aliases(ctx) {
+        let db = &ctx.attach_session.dbs[&alias];
+        emit_meta_line(io, &format!("{alias} {}", db.path().display()))?;
+    }
+    Ok(())
+}
+
+/// 一个库的用户表行（视图不列），按 catalog 顺序。目录扫描失败原样上抛。
+async fn scan_user_table_rows(db: &Database) -> Result<Vec<CatalogRow>, String> {
+    let catalog = db.table_manager.catalog();
+    let tables = catalog.scan_tables().await.map_err(|e| e.to_string())?;
+    Ok(tables
+        .into_iter()
+        .filter(|row| row.kind == CatalogKind::Table)
+        .collect())
+}
+
+/// 一行的 CREATE TABLE DDL：列按 `column_index` 升序（与 `rtsql schema`
+/// 的枚举方式一致）。
+async fn table_ddl_for_row(db: &Database, row: &CatalogRow) -> Result<String, String> {
+    let catalog = db.table_manager.catalog();
+    let mut columns = catalog
+        .scan_columns(&row.table_name)
+        .await
+        .map_err(|e| e.to_string())?;
+    columns.sort_by_key(|col| col.column_index);
+    Ok(create_table_sql(row, &columns))
+}
+
+/// 一个库全部用户表的 DDL，按 catalog 顺序，每表一行。
+async fn emit_user_table_ddl(
+    db: &Database,
+    io: &mut (dyn CliStreams + Send),
+) -> Result<(), ExitStatus> {
+    let rows = scan_user_table_rows(db)
+        .await
+        .map_err(|e| ExitStatus::General(format!("failed to scan catalog: {e}")))?;
+    for row in &rows {
+        let ddl = table_ddl_for_row(db, row)
+            .await
+            .map_err(|e| ExitStatus::General(format!("failed to scan catalog: {e}")))?;
+        emit_meta_line(io, &ddl)?;
+    }
+    Ok(())
+}
+
+/// `.schema NAME`：单表 DDL；表不存在或不是用户表时 `None`。
+async fn table_ddl_by_name(db: &Database, table: &str) -> Result<Option<String>, String> {
+    let rows = scan_user_table_rows(db).await?;
+    let Some(row) = rows.iter().find(|row| row.table_name == table) else {
+        return Ok(None);
+    };
+    table_ddl_for_row(db, row).await.map(Some)
+}
+
+/// 一条文本的执行（design D6 / D9）：整体包在 `with_statement_summary` 里
+/// 采集会话诊断；先 `parse_stage`（parse 阶段计时），成功后对每条语句经
+/// 共用的 `execute_statement` 执行，把各语句「是否经过语句管道」的或运算
+/// 作为闭包结果。会话里一条文本最多一条语句。
 async fn execute_text(
     ctx: &mut StatementContext<'_>,
     text: &str,
@@ -553,21 +888,35 @@ async fn execute_text(
     tx_session: &mut TransactionSession,
     io: &mut (dyn CliStreams + Send),
 ) -> Result<(), TextFailure> {
-    let statements = match parse_stage(text).await {
-        Ok(statements) => statements,
-        Err(e) => return Err(TextFailure::Parse(e)),
-    };
-    for stmt in &statements {
-        let statement_text = stmt.to_string();
-        if let Err(failure) = execute_statement(&mut *ctx, stmt, tx_session, &mut *io).await {
-            return Err(TextFailure::Statement {
-                k,
-                statement_text,
-                failure,
-            });
+    // 传给 `with_statement_summary` 的 `&Database` 先从 `ctx.db` 复制出来，
+    // 不在闭包存活期间再借用 `ctx`（Implementation Guidance）。
+    let db = ctx.db;
+    with_statement_summary(db, text, async {
+        let parse_timer = StageTimer::start(Module::Pipeline, "parse");
+        let parsed = parse_stage(text).await;
+        parse_timer.finish("parse");
+        let statements = match parsed {
+            Ok(statements) => statements,
+            Err(e) => return Err(TextFailure::Parse(e)),
+        };
+        let mut through_pipeline = false;
+        for stmt in &statements {
+            let statement_text = stmt.to_string();
+            match execute_statement(&mut *ctx, stmt, tx_session, &mut *io).await {
+                Ok(through) => through_pipeline |= through,
+                Err(failure) => {
+                    return Err(TextFailure::Statement {
+                        k,
+                        statement_text,
+                        failure,
+                    });
+                }
+            }
         }
-    }
-    Ok(())
+        Ok(through_pipeline)
+    })
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -670,7 +1019,7 @@ mod tests {
         input_tx.send(InputEvent::Line(String::new())).unwrap();
         input_tx.send(InputEvent::Eof).unwrap();
 
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -701,7 +1050,7 @@ mod tests {
         let (_term_tx, mut sigterm) = channel_source();
         let (input_tx, mut input) = unbounded_channel();
         int_tx.send(()).unwrap();
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -724,7 +1073,7 @@ mod tests {
         let (term_tx, mut sigterm) = channel_source();
         let (_, mut input) = unbounded_channel();
         term_tx.send(()).unwrap();
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -769,7 +1118,7 @@ mod tests {
         }
         input_tx.send(InputEvent::Eof).unwrap();
 
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -826,7 +1175,7 @@ mod tests {
         }
         input_tx.send(InputEvent::Eof).unwrap();
 
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -888,7 +1237,7 @@ mod tests {
             let _ = int_tx.send(());
         });
 
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -945,7 +1294,7 @@ mod tests {
             let _ = input_tx.send(InputEvent::Eof);
         });
 
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -1001,7 +1350,7 @@ mod tests {
             let _ = term_tx.send(());
         });
 
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -1050,7 +1399,7 @@ mod tests {
         input_tx
             .send(InputEvent::ReadFailed("device unavailable".to_string()))
             .unwrap();
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -1092,7 +1441,7 @@ mod tests {
         input_tx.send(InputEvent::Line("t;".to_string())).unwrap();
         input_tx.send(InputEvent::Eof).unwrap();
 
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -1122,7 +1471,7 @@ mod tests {
         input_tx.send(InputEvent::Line("t;".to_string())).unwrap();
         input_tx.send(InputEvent::Eof).unwrap();
 
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -1175,7 +1524,7 @@ mod tests {
             .send(InputEvent::ReadFailed("boom".to_string()))
             .unwrap();
 
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -1246,7 +1595,7 @@ mod tests {
             .unwrap();
         input_tx.send(InputEvent::Eof).unwrap();
 
-        let status = run_session(
+        let (status, _) = run_session(
             &db,
             &mut attach,
             None,
@@ -1288,6 +1637,231 @@ mod tests {
             other => panic!("count failed: {other:?}"),
         }
         reopened.close().await.unwrap();
+    }
+
+    /// 交互模式下元命令失败（S15 的 TTY 臂）：渲染恰一条错误后继续，下一条
+    /// 语句照常执行，返回 `Success`。
+    #[tokio::test]
+    async fn interactive_continues_after_meta_failure() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.execute_sql("INSERT INTO t VALUES (7)").await.unwrap();
+
+        let (_int_tx, mut sigint) = channel_source();
+        let (_term_tx, mut sigterm) = channel_source();
+        let (input_tx, mut input) = unbounded_channel();
+        let mut attach = AttachSession::default();
+        let mut io = SharedStreams::default();
+        for line in [".mode xml", "SELECT id FROM t;"] {
+            input_tx.send(InputEvent::Line(line.to_string())).unwrap();
+        }
+        input_tx.send(InputEvent::Eof).unwrap();
+
+        let (status, _) = run_session(
+            &db,
+            &mut attach,
+            None,
+            None,
+            OutputKind::Json,
+            true,
+            &mut input,
+            &mut sigint,
+            &mut sigterm,
+            &mut io,
+        )
+        .await;
+        assert!(matches!(status, ExitStatus::Success), "expected Success");
+        assert_eq!(
+            io.stderr_text(),
+            "{\"error\":\"unknown command or invalid arguments: '.mode xml'; enter .help for help\"}\n",
+            "stderr: {:?}",
+            io.stderr_text()
+        );
+        assert!(
+            io.stdout_text().contains("\"rows\":[[7]]"),
+            "stdout: {:?}",
+            io.stdout_text()
+        );
+    }
+
+    /// 交互模式下事务进行中的 `.detach` 被拒绝且事务与注册都不动（S18 的
+    /// TTY 臂）：恰一条错误，跨库查询照常，COMMIT 后再 `.detach` 成功。
+    #[tokio::test]
+    async fn interactive_detach_in_transaction_keeps_alias_and_transaction() {
+        // 附加目标先由独立实例建好并关闭，会话 ATTACH 才不撞锁。
+        let dir = TempDir::new().unwrap();
+        let other_path = dir.path().join("other.db");
+        {
+            let seeder = Database::open(&other_path).await.unwrap();
+            seeder
+                .execute_sql("CREATE TABLE u (id INT PRIMARY KEY)")
+                .await
+                .unwrap();
+            seeder
+                .execute_sql("INSERT INTO u VALUES (9)")
+                .await
+                .unwrap();
+            seeder.close().await.unwrap();
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let (_int_tx, mut sigint) = channel_source();
+        let (_term_tx, mut sigterm) = channel_source();
+        let (input_tx, mut input) = unbounded_channel();
+        let mut attach = AttachSession::default();
+        let mut io = SharedStreams::default();
+        for line in [
+            format!("ATTACH '{}' AS o;", other_path.display()),
+            "BEGIN;".to_string(),
+            ".detach o".to_string(),
+            "SELECT count(*) FROM o.u;".to_string(),
+            "COMMIT;".to_string(),
+            ".detach o".to_string(),
+        ] {
+            input_tx.send(InputEvent::Line(line)).unwrap();
+        }
+        input_tx.send(InputEvent::Eof).unwrap();
+
+        let (status, _) = run_session(
+            &db,
+            &mut attach,
+            None,
+            None,
+            OutputKind::Json,
+            true,
+            &mut input,
+            &mut sigint,
+            &mut sigterm,
+            &mut io,
+        )
+        .await;
+        assert!(matches!(status, ExitStatus::Success), "expected Success");
+        assert_eq!(
+            io.stderr_text().lines().count(),
+            1,
+            "stderr: {:?}",
+            io.stderr_text()
+        );
+        assert!(
+            io.stderr_text()
+                .contains("cannot detach 'o' while a transaction is in progress"),
+            "stderr: {:?}",
+            io.stderr_text()
+        );
+        assert!(
+            io.stdout_text().contains("\"rows\":[[1]]"),
+            "stdout: {:?}",
+            io.stdout_text()
+        );
+        assert!(attach.dbs.is_empty(), "final .detach must deregister");
+    }
+
+    /// 交互模式下 `.detach` 关闭失败（S19）：报错后别名保持注册，跨库查询
+    /// 仍读得到行（实例放回注册表）。分两次会话驱动：先 ATTACH 并留下待
+    /// 落盘工作（附加注册跨会话保持），注入位点目录后再跑 `.detach`——
+    /// 开库路径会写位点文件，目录必须晚于 ATTACH 出现。
+    #[tokio::test]
+    async fn detach_close_failure_keeps_alias() {
+        let dir = TempDir::new().unwrap();
+        let other_path = dir.path().join("other.db");
+        {
+            let seeder = Database::open(&other_path).await.unwrap();
+            seeder
+                .execute_sql("CREATE TABLE u (id INT PRIMARY KEY)")
+                .await
+                .unwrap();
+            seeder
+                .execute_sql("INSERT INTO u VALUES (9)")
+                .await
+                .unwrap();
+            seeder.close().await.unwrap();
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let mut attach = AttachSession::default();
+
+        // 会话一：ATTACH + 会话内插入（待落盘工作），EOF 正常结束。
+        let (_int_tx, mut sigint) = channel_source();
+        let (_term_tx, mut sigterm) = channel_source();
+        let (input_tx, mut input) = unbounded_channel();
+        let mut io = SharedStreams::default();
+        input_tx
+            .send(InputEvent::Line(format!(
+                "ATTACH '{}' AS o;",
+                other_path.display()
+            )))
+            .unwrap();
+        input_tx
+            .send(InputEvent::Line("INSERT INTO o.u VALUES (8);".to_string()))
+            .unwrap();
+        input_tx.send(InputEvent::Eof).unwrap();
+        let (status, _) = run_session(
+            &db,
+            &mut attach,
+            None,
+            None,
+            OutputKind::Json,
+            true,
+            &mut input,
+            &mut sigint,
+            &mut sigterm,
+            &mut io,
+        )
+        .await;
+        assert!(matches!(status, ExitStatus::Success), "expected Success");
+
+        // 注入：位点路径被目录占据（先例
+        // `attached_close_failure_preserves_primary_status`）。
+        let site = other_path.with_extension("checkpoint");
+        let _ = std::fs::remove_file(&site);
+        std::fs::create_dir(&site).unwrap();
+
+        // 会话二：`.detach` 关闭失败，别名保持注册，查询仍可读。
+        let (_int_tx, mut sigint) = channel_source();
+        let (_term_tx, mut sigterm) = channel_source();
+        let (input_tx, mut input) = unbounded_channel();
+        let mut io = SharedStreams::default();
+        input_tx
+            .send(InputEvent::Line(".detach o".to_string()))
+            .unwrap();
+        input_tx
+            .send(InputEvent::Line("SELECT count(*) FROM o.u;".to_string()))
+            .unwrap();
+        input_tx.send(InputEvent::Eof).unwrap();
+        let (status, _) = run_session(
+            &db,
+            &mut attach,
+            None,
+            None,
+            OutputKind::Json,
+            true,
+            &mut input,
+            &mut sigint,
+            &mut sigterm,
+            &mut io,
+        )
+        .await;
+        assert!(matches!(status, ExitStatus::Success), "expected Success");
+        assert!(
+            io.stderr_text()
+                .contains("close failed: attached database 'o'"),
+            "stderr: {:?}",
+            io.stderr_text()
+        );
+        assert!(
+            io.stdout_text().contains("\"rows\":[[2]]"),
+            "stdout: {:?}",
+            io.stdout_text()
+        );
+        assert!(
+            attach.contains("o"),
+            "alias must stay registered after close failure"
+        );
+        // 现场修复后关闭：残留实例收尾。
+        std::fs::remove_dir_all(&site).unwrap();
+        attach.dbs["o"].close().await.unwrap();
     }
 
     // ---- split_statement：期望值来自分词器事实表（Plan Context） ----

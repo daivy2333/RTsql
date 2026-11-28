@@ -8,6 +8,7 @@ pub mod resolve;
 mod session;
 
 use crate::database::Database;
+use crate::diagnostics::{Module, StageTimer};
 use crate::parser::planner::{
     classify_attach_statement, classify_transaction_statement, AttachInfo, TxStatementKind,
 };
@@ -92,17 +93,18 @@ impl From<&ExitStatus> for ExitCode {
     }
 }
 
-/// rtsql 命令行入口：one-shot 主命令 + 生命周期子命令（MS10-T05）
+/// rtsql 命令行入口：one-shot 主命令 + 交互会话 + 生命周期子命令（MS10-T05，
+/// ms58 T10 扩展主命令说明）
 #[derive(Parser)]
 #[command(
     name = "rtsql",
     version,
-    about = "One-shot SQL execution against an RTsql database"
+    about = "One-shot SQL execution or an interactive session against an RTsql database"
 )]
 struct CliArgs {
-    /// 数据库：裸名（集中存储）或含 `/` 的文件路径（主命令用）
+    /// 数据库：裸名（集中存储）或含 `/` 的文件路径（主命令用；不带 SQL 时进入会话）
     db: Option<String>,
-    /// 要执行的单条 SQL 语句（主命令用）
+    /// 要执行的单条 SQL 语句（主命令用；省略时从标准输入读语句）
     sql: Option<String>,
     /// 输出格式（默认：TTY 用 table，非 TTY 用 json）
     #[arg(short, long, value_enum, global = true)]
@@ -274,8 +276,16 @@ enum FormatArg {
 /// CLI 主入口：参数解析（clap 用法错误自行退出 2）→ 执行 → 渲染/报错 → 退出码。
 pub async fn run() -> ExitCode {
     let args = CliArgs::parse();
-    let status = execute_command(&args).await;
-    render_error(&mut GlobalStreams, kind(args.format), &status);
+    // 会话内 `.mode` 可变更输出格式（ms58 T7 / S13）：非 TTY 的失败状态由
+    // 这里对返回状态渲染一次，用的是会话结束时的当前格式；one-shot 与
+    // 生命周期子命令没有会话格式，维持命令行格式。
+    let mut session_kind = None;
+    let status = execute_command(&args, &mut session_kind).await;
+    render_error(
+        &mut GlobalStreams,
+        session_kind.unwrap_or_else(|| kind(args.format)),
+        &status,
+    );
     ExitCode::from(&status)
 }
 
@@ -344,7 +354,7 @@ fn render_error(io: &mut dyn CliStreams, output_kind: OutputKind, status: &ExitS
     }
 }
 
-async fn execute_command(args: &CliArgs) -> ExitStatus {
+async fn execute_command(args: &CliArgs, session_kind: &mut Option<OutputKind>) -> ExitStatus {
     // 空口令在分派前拒绝，且不落到下一条通道。`--key ""` 直接拒绝。
     // 没有 `--key` 也没有 `--password-file` 时，`RTSQL_KEY=""` 同样拒绝：
     // list/delete/completions 以及 `key remove` / `key status` 不调用
@@ -474,7 +484,7 @@ async fn execute_command(args: &CliArgs) -> ExitStatus {
             );
             ExitStatus::Success
         }
-        None => execute_main_command(args, password, lock_wait).await,
+        None => execute_main_command(args, password, lock_wait, session_kind).await,
     }
 }
 
@@ -666,11 +676,13 @@ fn lifecycle_db_target(command: &Command) -> Option<&str> {
 /// 主命令臂：缺库名 → 手动 usage（exit 2）；只给库名（无 SQL）→ 会话
 /// （ms58 T2）；`db + sql` 走既有 one-shot 全链路。`lock_wait` 由
 /// `execute_command` 单点解析（flag > RTSQL_BUSY_TIMEOUT）传入，本臂不再
-/// 自行读取环境变量。
+/// 自行读取环境变量。会话臂把 `.mode` 变更后的当前格式经 `session_kind`
+/// 交给 `run()` 的终态渲染（ms58 T7 / S13）；one-shot 不写它。
 async fn execute_main_command(
     args: &CliArgs,
     key: Option<&str>,
     lock_wait: Option<Duration>,
+    session_kind: &mut Option<OutputKind>,
 ) -> ExitStatus {
     let db = match args.db.as_deref() {
         Some(db) => db,
@@ -681,7 +693,7 @@ async fn execute_main_command(
     };
     let sql = match args.sql.as_deref() {
         Some(sql) => sql,
-        None => return execute_session_command(db, args, key, lock_wait).await,
+        None => return execute_session_command(db, args, key, lock_wait, session_kind).await,
     };
     let (db_path, memory) = match resolve_main_db_path(db, args.readonly) {
         Ok(resolved) => resolved,
@@ -764,6 +776,7 @@ async fn execute_session_command(
     args: &CliArgs,
     key: Option<&str>,
     lock_wait: Option<Duration>,
+    session_kind: &mut Option<OutputKind>,
 ) -> ExitStatus {
     let (db_path, memory) = match resolve_main_db_path(db, args.readonly) {
         Ok(resolved) => resolved,
@@ -790,7 +803,7 @@ async fn execute_session_command(
     let kind = kind(args.format);
     let mut streams = GlobalStreams;
     let io: &mut (dyn CliStreams + Send) = &mut streams;
-    let status = session::run_session(
+    let (status, final_kind) = session::run_session(
         &db,
         &mut attach_session,
         key,
@@ -803,7 +816,10 @@ async fn execute_session_command(
         io,
     )
     .await;
-    finish(&db, &mut attach_session, status, io).await
+    let status = finish(&db, &mut attach_session, status, io).await;
+    // `.mode` 变更后的当前格式交给 `run()` 的终态渲染（ms58 T7 / S13）。
+    *session_kind = Some(final_kind);
+    status
 }
 
 /// 信号 future（SIGINT/SIGTERM）；每个 select 阶段生成新实例。
@@ -1258,27 +1274,33 @@ async fn execute_statement(
 
     // MS20 T2：跨库路由上下文随语句穿线——计划期判定哪些限定名
     // 解析到附加库，执行期据此取库。注册表为空时与既有路径等价。
+    // ms58 T8（design D9）：plan 与 execute 两段各用一个 StageTimer——诊断
+    // 关闭时为空操作，one-shot 与既有路径零变化。
     let route = AttachRoute::new(ctx.attach_session.dbs.clone());
     let mut routed = RoutedTables::new();
     let statement_text = stmt.to_string();
-    let (columns, response) =
-        match plan_stage_routed(ctx.db, &statement_text, stmt, Some(&route), &mut routed).await {
-            Ok(plan) => {
-                let columns = PlanBuilder::new().get_plan_output_columns(&plan);
-                let response = match tx_session.tx_id() {
-                    Some(tx_id) => execute_stage_in_tx_routed(ctx.db, plan, tx_id, &routed).await,
-                    None => execute_stage_routed(ctx.db, plan, &routed).await,
-                };
-                (columns, response)
-            }
-            Err(error) => {
-                // T7：计划失败携 SQLSTATE（PlanFailure 分类面）。
-                return Err(StatementFailure::Sql(
-                    error.to_string(),
-                    Some(error.sqlstate.to_string()),
-                ));
-            }
-        };
+    let plan_timer = StageTimer::start(Module::Pipeline, "plan");
+    let planned = plan_stage_routed(ctx.db, &statement_text, stmt, Some(&route), &mut routed).await;
+    plan_timer.finish("plan");
+    let (columns, response) = match planned {
+        Ok(plan) => {
+            let columns = PlanBuilder::new().get_plan_output_columns(&plan);
+            let execute_timer = StageTimer::start(Module::Pipeline, "execute");
+            let response = match tx_session.tx_id() {
+                Some(tx_id) => execute_stage_in_tx_routed(ctx.db, plan, tx_id, &routed).await,
+                None => execute_stage_routed(ctx.db, plan, &routed).await,
+            };
+            execute_timer.finish("execute");
+            (columns, response)
+        }
+        Err(error) => {
+            // T7：计划失败携 SQLSTATE（PlanFailure 分类面）。
+            return Err(StatementFailure::Sql(
+                error.to_string(),
+                Some(error.sqlstate.to_string()),
+            ));
+        }
+    };
     match response {
         Ok(SqlOutcome::Rows { rows, .. }) => {
             // MS31-T01：类型化结果携原生 `Value` 行——渲染面消费

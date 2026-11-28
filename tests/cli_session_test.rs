@@ -877,3 +877,620 @@ fn stdin_read_failure_rolls_back_open_transaction() {
         out.stdout
     );
 }
+
+// ---- T10：文档与 --help ----
+
+/// S27：`--help` 反映会话形态。断言用「进入会话」四个字而不是整句，因为
+/// clap 会按终端宽度折行，句中的空格可能被换成换行。
+#[test]
+fn help_mentions_the_session() {
+    let dir = fixture();
+    let out = run_cli(dir.path(), &["--help"]);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stdout.contains("进入会话"), "stdout: {:?}", out.stdout);
+}
+
+// ---- T7：元命令 ----
+
+/// `.help` 的 8 行（design D10）。
+const HELP_TEXT: &str = "\
+.detach NAME       Detach an attached database
+.databases         List the main and attached databases
+.help              Show this help
+.mode NAME         Set the output format: table, json, csv or tsv
+.quit              Leave the session
+.schema [NAME]     Show CREATE TABLE statements, for one table if NAME is given
+.tables            List tables of the main and attached databases
+.timer on|off      Print stage timing of each statement on stderr
+";
+
+/// S13：`.mode csv` 影响后续结果与错误的渲染；模式命令本身不输出、不计数。
+#[test]
+fn mode_csv_renders_rows_and_text_errors() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let input = ".mode csv\nSELECT id FROM t;\nSELECT id FROM nosuch;\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(3),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(out.stdout, "id\n7\n", "stdout: {:?}", out.stdout);
+    // design D6（A3）：非 TTY 且 k > 1 时追加前序语句说明；`.mode csv` 后
+    // 文本模式行尾带 ` [SQLSTATE …]`。
+    assert_eq!(
+        out.stderr,
+        "statement 2 failed: Table 'nosuch' not found: table not found: nosuch; statement: SELECT id FROM nosuch; previous statement(s) were committed [SQLSTATE 42P01]\n",
+        "stderr: {:?}",
+        out.stderr
+    );
+}
+
+/// S13：`.mode json` 之后错误按 JSON 对象渲染（命令行格式被覆盖）。
+#[test]
+fn mode_json_renders_error_object() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let input = ".mode json\nSELECT id FROM nosuch;\n";
+    let out = run_cli_stdin(dir.path(), &["app", "--format", "csv"], input);
+    assert_eq!(
+        out.code,
+        Some(3),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(
+        out.stderr,
+        "{\"error\":\"statement 1 failed: Table 'nosuch' not found: table not found: nosuch; statement: SELECT id FROM nosuch\",\"sqlstate\":\"42P01\"}\n",
+        "stderr: {:?}",
+        out.stderr
+    );
+}
+
+/// S15：`.mode` 参数取值不对按用法错误处理（exit 1）。
+#[test]
+fn mode_with_unknown_name_is_invalid_arguments() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let out = run_cli_stdin(dir.path(), &["app"], ".mode xml\n");
+    assert_eq!(
+        out.code,
+        Some(1),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("unknown command or invalid arguments: '.mode xml'"),
+        "stderr: {:?}",
+        out.stderr
+    );
+}
+
+/// S15：未知元命令按用法错误处理，文案提示 `.help`。
+#[test]
+fn unknown_meta_command_errors() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let out = run_cli_stdin(dir.path(), &["app"], ".foo\n");
+    assert_eq!(
+        out.code,
+        Some(1),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("unknown command or invalid arguments: '.foo'; enter .help for help"),
+        "stderr: {:?}",
+        out.stderr
+    );
+}
+
+/// S26：`.help` 向 stdout 恰好写 8 行命令说明。
+#[test]
+fn help_lists_commands() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let out = run_cli_stdin(dir.path(), &["app"], ".help\n");
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(out.stdout, HELP_TEXT, "stdout: {:?}", out.stdout);
+    assert_eq!(out.stderr, "", "stderr: {:?}", out.stderr);
+}
+
+/// S26：`.quit` 立即结束会话，缓冲里剩余的输入不执行。
+#[test]
+fn quit_stops_before_next_statement() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let input = "SELECT id FROM t;\n.quit\nSELECT id FROM t;\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(
+        out.stdout, "{\"columns\":[\"id\"],\"rows\":[[7]]}\n",
+        "stdout: {:?}",
+        out.stdout
+    );
+    assert_eq!(out.stderr, "", "stderr: {:?}", out.stderr);
+}
+
+/// S26：`.quit` 时未提交事务由统一收口回滚并提示，重开无 8。
+#[test]
+fn quit_rolls_back_open_transaction() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let input = "BEGIN;\nINSERT INTO t VALUES (8);\n.quit\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("uncommitted transaction was rolled back at exit"),
+        "stderr: {:?}",
+        out.stderr
+    );
+    let out = run_cli(dir.path(), &["app", "SELECT id FROM t"]);
+    assert_eq!(
+        out.stdout, "{\"columns\":[\"id\"],\"rows\":[[7]]}\n",
+        "stdout: {:?}",
+        out.stdout
+    );
+}
+
+/// S14：`.tables` 列主库与附加库的用户表，附加库写作 `别名.表名`。
+#[test]
+fn tables_list_main_and_attached() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    seed_int_table(dir.path(), "other", "u", &[9]);
+    let input = "ATTACH 'other' AS o;\n.tables\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(
+        out.stdout, "{\"affected_rows\":0}\nt\no.u\n",
+        "stdout: {:?}",
+        out.stdout
+    );
+    assert_eq!(out.stderr, "", "stderr: {:?}", out.stderr);
+}
+
+/// S14：`.schema` 输出主库与附加库全部用户表 DDL；带参数只输出该表
+/// （`别名.表名` 取附加库，否则取主库）。
+#[test]
+fn schema_prints_ddl_for_main_attached_and_one_table() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    seed_int_table(dir.path(), "other", "u", &[9]);
+    let input = "ATTACH 'other' AS o;\n.schema\n.schema o.u\n.schema t\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(
+        out.stdout,
+        "{\"affected_rows\":0}\n\
+         CREATE TABLE \"t\" (\"id\" INTEGER PRIMARY KEY);\n\
+         CREATE TABLE \"u\" (\"id\" INTEGER PRIMARY KEY);\n\
+         CREATE TABLE \"u\" (\"id\" INTEGER PRIMARY KEY);\n\
+         CREATE TABLE \"t\" (\"id\" INTEGER PRIMARY KEY);\n",
+        "stdout: {:?}",
+        out.stdout
+    );
+    assert_eq!(out.stderr, "", "stderr: {:?}", out.stderr);
+}
+
+/// S14：`.schema` 表或别名不存在按 General 处理。
+#[test]
+fn schema_unknown_table_errors() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let out = run_cli_stdin(dir.path(), &["app"], ".schema nosuch\n");
+    assert_eq!(
+        out.code,
+        Some(1),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("no such table: nosuch"),
+        "stderr: {:?}",
+        out.stderr
+    );
+}
+
+/// S14：`.databases` 列主库与附加库的名称与路径。
+#[test]
+fn databases_lists_main_and_attached() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    seed_int_table(dir.path(), "other", "u", &[9]);
+    let input = "ATTACH 'other' AS o;\n.databases\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    let expected = format!(
+        "{{\"affected_rows\":0}}\nmain {}\no {}\n",
+        dir.path().join("db/app.db").display(),
+        dir.path().join("db/other.db").display()
+    );
+    assert_eq!(out.stdout, expected, "stdout: {:?}", out.stdout);
+    assert_eq!(out.stderr, "", "stderr: {:?}", out.stderr);
+}
+
+// ---- T8：诊断元命令 `.timer` ----
+
+/// S16：`.timer on` 之后每条经语句管道的语句在 stderr 输出统一诊断的阶段
+/// 耗时；stdout 不变。
+#[test]
+fn timer_prints_stage_timing() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let input = ".timer on\nSELECT id FROM t;\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(
+        out.stdout, "{\"columns\":[\"id\"],\"rows\":[[7]]}\n",
+        "stdout: {:?}",
+        out.stdout
+    );
+    let stderr_lines: Vec<&str> = out.stderr.lines().collect();
+    assert!(
+        !stderr_lines.is_empty(),
+        "stderr must have the diagnostics line: {:?}",
+        out.stderr
+    );
+    assert!(
+        stderr_lines[0].starts_with("diagnostics sql="),
+        "first stderr line: {:?}",
+        stderr_lines[0]
+    );
+    for stage in ["stage parse", "stage plan", "stage execute"] {
+        assert!(
+            out.stderr.contains(stage),
+            "stderr must contain {stage}: {:?}",
+            out.stderr
+        );
+    }
+}
+
+/// S16：`.timer off` 恢复静默。
+#[test]
+fn timer_off_restores_silence() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let input = ".timer on\nSELECT id FROM t;\n.timer off\nSELECT id FROM t;\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(
+        out.stderr.matches("diagnostics sql=").count(),
+        1,
+        "stderr: {:?}",
+        out.stderr
+    );
+}
+
+/// S16：ATTACH 与事务语句不产生诊断输出。
+#[test]
+fn timer_skips_attach_and_transaction_statements() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    seed_int_table(dir.path(), "other", "u", &[9]);
+    let input = "BEGIN;\n.timer on\nATTACH 'other' AS o;\nSELECT id FROM o.u;\nCOMMIT;\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(
+        out.stderr.matches("diagnostics sql=").count(),
+        1,
+        "stderr: {:?}",
+        out.stderr
+    );
+}
+
+/// S16：解析失败也形成摘要（只含 parse 阶段，Error 级），随 Parse error
+/// 一起写 stderr，退出码 3。
+#[test]
+fn timer_reports_parse_failure() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let input = ".timer on\nSELEC 1;\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(3),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(
+        out.stderr.matches("diagnostics sql=").count(),
+        1,
+        "stderr: {:?}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("Parse error"),
+        "stderr: {:?}",
+        out.stderr
+    );
+}
+
+/// S16：`.timer` 参数不是 on/off 时按用法错误处理。
+#[test]
+fn timer_with_invalid_argument_errors() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let out = run_cli_stdin(dir.path(), &["app"], ".timer maybe\n");
+    assert_eq!(
+        out.code,
+        Some(1),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("unknown command or invalid arguments: '.timer maybe'"),
+        "stderr: {:?}",
+        out.stderr
+    );
+}
+
+// ---- T9：卸下附加库 `.detach` ----
+
+/// S17：`.detach` 释放别名与文件锁——另一进程在会话存活时能打开该文件，
+/// 同一别名可以再次 ATTACH。
+#[test]
+fn detach_releases_alias_and_lock() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    seed_int_table(dir.path(), "other", "u", &[9]);
+
+    let mut child = spawn_cli_stdin(dir.path(), &["app"]);
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let lines = spawn_line_reader(stdout);
+
+    // 1. ATTACH 后以 `.databases` 的 `o` 行做同步点；另一进程开库按锁冲突
+    //    退出 4。
+    stdin
+        .write_all(b"ATTACH 'other' AS o;\n.databases\n")
+        .unwrap();
+    let line = recv_line(&lines, Duration::from_secs(60));
+    assert!(line.starts_with("{\"affected_rows\":0}"), "line: {line:?}");
+    let line = recv_line(&lines, Duration::from_secs(60));
+    assert!(line.starts_with("main "), "line: {line:?}");
+    let line = recv_line(&lines, Duration::from_secs(60));
+    assert!(line.starts_with("o "), "line: {line:?}");
+    let probe = run_cli(dir.path(), &["--busy-timeout", "0", "other", "SELECT 1"]);
+    assert_eq!(
+        probe.code,
+        Some(4),
+        "stdout: {:?} stderr: {:?}",
+        probe.stdout,
+        probe.stderr
+    );
+
+    // 2. `.detach o` 之后 `.databases` 只有 `main` 一行；同一命令开库成功。
+    stdin.write_all(b".detach o\n.databases\n").unwrap();
+    let line = recv_line(&lines, Duration::from_secs(60));
+    assert!(line.starts_with("main "), "line: {line:?}");
+    match lines.recv_timeout(Duration::from_millis(300)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        other => panic!("unexpected output after the main line: {other:?}"),
+    }
+    let probe = run_cli(dir.path(), &["--busy-timeout", "0", "other", "SELECT 1"]);
+    assert_eq!(
+        probe.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        probe.stdout,
+        probe.stderr
+    );
+
+    // 3. 同一别名再次 ATTACH 并跨库查询。
+    stdin
+        .write_all(b"ATTACH 'other' AS o;\nSELECT count(*) FROM o.u;\n")
+        .unwrap();
+    let line = recv_line(&lines, Duration::from_secs(60));
+    assert!(line.starts_with("{\"affected_rows\":0}"), "line: {line:?}");
+    let line = recv_line(&lines, Duration::from_secs(60));
+    assert!(line.contains("\"rows\":[[1]]"), "line: {line:?}");
+    drop(stdin);
+    let code = wait_exit(&mut child, Duration::from_secs(60));
+    assert_eq!(code, 0, "session must exit 0 after EOF");
+}
+
+/// S17：别名按小写匹配——`.detach O` 卸下注册为 `o` 的附加库。
+#[test]
+fn detach_alias_is_case_insensitive() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    seed_int_table(dir.path(), "other", "u", &[9]);
+    let input = "ATTACH 'other' AS o;\n.detach O\n.databases\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    let expected = format!(
+        "{{\"affected_rows\":0}}\nmain {}\n",
+        dir.path().join("db/app.db").display()
+    );
+    assert_eq!(out.stdout, expected, "stdout: {:?}", out.stdout);
+}
+
+/// S18：显式事务进行中拒绝卸下，exit 1。
+#[test]
+fn detach_in_transaction_rejected() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    seed_int_table(dir.path(), "other", "u", &[9]);
+    let input = "ATTACH 'other' AS o;\nBEGIN;\n.detach o\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(1),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("cannot detach 'o' while a transaction is in progress"),
+        "stderr: {:?}",
+        out.stderr
+    );
+}
+
+/// S18：别名未注册时拒绝卸下，exit 1。
+#[test]
+fn detach_unknown_alias_rejected() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    let out = run_cli_stdin(dir.path(), &["app"], ".detach nosuch\n");
+    assert_eq!(
+        out.code,
+        Some(1),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("attach alias 'nosuch' is not registered in this session"),
+        "stderr: {:?}",
+        out.stderr
+    );
+}
+
+/// S19：关闭失败（位点路径被目录占据的注入形态，先例
+/// `attached_close_failure_preserves_primary_status`）报错 exit 1；修复
+/// 现场后重开，已提交的行由 WAL 保全。注入在 ATTACH 与会话内插入之后——
+/// 开库路径会写位点文件，目录必须晚于 ATTACH 出现。
+#[test]
+fn detach_close_failure_is_reported() {
+    let dir = fixture();
+    seed_int_table(dir.path(), "app", "t", &[7]);
+    seed_int_table(dir.path(), "other", "u", &[9]);
+
+    let mut child = spawn_cli_stdin(dir.path(), &["app"]);
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let lines = spawn_line_reader(stdout);
+
+    stdin
+        .write_all(b"ATTACH 'other' AS o;\n.databases\n")
+        .unwrap();
+    let line = recv_line(&lines, Duration::from_secs(60));
+    assert!(line.starts_with("{\"affected_rows\":0}"), "line: {line:?}");
+    let line = recv_line(&lines, Duration::from_secs(60));
+    assert!(line.starts_with("main "), "line: {line:?}");
+    let line = recv_line(&lines, Duration::from_secs(60));
+    assert!(line.starts_with("o "), "line: {line:?}");
+
+    // 会话内插入一行（待落盘工作），再注入位点目录，然后卸下。
+    stdin.write_all(b"INSERT INTO o.u VALUES (8);\n").unwrap();
+    let line = recv_line(&lines, Duration::from_secs(60));
+    assert!(line.starts_with("{\"affected_rows\":1}"), "line: {line:?}");
+    let site = dir.path().join("db/other.checkpoint");
+    let _ = std::fs::remove_file(&site);
+    std::fs::create_dir(&site).unwrap();
+
+    stdin.write_all(b".detach o\n").unwrap();
+    drop(stdin);
+    let code = wait_exit(&mut child, Duration::from_secs(60));
+    assert_eq!(code, 1, "session must exit 1 after detach close failure");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        stderr.contains("close failed: attached database 'o'"),
+        "stderr: {stderr:?}"
+    );
+
+    // 修复现场后重开：8 与 9 都在。
+    std::fs::remove_dir_all(&site).unwrap();
+    let out = run_cli(dir.path(), &["other", "SELECT id FROM u ORDER BY id"]);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(
+        out.stdout, "{\"columns\":[\"id\"],\"rows\":[[8],[9]]}\n",
+        "stdout: {:?}",
+        out.stdout
+    );
+}

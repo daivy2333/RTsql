@@ -889,6 +889,33 @@ pub(crate) fn close_stage(name: &str, inclusive: Duration) {
     });
 }
 
+/// 阶段计时器（ms58 T8 / design D9）：`start` 开 open 阶段并取起点，
+/// `finish` 以同一次测量闭同名阶段——每个阶段只测一次，与库路径的
+/// `Instant` 配对同型。没有语句阶段绑定时两者都是空操作；库路径不改用
+/// 它（`execute_staged` 的既有计时保持原样）。只供会话路径（cli）使用。
+#[cfg(feature = "cli")]
+pub(crate) struct StageTimer {
+    start: Option<Instant>,
+}
+
+#[cfg(feature = "cli")]
+impl StageTimer {
+    /// 开一个 open 阶段并取计时起点。
+    pub(crate) fn start(module: Module, name: &str) -> Self {
+        open_stage(module, name);
+        Self {
+            start: stage_instant(),
+        }
+    }
+
+    /// 以 `start` 取到的起点闭同名阶段。
+    pub(crate) fn finish(self, name: &str) {
+        if let Some(start) = self.start {
+            close_stage(name, start.elapsed());
+        }
+    }
+}
+
 /// 等待计时起点：任务内有语句绑定时 `Some`（绑定外 `None`——不计时）。
 pub(crate) fn wait_timing_start() -> Option<Instant> {
     STATEMENT_STAGES.try_with(|_| Instant::now()).ok()
@@ -1006,6 +1033,14 @@ impl StatementScope {
     /// 失败结束：摘要严重级别 Error。返回本次形成的摘要（采集全关时 `None`）。
     pub fn end_err(self) -> Option<Summary> {
         self.finish(ScopeEnd::Failed)
+    }
+
+    /// 丢弃本作用域（ms58 T8 / design D9）：取走内部状态，析构时不记录
+    /// 摘要。会话里没有经过语句管道的文本（ATTACH、事务语句）用。
+    #[cfg(feature = "cli")]
+    pub(crate) fn discard(mut self) {
+        let _ = self.inner.take();
+        let _ = self.stages.take();
     }
 
     fn finish(mut self, end: ScopeEnd) -> Option<Summary> {
