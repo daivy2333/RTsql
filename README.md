@@ -378,6 +378,6 @@ Reading the numbers: RTsql's per-statement insert path and index lookups are fas
 - [Agent operations guide](rtsql-docs/SKILL.md)
 - [Project snapshot](.agents/docs/SNAPSHOT.md)
 - [Project roadmap](.agents/docs/tasks.md)
-- [OpenSpec behavior specifications](openspec/specs/)
+- [Milestones](.agents/docs/milestones/)
 
 Package metadata declares `MIT OR Apache-2.0`.
