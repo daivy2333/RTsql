@@ -2,7 +2,7 @@
 
 - 状态：已闭合，Gate 2 已通过（2026-11-28 初次规划，autopilot goal 注入授权）；同日增补修订——ISS45 修复并入为 Iteration 001（用户指令「那个iss可以在当前change新开iter进行解决」，见文末 Gate 记录），serve 入口顺延为 Iteration 002。
 - 需求与场景：`proposal.md`。设计：`design.md`。
-- 当前展开的 Iteration：000（已完成，Review Result `accepted`）；001（`iterations/001-iss45-simple-bool-fix/000-initial.md`，ready）。
+- 当前展开的 Iteration：000（已完成，Review Result `accepted`）；001（已完成，Review Result `accepted`）；002（`iterations/002-serve-entry/000-initial.md`，ready）。
 
 ## 任务清单
 
