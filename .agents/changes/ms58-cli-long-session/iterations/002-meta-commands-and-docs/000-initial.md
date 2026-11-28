@@ -340,28 +340,46 @@ RED 记录：T7 `mode_csv_renders_rows_and_text_errors` RED（stdout 空，期�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-<基于代码、diff 和验证证据的发现；区分阻塞 Acceptance 与非阻塞 Minor finding，偏差原因（Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据）并入本节>
+独立检查（2026-11-28，worktree `ms58-cli-long-session` @ `5b82600`）：完整阅读 diff `001793e..5b82600` 全部 9 个文件（session.rs 856 行、cli_session_test.rs 625 行、mod.rs 177 行、pipeline/diagnostics/docs 其余），并对照 design.md D6（含 L190 失败文案）、D9、D10、D11 与 proposal.md S13–S19、S26、S27 逐条核对 Act Response 声明。Act 的 6 项偏差全部核实，均不阻塞 Acceptance：
 
-**Acceptance Gaps**
+1. 偏差 1（T7 首测 stderr 期望缺后缀）——**Plan 错误**（GREEN 串转录遗漏）。design.md L190（D6/A3）规定非 TTY 且 k>1 时追加 `; previous statement(s) were committed`；Plan Context 首测期望确实漏抄。Act 保留 design 规定文案并把测试期望补全为 `statement 2 failed: … ; previous statement(s) were committed [SQLSTATE 42P01]`，与 Preserve（失败策略行为不变）一致。非阻塞。
+2. 偏差 2（`.mode` 后渲染 kind 传导机制）——**Plan 遗漏**（S13 要求终态渲染用当前格式，Plan 未写机制）。实现核实：`run_session` 返回 `(ExitStatus, OutputKind)`，经 `execute_session_command` → `execute_main_command` → `execute_command` 以 `&mut Option<OutputKind>` 交给 `run()`；三个都是 mod.rs 私有函数，`run()` 公开签名不变；one-shot 与子命令不写 `session_kind`，渲染维持 `kind(args.format)`。信号路径安全已核实：`render_error` 对 `Signaled`（`status.message()` 为 None）是空操作（mod.rs `render_error` 注释与实现一致），有消息的失败状态只在失败时刻返回，终态 kind 即失败时刻 kind。非阻塞。
+3. 偏差 3（T8 首测 RED 形态）——**现状变化**（Plan 的 RED 预测基于 `99ca485` 基点，T8 在 T7 落地后执行，`.timer on` 已按元命令分派为用法错误）。RED 实质（无 `diagnostics ` 输出、用例失败）成立。历史观察，无需复核。非阻塞。
+4. 偏差 4（关闭失败注入时机）——**Plan 错误**。核实实现：开库路径写 `other.checkpoint` 位点文件，目录先于 ATTACH 存在会使 ATTACH 失败。Act 把注入移到 ATTACH 同步点（及会话内插入）之后——集成用例 `detach_close_failure_is_reported` 在 `INSERT` 输出同步后创建目录，单元用例 `detach_close_failure_keeps_alias` 拆两次 `run_session`（`AttachSession` 跨调用复用），与既有先例 `attached_close_failure_preserves_primary_status` 的「打开后注入」一致。验证目标（S19：报错、别名保持注册、重开数据保全）不变。非阻塞。
+5. 偏差 5（C3 组合新增 dead_code 警告）——**新证据**。核实 `#[cfg(feature = "cli")]` 覆盖完整：`with_statement_summary`（pipeline.rs:1473）、`StageTimer` struct+impl（diagnostics.rs:896/901）、`discard`（diagnostics.rs:1040）。C3（no-cli）下不再报警告；默认与全量构建不受影响。满足「clippy 不新增」质量门。非阻塞。
+6. 偏差 6（clippy `single_match` 改 `if let`、rustfmt 归一）——核实为等价控制流与非行为排版变化。非阻塞。
 
-<未满足的既有 Acceptance 及证据；没有则整节删除，不写"无">
+非阻塞 Minor finding（只记录，不要求本 Cycle 修复）：
+
+- `rtsql-docs/SKILL.md` 新增段落写「In a terminal the session also accepts eight meta commands」，退出码列举为 `(0, 3, 4, 5)`。实现与测试证实元命令分派不区分 TTY：管道输入同样接受元命令（`help_lists_commands` 等用例即经管道驱动），管道中未知元命令以 exit 1（General）停止，该退出码未出现在列举中。两句均为真但可能被读窄（「仅终端支持元命令」）；未描述未实现行为，不违反 T10 Forbidden，不阻塞 S27。README 两份的元命令表无 TTY 限定，无此问题。
+
+Invariants 逐项核实：
+
+- one-shot 输出逐字节不变：`execute_inner` 的渲染 6 行提为 `render_statement_summary`，函数体逐句等价（`render_with_session_detail` + 非空 `eprintln!` 一次）；`run()` 对 one-shot/子命令维持 `kind(args.format)`；one-shot 主命令经 `run_sql` → `execute_statement`，该层无语句阶段绑定，`StageTimer` 的 `open_stage`/`stage_instant`/`close_stage` 在无绑定时均为空操作（diagnostics.rs 实现核实），库入口绑定仍由 `execute_with_params` 自建。守护结论沿用 Act Response（`cli_test` 162 passed / 2 ignored，11 个诊断面目标全过，在 `5b82600` 真实运行）。
+- lib 公开 API 不变：diff 中无任何新增或变更的 `pub` 项（grep 核实）；新增项全部 `pub(crate)` 且带 `cfg(feature = "cli")`。
+- M22 单一诊断 stderr 出口：`eprintln!` 在 pipeline.rs 仅 `render_statement_summary` 一处；`src/cli/session.rs`、`src/cli/mod.rs` 无直接诊断写入。
+- M21 cli 叶子：`session.rs` 使用的 `storage::catalog::{CatalogKind, CatalogRow}`、`Database::path`、`Database::table_manager`/`catalog()`、`lifecycle::create_table_sql`（`pub(crate)`，crate 内）、`pipeline::bump_schema_version`（既有 `pub(crate)`）均为既有可见面，无新公开暴露。
+- 等待臂重排：biased 顺序（Term → Int → input）保持；Term/Int 的回滚与返回路径逐条对应原分支体；`Line` 换行归一（去 `\n`、去 `\r`、压缓冲补 `\n`）对非元命令行逐字保留；`Eof`/`ReadFailed` 返回值不变；元命令仅在该轮 `boundary` 为 `Blank` 且去前导空白以 `.` 开头时分派，不进缓冲、不计数、不与信号竞争——与 Task Definition 逐条吻合。
+- 无身份证明机制或判定层：diff 中无 Hash/指纹/run-id/manifest/时间证明类构造。
 
 **Evidence**
 
-<文件、符号、命令和输出；沿用 Act Response 未失效结论时注明来源>
+- 只读 git 检查：worktree HEAD = `5b82600`（act 提交），`git status --short` 干净；Act Response 记录的全部验证在 `5b82600` 同一代码状态真实运行（2026-11-28），覆盖未变化，结论全部沿用并在此注明来源：lib 506 passed / 0 failed / 1 ignored；48 个经二进制目标分 5 批全过（`cli_session_test` 46 = 22 新 + 24 既有、`cli_test` 162 passed / 2 ignored）；诊断面 11 目标全过；C2/C3 退出码 0；会话测试文件门在 C3 下运行 0 用例；clippy 退出码 0 且归因计数与基线相同（pipeline 1、diagnostics 3、cli 0、tests 0）；rustfmt 基线相同；T10 文档 grep 全部满足。无矛盾发现，故按公共规则 › 验证 不重跑任何验证。
+- 代码与符号核对（本次 Review 独立阅读）：`src/cli/session.rs` `WaitEvent`/`MetaOutcome`/`run_meta_command`/`HELP_LINES`/`meta_*` 辅助函数、等待臂重排、`execute_text` 包装；`src/cli/mod.rs` `run` 的 `session_kind`、`render_error`（Signaled 无消息空操作）、`finish`、`execute_statement` 的 `StageTimer`、clap 文案；`src/pipeline.rs` `render_statement_summary`（pipeline.rs:1464 唯一 `eprintln!`）与 `with_statement_summary`（:1474）；`src/diagnostics.rs` `StageTimer`（:897）、`discard`（:1041）；`tests/cli_session_test.rs` 22 个新用例断言逐条对照 Task Definition GREEN 条件（`mode_csv_renders_rows_and_text_errors` 含 design D6 后缀；`detach_close_failure_is_reported` 注入时机；`timer_skips_attach_and_transaction_statements` 输入较 GREEN 草案多含 ATTACH，属对 S16「ATTACH 与事务语句不产生输出」的更完整覆盖，在执行依据范围内）。
+- design/proposal 对照：`design.md` D6 失败文案（L190）、D9、D10（元命令表与 `.help` 8 行逐字一致）、D11；`proposal.md` S13/S14/S15/S16/S17/S18/S19/S26/S27 场景定义与测试映射齐全。
 
 **Follow-up Decision**
 
-<为何接受、为何留在当前 Cycle 修复、为何创建 rework Cycle，或为何必须重新规划>
+接受。六项 Acceptance 全部满足：T7–T10 按序完成，22 个新集成用例 + 3 个新单元用例覆盖全部 GREEN 条件，既有 24 个会话用例与 506 个 lib 用例行为不变，one-shot 输出逐字节不变的守护（cli_test 与诊断面目标）通过，三份文档与 `--help` 反映会话。Act 的 6 项偏差全部为非阻塞且处置正确（2 项 Plan 错误/遗漏由 Act 以可直接定位路径补齐，1 项现状变化，1 项新证据，2 项等价改写）；唯一 Minor finding 是 SKILL.md 的措辞精度，不影响任何 Acceptance，留待后续文档维护时自然消化，不构成本 Cycle 修复项。无需当前 Cycle 修复，无需 rework/replan。
 
 **Next Cycle**
 
-<`rework-required` 或 `replan-required` 创建的同一 Iteration 后继 Cycle；当前 Cycle 修复或没有后继时写 None>
+None
 
 **Next Iteration**
 
-<仅在当前 Iteration 被接受后记录下一逻辑 Iteration 路径；没有则写 None>
+None（Iteration 002 是 change `tasks.md` Iteration Map 中的最后一个 Iteration；本 Cycle accepted 即 Iteration 002 完成。change 收尾、milestones/tasks/SNAPSHOT 同步归 docs-maintainer 职责，本 Review 不执行。）
