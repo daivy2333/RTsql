@@ -1,0 +1,124 @@
+# tasks: ms61-sql-declarations-and-system-tables
+
+MS61 建表声明可信与系统表可查询。需求、场景与目标行为见 `proposal.md`；决定见 `design.md`。Requirement→Task→First Test 映射见本文 RTM 节。
+
+## 任务清单
+
+### T1 聚合函数带 OVER 点名拒绝（R1，design D1）
+
+- Targets: `src/parser/planner/aggregate.rs::extract_aggregate_func`（入口 OVER 检查）。
+- 行为：`COUNT/SUM/AVG/MIN/MAX/GROUP_CONCAT` 带 `OVER` 时计划期 `ParseError`（42601，文案含 `OVER` 与 `aggregate`）；全部注册入口（SELECT 项、别名项、嵌入表达式、HAVING、ORDER BY）覆盖。先行测试位置：`tests/aggregate_extension_test.rs`（新增用例；先观察 S1–S3 的 RED——当前静默降级或走错误通道）。
+- Iteration: 000
+
+### T2 SERIAL 与 GENERATED … AS IDENTITY 点名拒绝（R2/R3，design D2）
+
+- Targets: `src/parser/planner/ddl_dml.rs::convert_data_type`（Custom 分支点名 SERIAL）、`::extract_column_constraints`（Generated 臂按 Always/ByDefault 点名）。
+- 行为：S4/S5/S6 的拒绝面；SERIAL 建表零副作用（表不存在）；Custom 其他类型名维持 String 兜底（回归断言）。先行测试位置：`tests/planner_test.rs`（新增用例）。
+- Iteration: 000
+
+### T3 TEMP/TEMPORARY TABLE 点名拒绝（R4，design D3）
+
+- Targets: `src/parser/planner/mod.rs::build_plan`（CreateTable 解构补 `temporary`）、`src/parser/planner/ddl_dml.rs::build_create_table`（新参数 + 拒绝臂）。
+- 行为：S7/S8 拒绝且零持久化；`CREATE TEMP VIEW` 既有拒绝不变。先行测试位置：`tests/planner_test.rs`（计划级）；跨进程断言在 Iteration 003 端到端复核。
+- Iteration: 000
+
+### T4 BLOB/DECIMAL PRIMARY KEY 拒绝 + 合同测试改写（R5/R6，design D4）
+
+- Targets: `src/parser/planner/ddl_dml.rs::build_create_table`（删除 :1390-1394 例外）、`tests/decimal_blob_test.rs`（`blob_primary_key_is_reachable` 与 DECIMAL 主键用例改为拒绝断言）。
+- 行为：S9/S10 落既有 `NON-INTEGER PRIMARY KEY`（0A000）；既有五类型矩阵不变。先行测试 = 改写后的合同测试（改断言即 RED）。
+- Iteration: 000
+
+### T5 AUTOINCREMENT 自增主键生效（R7/R8/R9，design D5–D7）
+
+- Targets:
+  - 声明面：`src/parser/planner/ddl_dml.rs::extract_column_constraints`（消费 `DialectSpecific[AUTOINCREMENT]` 为新 `ColumnConstraint::AutoIncrement`）、`::build_create_table`（PK 位置/类型校验、装配 `CreateTableNode` 新字段）、`src/executor/plan.rs::CreateTableNode`、`src/executor/create_table.rs`。
+  - 持久化面：`src/storage/catalog.rs`（CatalogRow 尾段 auto_increment 字节 + 序列化/反序列化 compat 读）、`src/storage/data/table_manager.rs::create_table_with_constraints`（新参数）与 `::open_or_init`（读回 TableMeta 新字段）、TableMeta 全部构造点补字段（:373 clone helper、:870、:1028、:1256、:1991、:2043、:2117、:2180）。
+  - 分配面：`src/executor/insert.rs::InsertExecutor::next` 与 `src/executor/upsert.rs`（主键位 NULL → 分配；显式值推进计数器；位置在 coerce 之后、NOT NULL/键位门之前）；计数器推导（PK 索引 `scan_all()` max + 1，空树 1；i64 溢出点名错误）挂 `TableMeta` 共享单元。
+  - InsertSelect 自动获得：归一臂 `pipeline.rs::normalize_insert_select` 产出的 NULL 填充位走同一分配通道（无独立改动，验证覆盖）。
+- 行为：S11–S17、S23、S24；dump→restore 自增标记保持。
+- Iteration: 001
+
+### T6 `__tables`/`__columns` 可 SELECT（R10/R11/R12，design D8）
+
+- Targets:
+  - `src/pipeline.rs::register_table`（系统名虚拟注册分支）与 `::create_executor_from_plan` 的 `PhysicalPlan::Scan` 臂（系统名拦截）。
+  - `src/executor/system_scan.rs`（新建 SystemScanExecutor：catalog 行 → Value 行；default_value SQL 字面量渲染）。
+  - `src/storage/page_format/`（ColumnType SQL 名渲染函数）与 `src/cli/lifecycle.rs::column_type_sql`（改为转发，行为逐字节不变）。
+- 行为：S18–S22；写路径既有拒绝保持；计划缓存二次查询行集新鲜。
+- Iteration: 002
+
+### T7 收尾回归（全 Iteration）
+
+- Targets: 无产品代码（纯验证轮；如回归暴露问题按 G2 路径处理）。
+- 内容：受影响回归集 + 全量分批套件 + one-shot CLI 端到端（分级理由见 Iteration 003 验证边界）。
+- Iteration: 003
+
+## Iteration Plan
+
+### Iteration 000: 四种静默声明计划期点名拒绝
+
+- Tasks: T1, T2, T3, T4
+- Depends on: None
+- Stable result: 聚合带 OVER、SERIAL、IDENTITY、TEMP 表、BLOB/DECIMAL 主键五组声明全部计划期点名拒绝且零副作用；BLOB/DECIMAL 主键的重复插入路径关闭（合同测试改写完成）。
+- Verification boundary: 默认档（受影响回归集）——新增/改写的计划级测试 + `tests/planner_test.rs`、`tests/aggregate_extension_test.rs`、`tests/decimal_blob_test.rs`、`tests/scalar_function_test.rs`、`tests/constraint_enforcement_test.rs`、`tests/executor_test.rs` 等受影响目标串行运行（批内 `--test-threads=1`）；真实入口端到端四条负路径（one-shot CLI）纳入本 Iteration 完成判据（成本低、直接断言错误文案与 42P01）。
+- Diagnostic boundary: 失败排查限于 planner 计划臂与对应测试文件；涉及 SQLSTATE 映射时查 `src/parser/error.rs`。
+- Non-goals: 自增生效（001）；系统表（002）。
+
+### Iteration 001: AUTOINCREMENT 自增主键生效
+
+- Tasks: T5
+- Depends on: Iteration 000（同文件 `ddl_dml.rs::extract_column_constraints` 的消费臂改造，先拒绝 SERIAL/IDENTITY、后消费 AUTOINCREMENT，避免同函数两轮返工）
+- Stable result: `INTEGER PRIMARY KEY AUTOINCREMENT` 建表、标记持久化、跨重启与显式值共存语义全部生效；分配值在已提交状态永不重复。
+- Verification boundary: 默认档——新增自增测试文件（plan/executor 级）+ `tests/ddl_*_test.rs`、`tests/insert*`、`tests/upsert*`、`tests/decimal_blob_test.rs`（自增对 BLOB PK 拒绝无交互，回归确认）等受影响目标串行；跨重启、回滚复用、dump→restore 往返用进程内 close→reopen 与文件级测试断言（`.agents/runbooks/in-process-reopen-testing.md` 配方）；端到端（one-shot CLI 全链路：建表→插入→重启→再插入）纳入完成判据。
+- Diagnostic boundary: catalog 序列化失败查 `catalog.rs` 尾段编解码；分配值异常查 Insert/Upsert 分配点与计数器推导；恢复面查 `open_or_init` 读回。
+- Non-goals: 计数器持久化、SERIAL/IDENTITY 生效、B-Tree max 下探优化。
+
+### Iteration 002: 系统表 `__tables`/`__columns` 可查询
+
+- Tasks: T6
+- Depends on: Iteration 001（分支串行前置，无代码依赖——两功能改动面不相交）
+- Stable result: 两系统表可经 SELECT 全读面组合查询，外部列表示定形；类型名渲染与 `rtsql schema` 单源一致；系统名解析优先级与写拒绝面锁定。
+- Verification boundary: 默认档——新增系统表测试文件 + `tests/pipeline` 相关与 `tests/e2e_test.rs` 等受影响目标串行；端到端（one-shot CLI 查询两表、组合读面、计划缓存新鲜度）纳入完成判据。
+- Diagnostic boundary: 行集异常查 system_scan 行转换；42P01 异常查 register_table 拦截顺序；类型名偏差查渲染单源转发。
+- Non-goals: 系统表写入、`__indexes`、附加库限定系统名、`.schema` 元命令迁移。
+
+### Iteration 003: 收尾回归
+
+- Tasks: T7
+- Depends on: Iteration 001, 002
+- Stable result: 全量分批回归 0 failed（M19 配方：批内 `--test-threads=1`、批间串行、逐批计数、覆盖对账），端到端场景表（proposal S1–S24 的 CLI 判定行）全部通过。
+- Verification boundary: **全量档**。分级理由：本 change 触及跨模块公共面——catalog 行格式新增尾段（数据格式）与 DDL 计划公共臂（公共规则›验证 预算情形 1），全量套件分批执行按 `.agents/runbooks/m19-batched-full-regression.md`；受影响回归集（新增测试与改动模块共享目标）先行。端到端单独成类：四条拒绝 + 自增重启链 + 系统表查询经 `rtsql` 二进制真实入口，断言退出码与输出文本。
+- Diagnostic boundary: 失败按批定位；批内失败先单独复核再整批复核（Runbook 失败处理）；与改动无关的失败不修，按纪律记录并停止。
+- Non-goals: bench 对比、真机/网络面验证。
+
+### 增补 Iteration 处置路径（goal G2）
+
+实施或 Review 中发现的实质缺陷：先由 experience-recorder 在主仓库登记（ISS 编号），再以**增补 Iteration**（后继全局编号 004+，主题含 ISS 编号）并入本 change 解决，不新建独立 fix change。增补 Iteration 展开时按依赖顺序插入 Map 并通过 Gate 2；已交接 Cycle 不改写。同域缺陷优先并入当前未完成 Iteration 增补 repair item；是否需要增补 Iteration 以「现有执行依据能否覆盖修复」为准（公共规则›Iteration 与 Cycle 线程）。
+
+## RTM（Requirement → Task → First Test）
+
+| Requirement | Task | First Test |
+|---|---|---|
+| R1 聚合 OVER 拒绝 | T1 | `tests/aggregate_extension_test.rs::aggregate_over_is_named_rejected`（S1 RED） |
+| R2 SERIAL 拒绝 | T2 | `tests/planner_test.rs::serial_column_type_is_named_rejected`（S4 RED） |
+| R3 IDENTITY 拒绝 | T2 | `tests/planner_test.rs::generated_identity_is_named_rejected`（S5/S6 RED） |
+| R4 TEMP TABLE 拒绝 | T3 | `tests/planner_test.rs::create_temp_table_is_named_rejected`（S7/S8 RED） |
+| R5 BLOB PK 拒绝 | T4 | `tests/decimal_blob_test.rs::blob_primary_key_is_rejected`（改写自合同测试，RED） |
+| R6 DECIMAL PK 拒绝 | T4 | `tests/decimal_blob_test.rs::decimal_primary_key_is_rejected`（改写，RED） |
+| R7 AUTOINCREMENT 生效 | T5 | `tests/auto_increment_test.rs::autoincrement_pk_allocates_distinct_values`（S11 RED） |
+| R8 计数器恢复语义 | T5 | `tests/auto_increment_test.rs::counter_derives_from_table_max_after_reopen`（S15/S16） |
+| R9 显式值共存 | T5 | `tests/auto_increment_test.rs::explicit_values_advance_counter`（S12/S13） |
+| R10 `__tables` 可查 | T6 | `tests/system_table_test.rs::select_from_system_tables_lists_catalog_rows`（S18 RED） |
+| R11 `__columns` 可查 | T6 | `tests/system_table_test.rs::select_from_columns_lists_declared_columns`（S19 RED） |
+| R12 解析优先级与写拒绝 | T6 | `tests/system_table_test.rs::system_names_resolve_to_system_tables_and_stay_read_only`（S21/S22） |
+| G2 增补处置路径 | （流程） | tasks.md 增补路径 + 各 Cycle 停止条件；无代码先行测试 |
+
+First Test 名称在 Act 建立测试时可按文件内既有命名风格微调，映射关系不变即满足 RTM。
+
+## 平衡审计
+
+- Iteration 000：四个拒绝面共用同一验证形态（计划期负路径 + 零副作用断言）与同一诊断域（planner），合计工作量适中；拆开会各缺稳定结果（「静默声明收口」是一句可验收的话），不拆。
+- Iteration 001：单一功能（自增）纵穿 planner→catalog→executor 三层，验证面（持久化、恢复、回滚、共存）内聚；与 000 分开的理由是稳定结果不同（拒绝面 vs 生效面）且存在同文件顺序依赖，合并会形成双结果 Iteration。
+- Iteration 002：读面功能，改动面与 001 不相交；单独成 Iteration 保有独立验收（S18–S22）与诊断域。
+- Iteration 003：纯验证轮，稳定结果 = 全量回归通过；与 002 合并会让功能 Iteration 背负全量档验证预算，档位切换语义混乱，不合并。
+- 首个 Iteration 不承载整个 change（Map 四轮）；每 task 只归属一个 Iteration；依赖只指向同或更早 Iteration。
