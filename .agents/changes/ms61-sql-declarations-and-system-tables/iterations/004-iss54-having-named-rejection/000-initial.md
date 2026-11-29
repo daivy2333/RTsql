@@ -140,6 +140,51 @@ None。（Plan Review 已记录的 F10 为非阻塞 finding，不在本 Cycle �
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
-（Plan 填写）
+**Findings**
+
+独立检查完成：完整阅读 `3d4f49d` 全量 diff（3 文件 +156/−2：cycle 文件 Act Response 段、`src/parser/planner/query.rs` +10、`tests/aggregate_test.rs` +95），Act Response 声明与代码逐项核对一致；派发四项重点全部核实。HEAD 即 `3d4f49d`、工作区干净，Act 验证结论产生后覆盖代码无变化。
+
+核查①守卫单点性——成立：全 src 恰两处 HAVING 拒绝消息（新守卫 `query.rs:2503-2506` 与既有无 FROM `:3298-3301`）；`aggregate.rs` 与 `error.rs` 零触碰（diff stat 只有 3 文件）；非聚合臂（`:2862` 起）确认不消费 `select.having`——静默忽略的结构性成因与关闭均成立。守卫条件与 Task Definition 逐字一致（`!has_aggregates && select.having.is_some()` → ParseError 42601，句式沿无 FROM 同族）。
+
+核查②覆盖与优先级——成立：`has_aggregates` 赋值 `:1857` 先于守卫 `:2503`，守卫紧贴 `:2509` 聚合分支之前为单点，非聚合臂全覆盖；全部消费形态经同一 `build_query`——子查询 `subquery.rs:53/136/234`、投影标量子查询 `query.rs:564`、CTAS 源 `ddl_dml.rs:439`、INSERT SELECT 源 `ddl_dml.rs:1571`、视图声明 `ddl_dml.rs:1970`（建视图计划期拒绝，A1 语义）、顶层 `mod.rs:504`；无 FROM 形态在 `:1558-1560` 提前 return 进 `build_no_from_select`，其 `:3298-3301`「without FROM」拒绝先于新守卫（新守卫对该形态不可达），Preserve 条款「无 FROM 形态先于本守卫在既有位置拒绝」分支成立。
+
+核查③对照断言与零回归——成立：S26 对照 1（聚合 HAVING 过滤 → 1 行 `3`）与对照 2（聚合 OVER HAVING → 42601、OVER+aggregate 文案）均在 diff 内且与 Iteration 000 拒绝面一致；守卫对聚合查询结构性 no-op（条件含 `!has_aggregates`），聚合臂与 `having=None` 路径代码零变化。验证结论沿用（公共规则›验证，来源 `3d4f49d` Act Response，覆盖未变化）：T8 RED（`rows [[1],[2],[3]]` 三行静默返回）→ GREEN aggregate_test 20/0；受影响回归批 8 目标 240 passed 0 failed（aggregate_extension 40/0 与 Iteration 000 沿用结论计数一致、planner 112/0 与 e2e 27/0 与 002 批一致）；CLI 真实入口两形态 42601 EXIT=3、聚合对照 `[[3]]` EXIT=0；`cargo build --bin rtsql` 无代码警告。本 Review 未重跑任何已通过验证。
+
+核查④偏差分类——四项均正确、全部非实质：
+
+1. 行号漂移——**现状变化**（Plan Context 基于 `3cce00b`，实施于 `48c8fb3`，其间 F1 修复 `eb3887c` 使 query.rs 移位）：Act 按符号重定位，本 Review 实测符号与结构同 Investigation Facts 一致；分类正确。
+2. 回归批构成——实为**澄清非偏差**：Plan 原文以「实际含 having/group_by 断言的文件为准」，本 Review 逐文件实测 Plan 括注 grep 额外命中的四 `group_*` 文件（group_commit_protocol/group_recovery/group_statement_matrix/group_tx_session）各 0 处 HAVING/GROUP BY（事务组域），排除正确、构成恰为 Plan 点名的 8 目标。
+3. 无 FROM 优先级——**现状变化（既有合同验证）**：读码确认提前 return 先于守卫、拒绝在 `build_no_from_select` 既有位置；两形态均为计划期 42601 点名，非实质。分类正确。
+4. First test 断言扩容——**Act 偏离（有利方向）**：First test 最低面 3 组断言，实际 9 组（S25 三形态 + 四消费形态 + S26 两对照）；扩容执行的是 A1 映射（「子查询、CTAS 源与视图声明同面点名（T8）」归本用例承载），无任何断言弱化或移除，非放水。分类正确。
+
+非阻塞 Minor finding（新证据，记录不修复）：
+
+- **F11**：Act Gate 3 自检「`select.having` 消费点全仓复核恰两处」的清点口径欠精确——src 内 `select.having` 触点实为四处：新守卫 `:2503`、聚合臂 `:2766`、无 FROM `:3298`、`src/parser/placeholder.rs:427` 占位符重写 walker。walker 对 having 与 selection/group_by/window/qualify 等子句统一做 `walk_expr` 表达式变换，非语义消费点，不构成第二检查点或第二静默通道；「守卫前置后无第二静默通道」结论在消费点语义下成立。
+- **F12**：A2 第三面「`HavingNonAggregatedReference`（58000）保持（T8 回归断言）」的断言面映射过宽——该面在 First test 最低面（Plan 自定）与实际用例中均无直接断言，全测试套件亦无直接触发该拒绝臂的既有用例（最接近的 `aggregate_output_shape_test.rs:110` 是 GROUP BY 键解析面非拒绝面；`pg_messages_test.rs:159` 的 58000 是 Io 映射）。属 Plan 遗漏（A2 措辞）而非 Act 偏离：Act 恰按 First test 执行。行为保持由结构事实保证——唯一产出点 `aggregate.rs:172` 在 `build_having` 聚合臂内（守卫对 `has_aggregates==true` no-op）、`aggregate.rs`/`error.rs` 本 Cycle 零触碰、`build_having` 通道由 aggregate_extension_test 整批（40/0 批内重跑）覆盖、`error.rs:219` 单元映射未变。Acceptance 实质（零回归）满足。R13/S26 需求面（proposal 场景表）仅点名两对照，均已直接断言。
+
+**Acceptance Gaps**
+
+（无——A1 成立：守卫覆盖裸/OVER/GROUP BY 三形态与子查询/CTAS/INSERT SELECT/视图声明四消费形态，计划期 42601 点名、Error 变体即零行，CLI 真实入口同面（沿用 Act 端到端记录）；A2 成立：两对照直接断言 + OVER 面与 `build_having` 通道结构零触碰（F12 第三面按结构事实与批内 GREEN 判满足）；A3 成立：T8 GREEN 20/0 + 受影响回归批 240/0 沿用，计数与前序 Iteration 沿用结论一致；Invariants 逐项核对成立——拒绝在任何计划节点装配之前（守卫位于 `:2503`、分支 `:2509`）、`error.rs` 词表未改（复用 ParseError 变体）、Iteration 000 OVER 两检查点未触碰、串行执行、无身份机制或判定层、ISS56 为既有登记候选非新发现。）
+
+**Evidence**
+
+- 完整 diff：`git diff 48c8fb3..3d4f49d`（3 文件逐一阅读）；关键位置独立取证——守卫块 `query.rs:2503-2506`、`has_aggregates` `:1857`、分支 `:2509`、聚合臂消费 `:2766`、非聚合臂 `:2862` 起、无 FROM 提前 return `:1558-1560` 与拒绝 `:3298-3301`、全 src HAVING 拒绝消息恰两处、`placeholder.rs:427` walker 语义、`ddl_dml.rs:439/1571/1970` 与 `subquery.rs:53/136/234`、`query.rs:564` 消费路径、四 `group_*` 测试文件 0 处 HAVING/GROUP BY、`aggregate_test.rs` helper（open_db/exec/rows/error_msg）存在、既有 `test_group_by_strict_non_aggregated_column`（`:262`，GROUP BY 严格面）与 `test_having_count`/`test_having_filters_all` 未变。
+- 验证结论沿用（公共规则›验证）：Act Response 验证段第 1–5 条全部真实运行记录，本 Review 未重跑任何已通过验证；HEAD 与结论产生时同一提交，覆盖未变化。
+
+**Follow-up Decision**
+
+接受：既有 Acceptance 全部满足，四项偏差分类正确且全部非实质，两项新增 Minor finding（F11/F12）不阻塞、无需当前 Cycle 修复、无需 rework/replan（公共规则›迭代 Review 分类：只有不阻塞 Acceptance 的 Minor finding → accepted）。F10（002 Review 记录的 EXPLAIN 包裹写 + 系统名文案族）维持非阻塞不修复，处置由用户决定。
+
+**Iteration Plan Update**
+
+（无——Map 不变：执行序 002→004→005→006→003。）
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/005-iss55-generated-computed-column-named-rejection/000-initial.md`（Status: ready，Gate 2 PASS 于 Iteration 002 Review 展开时确立，本 Review 核验文件在位无需再展开；003 的展开归后继 Review。）act 下一执行 Cycle：005
