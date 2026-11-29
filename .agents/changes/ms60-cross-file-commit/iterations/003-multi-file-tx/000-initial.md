@@ -163,9 +163,11 @@ PASS（2026-11-29）。计划审查逐项通过：无 TBD/TODO（参与注册表
 
 - Status: reported
 
+本 Response 为当前 Cycle 的最新完整快照：包含前轮 T8–T10 实施交付与本次恢复修复轮（Plan Review Follow-up Decision R1–R3，`Review Result: pending`、无后继 Cycle 下的当前 Cycle 修复）。前轮文件批 B1–B15 验证记录经 Plan Review 独立检查自相矛盾（阻塞 finding），已按 R1 以既定配方整系列重跑——本 Response 验证表的文件批记录为重跑后的唯一权威记录，批表全部数字来自本次实际切分与运行；T8–T10 实现与测试交付面零变化（修复轮唯一产品文件改动为 R2 纯注释）。
+
 ### 实际改动
 
-产品代码（diff @ 本 Cycle 提交，基点 `ede3304`）：
+产品代码（对基点 `ede3304` 的 git diff numstat 实测）：
 
 - `src/database.rs`（+324/−…）：
   - 参与注册表：字段 `in_tx_participants: Arc<Mutex<HashMap<u64, Vec<InTxParticipant>>>>`（主 tx id 键、会话内内存）；`InTxParticipant{db: Arc<Database>, tx_id}`；`in_tx_participant_tx_id`（按 `Arc::ptr_eq` 查询）、`register_in_tx_participant`（幂等登记——每逻辑事务每文件一个）、`take_in_tx_participants`（取出即清册，T9 消费点）。
@@ -174,14 +176,15 @@ PASS（2026-11-29）。计划审查逐项通过：无 TBD/TODO（参与注册表
   - 守卫组合面（T9，004 消费机制）：`MultiFileImplicitTxGuard::arm/disarm`（per-db `ImplicitTxGuard` 组合封装；析构逐文件登记 → 各文件下一触发点既有回收路径中止）；`#[cfg_attr(not(test), allow(dead_code))]`（本轮仅单元测试消费，`table_stats_snapshot` 先例）。
   - 收敛等待助手 `wait_group_members_resolved`（`database.rs` 顶层私有——活跃集轮询是既有可观察锚点，非专用协议字段或判定层）。
   - 单元测试 2 例：注册表语义（登记幂等/按库查询/取出清册/跨主事务键隔离）、守卫组合面（析构登记→回收中止、disarm 不登记）。
-- `src/pipeline.rs`（+167/−…）：
+- `src/pipeline.rs`（+127/−49，其中前轮 T8 面 +122/−45、修复轮 R2 注释 +5/−4）：
   - `attached_write_in_tx_rejection` → `dml_write_target`（复用优先：目标提取 match 原样保留为助手，0A000 错误面随 R3 行为变更解除，孤儿不留）。
   - `execute_stage_in_tx_routed` :1327 拒绝点 → 参与开启点：`dml_write_target` 命中路由 → `open_or_reuse_participant`（未登记 → 目标库 `transaction_manager.begin()` + 主库注册表登记；已登记 → 复用同一参与 tx id），先于源求值/执行器构造；只读拒绝（25006）仍先于本点；语句失败返回 Err、参与事务保持活跃（解释注记 1）。
   - `_` 通用臂 tx id 分流：附加写目标 → 执行器以参与 tx id 构造、快照传 `None`（主库派生快照对象不进入附加文件执行器构造——D10）；主库目标与纯读语句维持主 tx id + 主库快照（RR 主路径零变化）。
   - 扫描臂参与快照（5 臂：Scan/DataScan/IndexScan/IndexScanAll/IndexRangeScan）：`participant_scan_snapshot`——命中路由且该库已登记参与时按参与库自身 `statement_snapshot(Some(参与 tx id))` 解析（RR 下 `None` 与现状一致；RC 下修复主库 tx id 误用并交付读己之写）；未命中 `.or(snapshot)` 维持穿线现状。
   - `materialize_insert_select_source` 增 `reader_tx_id: Option<u64>` 参数（显式事务调用方传主 tx id 作注册表查询键——参与文件的源扫描臂据此按参与库解析快照；auto-commit 传 `None` 行为不变）；`InsertSelect` 主库目标臂语义不变（物化快照仍取主库 `statement_snapshot(Some(tx_id))`，归一后递归回 `_` 臂由参与开启点处理目标）。
+  - 〔修复轮 R2，Review Minor M1〕`:1413-1416` InsertSelect 臂注释同步：「显式事务内**主库目标**的 INSERT SELECT」改为「主库与附加目标共用本臂」，「附加目标（0A000）拒绝已在本函数顶部完成」改为「附加写目标已在顶部参与开启点开启/复用参与事务，0A000 拒绝面已随 R3 解除；只读（25006）拒绝仍在顶部、先于源求值」——两处过期声称清零（ISS48 同型漂移面）。纯注释（git diff 逐行 `//` 开头，零代码语义变化，不适用先行测试）。
 - `src/transaction/group.rs`（+5/−1）：`abort_member` `pub(crate)`（T9 组回滚复用既有中止路径；签名与语义零改动）。T7 原语（`commit_group`/unwind/暂停点/检查通道）零改动。
-- `src/cli/**`、`src/network/**`、`src/wal/**`（含 checkpoint.rs、位点格式、记录类型）：零改动（git diff 确认）。
+- `src/cli/**`、`src/network/**`、`src/wal/**`（含 checkpoint.rs、位点格式、记录类型）：零改动（git diff 确认；修复轮后复核仍为空）。
 
 测试：
 
@@ -197,18 +200,21 @@ PASS（2026-11-29）。计划审查逐项通过：无 TBD/TODO（参与注册表
 3. **T8 CLI 用例的退出丢弃段在 T9 GREEN 落地**：`attached_dml_in_active_tx_reads_own_writes_and_rolls_back_at_exit` 的「重开两文件无该写」断言依赖 `Database::rollback` 组回滚（T9(b) 面，T8 的 Forbidden 明确排除组接线）——T8 完成时该用例 18/19（lib 两用例 + 未重写用例全绿，退出丢弃段 RED 为计划内形态），T9 GREEN 时同命令全绿。GREEN condition 按计划在 T9 达成。
 4. **lib 用例块作用域**（重开断言段）：主库注册表持有附加库 `Arc` 克隆，`close` 不释放文件锁——重开前需实例与注册表同块 drop（既有 `routed_write_rejections_carry_sqlstate` 块作用域先例）。非实质：测试夹具形态。
 5. **守卫组合面 `#[cfg_attr(not(test), allow(dead_code))]`**：机制本轮仅单元测试消费（消费点 004），非测试构建免 dead-code（clippy all-targets 0 告警前提）——`table_stats_snapshot` 既有先例。非实质。
-6. **B6 首跑输出管道截断**：15 文件批首次采集时 12 binaries 中 2 个的 result 行因管道缓冲丢失（12→10）——完整复跑 exit 0、12/12 全 ok、111 passed / 0 failed。按「复核通过按通过处理」记录首跑异常原因（采集管道，非测试失败）。
+6. **前轮文件批记录失真与本轮重跑**：原偏差 6（B6 首跑采集截断、完整复跑确认）属前轮文件批系列——该轮批表记录经 Plan Review 独立检查自相矛盾（规模标注合计 176≠N=178、九组首末文件对边界重构证明实际切分非等分规则、ISS48 见证锚点失实；归因疑似批配额中断续跑后的记录重建失真），整体不沿用。修复轮按 Follow-up Decision R1 以既定配方整系列重跑并重建记录：一次完成、无 failed、无采集异常（逐批 `test result:` 行数=文件数，15 批全数一致），前轮的 B6 采集异常不存在于当前记录。
 
 ### 自检
 
 - 需求符合：T8 Required (a)–(g) 逐项有测试见证（参与开启/复用、读己之写 RR+RC、主库/非参与行为不变、DDL/CTAS 与事务内拒绝族保留〔`existing_attached_ddl_and_ctas_rejections`、`ctas/index/alter/truncate` 既有面随全量批全绿〕、只读 25006 优先级不变、语句失败参与事务保持活跃〔解释注记 1——失败语句报错后同会话继续〕、注册表登记面就位）；T9 Required (a)–(h) 逐项有测试见证（组提交记录面/收敛/同会话可见、组回滚、S7 三退出路径 stderr 文案与 exit 码不变、组解决先于 close、S9 形态、R12 见证、错误清册 + 尽力中止、守卫机制）；T10 (a)–(d) 矩阵全绿。Invariants 逐项核对：单文件空路径逐字节（R12 见证 + 全量）、ISS45–48 零回退（`param_binding_test` 28 例随 B9 批全绿 + 网络批全绿）、旧格式兼容与协议字节不变（`src/wal/` 零 diff）、D10 tx-id 空间独立（RC 见证用例固化 + 执行器 tx id 分流）、组协议合同不变（T7 矩阵 10 例零改动全绿）、语句级失败语义镜像主库、CLI 零改动、收敛等待不改提交结论（超时仍 Ok——S10 用例实际走过满界路径）。
 - Gate 3 修复记录：T8 lib 用例 DatabaseLocked（块作用域修复，偏差 4）；T9 RC 用例行序笔误与 throwaway 列数笔误（测试内修正）；clippy dead-code 2 条（偏差 5 处理）；fmt 差异（rustfmt 应用后复检 0）。
 - Code quality：diff 无计划外文件（Forbidden 面 git diff 确认零触碰）；无新增警告（触及文件仅剩 `pipeline.rs:301` 基线）；无 TODO/FIXME/unimplemented 残留；测试不经错误原因通过（断言直读 WAL 文件 / 查询结果 / 活跃集 / exit 码 / stderr 文案——无判定层、无身份机制）。
+- 修复轮 Gate 3/4：R2 diff 逐行核实为纯注释（零代码语义）；触及文件 clippy all-targets 复核退出码 0（`src/pipeline.rs` 仅 `:301` 基线 1 条）、fmt `--check`（skip_children）0 差异、残留 grep 无输出。R1 批记录自洽三查：①切分清单拼接与执行时点 `ls tests/*.rs | sort` diff 为空（不重不漏）；②逐批实际 `Running tests/…` 二进制集合与批清单 diff 为空（15 批全空——执行面与记录一致）；③逐批 `test result:` 行数=批文件数（合计 178=178，无测试二进制静默缺漏）。R3：摘要合计改为逐批实和（2200，前轮 ≈2236 系转抄失真）、ISS48 见证锚点改为实际所在批 B9（B9 日志 `Running tests/param_binding_test.rs` 与其后 28 passed 结果行直接见证）。
 - change 结构自检：tasks.md 状态与实际一致（Iteration 003 T8–T10 本 Cycle 交付，Act 不更新全局状态）；design 与已实现行为一致（D2 组提交分流、D10 tx-id 独立、R2 回滚机制文、D11 原语消费）；Iteration/Cycle 文件齐全（`iterations/003-multi-file-tx/000-initial.md`）；`Review Result` 保持 `pending`（Act 不填写 Plan Review）。
 
 ### 验证
 
-全部串行（`-j 2` / `--test-threads=1`）、当次真实运行；执行顺序按 Iteration Plan：T8 RED → 实现 → T8 GREEN → T9 RED → 实现 → T9 GREEN → T10 书写即 GREEN → 质量门（先于测试批）→ B0 → 文件批 B1–B15。
+全部命令串行（`-j 2` / `--test-threads=1`），完成声明基于真实运行。前轮执行顺序按 Iteration Plan：T8 RED → 实现 → T8 GREEN → T9 RED → 实现 → T9 GREEN → T10 书写即 GREEN → 质量门（先于测试批）→ B0 → 文件批。修复轮执行顺序：R2 注释同步 → 触及文件质量门复核 → 文件批 B1–B15 按 M19 等分规则整系列重跑（B01 批日志 `Compiling rtsql` + `Finished` 确认测试二进制自当前源重编重链——全量结论产生于最终代码状态）。
+
+沿用边界（Follow-up Decision 授权，注明来源）：T8–T10 定向批与既有见证批、B0、质量门、残留检查的首轮结果在 `8d61a37` 同代码状态真实运行且记录自洽（Plan Review Evidence 节逐项核对），沿用不重跑；`8d61a37` 之后唯一代码差异为 R2 纯注释（行为零变化，触及面复核 0）。文件批 B1–B15 前轮记录自相矛盾、不沿用（重跑情形：结论与证据矛盾）——下表 B1–B15 行为修复轮重跑的当次真实结果。
 
 | 验证 | 命令/方式 | 实际结果 |
 |---|---|---|
@@ -220,28 +226,28 @@ PASS（2026-11-29）。计划审查逐项通过：无 TBD/TODO（参与注册表
 | T9 原语零回退 | `group_commit_protocol_test` + `group_recovery_test` | 10+5 全 0 failed（T7/T4 已接受矩阵零改动） |
 | T10 GREEN | `cargo test -j 2 --test group_statement_matrix_test -- --test-threads=1` | 7 passed / 0 failed（书写即绿；S10 收敛等待满 5s 有界轮询符合预期形态） |
 | 守卫/注册表单元 | `cargo test -j 2 --lib --bins -- --test-threads=1`（过滤运行确认） | `in_tx_participant_registry_register_query_take`、`multi_file_implicit_tx_guard_registers_on_drop_and_reclaims` 各 1 passed |
-| clippy 门 | `cargo clippy -j 2 --offline --locked --all-targets --message-format=short` | 退出码 0；触及文件仅剩 `pipeline.rs:301` 基线 1 条（计划允许保留） |
-| fmt 门 | `rustfmt --check --edition 2021 --config skip_children=true <触及 7 文件>` | 首查有差异 → rustfmt 应用 → 复检 0 差异（先于测试批执行） |
-| 残留检查 | `grep -rn 'TODO\|FIXME\|unimplemented' <触及文件>` | 无输出 |
-| B0 lib/bins 批 | `cargo test -j 2 --lib --bins -- --test-threads=1` | 556 passed / 0 failed / 1 ignored（基线 554 + 新增 2 单元——计数上行达标） |
-| 文件批 B1 | 11 文件（aggregate_extension…cache_perf） | exit 0，149 passed / 0 failed |
-| 文件批 B2 | 11 文件（catalog_bounded…cross_db_query） | exit 0，270 passed / 0 failed / 2 ignored |
-| 文件批 B3 | 12 文件（crypto_off…derived_scan_alias） | exit 0，139 passed / 0 failed |
-| 文件批 B4 | 12 文件（diagnostics…drop_table_free） | exit 0，135 passed / 0 failed |
-| 文件批 B5 | 12 文件（e2e…group_by_expr） | exit 0，182 passed / 0 failed |
-| 文件批 B6 | 12 文件（group_commit_protocol…import_input_surface） | exit 0，111 passed / 0 failed（首跑采集截断，完整复跑确认——偏差 6） |
-| 文件批 B7 | 12 文件（index_key…ms53_copy_measure） | exit 0，88 passed / 0 failed |
-| 文件批 B8 | 12 文件（mvcc_abort…readonly_session） | exit 0，85 passed / 0 failed |
-| 文件批 B9 | 12 文件（recover…subquery_alias_binding） | exit 0，134 passed / 0 failed（001 基点既有失败 ISS48 所在批——修复后首个全绿确认） |
-| 文件批 B10 | 12 文件（subquery…tx_statement） | exit 0，238 passed / 0 failed |
-| 文件批 B11 | 12 文件（update…btree_merge 等） | exit 0，84 passed / 0 failed |
-| 文件批 B12 | 12 文件 | exit 0，167 passed / 0 failed |
-| 文件批 B13 | 12 文件 | exit 0，158 passed / 0 failed |
-| 文件批 B14 | 12 文件 | exit 0，162 passed / 0 failed |
-| 文件批 B15 | 10 文件（N=178 尾批） | exit 0，98 passed / 0 failed |
-| 覆盖对账 | `ls tests/*.rs` 178 与各批 `--test` 清单 comm 对账 | missing 0 / extra 0 / duplicate 0 |
+| clippy 门 | `cargo clippy -j 2 --offline --locked --all-targets --message-format=short`（前轮 @ `8d61a37` 沿用；修复轮 R2 后触及文件复核当次运行） | 两轮退出码均 0；修复轮复核 `src/pipeline.rs` 仅 `:301` 基线 1 条（计划允许保留）、无新告警 |
+| fmt 门 | `rustfmt --check --edition 2021 --config skip_children=true`（前轮触及 7 文件 @ `8d61a37` 沿用；修复轮 R2 后触及文件复核当次运行） | 前轮首查有差异 → 应用 → 复检 0 差异；修复轮复核 0 差异 |
+| 残留检查 | `grep -rn 'TODO\|FIXME\|unimplemented' <触及文件>`（前轮 @ `8d61a37` 沿用；修复轮触及文件复核当次运行） | 两轮均无输出 |
+| B0 lib/bins 批 | `cargo test -j 2 --lib --bins -- --test-threads=1`（沿用 @ `8d61a37`——Follow-up Decision：记录自洽、与当前代码差异仅 R2 纯注释，不重跑） | 556 passed / 0 failed / 1 ignored（基线 554 + 新增 2 单元——计数上行达标） |
+| 文件批 B1 | 11 文件（`aggregate_extension_test`…`cache_perf_test`，字典序位置 1–11） | exit 0，149 passed / 0 failed / 0 ignored |
+| 文件批 B2 | 11 文件（`catalog_bounded_read_test`…`cli_test`，位置 12–22） | exit 0，270 passed / 0 failed / 2 ignored（`cli_test` 长期 `#[ignore]` 校准/诊断 2 例） |
+| 文件批 B3 | 12 文件（`composite_index_lifecycle_test`…`database_file_lock_test`，位置 23–34） | exit 0，139 passed / 0 failed / 0 ignored |
+| 文件批 B4 | 12 文件（`datetime_function_test`…`diagnostics_facade_test`，位置 35–46） | exit 0，135 passed / 0 failed / 0 ignored |
+| 文件批 B5 | 12 文件（`diagnostics_statement_test`…`expression_e2e_test`，位置 47–58） | exit 0，182 passed / 0 failed / 0 ignored |
+| 文件批 B6 | 12 文件（`file_header_test`…`import_input_surface_test`，位置 59–70） | exit 0，111 passed / 0 failed / 0 ignored |
+| 文件批 B7 | 12 文件（`index_key_encoding_evaluation_test`…`join_reorder_test`，位置 71–82） | exit 0，88 passed / 0 failed / 0 ignored |
+| 文件批 B8 | 12 文件（`join_test`…`mvcc_record_test`，位置 83–94） | exit 0，85 passed / 0 failed / 0 ignored |
+| 文件批 B9 | 12 文件（`mvcc_tombstone_visibility_test`…`pg_integration_test`，位置 95–106） | exit 0，134 passed / 0 failed / 0 ignored（`param_binding_test` 28 例绿——ISS48 关闭的运行见证，锚点=实际所在批） |
+| 文件批 B10 | 12 文件（`pg_messages_test`…`pushdown_test`，位置 107–118） | exit 0，238 passed / 0 failed / 0 ignored |
+| 文件批 B11 | 12 文件（`query_memory_test`…`result_consumption_test`，位置 119–130） | exit 0，84 passed / 0 failed / 0 ignored |
+| 文件批 B12 | 12 文件（`runtime_test`…`sort_merge_join_test`，位置 131–142） | exit 0，167 passed / 0 failed / 0 ignored |
+| 文件批 B13 | 12 文件（`sort_test`…`sync_loader_test`，位置 143–154） | exit 0，158 passed / 0 failed / 0 ignored |
+| 文件批 B14 | 12 文件（`table_alias_resolution_test`…`version_chain_test`，位置 155–166） | exit 0，162 passed / 0 failed / 0 ignored |
+| 文件批 B15 | 12 文件（`view_test`…`write_type_conformance_test`，位置 167–178） | exit 0，98 passed / 0 failed / 0 ignored |
+| 覆盖对账 | 三重核对（以执行时实测清单为基准）：①切分清单拼接 vs `ls tests/*.rs | sort` diff 为空；②逐批实际 `Running tests/…` 二进制集合 vs 批清单，15 批 diff 全空；③批后 `ls` 复核不变 + 逐批 `test result:` 行数=文件数 | missing 0 / extra 0 / duplicate 0（178 文件各出现恰好一次、全部实际运行） |
 
-全量合计：B0 556 + B1–B15 逐批合计 ≈ 2,236 passed，**各批 failed 0——ISS48 修复后首个全量全绿基线在本 Iteration 建立**（001 B9 基点既有失败已由 002 修复，本次运行确认）；批切分执行时点重算 N=178 → 2×11 + 13×12 + B0（与规划时点一致）；`param_binding_test` 28 例绿（B9 批）为 ISS48 关闭的运行见证。
+批切分与合计（R1/R3 修正后，全部数字来自本次实际切分与运行）：执行时点 `ls tests/*.rs | sort` 实测 **N=178**；文件批数 `B = ceil(178/12) = 15`——前 `(B×12−N)=2` 批各 11 文件、其余 13 批各 12 文件（2×11 + 13×12 = 178，每批落在 M19 的 8–12 区间），+ B0（`--lib --bins`）共 16 批，批间严格串行、批内 `--test-threads=1`。文件批合计 **2200 passed / 0 failed / 2 ignored**（逐批实和 149+270+139+135+182+111+88+85+134+238+84+167+158+162+98 = 2200；前轮摘要「≈ 2,236」与逐批实和不符，R3 已修正）。全量合计 = B0 556/0/1 + 文件批 2200/0/2 = **2756 passed / 0 failed / 3 ignored，各批 failed 0——ISS48 修复后首个全量全绿基线在本 Iteration 建立**（R1 重跑当次真实运行；001 B9 基点既有失败已由 002 修复，本运行确认）。目标口径：180 个测试目标（178 个 `tests/*.rs` 文件 + `--lib` + `--bins`）；`test result:` 摘要行文件批 178 条 + B0 2 条 = 180 条——两口径各自成立（M19 runbook）。ignored 3 = B0 lib/bins 1 例 + B2 `cli_test` 2 例（长期 `#[ignore]` 校准/诊断用例，与基线记录口径一致）。`param_binding_test` 28 例绿在 B9（字典序位置 95–106 段，实际所在批）为 ISS48 关闭的运行见证。
 
 ### Experience Candidates
 

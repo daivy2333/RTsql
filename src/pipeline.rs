@@ -1410,10 +1410,11 @@ pub async fn execute_stage_in_tx_routed(
             sqlstate: Some("0A000".to_string()),
         }),
         PhysicalPlan::InsertSelect(node) => {
-            // MS20-T02 Iter001（design D4）：显式事务内**主库目标**的 INSERT
-            // SELECT——只读（25006）与附加目标（0A000）拒绝已在本函数顶部
-            // 完成（先于源求值）。物化沿用会话事务的语句级快照（自身未提交
-            // 写可见），插入复用该 tx_id，不另开提交点。
+            // MS20-T02 Iter001（design D4）：显式事务内的 INSERT SELECT——主库
+            // 与附加目标共用本臂（MS60 Iter003 T8：附加写目标已在顶部参与开
+            // 启点开启/复用参与事务，0A000 拒绝面已随 R3 解除；只读（25006）
+            // 拒绝仍在顶部、先于源求值）。物化沿用会话事务的语句级快照（自身
+            // 未提交写可见），插入复用该 tx_id，不另开提交点。
             let snapshot = database.statement_snapshot(Some(tx_id)).await;
             let rows = match materialize_insert_select_source(
                 database,
