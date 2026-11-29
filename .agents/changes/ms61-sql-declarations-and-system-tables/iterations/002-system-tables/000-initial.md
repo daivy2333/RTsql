@@ -202,4 +202,53 @@ None（Persisted Evidence Mode: none，未创建 Evidence 目录；全量档回�
 
 - Review Result: pending
 
-（Plan 填写）
+**Findings**
+
+独立检查方式：完整阅读 `c4ff6b1` 全量 diff（8 文件：tuple.rs / lifecycle.rs / executor/mod.rs / pipeline.rs / query.rs / system_scan.rs / system_table_test.rs / Cycle 文件），逐一核对 Act Response 声明与代码；Act 已报告且覆盖未失效的验证结论直接沿用（来源：本 Cycle Act Response 验证段——受影响回归批 9 目标 317 passed 0 failed、计划回归批 112/14/27/39、CLI 端到端 S18/S19/S20 真实入口全过），本 Review 未重跑。发现一处测试未覆盖面的行为偏离，按公共规则›验证 的异常定向审计条款补两条 CLI 实测（非重跑既有验证）。
+
+阻塞 finding：
+
+- **F1（阻塞；Plan 遗漏）写目标豁免分类漏列三个 DDL 写形态——Invariants「写路径计划期拒绝面与现状逐字节同文案同 SQLSTATE」被破坏**。根因：Plan Context 调查事实只列了 `extract_all_table_names` 的 Insert/Update/Delete/Query/Explain/CTAS 臂，漏列该函数实际存在的 `CreateIndex`/`AlterTable`/`Truncate` 三臂（产物 `vec![TableRef::new(name)]`，均为写目标 ref）；Task Definition T6-b 豁免清单随之只含 INSERT/UPDATE/DELETE；Act 按执行依据实现 `_ => 0`，**无 Act 偏离**。后果：`ALTER TABLE __tables …`、`TRUNCATE __tables`、`CREATE INDEX … ON __tables` 的表 ref 被当作读源拦截 → 虚拟注册成功 → 计划成功 → 拒绝点从计划期移到执行期。定向审计实测（c4ff6b1 二进制 vs master 二进制（2026-11-28 build，先于本 change 全部代码）临时文件库对照，各 exit 3）：
+  - `TRUNCATE __tables`：现状计划期 `Table '__tables' not found`（42P01）→ 现执行期 `Execution error: reserved table name: __tables (cannot be used by user tables)`（`src/storage/error.rs:137`，无 sqlstate）。
+  - `ALTER TABLE __tables ADD COLUMN x INT`：现执行期 `internal error: ADD COLUMN ended before reporting a result`（`src/executor/alter_table.rs:101`——`alter_add_column` 对缺表失败后 oneshot 发送端被丢弃，rx 关闭误报 Internal）。无持久化副作用：探针库完好、系统表仍只读（SELECT/COUNT 复核正常）。
+  - `CREATE INDEX idx1 ON __tables(name)`：现执行期 `Execution error: table not found: __tables`（无 sqlstate）。
+  - 既有 Acceptance A3 的枚举面（INSERT/UPDATE/DELETE + CREATE TABLE/VIEW）不受影响——探针对照 INSERT 计划期 42P01 保持；被破坏的是 Invariants 通用条款与 Objective 的写路径同面声明，构成阻塞。
+
+非阻塞 findings（逐项核实）：
+
+- **F2（偏差 1，非实质，核实通过）**：`register_table` 拦截在 pipeline 层，`PlanBuilder` 单独不可达该接缝；`plan_stage` 公开面驱动的观察面（计划形状、表名、无 DataScan/IndexScan）与 First test 意图等价。
+- **F3（偏差 2，已闭合，核实通过）**：守卫臂投影接管正确——无 WHERE 守卫臂 `scan_node.projection = proj_or_empty.clone()`（query.rs:2474）接管换臂本会携带的裁剪；ORDER BY 时 `proj_or_empty` 为空（query.rs:2158 `sort_due` 分支）且 `SortNode` 持 `projection: sort_projection`（query.rs:3092），Sort 求值后按 SELECT 清单裁剪——与 DataScan 换臂路径同语义，act 自检抓到的全列行逃逸确实闭合；OR/下推两形态 `FilterNode` 自带 `projection: proj_or_empty`（query.rs:2392/2420）无需同改，act 判断正确。
+- **F4（偏差 3，非实质，核实通过）**：`src/parser/planner/mod.rs:25` `use crate::storage::page_format::ColumnType` 确认 `set_table_column_types` 参数为 page_format 侧；`String(255)` 载荷被全部消费点按变体匹配忽略，行为面无差。
+- **F5（偏差 4，核实通过——非测试放水）**：两处断言修正均属既有契约——DEFAULT 字面量渲染语义在 Implementation Guidance 与镜像源 `lifecycle.rs::sql_literal`（String→单引号+`''` 转义）明载；CTAS 收口 `Ok(SqlOutcome::AffectedRows(count))`（pipeline.rs:1261，物化行数）是既有契约。产品行为与执行依据一致，修正的是测试作者笔误。
+- **F6（偏差 5/6，核实通过）**：`write_targets_keep_plan_time_rejection` 改前绿与 First test 括注一致（同一可观察面经 get_table 缺表臂）；行号漂移按符号定位，非实质。
+- **F7（换臂覆盖完备性，核实通过并强化）**：全仓 grep `PhysicalPlan::DataScan(DataScanNode {` 构造恰**五**处——query.rs 三处（2404/2433/2459）均有 `is_system_catalog_name` 守卫；pipeline.rs 两处对系统名**不可达**：2889（`read_rows`）先经 `load_table_meta` 失败早退才构造计划；3760（`scan_analyze_rows`）仅由 `execute_analyze` 可达，`build_analyze` 要求 `self.tables.get` 命中而 `__tables` 永不被注册（extract 无 Analyze 臂 → 计划期 TableNotFound 保持）。act「恰三处」陈述对可达换臂点成立，本 Review 补齐两处不可达构造点的可达性论证。
+- **F8（Minor 遗留①②，分类正确）**：CTE 同名遮蔽是 MS25 语句作用域对一切名字的通用既有语义（非系统表特有、非本 change 引入）；`pk_column` 对无显式 PK 基表透传目录隐式首列名（诚实于 catalog）。按公共规则›记录边界（Minor finding 不登记 Issue）分类正确，记录质量合格（CLI 取证在案）。
+- **F9（新鲜度与单源，核实通过）**：执行器每次语句执行在 `create_executor_from_plan` 内构造、`scan()` 构造期物化当前 catalog（计划缓存只缓存计划不缓存执行器）——A4 建表后第二跑多一行确由执行期取行保证（CLI S20 跨进程 2→3 行 + 单元 `read_combinations_and_freshness` 双路径）；类型名词表单源（`sql_name` 唯一权威、cli 转发）；DEFAULT 字面量渲染为 executor 侧**语义镜像**而非共享函数——design D8 明载「字面量渲染在 executor 侧实现，不依赖 cli 模块」，与镜像语义逐项一致（NULL/TRUE/FALSE/数值原样/String 单引号转义/Blob `X'hex'`/日期族单引号包裹）。
+
+**Acceptance Gaps**
+
+- Gap-1（来自 F1，阻塞）：Invariants「写路径计划期拒绝面与现状逐字节同文案同 SQLSTATE」对 `ALTER TABLE __tables`、`TRUNCATE __tables`、`CREATE INDEX … ON __tables` 三形态不成立（证据见 Findings F1 的对照实测）。A1–A6 逐项成立（Act Response 对照 + 本 Review 独立核对代码、测试与探针）；Iteration 的六项 Acceptance 枚举未被破坏，被破坏的是 Invariant 通用条款。
+
+**Evidence**
+
+- 沿用（未重跑）：Act Response 验证段全部结论——T6-a 改前 GREEN 与改后复跑、T6-b/T6-c RED/GREEN 序列、受影响回归批 9 目标 317 passed 0 failed、CLI 端到端 S18/S19/S20。独立阅读完整 diff 后未发现与上述结论矛盾的代码证据。
+- 本 Review 定向审计（测试未覆盖面，两条对照实测，非重跑既有验证）：临时文件库 `rtsql new` + 三形态 CLI 调用，c4ff6b1 二进制与 master 二进制（先于本 change）输出对照——现状三形态均计划期 `Table '__tables' not found`（42P01），c4ff6b1 三形态均执行期错误（TRUNCATE → reserved table name、ALTER → internal error、CREATE INDEX → table not found，均无 sqlstate）；探针库完整性复核（SELECT/COUNT 正常、无持久化副作用）。
+- 代码证据：`extract_all_table_names` 的 CreateIndex/AlterTable/Truncate 三臂（pipeline.rs）；`build_alter_table`/`build_truncate` 的 `self.tables.get` 防御臂注释「pipeline 通道下缺失在 register_table 即被点名拒绝」；`build_analyze` 的 `self.tables.get…TableNotFound`；query.rs 三守卫臂与 `proj_or_empty`/`SortNode.projection` 路径；system_scan.rs 行构建与投影；tests/system_table_test.rs 六用例断言面。
+
+**Follow-up Decision**
+
+修复仍受当前执行依据约束（Invariant 已规定正确终态、T6-b Targets/Preserve 已含该 seam 与「写目标 TableNotFound 文案与 42P01」、修复是既有测试文件断言增补 + 单函数分类扩展），按公共规则›Iteration 与 Cycle 线程 保持 `pending`，要求 Act 在**当前 Cycle** 修复，不创建后继 Cycle、不修改 Iteration Map：
+
+- **Repair 目标**：`src/pipeline.rs::register_table` 的 `write_target_refs` 分类把 `Statement::CreateIndex {..}`、`Statement::AlterTable {..}`、`Statement::Truncate {..}` 三形态计为写目标（与 Update/Delete 同 `usize::MAX` 臂——三形态产物只含写目标 ref、无读源，豁免后不存在应拦截的读源），恢复三形态计划期 TableNotFound（42P01）与现状逐字节同面。不触碰 `extract_all_table_names`（T6-b Forbidden 保持）。
+- **先行测试**：`tests/system_table_test.rs::write_targets_keep_plan_time_rejection` 增补三形态断言（经 `plan_stage` 断言 `Err` 且 sqlstate 42P01、message 前缀 `Table '__tables' not found`，与既有 INSERT/UPDATE/DELETE 断言同形）。先运行观察 RED：现状三形态 `plan_stage` 返回 `Ok(plan)`（计划成功），断言失败即 RED。
+- **GREEN condition**：新增断言绿 + `cargo test --test system_table_test -- --test-threads=1` 全绿 + 受影响回归批（同批 9 目标）0 failed + `cargo build --bin rtsql` 无新警告。无需新增 CLI 端到端场景（计划期拒绝面由计划级断言直接锁定，S21 既有 CLI 面不变）。
+- **Stop when**：豁免扩展需要改动 `extract_all_table_names`，或三形态中任一被发现携带读源 ref 需要逐 ref 区分——返回 Plan。
+- 修复完成后：Act 覆盖 Act Response 为当前 Cycle 最新完整快照（保留已验证结论的沿用注记），Plan 重新 Review 后再定终态。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None
