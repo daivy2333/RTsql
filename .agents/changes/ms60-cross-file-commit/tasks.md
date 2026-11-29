@@ -2,7 +2,7 @@
 
 - 状态：已闭合，Gate 2 已通过（2026-11-29 初次规划，autopilot goal 注入授权）。
 - 需求与场景：`proposal.md`。设计：`design.md`。
-- 当前展开的 Iteration：002（ISS48 修复增补轮，`iterations/002-iss48-fix/000-initial.md`，ready，2026-11-29 展开——M23 + 用户 goal 常设规则授权，见「Gate 记录」增补行）。000 已完成（T1 + T2-R1 双 Cycle accepted，`Review Result: accepted` 见 `iterations/000-initial/001-rework.md`）；001 已完成（Cycle 000 accepted，`Review Result: accepted` 见 `iterations/001-wal-foundation/000-initial.md` Plan Review）。003–004 保留在本 Map，未展开。
+- 当前展开的 Iteration：003（显式多文件事务与取消联动，`iterations/003-multi-file-tx/000-initial.md`，ready，2026-11-29 展开——autopilot goal 注入授权，见该 Cycle「Gate 2 Readiness」）。000 已完成（T1 + T2-R1 双 Cycle accepted，`Review Result: accepted` 见 `iterations/000-initial/001-rework.md`）；001 已完成（Cycle 000 accepted，`Review Result: accepted` 见 `iterations/001-wal-foundation/000-initial.md` Plan Review）；002 已完成（T14 accepted，`Review Result: accepted` 见 `iterations/002-iss48-fix/000-initial.md` Plan Review）。004 保留在本 Map，未展开。
 - Split signal 处置（MS60 条目「提交协议需要先改预写日志格式时，先拆出基础阶段」已触发——前置分析 WAL 节结论）：Iteration Map 以 WAL 基础阶段（001）先于表露阶段（003、004）；跨文件提交与调用方操作用同一组崩溃、取消测试判断（S13 与 S2 共用注入机制），I099 不拆后续里程碑；替换内建操作无点名项，交付面为空（proposal A8，Split signal「增加操作先交付」）。
 
 ## 任务清单
