@@ -13,9 +13,43 @@
 //! - ColumnNarrowing: tx_id + table_name + removed_column_index + new_column_count
 //!   （change 2026-10-25-ms37-defect-ledger-closure Iteration 006 / Cycle 000：
 //!   窄化意图的事务作用域记录——随该事务的 `CommitTxn` 同一次持久化落地）
+//! - GroupPrepare: group_id + tx_id + primary_path
+//! - GroupDecision: group_id + verdict + participants + timestamp
+//!   （change ms60-cross-file-commit Iteration 001 / Cycle 000（T3）：组协议
+//!   的两阶段记录——新类型**追加**，既有 `0x01`–`0x0A` 的编码与语义零改动）
 
 use crate::storage::RowId;
 use std::fmt;
+
+/// 组决议判定（D7 载荷布局：1 字节，`1` = commit，`2` = abort）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GroupVerdict {
+    Commit = 1,
+    Abort = 2,
+}
+
+impl GroupVerdict {
+    /// 解析判定字节。未知值按版本门槛语义拒绝（`InvalidRecordType`）——
+    /// 已知记录类型但未知载荷方言，与类型白名单同一门槛形态：未来版本写入
+    /// 的新判定值在旧二进制上显式失败，不静默错读。
+    fn from_u8(value: u8) -> Result<Self, WalError> {
+        match value {
+            1 => Ok(GroupVerdict::Commit),
+            2 => Ok(GroupVerdict::Abort),
+            _ => Err(WalError::InvalidRecordType(value)),
+        }
+    }
+}
+
+impl fmt::Display for GroupVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GroupVerdict::Commit => write!(f, "commit"),
+            GroupVerdict::Abort => write!(f, "abort"),
+        }
+    }
+}
 
 /// WAL 记录类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +68,12 @@ pub enum WalRecordType {
     /// （T6）：窄化意图记录——新类型**追加**，既有 `0x01`–`0x09` 的编码与语义
     /// 零改动。
     ColumnNarrowing = 0x0A,
+    /// change ms60-cross-file-commit Iteration 001 / Cycle 000（T3）：组准备
+    /// 记录——参与者把未决事务登记到主库协调的两阶段协议。新类型**追加**，
+    /// 既有 `0x01`–`0x0A` 的编码与语义零改动。
+    GroupPrepare = 0x0B,
+    /// 组决议记录——协调者落盘的两阶段终局判定。
+    GroupDecision = 0x0C,
 }
 
 impl TryFrom<u8> for WalRecordType {
@@ -51,6 +91,8 @@ impl TryFrom<u8> for WalRecordType {
             0x08 => Ok(WalRecordType::CommitTxn),
             0x09 => Ok(WalRecordType::AbortTxn),
             0x0A => Ok(WalRecordType::ColumnNarrowing),
+            0x0B => Ok(WalRecordType::GroupPrepare),
+            0x0C => Ok(WalRecordType::GroupDecision),
             _ => Err(WalError::InvalidRecordType(value)),
         }
     }
@@ -107,6 +149,29 @@ pub enum WalRecord {
         /// 窄化**后**的列数。
         new_column_count: u32,
     },
+    /// change ms60-cross-file-commit Iteration 001 / Cycle 000（T3）：
+    /// **组准备**——参与者侧两阶段协议的准备登记。参与者恢复时据此识别
+    /// 「已准备未决」的事务并按主库 WAL 决议判定（R4）。
+    GroupPrepare {
+        tx_id: u64,
+        /// 协调者分配的组 id（会话内单调，A13）。
+        group_id: u64,
+        /// 主库数据库文件路径（决议查询的目标，`with_extension("wal")` 即
+        /// 主库 WAL）。
+        primary_path: String,
+    },
+    /// **组决议**——协调者侧两阶段协议的终局判定，落于主库 WAL。主库自身
+    /// 恢复不消费它（D8）；参与者恢复按 `group_id` 查询。
+    GroupDecision {
+        group_id: u64,
+        /// 终局判定。
+        verdict: GroupVerdict,
+        /// 参与者事务 id 清单（信息性——tx id 空间按库独立，参与者匹配只
+        /// 按 `group_id`）。
+        participants: Vec<u64>,
+        /// 决议时间戳（毫秒）。
+        timestamp: u64,
+    },
 }
 
 impl WalRecord {
@@ -123,6 +188,8 @@ impl WalRecord {
             WalRecord::CommitTxn { .. } => WalRecordType::CommitTxn,
             WalRecord::AbortTxn { .. } => WalRecordType::AbortTxn,
             WalRecord::ColumnNarrowing { .. } => WalRecordType::ColumnNarrowing,
+            WalRecord::GroupPrepare { .. } => WalRecordType::GroupPrepare,
+            WalRecord::GroupDecision { .. } => WalRecordType::GroupDecision,
         }
     }
 
@@ -139,6 +206,9 @@ impl WalRecord {
             WalRecord::CommitTxn { tx_id, .. } => *tx_id,
             WalRecord::AbortTxn { tx_id } => *tx_id,
             WalRecord::ColumnNarrowing { tx_id, .. } => *tx_id,
+            WalRecord::GroupPrepare { tx_id, .. } => *tx_id,
+            // 非事务生命周期记录：`Checkpoint` 先例。
+            WalRecord::GroupDecision { .. } => 0,
         }
     }
 
@@ -329,6 +399,29 @@ impl WalRecord {
                 data.extend_from_slice(&removed_column_index.to_le_bytes());
                 data.extend_from_slice(&new_column_count.to_le_bytes());
             }
+            WalRecord::GroupPrepare {
+                tx_id,
+                group_id,
+                primary_path,
+            } => {
+                data.extend_from_slice(&group_id.to_le_bytes());
+                data.extend_from_slice(&tx_id.to_le_bytes());
+                serialize_string(&mut data, primary_path);
+            }
+            WalRecord::GroupDecision {
+                group_id,
+                verdict,
+                participants,
+                timestamp,
+            } => {
+                data.extend_from_slice(&group_id.to_le_bytes());
+                data.push(*verdict as u8);
+                data.extend_from_slice(&(participants.len() as u32).to_le_bytes());
+                for tx_id in participants {
+                    data.extend_from_slice(&tx_id.to_le_bytes());
+                }
+                data.extend_from_slice(&timestamp.to_le_bytes());
+            }
         }
 
         data
@@ -485,6 +578,70 @@ impl WalRecord {
                     new_column_count,
                 })
             }
+            WalRecordType::GroupPrepare => {
+                // body: group_id(8B) + tx_id(8B) + primary_path_len(2B) + path
+                if buf.len() < 16 {
+                    return Err(WalError::IncompleteRecord);
+                }
+                let group_id = u64::from_le_bytes([
+                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                ]);
+                let tx_id = u64::from_le_bytes([
+                    buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+                ]);
+                let (primary_path, _consumed) = read_string(&buf[16..])?;
+                Ok(WalRecord::GroupPrepare {
+                    tx_id,
+                    group_id,
+                    primary_path,
+                })
+            }
+            WalRecordType::GroupDecision => {
+                // body: group_id(8B) + verdict(1B) + count(4B)
+                //       + count×tx_id(8B each) + timestamp(8B)
+                if buf.len() < 13 {
+                    return Err(WalError::IncompleteRecord);
+                }
+                let group_id = u64::from_le_bytes([
+                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                ]);
+                let verdict = GroupVerdict::from_u8(buf[8])?;
+                let count = u32::from_le_bytes([buf[9], buf[10], buf[11], buf[12]]) as usize;
+                let participants_end = 13 + count * 8;
+                if buf.len() < participants_end + 8 {
+                    return Err(WalError::IncompleteRecord);
+                }
+                let mut participants = Vec::with_capacity(count);
+                for index in 0..count {
+                    let base = 13 + index * 8;
+                    participants.push(u64::from_le_bytes([
+                        buf[base],
+                        buf[base + 1],
+                        buf[base + 2],
+                        buf[base + 3],
+                        buf[base + 4],
+                        buf[base + 5],
+                        buf[base + 6],
+                        buf[base + 7],
+                    ]));
+                }
+                let timestamp = u64::from_le_bytes([
+                    buf[participants_end],
+                    buf[participants_end + 1],
+                    buf[participants_end + 2],
+                    buf[participants_end + 3],
+                    buf[participants_end + 4],
+                    buf[participants_end + 5],
+                    buf[participants_end + 6],
+                    buf[participants_end + 7],
+                ]);
+                Ok(WalRecord::GroupDecision {
+                    group_id,
+                    verdict,
+                    participants,
+                    timestamp,
+                })
+            }
         }
     }
 }
@@ -565,6 +722,29 @@ impl fmt::Display for WalRecord {
                     tx_id, table_name, removed_column_index, new_column_count
                 )
             }
+            WalRecord::GroupPrepare {
+                tx_id,
+                group_id,
+                primary_path,
+            } => {
+                write!(
+                    f,
+                    "GroupPrepare(tx={}, group={}, primary={})",
+                    tx_id, group_id, primary_path
+                )
+            }
+            WalRecord::GroupDecision {
+                group_id,
+                verdict,
+                participants,
+                timestamp,
+            } => {
+                write!(
+                    f,
+                    "GroupDecision(group={}, verdict={}, participants={:?}, ts={})",
+                    group_id, verdict, participants, timestamp
+                )
+            }
         }
     }
 }
@@ -586,6 +766,14 @@ pub enum WalError {
     AuthFailed,
     /// Redo 阶段失败（上下文含表名或 tx_id；K05 显式化，不再静默吞错）
     RedoFailed(String),
+    /// 组决议不可判定（change ms60-cross-file-commit Iteration 001 / Cycle
+    /// 000（T4），R4/A12）：主库 WAL 缺失、读取 I/O 错误、帧损坏或密封认证
+    /// 失败——参与者打开显式失败，点名组 id 与主库路径，不静默单边判定。
+    GroupDecisionUnavailable {
+        group_id: u64,
+        primary_path: String,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for WalError {
@@ -598,6 +786,14 @@ impl std::fmt::Display for WalError {
             WalError::ChecksumMismatch => write!(f, "WAL record CRC32 checksum mismatch"),
             WalError::AuthFailed => write!(f, "authentication failed"),
             WalError::RedoFailed(msg) => write!(f, "WAL redo failed: {}", msg),
+            WalError::GroupDecisionUnavailable {
+                group_id,
+                primary_path,
+                reason,
+            } => write!(
+                f,
+                "group {group_id} decision unavailable (primary WAL: {primary_path}): {reason}"
+            ),
         }
     }
 }
@@ -760,5 +956,144 @@ mod tests {
         let (deserialized, consumed) = WalRecord::deserialize(&serialized).unwrap();
         assert_eq!(consumed, serialized.len());
         assert_eq!(record, deserialized);
+    }
+
+    // change ms60-cross-file-commit Iteration 001 / Cycle 000（T3）：组协议
+    // 记录的字节级 RED 用例——按 D7 细化布局手工拼帧（不引用新变体名即编
+    // 译成立）：`deserialize_with_lsn` 成功、类型字节/tx_id 符合预期、重序
+    // 列化与原帧逐字节相等。
+
+    #[test]
+    fn group_prepare_frame_bytes_roundtrip() {
+        // body: group_id(8B LE) + tx_id(8B LE) + primary_path_len(2B LE) + path
+        let mut body = Vec::new();
+        body.extend_from_slice(&7u64.to_le_bytes());
+        body.extend_from_slice(&42u64.to_le_bytes());
+        body.extend_from_slice(&4u16.to_le_bytes());
+        body.extend_from_slice(b"m.db");
+
+        // 帧: [lsn 8B LE][type 1B][len 4B LE][body][crc32 4B LE]
+        let lsn: u64 = 0x0B_0A_09_08_07_06_05_04;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&lsn.to_le_bytes());
+        frame.push(0x0B);
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&body);
+        frame.extend_from_slice(&crc32fast::hash(&frame).to_le_bytes());
+
+        let (got_lsn, record, consumed) = WalRecord::deserialize_with_lsn(&frame).unwrap();
+        assert_eq!(got_lsn, lsn);
+        assert_eq!(consumed, frame.len());
+        assert_eq!(record.record_type() as u8, 0x0B);
+        assert_eq!(record.tx_id(), 42);
+        // 重序列化与原帧逐字节相等（D7 布局的字节级见证）
+        assert_eq!(record.serialize_with_lsn(lsn), frame);
+    }
+
+    #[test]
+    fn group_decision_frame_bytes_roundtrip() {
+        // body: group_id(8B LE) + verdict(1B) + count(4B LE)
+        //       + count×tx_id(8B LE each) + timestamp(8B LE)
+        let mut body = Vec::new();
+        body.extend_from_slice(&7u64.to_le_bytes());
+        body.push(1); // verdict = commit
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&42u64.to_le_bytes());
+        body.extend_from_slice(&43u64.to_le_bytes());
+        body.extend_from_slice(&999u64.to_le_bytes());
+
+        let lsn: u64 = 0x0C_0B_0A_09_08_07_06_05;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&lsn.to_le_bytes());
+        frame.push(0x0C);
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&body);
+        frame.extend_from_slice(&crc32fast::hash(&frame).to_le_bytes());
+
+        let (got_lsn, record, consumed) = WalRecord::deserialize_with_lsn(&frame).unwrap();
+        assert_eq!(got_lsn, lsn);
+        assert_eq!(consumed, frame.len());
+        assert_eq!(record.record_type() as u8, 0x0C);
+        // 非事务生命周期记录：`Checkpoint` 先例，`tx_id()` 返回 0
+        assert_eq!(record.tx_id(), 0);
+        assert_eq!(record.serialize_with_lsn(lsn), frame);
+    }
+
+    // 变体级 roundtrip（构造枚举值比对）——随实现同批补入。
+
+    #[test]
+    fn test_group_record_type_slots() {
+        assert_eq!(
+            WalRecordType::try_from(0x0B).unwrap(),
+            WalRecordType::GroupPrepare
+        );
+        assert_eq!(
+            WalRecordType::try_from(0x0C).unwrap(),
+            WalRecordType::GroupDecision
+        );
+        // 版本门槛语义：0x0D+ 仍显式拒绝。
+        assert!(WalRecordType::try_from(0x0D).is_err());
+    }
+
+    #[test]
+    fn test_group_prepare_variant_roundtrip() {
+        let record = WalRecord::GroupPrepare {
+            tx_id: 42,
+            group_id: 7,
+            primary_path: "/tmp/primary.db".to_string(),
+        };
+        let serialized = record.serialize();
+        let (deserialized, consumed) = WalRecord::deserialize(&serialized).unwrap();
+        assert_eq!(consumed, serialized.len());
+        assert_eq!(record, deserialized);
+
+        let (lsn, with_lsn, used) =
+            WalRecord::deserialize_with_lsn(&record.serialize_with_lsn(77)).unwrap();
+        assert_eq!(lsn, 77);
+        assert_eq!(used, record.serialize_with_lsn(77).len());
+        assert_eq!(with_lsn, record);
+    }
+
+    #[test]
+    fn test_group_decision_variant_roundtrip() {
+        let record = WalRecord::GroupDecision {
+            group_id: 7,
+            verdict: GroupVerdict::Commit,
+            participants: vec![42, 43, 44],
+            timestamp: 1234,
+        };
+        let serialized = record.serialize();
+        let (deserialized, consumed) = WalRecord::deserialize(&serialized).unwrap();
+        assert_eq!(consumed, serialized.len());
+        assert_eq!(record, deserialized);
+        assert_eq!(record.tx_id(), 0);
+
+        let abort = WalRecord::GroupDecision {
+            group_id: 9,
+            verdict: GroupVerdict::Abort,
+            participants: vec![1],
+            timestamp: 2,
+        };
+        let (lsn, with_lsn, _) =
+            WalRecord::deserialize_with_lsn(&abort.serialize_with_lsn(5)).unwrap();
+        assert_eq!(lsn, 5);
+        assert_eq!(with_lsn, abort);
+
+        // 载荷方言版本门槛：未知判定字节显式拒绝。
+        let mut body = Vec::new();
+        body.extend_from_slice(&7u64.to_le_bytes());
+        body.push(3);
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&5u64.to_le_bytes());
+        frame.push(0x0C);
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&body);
+        frame.extend_from_slice(&crc32fast::hash(&frame).to_le_bytes());
+        assert_eq!(
+            WalRecord::deserialize_with_lsn(&frame).unwrap_err(),
+            WalError::InvalidRecordType(3)
+        );
     }
 }

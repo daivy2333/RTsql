@@ -1,4 +1,4 @@
-use crate::database::Database;
+use crate::database::{Database, ImplicitTxGuard, OperationContext};
 use crate::diagnostics::{
     close_stage, finish_delivered_rows, note_first_delivered_row, open_stage, record_stage,
     stage_instant, Module, Summary,
@@ -27,6 +27,7 @@ use crate::transaction::Snapshot;
 use sqlparser::ast::{Expr, ObjectType, Query, SetExpr, Statement, TableFactor, TableWithJoins};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -76,6 +77,13 @@ impl AttachRoute {
 
     pub fn db_for_alias(&self, alias: &str) -> Option<&Arc<Database>> {
         self.dbs.get(alias)
+    }
+
+    /// MS60 Iter004（T12）：别名 → 附加库句柄的只读快照（pub(crate)）——CALL
+    /// 计划臂经此把路由别名表克隆进 `CallNode.route_dbs`（操作上下文的附加
+    /// 解析面）。克隆全 `Arc`，无深拷贝。
+    pub(crate) fn dbs_snapshot(&self) -> HashMap<String, Arc<Database>> {
+        self.dbs.clone()
     }
 }
 
@@ -313,6 +321,19 @@ async fn plan_stage_impl(
                 record_measured_submetric(Module::Pipeline, "table_metadata_lookup", start);
             }
             plan_builder.build_plan(stmt).map_err(PlanFailure::from)
+        }
+        // MS60 Iter004（T12/D12）：CALL 专用臂——操作注册表快照注入（计划期
+        // 名字/arity 检查）+ 路由别名表快照回填（操作上下文的附加解析面）。
+        // CALL 恒不进 plan cache（非 `Statement::Query`，且本臂不经通用臂的
+        // cache put 路径）。
+        Statement::Call(_) => {
+            let mut plan_builder = PlanBuilder::new();
+            plan_builder.set_operations(database.operations_snapshot());
+            let mut plan = plan_builder.build_plan(stmt).map_err(PlanFailure::from)?;
+            if let PhysicalPlan::Call(node) = &mut plan {
+                node.route_dbs = route.map(|route| route.dbs_snapshot());
+            }
+            Ok(plan)
         }
         _ => {
             let table_lookup_start = submetric_start();
@@ -555,6 +576,7 @@ pub async fn execute_stage_routed(
             let rows = match materialize_insert_select_source(
                 database,
                 &node.source,
+                None,
                 snapshot,
                 routed,
                 &budget,
@@ -574,6 +596,95 @@ pub async fn execute_stage_routed(
                 }
             };
             Box::pin(execute_stage_routed(database, normalized, routed)).await
+        }
+        // MS60 Iter004（T12/D12）：auto-commit CALL 编排臂——回收 → begin 主库
+        // → 主库守卫（DML 臂同型）→ 操作注册表取出 handler → 构造上下文运行
+        // → 成功 `database.commit`（单文件既有路径；多文件写入时
+        // `commit_dispatch` 按参与注册表现状分流组提交——T13 验收面）+
+        // 全守卫解除 + AffectedRows(写行计数)；失败 `database.rollback`
+        //（组回滚现状分流自动生效）+ 守卫解除（回滚失败保持登记）+ 原错误
+        // 返回。CALL future 在 await 点被丢弃 → 守卫析构登记 → 下一触发点
+        // 既有回收路径中止（R9 放弃回收沿既有机制）。
+        PhysicalPlan::Call(node) => {
+            // 回收先于本语句的隐式事务（DML 臂同序——被放弃的上一条隐式
+            // 语句必须在下一条写语句之前完成回滚）。
+            if let Err(reclaim_err) = database.reclaim_abandoned_implicit_transactions().await {
+                return Err(SqlError {
+                    message: format!("Reclaim failed: {}", reclaim_err),
+                    sqlstate: None,
+                });
+            }
+            let tx = database.transaction_manager.begin().await;
+            let tx_id = tx.id();
+            let mut guard = database.implicit_tx_guard(tx_id);
+            let handler = match database.operation_handler(&node.name) {
+                Some(entry) => entry.handler,
+                None => {
+                    // 计划与执行之间注册表不可达（防御性兜底——同一次打开
+                    // 无删除面，正常流不可达）：语句失败收口。
+                    let aborted = database
+                        .transaction_manager
+                        .abort(tx, &database.buffer_pool, &HashMap::new())
+                        .await
+                        .is_ok();
+                    if aborted {
+                        guard.disarm();
+                    }
+                    return Err(SqlError {
+                        message: format!("operation '{}' is not registered", node.name),
+                        sqlstate: Some(
+                            crate::parser::PlanError::UndefinedOperation(String::new())
+                                .sqlstate()
+                                .to_string(),
+                        ),
+                    });
+                }
+            };
+            let write_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let guards: Arc<std::sync::Mutex<Vec<ImplicitTxGuard>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let armed_participants: Arc<std::sync::Mutex<Vec<Arc<Database>>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let context = OperationContext {
+                database: Arc::new(database.clone()),
+                route_dbs: node.route_dbs.clone(),
+                main_tx_id: tx_id,
+                budget: budget.clone(),
+                guards: guards.clone(),
+                armed_participants,
+                arm_participants: true,
+                write_count: write_count.clone(),
+            };
+            let run_result = (handler)(context, node.args.clone()).await;
+            match run_result {
+                Ok(()) => match database.commit(tx).await {
+                    Ok(()) => {
+                        guard.disarm();
+                        for participant_guard in guards.lock().unwrap().iter_mut() {
+                            participant_guard.disarm();
+                        }
+                        Ok(SqlOutcome::AffectedRows(
+                            write_count.load(std::sync::atomic::Ordering::SeqCst),
+                        ))
+                    }
+                    Err(commit_err) => Err(SqlError {
+                        message: format!("Commit failed: {}", commit_err),
+                        sqlstate: None,
+                    }),
+                },
+                Err(operation_err) => {
+                    // 失败收口：主库 rollback（组回滚经参与注册表现状分流
+                    // 自动生效）+ 守卫解除（回滚失败保持登记——下一触发点
+                    // 重试回收）+ 原错误返回。
+                    if database.rollback(tx).await.is_ok() {
+                        guard.disarm();
+                        for participant_guard in guards.lock().unwrap().iter_mut() {
+                            participant_guard.disarm();
+                        }
+                    }
+                    Err(operation_err)
+                }
+            }
         }
         PhysicalPlan::Insert(_)
         | PhysicalPlan::Upsert(_)
@@ -757,6 +868,10 @@ pub(crate) fn readonly_rejection(db: &Database, plan: &PhysicalPlan) -> Option<S
         PhysicalPlan::Truncate(_) => "TRUNCATE",
         PhysicalPlan::CreateView(_) => "CREATE VIEW",
         PhysicalPlan::DropView(_) => "DROP VIEW",
+        // MS60 Iter004（T12）：CALL 写形状——可达面为 lib 调用方在只读打开的
+        // `Database` 上注册操作后 CALL（CLI/serve 注册表恒空 → 计划期 42883
+        // 先于本点）。
+        PhysicalPlan::Call(_) => "CALL",
         PhysicalPlan::DropTable(_) => "DROP TABLE",
         // 防御臂：新增写变体未纳入枚举时不得误拒读形状（由契约测试在
         // Plan Review 侧核对枚举完备性）。
@@ -790,34 +905,29 @@ fn is_row_producing(plan: &PhysicalPlan) -> bool {
             | PhysicalPlan::Truncate(_)
             | PhysicalPlan::CreateView(_)
             | PhysicalPlan::DropView(_)
+            // MS60 Iter004（T12）：CALL 非行产语句——显式加入白名单，否则
+            // `open_rows` 会把 CALL 当行产语句放行（违反「非行语句在副作用
+            // 之前拒绝」）。
+            | PhysicalPlan::Call(_)
             | PhysicalPlan::DropTable(_)
     )
 }
 
-/// MS20-T02（design D2）：显式事务内附加库写入拒绝——写节点的**目标**命中
-/// 本语句路由表即点名拒绝（SQLSTATE `0A000`），发生于执行器构造 / 源求值 /
-/// begin 之前。只判目标：主库目标 + 附加源的语句不受影响（`routed` 非空不
-/// 误拒主库写）；lib 路径路由表恒空，零变化。
-fn attached_write_in_tx_rejection(plan: &PhysicalPlan, routed: &RoutedTables) -> Option<SqlError> {
-    let target = match plan {
-        PhysicalPlan::Insert(n) => &n.table_name,
-        PhysicalPlan::Upsert(n) => &n.table_name,
-        // MS20-T02 Iter001：INSERT SELECT 同为写面——目标命中附加路由即拒绝，
-        // 先于源求值（守卫清单显式加臂，新变体不得逃逸）。
-        PhysicalPlan::InsertSelect(n) => &n.table_name,
-        PhysicalPlan::Update(n) => &n.table_name,
-        PhysicalPlan::Delete(n) => &n.table_name,
-        _ => return None,
-    };
-    if routed.contains_key(target) {
-        return Some(SqlError {
-            message: format!(
-                "WRITE TO ATTACHED DATABASE is not supported inside a transaction: '{target}'"
-            ),
-            sqlstate: Some("0A000".to_string()),
-        });
+/// MS60 Iter003（T8）：DML 写节点目标提取——Insert/Upsert/InsertSelect/
+/// Update/Delete 的目标表名。原显式事务附加写拒绝面（0A000，design D2）的
+/// 目标判定 match 复用为此助手：MS60 R3 行为变更本体解除该拒绝面，参与
+/// 开启点（`execute_stage_in_tx_routed`）消费同一判定，新写变体不得逃逸。
+fn dml_write_target(plan: &PhysicalPlan) -> Option<&str> {
+    match plan {
+        PhysicalPlan::Insert(n) => Some(&n.table_name),
+        PhysicalPlan::Upsert(n) => Some(&n.table_name),
+        // MS20-T02 Iter001：INSERT SELECT 同为写面——守卫清单显式加臂，
+        // 新变体不得逃逸。
+        PhysicalPlan::InsertSelect(n) => Some(&n.table_name),
+        PhysicalPlan::Update(n) => Some(&n.table_name),
+        PhysicalPlan::Delete(n) => Some(&n.table_name),
+        _ => None,
     }
-    None
 }
 
 /// MS10-T04：单结果执行路径（网络 / 显式事务）的多语句显式拒绝——
@@ -840,17 +950,27 @@ fn multi_statement_rejected(count: usize) -> SqlError {
 async fn materialize_insert_select_source(
     database: &Database,
     source: &PhysicalPlan,
+    // MS60 Iter003（T8）：显式事务调用方传入主事务 id——参与文件的源扫描臂
+    // 据此查参与注册表并按参与库自身解析快照（D10）；auto-commit 调用方传
+    // `None`（注册表恒空，行为不变）。
+    reader_tx_id: Option<u64>,
     snapshot: Option<Snapshot>,
     routed: &RoutedTables,
     budget: &SharedBudget,
 ) -> std::result::Result<Vec<Vec<Value>>, StorageError> {
-    let mut select =
-        match create_executor_from_plan(source.clone(), database, None, snapshot, routed, budget)
-            .await
-        {
-            Ok(executor) => executor,
-            Err(e) => return Err(e),
-        };
+    let mut select = match create_executor_from_plan(
+        source.clone(),
+        database,
+        reader_tx_id,
+        snapshot,
+        routed,
+        budget,
+    )
+    .await
+    {
+        Ok(executor) => executor,
+        Err(e) => return Err(e),
+    };
     let mut rows: Vec<Vec<Value>> = Vec::new();
     // MS32 Iter003（design D5）：源行在写入前整段驻留——逐行入账，峰值即
     // 全部源行；物化完成（函数返回前）整段出账：归一后的值成为计划字面
@@ -1321,12 +1441,20 @@ pub async fn execute_stage_in_tx_routed(
     if let Some(rejection) = readonly_rejection(database, &plan) {
         return Err(rejection);
     }
-    // MS20-T02（design D2）：显式事务内附加库写入点名拒绝（0A000），先于
-    // 执行器构造 / 源求值 / begin——会话事务（主库）保持活跃，由 CLI 失败
-    // 收口回滚。
-    if let Some(rejection) = attached_write_in_tx_rejection(&plan, routed) {
-        return Err(rejection);
-    }
+    // MS60 Iter003（T8）：附加写目标 → 参与事务开启点（原 0A000 拒绝面随
+    // R3 行为变更解除）。写目标命中路由即在该文件开启本逻辑事务的参与事务
+    // （每逻辑事务每文件一个：已登记即复用同一参与 tx id，跨语句存活）；
+    // 开启先于源求值 / 执行器构造（InsertSelect 臂的附加参与源扫描依赖本
+    // 登记解析参与快照）。语句失败不中止参与事务（镜像主库语句级失败语义
+    // ——`explicit_tx_survives_failed_statement` 合同）；只读拒绝（上）仍
+    // 先于本点。
+    let attached_participant_tx: Option<u64> = match dml_write_target(&plan) {
+        Some(target) => match routed.get(target) {
+            Some(entry) => Some(open_or_reuse_participant(database, tx_id, entry).await),
+            None => None,
+        },
+        None => None,
+    };
     // MS32 Iter003（design D4）：语句级预算（与 `execute_stage_routed` 同点
     // 构造——两叶子覆盖全部执行入口）。
     let budget: SharedBudget = Arc::new(QueryBudget::new(database.query_memory_limit()));
@@ -1400,18 +1528,25 @@ pub async fn execute_stage_in_tx_routed(
             sqlstate: Some("0A000".to_string()),
         }),
         PhysicalPlan::InsertSelect(node) => {
-            // MS20-T02 Iter001（design D4）：显式事务内**主库目标**的 INSERT
-            // SELECT——只读（25006）与附加目标（0A000）拒绝已在本函数顶部
-            // 完成（先于源求值）。物化沿用会话事务的语句级快照（自身未提交
-            // 写可见），插入复用该 tx_id，不另开提交点。
+            // MS20-T02 Iter001（design D4）：显式事务内的 INSERT SELECT——主库
+            // 与附加目标共用本臂（MS60 Iter003 T8：附加写目标已在顶部参与开
+            // 启点开启/复用参与事务，0A000 拒绝面已随 R3 解除；只读（25006）
+            // 拒绝仍在顶部、先于源求值）。物化沿用会话事务的语句级快照（自身
+            // 未提交写可见），插入复用该 tx_id，不另开提交点。
             let snapshot = database.statement_snapshot(Some(tx_id)).await;
-            let rows =
-                match materialize_insert_select_source(database, &node.source, snapshot, routed, &budget)
-                    .await
-                {
-                    Ok(rows) => rows,
-                    Err(e) => return Err(executor_creation_error(e)),
-                };
+            let rows = match materialize_insert_select_source(
+                database,
+                &node.source,
+                Some(tx_id),
+                snapshot,
+                routed,
+                &budget,
+            )
+            .await
+            {
+                Ok(rows) => rows,
+                Err(e) => return Err(executor_creation_error(e)),
+            };
             let normalized = match normalize_insert_select(node, rows) {
                 Ok(plan) => plan,
                 Err(message) => {
@@ -1425,16 +1560,64 @@ pub async fn execute_stage_in_tx_routed(
             // 回滚由调用方收口。
             Box::pin(execute_stage_in_tx_routed(database, normalized, tx_id, routed)).await
         }
+        // MS60 Iter004（T13/D10/D12）：显式事务内 CALL 编排臂——handler +
+        // 会话主 tx id + 主库语句快照上下文；无 begin/commit（会话事务拥有
+        // 生命周期——提交/回滚由调用方收口）。附加写目标由上下文 write_row
+        // 逐个开启参与事务（`open_or_reuse_participant`，键 = 会话 tx id——
+        // 会话 COMMIT/ROLLBACK 的组分流现状通道）；执行器只收目标库自身
+        // tx id（D10）。语句失败 → 原错误返回、事务保持活跃（S1 语义镜像
+        // ——参与注册表不清册，随会话收口）；不武装守卫（显式事务无「语句
+        // 放弃回收」语义——与两叶子 DML 臂无守卫同判，S5 取消形态的写入
+        // 随会话事务存活）。
+        PhysicalPlan::Call(node) => {
+            let handler = match database.operation_handler(&node.name) {
+                Some(entry) => entry.handler,
+                None => {
+                    return Err(SqlError {
+                        message: format!("operation '{}' is not registered", node.name),
+                        sqlstate: Some(
+                            crate::parser::PlanError::UndefinedOperation(String::new())
+                                .sqlstate()
+                                .to_string(),
+                        ),
+                    })
+                }
+            };
+            let write_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let context = OperationContext {
+                database: Arc::new(database.clone()),
+                route_dbs: node.route_dbs.clone(),
+                main_tx_id: tx_id,
+                budget: budget.clone(),
+                guards: Arc::new(std::sync::Mutex::new(Vec::new())),
+                armed_participants: Arc::new(std::sync::Mutex::new(Vec::new())),
+                arm_participants: false,
+                write_count: write_count.clone(),
+            };
+            (handler)(context, node.args.clone()).await?;
+            Ok(SqlOutcome::AffectedRows(
+                write_count.load(std::sync::atomic::Ordering::SeqCst),
+            ))
+        }
         _ => {
             // MS09 Iter000 (D4): in-transaction statements take their
             // statement-start snapshot with the transaction's own id as the
             // reader (self writes stay visible via `is_visible_self`); the
             // default RepeatableRead path stays `None`.
-            let statement_snapshot = database.statement_snapshot(Some(tx_id)).await;
+            //
+            // MS60 Iter003（T8）：附加写目标 → 执行器以参与事务 id 构造（版本
+            // 头 / WAL / record_version 落在附加文件自身，D10）；主库目标与
+            // 纯读语句维持主事务 id。附加 DML 计划无扫描子树，快照传 `None`
+            // ——主库派生的快照对象不进入附加文件执行器构造（D10）；参与文件
+            // 的扫描快照在扫描臂按参与库自身解析（`participant_scan_snapshot`）。
+            let (effective_tx_id, statement_snapshot) = match attached_participant_tx {
+                Some(participant_tx_id) => (participant_tx_id, None),
+                None => (tx_id, database.statement_snapshot(Some(tx_id)).await),
+            };
             match create_executor_from_plan(
                 plan,
                 database,
-                Some(tx_id),
+                Some(effective_tx_id),
                 statement_snapshot,
                 routed,
                 &budget,
@@ -1776,6 +1959,18 @@ pub(crate) fn materialize_params(plan: &mut PhysicalPlan, params: &[Value]) {
                             assignment.expr = UpsertValueExpr::Literal(value.clone());
                         }
                     }
+                }
+            }
+        }
+        // MS60 Iter004（T12/D12）：CALL 实参槽位物化——计划期占位 NULL 位
+        // 按槽位换成参数值（语义臂：位置 → 参数序号映射）。
+        PhysicalPlan::Call(node) => {
+            for slot in &node.param_slots {
+                if let (Some(value), Some(arg)) = (
+                    params.get(slot.param_index),
+                    node.args.get_mut(slot.position),
+                ) {
+                    *arg = value.clone();
                 }
             }
         }
@@ -2264,7 +2459,7 @@ fn plan_type_slots(plan: &PhysicalPlan) -> Vec<TypeSlot> {
         PhysicalPlan::Analyze(_) => vec![TypeSlot::Unknown; 4],
         PhysicalPlan::CreateTableAsSelect(node) => vec![TypeSlot::Unknown; node.columns.len()],
         PhysicalPlan::SingleRow => Vec::new(),
-        // 写面与 DDL：无输出列。
+        // 写面与 DDL：无输出列。MS60 Iter004：CALL 同为非行产语句。
         PhysicalPlan::Insert(_)
         | PhysicalPlan::Upsert(_)
         | PhysicalPlan::InsertSelect(_)
@@ -2277,6 +2472,7 @@ fn plan_type_slots(plan: &PhysicalPlan) -> Vec<TypeSlot> {
         | PhysicalPlan::Truncate(_)
         | PhysicalPlan::CreateView(_)
         | PhysicalPlan::DropView(_)
+        | PhysicalPlan::Call(_)
         | PhysicalPlan::DropTable(_) => Vec::new(),
     }
 }
@@ -2492,6 +2688,235 @@ fn routed_db<'a>(
     }
 }
 
+/// MS60 Iter003（T8）：附加写目标的参与事务开启/复用——未登记即在目标文件
+/// 自身事务管理器开启参与事务并登记（主库注册表）；已登记即复用同一参与
+/// tx id（每逻辑事务每文件一个，跨语句存活）。执行器资源经既有 `routed_db`
+/// 合同解析，版本头 / WAL / `record_version` 落在附加文件自身（D10）。
+async fn open_or_reuse_participant(
+    database: &Database,
+    main_tx_id: u64,
+    entry: &RoutedTable,
+) -> u64 {
+    if let Some(existing) = database.in_tx_participant_tx_id(main_tx_id, &entry.db) {
+        return existing;
+    }
+    let participant_tx = entry.db.transaction_manager.begin().await;
+    database.register_in_tx_participant(main_tx_id, entry.db.clone(), participant_tx.id());
+    participant_tx.id()
+}
+
+/// MS60 Iter003（T8）：参与文件的扫描快照解析——命中路由且该库已登记参与
+/// 时，快照取参与库自身 `statement_snapshot(Some(参与 tx id))`（RR 下为
+/// `None`——与既有主库单文件事务读现状同机制；RC 下读者为参与 tx id，读己
+/// 之写成立且主库 tx id 不进入附加文件可见性判定——D10）。未命中（非参与
+/// 文件、主库扫描、auto-commit 面）返回 `None`，调用方维持穿线现状。
+async fn participant_scan_snapshot(
+    database: &Database,
+    routed: &RoutedTables,
+    table_name: &str,
+    main_tx_id: Option<u64>,
+) -> Option<Snapshot> {
+    let main_tx_id = main_tx_id?;
+    let entry = routed.get(table_name)?;
+    let participant_tx_id = database.in_tx_participant_tx_id(main_tx_id, &entry.db)?;
+    entry.db.statement_snapshot(Some(participant_tx_id)).await
+}
+
+/// MS60 Iter004（T12/D12/D13）：操作上下文的工具集实现（A10 最小面——按当前
+/// 快照读行、经引擎写路径写行）。类型定义在 `database.rs`（lib API 导出），
+/// 实现落在本文件（写行/读行通道与执行器构造同址）。
+///
+/// 表名解析规则（事实 16）：String 形态按 `.` 分段——首段命中 `route_dbs`
+/// → 附加库（余段 join 为 local_name）；否则主库 + 全 flat 名。未路由路径
+/// （`route_dbs: None`，lib 直调）全部按主库 flat 名——带点字面主表名与
+/// `alias.table` 在运行时 String 上不可区分，首段命中别名即按附加解析
+/// （Plan Risks 在案边界）。
+impl OperationContext {
+    /// 解析 String 表名 →（库, catalog 本地名, routed 键 = flat 名）。
+    fn resolve_table(&self, table: &str) -> (Arc<Database>, String, String) {
+        let flat = table.to_lowercase();
+        if let Some(route_dbs) = &self.route_dbs {
+            let segments: Vec<&str> = flat.split('.').collect();
+            if segments.len() >= 2 {
+                if let Some(db) = route_dbs.get(segments[0]) {
+                    return (db.clone(), segments[1..].join("."), flat);
+                }
+            }
+        }
+        (self.database.clone(), flat.clone(), flat)
+    }
+
+    /// 附加目标 → 单项路由表条目（主库目标 `None`——`routed_db` 未命中回落
+    /// 同型，既有合同解析资源）。
+    fn routed_entry_for(&self, db: &Arc<Database>, local_name: String) -> Option<RoutedTable> {
+        if Arc::ptr_eq(db, &self.database) {
+            None
+        } else {
+            Some(RoutedTable {
+                db: db.clone(),
+                local_name,
+            })
+        }
+    }
+
+    /// 参与守卫武装（每文件一守卫——`Arc::ptr_eq` 去重）。仅 auto-commit
+    /// 语境调用（`arm_participants` 门控）：守卫析构 → 该文件隐式事务登记
+    /// → 下一触发点既有回收路径中止。
+    fn arm_participant_guard(&self, db: Arc<Database>, participant_tx_id: u64) {
+        let mut armed = self.armed_participants.lock().unwrap();
+        if armed.iter().any(|existing| Arc::ptr_eq(existing, &db)) {
+            return;
+        }
+        armed.push(db.clone());
+        self.guards
+            .lock()
+            .unwrap()
+            .push(db.implicit_tx_guard(participant_tx_id));
+    }
+
+    /// 经引擎写路径写一行——`InsertExecutor` 全门在线（日期 coerce、FLOAT
+    /// 升格、NOT NULL、键位类型门、PK 重复、UNIQUE、一般类型门照常上抛，
+    /// 零副作用拒绝语义不变）。
+    ///
+    /// 列数门在本层（事实 19）：`InsertExecutor` 逐行 zip schema（宽度不足
+    /// 截断）且 `pk_index` 直索引（越界）——先取表元数据校验行宽，不符点名
+    /// 拒绝（文案镜像 `insert_count_error` 形态）。
+    pub async fn write_row(
+        &self,
+        table: &str,
+        row: Vec<Value>,
+    ) -> std::result::Result<(), SqlError> {
+        let (db, local_name, routed_key) = self.resolve_table(table);
+        let table_meta = db
+            .table_manager
+            .get_table(&local_name)
+            .await
+            .map_err(|_| SqlError {
+                message: format!("Table '{}' not found", local_name),
+                sqlstate: Some(
+                    crate::parser::PlanError::TableNotFound(local_name.clone())
+                        .sqlstate()
+                        .to_string(),
+                ),
+            })?;
+        let expected = table_meta.columns.len();
+        if row.len() != expected {
+            return Err(SqlError {
+                message: format!(
+                    "CALL write to '{}' expects {} values, got {}",
+                    local_name,
+                    expected,
+                    row.len()
+                ),
+                sqlstate: None,
+            });
+        }
+        // 附加写目标：参与开启/复用（键 = 语句主 tx id，T8 机制）+ auto-commit
+        // 语境的参与守卫；执行器只收目标库自身的 tx id（D10——主库派生对象
+        // 不进入附加文件执行器构造）。
+        let mut routed = RoutedTables::new();
+        let effective_tx_id = if Arc::ptr_eq(&db, &self.database) {
+            self.main_tx_id
+        } else {
+            let entry = RoutedTable {
+                db: db.clone(),
+                local_name: local_name.clone(),
+            };
+            let participant_tx_id =
+                open_or_reuse_participant(&self.database, self.main_tx_id, &entry).await;
+            if self.arm_participants {
+                self.arm_participant_guard(db.clone(), participant_tx_id);
+            }
+            routed.insert(routed_key.clone(), entry);
+            participant_tx_id
+        };
+        let plan = PhysicalPlan::Insert(InsertNode {
+            table_name: routed_key,
+            columns: Vec::new(),
+            values: vec![row],
+            param_slots: Vec::new(),
+        });
+        let mut executor = create_executor_from_plan(
+            plan,
+            &self.database,
+            Some(effective_tx_id),
+            None,
+            &routed,
+            &self.budget,
+        )
+        .await
+        .map_err(executor_creation_error)?;
+        let mut written = 0u64;
+        loop {
+            match executor.next().await {
+                Ok(Some(ExecResult::AffectedRows(count))) => written += count,
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => return Err(executor_creation_error(e)),
+            }
+        }
+        self.write_count.fetch_add(written, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// 按当前语句快照读一个表的全部可见行——DataScan 臂 + 既有扫描臂快照
+    /// 穿线：已参与文件按参与库自身快照解析（`participant_scan_snapshot`，
+    /// 读己之写）、未参与附加文件维持主快照穿线（003 事实 8 现状口径）、
+    /// 主库按语句主 tx id 语句视图（RR `None` 与两叶子同源解析）。
+    pub async fn read_rows(&self, table: &str) -> std::result::Result<Vec<Vec<Value>>, SqlError> {
+        let (db, local_name, routed_key) = self.resolve_table(table);
+        let mut routed = RoutedTables::new();
+        if let Some(entry) = self.routed_entry_for(&db, local_name.clone()) {
+            routed.insert(routed_key.clone(), entry);
+        }
+        let table_meta = load_table_meta(&routed, &self.database, &routed_key)
+            .await
+            .map_err(|_| SqlError {
+                message: format!("Table '{}' not found", routed_key),
+                sqlstate: Some(
+                    crate::parser::PlanError::TableNotFound(routed_key.clone())
+                        .sqlstate()
+                        .to_string(),
+                ),
+            })?;
+        let columns = table_meta
+            .columns
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let plan = PhysicalPlan::DataScan(DataScanNode {
+            table_name: routed_key,
+            columns,
+            predicate: None,
+            scan_cap: None,
+            projection: Vec::new(),
+        });
+        let snapshot = self
+            .database
+            .statement_snapshot(Some(self.main_tx_id))
+            .await;
+        let mut executor = create_executor_from_plan(
+            plan,
+            &self.database,
+            Some(self.main_tx_id),
+            snapshot,
+            &routed,
+            &self.budget,
+        )
+        .await
+        .map_err(executor_creation_error)?;
+        let mut rows = Vec::new();
+        loop {
+            match executor.next().await {
+                Ok(Some(ExecResult::Row(row))) => rows.push(row),
+                Ok(Some(_)) | Ok(None) => break,
+                Err(e) => return Err(executor_creation_error(e)),
+            }
+        }
+        Ok(rows)
+    }
+}
+
 /// MS20 T2：按路由取附加库（或主库）的表元数据——catalog 以本地名索引，故
 /// 命中路由时以 `local_name` 取表。
 ///
@@ -2558,6 +2983,12 @@ pub(crate) fn create_executor_from_plan<'a>(
             PhysicalPlan::Scan(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
+                // MS60 Iter003（T8）：参与文件的快照按参与库自身解析（RR 下
+                // `None` 与现状一致；RC 下读者为参与 tx id——D10）；未命中
+                // 维持穿线现状。下同：全部扫描臂。
+                let snapshot = participant_scan_snapshot(database, routed, &node.table_name, tx_id)
+                    .await
+                    .or(snapshot);
                 Ok(Box::new(
                     ScanExecutor::new(table_meta, db.buffer_pool.clone(), snapshot)
                         .with_projection(node.projection)
@@ -2570,6 +3001,9 @@ pub(crate) fn create_executor_from_plan<'a>(
             PhysicalPlan::DataScan(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
+                let snapshot = participant_scan_snapshot(database, routed, &node.table_name, tx_id)
+                    .await
+                    .or(snapshot);
                 Ok(Box::new(
                     DataScanExecutor::new(
                         table_meta,
@@ -2586,6 +3020,9 @@ pub(crate) fn create_executor_from_plan<'a>(
             PhysicalPlan::IndexScan(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
+                let snapshot = participant_scan_snapshot(database, routed, &node.table_name, tx_id)
+                    .await
+                    .or(snapshot);
                 Ok(Box::new(
                     IndexScanExecutor::new(
                         table_meta,
@@ -2600,6 +3037,9 @@ pub(crate) fn create_executor_from_plan<'a>(
             PhysicalPlan::IndexScanAll(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
+                let snapshot = participant_scan_snapshot(database, routed, &node.table_name, tx_id)
+                    .await
+                    .or(snapshot);
                 // MS21 Iter002 (T2-g/D6)：二级索引路由命中时按登记名取该树；
                 // None（既有路径）保持 PK 树搜索，构造逐字节不变。
                 let mut executor = IndexScanAllExecutor::new(
@@ -2628,6 +3068,9 @@ pub(crate) fn create_executor_from_plan<'a>(
             PhysicalPlan::IndexRangeScan(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
+                let snapshot = participant_scan_snapshot(database, routed, &node.table_name, tx_id)
+                    .await
+                    .or(snapshot);
                 let index = table_meta
                     .secondary_indexes
                     .iter()
@@ -2752,6 +3195,13 @@ pub(crate) fn create_executor_from_plan<'a>(
             PhysicalPlan::InsertSelect(_) => {
                 panic!("INSERT SELECT should be materialized by the execute leaves")
             }
+
+            // MS60 Iter004（T12/D12）：CALL 由语句编排臂执行——正确流中编排臂
+            // 驱动的是操作上下文内部构造的 Insert/Scan 子计划，CALL 计划本体
+            // 不达执行器构造（显式事务叶子误落此臂即防御性点名错误）。
+            PhysicalPlan::Call(_) => Err(StorageError::Internal(
+                "CALL should be executed by the statement orchestration arms".into(),
+            )),
 
             PhysicalPlan::Aggregate(node) => {
                 let AggregateNode {

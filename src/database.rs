@@ -3,6 +3,7 @@
 //! M7: Single entry point for opening databases, creating tables, and executing SQL.
 //! M11: WAL integration for crash recovery.
 
+use crate::executor::query_budget::SharedBudget;
 use crate::executor::{PhysicalPlan, Value};
 use crate::plan_cache::PlanCache;
 use crate::result::{ColumnMeta, RowCursor, SqlError, SqlOutcome};
@@ -15,10 +16,13 @@ use crate::storage::{
     MemoryStorage, Result, StorageError, TableManager, TableMeta,
 };
 use crate::table_stats::{ColumnStat, SessionStats};
+use crate::transaction::group::{abort_member, GroupCoordinator, GroupMember};
 use crate::transaction::{IsolationLevel, Snapshot, Transaction, TransactionManager};
 use crate::wal::{CheckpointManager, RecoveryManager, WALBuffer, WalReader, WalRecord, WalWriter};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -213,6 +217,24 @@ pub struct Database {
     /// 回收入口在下一个触发点（下一条隐式写语句、checkpoint、自动 checkpoint
     /// 判定）中止它。登记与摘除本身不做 I/O。
     implicit_transactions: Arc<Mutex<HashSet<u64>>>,
+    /// T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）：本会话
+    /// 的未决组登记集合（A4——会话内内存集合，不落盘、不进位点）。组协议
+    /// 原语（T7）在准备记录追加**之前**登记、终局记录持久**之后**注销；
+    /// 未决组存在时 `checkpoint_under_session_gate` 整体跳过（R5/S8）。
+    pending_group_ids: Arc<Mutex<HashSet<u64>>>,
+    /// MS60 Iter003（T8）：显式事务的参与注册表——主逻辑事务 id → 参与成员
+    /// 清单（附加库句柄 + 该库内自身的参与事务 id）。会话内内存（A13 同理：
+    /// 不落盘、不跨会话），键以主库分配器的主事务 id 索引。登记点在语句执行
+    /// 臂的写尝试面（A2：仅发起过写尝试的附加文件进组）；消费点在 T9 的
+    /// `commit` / `rollback` 组分流。
+    in_tx_participants: Arc<Mutex<HashMap<u64, Vec<InTxParticipant>>>>,
+    /// MS60 Iter004（T11/D12/D13）：调用方操作注册表——操作名（小写归一）→
+    /// 注册条目（arity + handler）。会话作用域内存面（A11 字面落点）：open 时
+    /// 空、克隆句柄共享同一 `Arc`（同一次打开）、close 后实例弃 → 重开为新
+    /// 实例空注册表；注册为纯内存插入——不写目录、无伴生文件、无 WAL 记录。
+    /// `register_operation` 是唯一写入面；计划期经 `operations_snapshot` 取
+    /// names+arity 快照，执行期经 `operation_handler` 取出。
+    operations: Arc<Mutex<HashMap<String, RegisteredOperation>>>,
     /// change 2026-10-24-open-defect-batch-storage-ddl-legacy-evidence
     /// Iteration 003（T10）：本会话的数据库文件路径——内存会话为占位值
     /// `":memory:"`。测试支撑的注入点按路径限定（并行测试二进制互不抢对方
@@ -267,6 +289,131 @@ impl Drop for ImplicitTxGuard {
             self.registry.lock().unwrap().insert(self.tx_id);
         }
     }
+}
+
+/// MS60 Iter003（T9）：多文件隐式事务守卫组合面——per-db
+/// [`ImplicitTxGuard`] 的组合封装（Iteration 004 的 CALL 消费机制）：组合
+/// 守卫析构（多文件语句 future 被放弃）时逐文件登记各自的 tx id，各文件
+/// 下一个写触发点按既有回收路径（`reclaim_abandoned_implicit_transactions`
+/// ）中止；多文件正常结束由调用方显式 [`MultiFileImplicitTxGuard::disarm`]。
+/// 本轮仅单元测试消费（消费点在 Iteration 004）——非测试构建按
+/// `table_stats_snapshot` 先例免 dead-code。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct MultiFileImplicitTxGuard {
+    guards: Vec<ImplicitTxGuard>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl MultiFileImplicitTxGuard {
+    /// 逐文件武装（每文件各自的 tx id——覆盖主库与全部参与文件）。
+    pub(crate) fn arm(entries: Vec<(&Database, u64)>) -> Self {
+        Self {
+            guards: entries
+                .into_iter()
+                .map(|(db, tx_id)| db.implicit_tx_guard(tx_id))
+                .collect(),
+        }
+    }
+
+    /// 全部文件正常结束（提交或中止成功）——解除守卫，`Drop` 不再记入。
+    pub(crate) fn disarm(&mut self) {
+        for guard in &mut self.guards {
+            guard.disarm();
+        }
+    }
+}
+
+/// MS60 Iter003（T8）：显式事务的一个参与成员——附加库句柄 + 该库内自身的
+/// 参与事务 id。tx-id 空间按库独立（D10）：参与事务 id 只在其所属文件内
+/// 使用，主库事务 id 不进入附加文件的任何记录或可见性判定。
+#[derive(Clone)]
+pub(crate) struct InTxParticipant {
+    pub db: Arc<Database>,
+    pub tx_id: u64,
+}
+
+/// MS60 Iter004（T11/D13）：一个调用方操作（MS60 Iteration 004，`operations`
+/// R7/R9/D12/D13）——arity 与 async handler。`arity` 在计划期被 CALL 臂消费
+/// （名字/arity 检查）；`handler` 在执行臂取出运行。
+#[derive(Clone)]
+pub struct RegisteredOperation {
+    /// 期望实参个数（`CALL name(实参…)` 计划期校验）。
+    pub arity: usize,
+    /// 操作体——async、future Send（语句 future 的 Send 合同）。
+    pub handler: OperationHandler,
+}
+
+/// MS60 Iter004（T11/D13）：操作体形态——语句执行臂构造
+/// [`OperationContext`] 后调用 handler；future `Output = Result<(), SqlError>`
+/// 且 `Send`（CALL 语句 future Send 合同）。
+pub type OperationHandler = Arc<
+    dyn Fn(
+            OperationContext,
+            Vec<Value>,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<(), SqlError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// MS60 Iter004（T12/D12/D13）：操作执行上下文——handler 的唯一工具集
+///（A10 最小面：按当前快照读行、经引擎写路径写行）。字段全 owned/Arc
+///（Send）；共享可变面（写行计数、参与守卫、参与登记去重）经 Arc 由执行
+/// 臂与 handler 两侧共同持有：执行臂在 handler 返回后读计数、解除守卫；
+/// CALL future 在 await 点被丢弃时两侧 Arc 一起析构 → 守卫 Drop 登记 →
+/// 各文件下一触发点既有回收路径中止（R9 放弃回收沿既有机制）。
+pub struct OperationContext {
+    /// 主库句柄（auto-commit 臂 / 显式事务臂的 `database`）。
+    pub(crate) database: Arc<Database>,
+    /// 附加库别名快照（`CallNode.route_dbs`；未路由路径为 `None`——全部
+    /// 按主库 flat 名解析）。
+    pub(crate) route_dbs: Option<HashMap<String, Arc<Database>>>,
+    /// 当前语句的主逻辑事务 id——auto-commit CALL = 语句隐式主 tx id
+    ///（参与键，臂尾 `commit`/`rollback` 现状分流组提交/组回滚）；显式
+    /// CALL = 会话事务 id（T8 现状通道）。
+    pub(crate) main_tx_id: u64,
+    /// 语句级查询内存预算（执行臂构造的同一实例）。
+    pub(crate) budget: SharedBudget,
+    /// 参与文件守卫容器（auto-commit 语境逐参与武装；守卫析构 → 该文件
+    /// 隐式事务登记 → 下一触发点回收）。
+    pub(crate) guards: Arc<Mutex<Vec<ImplicitTxGuard>>>,
+    /// 已武装守卫的参与库（`Arc::ptr_eq` 去重——每文件一守卫）。
+    pub(crate) armed_participants: Arc<Mutex<Vec<Arc<Database>>>>,
+    /// 是否为参与事务武装守卫：auto-commit CALL 臂为 `true`（放弃回收沿
+    /// 隐式事务机制）；显式事务臂为 `false`（会话事务拥有生命周期——与
+    /// 两叶子 DML 臂无守卫同判，语句 future 丢弃不回收会话事务）。
+    pub(crate) arm_participants: bool,
+    /// 经引擎写路径成功写下的行数（`write_row` 每行 1，机械累加——CALL
+    /// 完成标签 `AffectedRows` 的来源）。
+    pub(crate) write_count: Arc<AtomicU64>,
+}
+
+/// MS60 Iter003（T9）：组提交收敛等待——逐成员轮询其库活跃集至全部 tx id
+/// 移出（有界；`wait_active_empty` 先例形态，锚点 = 既有活跃集可观察面，
+/// 非专用协议字段或判定层）。决议已持久即终局：超时不改变提交结论，仅本
+/// 地可见性可能滞后（S10 形态由恢复决议判定自愈）。
+async fn wait_group_members_resolved(roster: &[GroupMember]) {
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut all_out = true;
+            for member in roster {
+                if member
+                    .db
+                    .transaction_manager
+                    .active_transactions()
+                    .await
+                    .contains(&member.tx_id)
+                {
+                    all_out = false;
+                    break;
+                }
+            }
+            if all_out {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
 }
 
 impl Database {
@@ -579,13 +726,10 @@ impl Database {
             .await
             .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
             #[cfg(not(feature = "crypto"))]
-            let recovery_result = RecoveryManager::full_recover(
-                path,
-                buffer_pool.clone(),
-                table_manager.clone(),
-            )
-            .await
-            .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
+            let recovery_result =
+                RecoveryManager::full_recover(path, buffer_pool.clone(), table_manager.clone())
+                    .await
+                    .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
             pending_wal_at_open = recovery_result.wal_had_tx_records;
 
             // MS09 Iter000 001-replan (D10/T6-R3): advance the tx id allocator
@@ -646,12 +790,8 @@ impl Database {
                 checkpoint_cipher,
             );
             #[cfg(not(feature = "crypto"))]
-            let manager = CheckpointManager::new(
-                path,
-                wal_writer,
-                buffer_pool.clone(),
-                pending_wal_at_open,
-            );
+            let manager =
+                CheckpointManager::new(path, wal_writer, buffer_pool.clone(), pending_wal_at_open);
             Some(Arc::new(manager))
         } else {
             None
@@ -672,6 +812,9 @@ impl Database {
             query_memory_limit: Arc::new(AtomicU64::new(0)),
             io_failpoint,
             implicit_transactions: Arc::new(Mutex::new(HashSet::new())),
+            pending_group_ids: Arc::new(Mutex::new(HashSet::new())),
+            in_tx_participants: Arc::new(Mutex::new(HashMap::new())),
+            operations: Arc::new(Mutex::new(HashMap::new())),
             path: path.to_path_buf(),
             diagnostics: Arc::new(crate::diagnostics::Diagnostics::new()),
             session_stats: Arc::new(SessionStats::default()),
@@ -803,6 +946,9 @@ impl Database {
     /// 追加字节达阈值且无其他活跃事务时，同步执行一次完整 checkpoint。
     /// 顺序不可颠倒：事务提交（WAL fsync + 版本标 committed + 出活跃集）
     /// 恒先于水位检查，checkpoint 失败不回滚已提交事务（R4）。
+    ///
+    /// MS60 Iter003（T9）：参与注册表非空时走两阶段组提交路径（主库自身为
+    /// roster 首成员）+ 收敛等待；空时既有单文件路径逐字节不变。
     pub async fn commit(&self, tx: Transaction) -> Result<()> {
         // MS44 Iter001（T2）：任务内阶段绑定存在时，把 `commit` 记为当前最内
         // 阶段的子阶段（隐式 DML 提交时最内阶段是 `execute`，阶段归属 Wal）；
@@ -811,19 +957,78 @@ impl Database {
         //
         // MS44 Iter002（T3）：`commit` 开为 open 阶段——提交等待（Lock /
         // Queue / Io / Schedule）归属该阶段；闭合后的结构与 Iteration 001
-        // 等价（`commit` 仍是 `execute` 的子阶段）。
+        // 等价（`commit` 仍是 `execute` 的子阶段）。组路径的阶段归属同点
+        // （阶段归属非实质）。
         let commit_start = crate::diagnostics::stage_instant();
         if commit_start.is_some() {
             crate::diagnostics::open_stage(crate::diagnostics::Module::Wal, "commit");
         }
-        let outcome = match self.transaction_manager.commit(tx, &self.buffer_pool).await {
-            Ok(()) => self.maybe_auto_checkpoint().await,
-            Err(e) => Err(e),
-        };
+        let outcome = self.commit_dispatch(tx).await;
         if let Some(start) = commit_start {
             crate::diagnostics::close_stage("commit", start.elapsed());
         }
         outcome
+    }
+
+    /// 提交分流（MS60 Iter003，T9）：注册表取出（清册点）非空 → 组提交路径；
+    /// 空 → 既有单文件路径逐字节不变（`transaction_manager.commit` +
+    /// `maybe_auto_checkpoint` 顺序合同原样）。
+    async fn commit_dispatch(&self, tx: Transaction) -> Result<()> {
+        let participants = self.take_in_tx_participants(tx.id());
+        if participants.is_empty() {
+            return match self.transaction_manager.commit(tx, &self.buffer_pool).await {
+                Ok(()) => self.maybe_auto_checkpoint().await,
+                Err(e) => Err(e),
+            };
+        }
+        self.commit_with_participants(tx, participants).await
+    }
+
+    /// 组提交路径（MS60 Iter003，T9）：两阶段沿用 T7 原语（决议前段 / 决议 /
+    /// 分离提交段——决议已持久即终局）；`Ok` 后收敛等待 roster 全员出各自库
+    /// 活跃集（有界轮询，超时不改变提交结论——RC 下同会话立即 SELECT 的可见
+    /// 性正确性依赖 `commit_mark_versions` 收敛），随后 `maybe_auto_checkpoint`
+    /// 照常。`commit_group` 返回 Err（准备 / 决议失败——决议前段，未终局）→
+    /// 清册已由取出完成 + 尽力中止 roster 全员（已中止成员容忍——
+    /// `abort_member` 的 `let _ =` 容错）→ 原错误返回。
+    async fn commit_with_participants(
+        &self,
+        tx: Transaction,
+        participants: Vec<InTxParticipant>,
+    ) -> Result<()> {
+        let primary = GroupMember {
+            db: Arc::new(self.clone()),
+            tx_id: tx.id(),
+        };
+        let members: Vec<GroupMember> = participants
+            .into_iter()
+            .map(|participant| GroupMember {
+                db: participant.db,
+                tx_id: participant.tx_id,
+            })
+            .collect();
+        let coordinator = GroupCoordinator::new();
+        match coordinator
+            .commit_group(primary.clone(), members.clone())
+            .await
+        {
+            Ok(_group_id) => {
+                let mut roster = Vec::with_capacity(members.len() + 1);
+                roster.push(primary);
+                roster.extend(members);
+                wait_group_members_resolved(&roster).await;
+                self.maybe_auto_checkpoint().await
+            }
+            Err(e) => {
+                let mut roster = Vec::with_capacity(members.len() + 1);
+                roster.push(primary);
+                roster.extend(members);
+                for member in &roster {
+                    abort_member(member).await;
+                }
+                Err(StorageError::ExecutionError(e.to_string()))
+            }
+        }
     }
 
     /// MS34 Iter000（T01）：为本条库属隐式语句创建作用域守卫。
@@ -999,8 +1204,24 @@ impl Database {
     /// Roll back an explicit transaction: every version the transaction
     /// recorded is cleaned up per table (index restored to the previous
     /// version or deleted, aborted versions tombstoned).
+    ///
+    /// MS60 Iter003（T9）：参与注册表非空时逐参与文件复用既有中止路径
+    /// （`abort_member`：本地 `AbortTxn` + 版本还原 + 出活跃集），不写
+    /// `GroupDecision(abort)`（R2 机制文：恢复分类直接判中止）；主库既有
+    /// 中止路径原样收尾。CLI 三退出路径经 `tx_session.rollback(db)` 单点
+    /// 漏斗全覆盖（`src/cli/**` 零改动）。
     pub async fn rollback(&self, tx: Transaction) -> Result<()> {
         let tx_id = tx.id();
+        // 组回滚：参与文件逐个走既有中止路径（清册由取出完成）。中止次序
+        // 参与者先、主库后——主库 abort 是既有尾部，错误面不变。
+        let participants = self.take_in_tx_participants(tx_id);
+        for participant in &participants {
+            abort_member(&GroupMember {
+                db: participant.db.clone(),
+                tx_id: participant.tx_id,
+            })
+            .await;
+        }
         // Resolve the TableMeta of every table this transaction touched so
         // abort can roll back index entries across all of them. A table that
         // can no longer be resolved (e.g. dropped afterwards) surfaces as an
@@ -1196,6 +1417,15 @@ impl Database {
         //
         // 发布失败 ⇒ 不截断（返回错误）⇒ 意图仍在 WAL 中。循环此时尚未暂停。
         self.table_manager.publish_committed_narrowings().await?;
+        // T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）：未决
+        // 组存在 → 跳过 quiesce 与九步（整体跳过——S8 判据「位点不动或整体
+        // 跳过」，WAL 与位点文件字节不动，准备/决议记录物理保留）。集合空 →
+        // 既有行为逐字节不变。回收（上）与窄化发布（上）照常先行；显式
+        // `checkpoint`、`close` 与 `maybe_auto_checkpoint` 三个消费点经本点
+        // 自动同门控。
+        if self.has_pending_groups() {
+            return Ok(());
+        }
         if let Some(wal) = &wal {
             wal.quiesce_for_checkpoint().await;
         }
@@ -1206,6 +1436,73 @@ impl Database {
             .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))
     }
 
+    /// T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）：未决组
+    /// 登记——幂等。必须在准备记录追加**之前**调用（先落册后落记录，堵住
+    /// 「准备记录已落而门控未生效」的截断窗口；T7 组协议原语消费）。
+    pub(crate) fn register_pending_group(&self, group_id: u64) {
+        self.pending_group_ids.lock().unwrap().insert(group_id);
+    }
+
+    /// T6（ms60）：未决组注销——存在即删。必须在终局记录持久**之后**调用
+    /// （T7 组协议原语消费）。
+    pub(crate) fn unregister_pending_group(&self, group_id: u64) {
+        self.pending_group_ids.lock().unwrap().remove(&group_id);
+    }
+
+    /// T6（ms60）：门控判定——未决组集合非空。
+    pub(crate) fn has_pending_groups(&self) -> bool {
+        !self.pending_group_ids.lock().unwrap().is_empty()
+    }
+
+    /// MS60 Iter003（T8）：参与注册表查询——主逻辑事务在该库（按 `Arc` 同一
+    /// 实例判定）已登记的参与事务 id。未登记返回 `None`。
+    pub(crate) fn in_tx_participant_tx_id(
+        &self,
+        main_tx_id: u64,
+        db: &Arc<Database>,
+    ) -> Option<u64> {
+        let registry = self.in_tx_participants.lock().unwrap();
+        registry
+            .get(&main_tx_id)?
+            .iter()
+            .find(|participant| Arc::ptr_eq(&participant.db, db))
+            .map(|participant| participant.tx_id)
+    }
+
+    /// MS60 Iter003（T8）：参与注册表登记——每逻辑事务每文件一个（已登记
+    /// 即保持既有参与事务，跨语句存活）；登记点在语句执行臂的写尝试面
+    /// （A2：仅发起过写尝试的附加文件进组）。无 I/O。
+    pub(crate) fn register_in_tx_participant(
+        &self,
+        main_tx_id: u64,
+        db: Arc<Database>,
+        participant_tx_id: u64,
+    ) {
+        let mut registry = self.in_tx_participants.lock().unwrap();
+        let members = registry.entry(main_tx_id).or_default();
+        if members
+            .iter()
+            .any(|participant| Arc::ptr_eq(&participant.db, &db))
+        {
+            return;
+        }
+        members.push(InTxParticipant {
+            db,
+            tx_id: participant_tx_id,
+        });
+    }
+
+    /// MS60 Iter003（T9）：参与注册表取出——移除并返回该主逻辑事务的参与
+    /// 成员清单。`commit` / `rollback` 组分流的清册点：取出即清册（会话内
+    /// 内存，无残留）。
+    pub(crate) fn take_in_tx_participants(&self, main_tx_id: u64) -> Vec<InTxParticipant> {
+        self.in_tx_participants
+            .lock()
+            .unwrap()
+            .remove(&main_tx_id)
+            .unwrap_or_default()
+    }
+
     /// MS33 Iteration 001（T2.1）：受控 I/O 失败开关——arm 一次后，主库下一
     /// 次同型数据页写入 / WAL fsync 在系统调用前返回携带固定标记的错误并自
     /// 清除（`injected io failure (write_page)` / `injected io failure (wal
@@ -1214,6 +1511,49 @@ impl Database {
     /// 库持有各自独立的单元，arm 不波及。
     pub fn arm_io_failure(&self, point: IoFailPoint) {
         *self.io_failpoint.lock().unwrap() = Some(point);
+    }
+
+    /// MS60 Iter004（T11/D12）：注册一个调用方操作（lib API 唯一注册面）。
+    ///
+    /// - 键按操作名小写归一（与 `register_table` 表名纪律一致）。
+    /// - 重复名 → `Err` 点名，已有注册不受影响（不覆盖）。
+    /// - 纯内存插入：不写目录、无伴生文件、无 WAL 记录；有效期 per-open
+    ///   （克隆句柄共享、close 后重开为空）。
+    pub fn register_operation(
+        &self,
+        name: &str,
+        arity: usize,
+        handler: OperationHandler,
+    ) -> std::result::Result<(), SqlError> {
+        let key = name.to_lowercase();
+        let mut registry = self.operations.lock().unwrap();
+        if registry.contains_key(&key) {
+            return Err(SqlError {
+                message: format!("Operation '{}' is already registered", key),
+                sqlstate: None,
+            });
+        }
+        registry.insert(key, RegisteredOperation { arity, handler });
+        Ok(())
+    }
+
+    /// MS60 Iter004（T11）：计划期快照——操作名（小写）→ arity。CALL 计划臂
+    /// 的名字/arity 检查消费（`set_operations` 注入）；空表即 serve/CLI 形态
+    /// 的恒空注册表（计划期 42883 点名拒绝）。
+    pub(crate) fn operations_snapshot(&self) -> HashMap<String, usize> {
+        self.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.arity))
+            .collect()
+    }
+
+    /// MS60 Iter004（T11）：执行期 handler 取出（`Arc` 克隆，注册表不被持有）。
+    /// 计划与执行之间注册表被清（同一次打开内无删除面，防御性兜底）或名字
+    /// 不存在时为 `None`。
+    pub(crate) fn operation_handler(&self, name: &str) -> Option<RegisteredOperation> {
+        self.operations.lock().unwrap().get(name).cloned()
     }
 }
 
@@ -1555,5 +1895,225 @@ mod tests {
         let columns = description.columns.unwrap();
         assert_eq!(columns.len(), 1);
         assert_eq!(columns[0].column_type, None);
+    }
+
+    // change ms60-cross-file-commit Iteration 001 / Cycle 000（T6 / R5-S8）：
+    // checkpoint 组门控。
+
+    /// 未决组存在 → checkpoint 整体跳过（WAL 与位点文件字节不动，记录物理
+    /// 保留）；注销后既有截断行为恢复。三个消费点（显式 checkpoint、close、
+    /// 自动水位）同走 `checkpoint_under_session_gate`，本点门控自动同效。
+    /// pre-fix：无门控 → 九步截断（RED）。
+    #[tokio::test]
+    async fn pending_group_blocks_checkpoint_truncation_until_unregistered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let db = Database::open(&path).await.unwrap();
+            db.execute_sql("CREATE TABLE t (id INT)").await.unwrap();
+            db.execute_sql("INSERT INTO t VALUES (1)").await.unwrap();
+            db.close().await.unwrap();
+        } // drop 释放 advisory 锁（catalog_durability_test 先例）
+
+        let db = Database::open(&path).await.unwrap();
+        db.execute_sql("INSERT INTO t VALUES (2)").await.unwrap();
+
+        let wal_path = path.with_extension("wal");
+        let site_path = path.with_extension("checkpoint");
+        let wal_len_before = std::fs::metadata(&wal_path).unwrap().len();
+        let site_before = std::fs::read(&site_path).unwrap();
+
+        db.register_pending_group(7);
+        db.checkpoint().await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            wal_len_before,
+            "a pending group must keep the WAL byte for byte (no truncation)"
+        );
+        assert_eq!(
+            std::fs::read(&site_path).unwrap(),
+            site_before,
+            "a pending group must keep the site file byte for byte"
+        );
+
+        db.unregister_pending_group(7);
+        db.checkpoint().await.unwrap();
+        assert!(
+            std::fs::metadata(&wal_path).unwrap().len() < wal_len_before,
+            "after unregister the existing truncation must happen again"
+        );
+        db.close().await.unwrap();
+    }
+
+    /// MS60 Iter003（T9）：参与注册表语义——登记幂等（每逻辑事务每文件一个）、
+    /// 按库实例查询、取出即清册。
+    #[tokio::test]
+    async fn in_tx_participant_registry_register_query_take() {
+        let main = Database::open_in_memory().await.unwrap();
+        let other = Arc::new(Database::open_in_memory().await.unwrap());
+        let third = Arc::new(Database::open_in_memory().await.unwrap());
+
+        // 未登记 → None；取出空。
+        assert_eq!(main.in_tx_participant_tx_id(1, &other), None);
+        assert!(main.take_in_tx_participants(1).is_empty());
+
+        // 登记两参与成员（同库重复登记幂等）。
+        main.register_in_tx_participant(1, other.clone(), 100);
+        main.register_in_tx_participant(1, other.clone(), 100);
+        main.register_in_tx_participant(1, third.clone(), 200);
+
+        assert_eq!(main.in_tx_participant_tx_id(1, &other), Some(100));
+        assert_eq!(main.in_tx_participant_tx_id(1, &third), Some(200));
+        // 其他主事务键互不可见。
+        assert_eq!(main.in_tx_participant_tx_id(2, &other), None);
+
+        let taken = main.take_in_tx_participants(1);
+        assert_eq!(taken.len(), 2, "two participants registered");
+        assert!(taken
+            .iter()
+            .any(|p| Arc::ptr_eq(&p.db, &other) && p.tx_id == 100));
+        assert!(taken
+            .iter()
+            .any(|p| Arc::ptr_eq(&p.db, &third) && p.tx_id == 200));
+
+        // 取出即清册：再取为空、查询为 None。
+        assert!(main.take_in_tx_participants(1).is_empty());
+        assert_eq!(main.in_tx_participant_tx_id(1, &other), None);
+    }
+
+    /// MS60 Iter004（T11）：操作注册表——登记（键小写归一）、重名点名（不覆盖）、
+    /// arity 快照、handler 取出、克隆句柄共享、per-open 有效期（重开为空）、
+    /// 注册零持久化（WAL 无新记录）。
+    /// RED = `register_operation` 符号不存在（编译失败）。
+    #[tokio::test]
+    async fn register_operation_registers_reports_duplicates_and_per_open_validity() {
+        let noop: OperationHandler = Arc::new(|_ctx, _args| Box::pin(async { Ok(()) }));
+
+        // 文件库：重开见 per-open 有效期与 WAL 零记录。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ops.db");
+        let wal_path = path.with_extension("wal");
+        {
+            let db = Database::open(&path).await.unwrap();
+            db.execute_sql("CREATE TABLE t (id INT)").await.unwrap();
+            db.checkpoint().await.unwrap();
+            let wal_bytes_before = std::fs::metadata(&wal_path).unwrap().len();
+
+            // (a) 登记：键小写归一。
+            db.register_operation("AddRow", 2, noop.clone())
+                .expect("first registration must succeed");
+            // (c) arity 经快照可查。
+            assert_eq!(db.operations_snapshot().get("addrow"), Some(&2));
+            // pub(crate) handler 取出：命中与未命中。
+            assert!(db.operation_handler("addrow").is_some());
+            assert!(db.operation_handler("nope").is_none());
+            // (b) 重复名 → Err 点名，已有注册不受影响（不覆盖）。
+            let duplicate = db
+                .register_operation("addrow", 3, noop.clone())
+                .expect_err("duplicate registration must fail");
+            assert!(duplicate.message.contains("addrow"));
+            assert_eq!(db.operations_snapshot().get("addrow"), Some(&2));
+            // (d) 同一次打开的克隆句柄共享注册表。
+            let clone = db.clone();
+            assert!(clone.operation_handler("addrow").is_some());
+            assert_eq!(clone.operations_snapshot().get("addrow"), Some(&2));
+            // (e) 注册不写 WAL：注册前后 WAL 字节不变。
+            assert!(!db.wal_pending_at_open());
+            assert_eq!(
+                std::fs::metadata(&wal_path).unwrap().len(),
+                wal_bytes_before,
+                "registration must not append any WAL record"
+            );
+
+            db.close().await.unwrap();
+        }
+        // (d) 重开的新实例查询为空（有效期 per-open）。
+        let reopened = Database::open(&path).await.unwrap();
+        assert!(
+            reopened.operations_snapshot().is_empty(),
+            "operations must not survive a reopen"
+        );
+        assert!(reopened.operation_handler("addrow").is_none());
+        reopened.close().await.unwrap();
+
+        // 内存库同样具备注册面（组装点单一）。
+        let memory = Database::open_in_memory().await.unwrap();
+        memory
+            .register_operation("op", 0, noop)
+            .expect("memory db registration must succeed");
+        assert_eq!(memory.operations_snapshot().get("op"), Some(&0));
+    }
+
+    /// MS60 Iter003（T9）：多文件隐式守卫组合面——组合守卫析构逐文件登记，
+    /// 各文件下一个触发点回收中止；disarm 后析构不登记。
+    #[tokio::test]
+    async fn multi_file_implicit_tx_guard_registers_on_drop_and_reclaims() {
+        let main = Database::open_in_memory().await.unwrap();
+        main.execute_sql("CREATE TABLE t (id INT)").await.unwrap();
+        let other = Arc::new(Database::open_in_memory().await.unwrap());
+        other.execute_sql("CREATE TABLE u (id INT)").await.unwrap();
+
+        // 两文件各自开启显式事务并写入（版本在册）。
+        let main_tx = main.begin().await.unwrap();
+        main.execute_in_tx("INSERT INTO t VALUES (1)", &main_tx)
+            .await
+            .unwrap();
+        let other_tx = other.begin().await.unwrap();
+        other
+            .execute_in_tx("INSERT INTO u VALUES (1)", &other_tx)
+            .await
+            .unwrap();
+
+        // 组合守卫析构（模拟多文件语句 future 被放弃，未 disarm）→ 逐文件登记。
+        {
+            let guard = MultiFileImplicitTxGuard::arm(vec![
+                (&main, main_tx.id()),
+                (other.as_ref(), other_tx.id()),
+            ]);
+            drop(guard);
+        }
+
+        // 各文件下一个回收触发点：登记项回收中止（活跃集清空）。
+        main.reclaim_abandoned_implicit_transactions()
+            .await
+            .unwrap();
+        other
+            .reclaim_abandoned_implicit_transactions()
+            .await
+            .unwrap();
+        assert!(
+            !main
+                .transaction_manager
+                .active_transactions()
+                .await
+                .contains(&main_tx.id()),
+            "main abandoned tx must be reclaimed"
+        );
+        assert!(
+            !other
+                .transaction_manager
+                .active_transactions()
+                .await
+                .contains(&other_tx.id()),
+            "participant abandoned tx must be reclaimed"
+        );
+
+        // disarm 路径：显式解除后析构不登记、回收为空操作。
+        let tx2 = main.begin().await.unwrap();
+        {
+            let mut guard = MultiFileImplicitTxGuard::arm(vec![(&main, tx2.id())]);
+            guard.disarm();
+        }
+        main.reclaim_abandoned_implicit_transactions()
+            .await
+            .unwrap();
+        assert!(
+            main.transaction_manager
+                .active_transactions()
+                .await
+                .contains(&tx2.id()),
+            "disarmed guard must not register its tx"
+        );
+        main.rollback(tx2).await.unwrap();
     }
 }

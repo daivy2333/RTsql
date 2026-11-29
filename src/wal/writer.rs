@@ -2,9 +2,9 @@
 //!
 //! 负责将 WAL 记录持久化到磁盘
 
-use super::record::{WalError, WalRecord};
 #[cfg(feature = "crypto")]
 use super::record::{wal_frame_aad, SEALED_FRAME_MAGIC, SEALED_FRAME_OVERHEAD};
+use super::record::{WalError, WalRecord};
 #[cfg(feature = "crypto")]
 use crate::storage::crypto::{PageCipher, NONCE_SIZE};
 use crate::storage::{consume_io_failpoint, IoFailPoint, IoFailPointSlot};
@@ -300,10 +300,20 @@ impl WalWriter {
     pub async fn write_batch(&self, records: Vec<(u64, WalRecord)>) -> Result<(), WalError> {
         let file = Arc::clone(&self.file);
         let count = records.len() as u64;
+        // T5（change ms60-cross-file-commit Iteration 001 / Cycle 000）：共享
+        // 失败开关单元进入批量写入闭包——armed 的 `WalFsync` 在任何字节写入
+        // 之前消费：整批失败、零字节落盘（一次消费语义同
+        // `storage::consume_io_failpoint`）。失败记录真缺席是 S10「决议后
+        // 参与者刷盘失败 → 恢复补提交」自愈分支可达的前提。生产路径无人
+        // arm，注入面默认惰性（MS33 T2.1 先例）。
+        let io_failpoint = Arc::clone(&self.io_failpoint);
         #[cfg(feature = "crypto")]
         let cipher = self.cipher.clone();
 
         let appended = spawn_blocking(move || {
+            if consume_io_failpoint(&io_failpoint, IoFailPoint::WalFsync) {
+                return Err(WalError::IoError("injected io failure (wal fsync)".into()));
+            }
             let mut file = file.lock().unwrap();
             let mut appended = 0u64;
 
@@ -362,9 +372,9 @@ fn seal_wal_frame(cipher: &PageCipher, lsn: u64, inner: &[u8]) -> Vec<u8> {
 mod tests {
     use super::WalWriter;
     use crate::storage::RowId;
-    use crate::wal::record::WalRecord;
     #[cfg(feature = "crypto")]
     use crate::wal::reader::WalReader;
+    use crate::wal::record::WalRecord;
     #[cfg(feature = "crypto")]
     use std::sync::Arc;
     use tempfile::NamedTempFile;
@@ -409,7 +419,8 @@ mod tests {
             "sealed wal must not contain the row text"
         );
 
-        let mut reader = WalReader::open_with_cipher(&sealed_wal, Some(Arc::clone(&cipher))).unwrap();
+        let mut reader =
+            WalReader::open_with_cipher(&sealed_wal, Some(Arc::clone(&cipher))).unwrap();
         assert_eq!(
             reader.read_next_with_lsn().unwrap(),
             Some((0, record.clone()))
@@ -449,8 +460,56 @@ mod tests {
         let writer = WalWriter::open(db.path()).unwrap();
         let record = secret_insert();
         let lsn = 0u64;
-        writer.write_batch(vec![(lsn, record.clone())]).await.unwrap();
+        writer
+            .write_batch(vec![(lsn, record.clone())])
+            .await
+            .unwrap();
         let bytes = std::fs::read(db.path().with_extension("wal")).unwrap();
         assert_eq!(bytes, record.serialize_with_lsn(lsn));
+    }
+
+    /// change ms60-cross-file-commit Iteration 001 / Cycle 000（T3）：组协议
+    /// 记录的密封帧 roundtrip——沿
+    /// `sealed_frame_hides_payload_and_legacy_frame_still_parses` 夹具形态。
+    #[cfg(feature = "crypto")]
+    #[tokio::test]
+    async fn sealed_group_records_roundtrip_with_cipher() {
+        use crate::storage::crypto::PageCipher;
+        use crate::wal::record::GroupVerdict;
+
+        let cipher = Arc::new(PageCipher::new([7u8; 32]));
+        let prepare = WalRecord::GroupPrepare {
+            tx_id: 42,
+            group_id: 7,
+            primary_path: "/tmp/primary.db".into(),
+        };
+        let decision = WalRecord::GroupDecision {
+            group_id: 7,
+            verdict: GroupVerdict::Commit,
+            participants: vec![42, 43],
+            timestamp: 1234,
+        };
+
+        let db = NamedTempFile::new().unwrap();
+        let writer = WalWriter::open_with_cipher(db.path(), Some(Arc::clone(&cipher))).unwrap();
+        let lsn1 = 0u64;
+        let lsn2 = prepare.serialize_with_lsn(lsn1).len() as u64;
+        writer
+            .write_batch(vec![(lsn1, prepare.clone()), (lsn2, decision.clone())])
+            .await
+            .unwrap();
+        drop(writer);
+
+        let mut reader =
+            WalReader::open_with_cipher(&db.path().with_extension("wal"), Some(cipher)).unwrap();
+        assert_eq!(
+            reader.read_next_with_lsn().unwrap(),
+            Some((lsn1, prepare.clone()))
+        );
+        assert_eq!(
+            reader.read_next_with_lsn().unwrap(),
+            Some((lsn2, decision.clone()))
+        );
+        assert_eq!(reader.read_next_with_lsn().unwrap(), None);
     }
 }

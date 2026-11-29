@@ -14,6 +14,6 @@ mod writer;
 pub use buffer::WALBuffer;
 pub use checkpoint::{CheckpointManager, CheckpointSite};
 pub use reader::WalReader;
-pub use record::{WalError, WalRecord, WalRecordType};
+pub use record::{GroupVerdict, WalError, WalRecord, WalRecordType};
 pub use recovery::RecoveryManager;
 pub use writer::{WalWriter, DEFAULT_CHECKPOINT_BYTES};

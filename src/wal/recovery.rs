@@ -2,7 +2,7 @@
 //!
 //! 负责启动时重放 WAL，恢复未完成事务
 
-use super::{WalError, WalReader, WalRecord};
+use super::{GroupVerdict, WalError, WalReader, WalRecord};
 use crate::storage::data::{SecondaryIndexMeta, TableMeta};
 use crate::storage::page_format::{
     deserialize_row, overflow, ColumnType, RowId, SlottedPage, SlottedPageRef, MAX_PAGE_SLOTS,
@@ -754,7 +754,8 @@ impl RecoveryManager {
         let checkpoint_tx_watermark = site.and_then(|s| s.tx_watermark);
 
         #[cfg(feature = "crypto")]
-        let mut reader = WalReader::open_with_cipher(&wal_path, cipher)?;
+        // T4（ms60）：同一把密钥在决议查询中复用——这里 clone 留出原值。
+        let mut reader = WalReader::open_with_cipher(&wal_path, cipher.clone())?;
         #[cfg(not(feature = "crypto"))]
         let mut reader = WalReader::open(&wal_path)?;
         let records = reader.read_all_with_lsn()?;
@@ -784,6 +785,10 @@ impl RecoveryManager {
         // 收集**不因位点裁剪**：意图记录可能落在 checkpoint 位点**之前**，
         // 而「已提交但未发布」的窄化必须**仍**被发布（M5 的可观察要求）。
         let mut narrowing_intents: Vec<&WalRecord> = Vec::new();
+        // change ms60-cross-file-commit Iteration 001 / Cycle 000（T4）：组
+        // 准备登记——tx_id → (组 id, 主库路径)。与窄化意图同型：**不因位点
+        // 裁剪**（组协议记录可能落在位点之前，决议判定仍需可见）。
+        let mut prepared: HashMap<u64, (u64, String)> = HashMap::new();
 
         for (lsn, record) in &records {
             match record {
@@ -802,16 +807,81 @@ impl RecoveryManager {
                 WalRecord::ColumnNarrowing { .. } => {
                     narrowing_intents.push(record);
                 }
+                WalRecord::GroupPrepare {
+                    tx_id,
+                    group_id,
+                    primary_path,
+                } => {
+                    prepared.insert(*tx_id, (*group_id, primary_path.clone()));
+                }
+                // 组决议落于主库 WAL；主库自身分类不需动作（D8）。
+                WalRecord::GroupDecision { .. } => {}
                 _ => {}
             }
         }
 
         let uncommitted_tx_ids: HashSet<u64> =
             all_tx_ids.difference(&committed_tx_ids).cloned().collect();
-        let uncommitted_tx_ids: HashSet<u64> = uncommitted_tx_ids
+        let mut uncommitted_tx_ids: HashSet<u64> = uncommitted_tx_ids
             .difference(&aborted_tx_ids)
             .cloned()
             .collect();
+
+        // Step 1.25 (change ms60-cross-file-commit Iteration 001 / Cycle 000
+        // / T4)：**已准备未决事务的决议判定**——插在 uncommitted 计算（:814）
+        // 与窄化发布（Step 1.5）之间：补提交事务必须先入 `committed_tx_ids`，
+        // 窄化发布、`will_redo`、重放、tail 写回与索引重建才会覆盖它。
+        //
+        // 语义（R4/D8 消歧，权威 = proposal S2/S3/S4/A12 与 D8 中句）：
+        // uncommitted ∩ prepared 按 group_id 直读主库 WAL 全量帧（S4 边界：
+        // 不打开主库 `Database`、不取其排他锁）——
+        // - 决议 commit → 该事务并入 `committed_tx_ids` 并移出 uncommitted
+        //   （后续窄化发布 / will_redo / 重放 / tail / 重建按既有机制覆盖）；
+        // - 决议 abort 或扫描成功无决议 → 既有中性化（留在 uncommitted 走
+        //   `mark_uncommitted_aborted`）；
+        // - 扫描失败（文件缺失 / 打开或读取 I/O 错误 / 帧损坏
+        //   `ChecksumMismatch`/`IncompleteRecord` / 密封 `AuthFailed`）→ 新
+        //   显式 `WalError` 变体点名组 id 与主库路径，打开失败（不静默单边
+        //   判定）。
+        // 加密库用打开密钥解封主库 WAL（与参与者位点读取同一把）。
+        // 无准备记录的事务不触发任何决议查询（R12）。
+        {
+            let mut decision_groups: HashMap<u64, (&String, Vec<u64>)> = HashMap::new();
+            for (tx_id, (group_id, primary_path)) in &prepared {
+                if uncommitted_tx_ids.contains(tx_id) {
+                    decision_groups
+                        .entry(*group_id)
+                        .or_insert_with(|| (primary_path, Vec::new()))
+                        .1
+                        .push(*tx_id);
+                }
+            }
+            let mut promoted: Vec<u64> = Vec::new();
+            for (group_id, (primary_path, tx_ids)) in decision_groups {
+                match Self::query_group_decision(
+                    primary_path,
+                    group_id,
+                    #[cfg(feature = "crypto")]
+                    cipher.clone(),
+                )
+                .await
+                {
+                    Ok(Some(GroupVerdict::Commit)) => promoted.extend(tx_ids),
+                    Ok(Some(GroupVerdict::Abort)) | Ok(None) => {}
+                    Err(reason) => {
+                        return Err(WalError::GroupDecisionUnavailable {
+                            group_id,
+                            primary_path: primary_path.clone(),
+                            reason: reason.to_string(),
+                        });
+                    }
+                }
+            }
+            for tx_id in promoted {
+                uncommitted_tx_ids.remove(&tx_id);
+                committed_tx_ids.insert(tx_id);
+            }
+        }
 
         // Step 1.5 (change 2026-10-25-ms37-defect-ledger-closure
         // Iteration 006 / Cycle 000 / T6)：**发布已提交的窄化意图**——排在
@@ -899,6 +969,41 @@ impl RecoveryManager {
             checkpoint_tx_watermark,
             wal_had_tx_records,
         })
+    }
+
+    /// change ms60-cross-file-commit Iteration 001 / Cycle 000（T4）：按
+    /// group_id 在主库 WAL 全量帧中查找组决议。
+    ///
+    /// 直读主库 WAL 文件（S4 边界：不打开主库 `Database`、不取其排他锁）；
+    /// 加密库用打开密钥解封（与参与者位点读取同一把密钥）。返回 `Ok(None)`
+    /// = 干净扫描无决议（中性化分支）；扫描错误（文件缺失 / I/O / 帧损坏 /
+    /// 认证失败）向上传播，由调用方归并为点名组 id 与主库路径的显式失败
+    /// （不静默）。全量扫描是「完整 Ok / 中途错误 Err」的天然判据——决议后
+    /// 的帧损坏同样构成不可判定。
+    async fn query_group_decision(
+        primary_path: &str,
+        group_id: u64,
+        #[cfg(feature = "crypto")] cipher: Option<Arc<crate::storage::crypto::PageCipher>>,
+    ) -> Result<Option<GroupVerdict>, WalError> {
+        let wal_path = Path::new(primary_path).with_extension("wal");
+        #[cfg(feature = "crypto")]
+        let mut reader = WalReader::open_with_cipher(&wal_path, cipher)?;
+        #[cfg(not(feature = "crypto"))]
+        let mut reader = WalReader::open(&wal_path)?;
+        let records = reader.read_all_with_lsn()?;
+        for (_lsn, record) in &records {
+            if let WalRecord::GroupDecision {
+                group_id: found,
+                verdict,
+                ..
+            } = record
+            {
+                if *found == group_id {
+                    return Ok(Some(*verdict));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// change 2026-10-03-recovery-tail-persistence T1-R1：恢复收尾把重放推进
@@ -1870,5 +1975,95 @@ impl RecoveryManager {
 
         let mut reader = WalReader::open(&wal_path)?;
         reader.read_all()
+    }
+}
+
+/// change ms60-cross-file-commit Iteration 001 / Cycle 000（T4）：组决议查询
+/// 的加密路径单元测试——`query_group_decision` 直读密封主库 WAL 的三形态
+/// （同源密钥可解、异源/缺钥显式失败、干净扫描无决议 `Ok(None)`）与主库
+/// WAL 缺失形态。落位于本文件（该处此前无测试模块，Plan 留 Act 定归属）。
+#[cfg(all(test, feature = "crypto"))]
+mod group_decision_query_tests {
+    use super::*;
+    use crate::storage::crypto::PageCipher;
+    use crate::wal::WalWriter;
+    use tempfile::NamedTempFile;
+
+    async fn write_sealed_decision(db_path: &Path, key: [u8; 32], group_id: u64) {
+        let cipher = Arc::new(PageCipher::new(key));
+        let writer = WalWriter::open_with_cipher(db_path, Some(cipher)).unwrap();
+        writer
+            .write_batch(vec![(
+                0,
+                WalRecord::GroupDecision {
+                    group_id,
+                    verdict: GroupVerdict::Commit,
+                    participants: vec![1, 2],
+                    timestamp: 9,
+                },
+            )])
+            .await
+            .unwrap();
+    }
+
+    /// (d) 加密库用打开密钥解封主库 WAL：同源密钥读到决议判定。
+    #[tokio::test]
+    async fn sealed_primary_decision_readable_with_open_key() {
+        let dir = NamedTempFile::new().unwrap();
+        let db_path = dir.path().to_path_buf();
+        write_sealed_decision(&db_path, [5u8; 32], 7).await;
+        let cipher = Arc::new(PageCipher::new([5u8; 32]));
+        let verdict =
+            RecoveryManager::query_group_decision(db_path.to_str().unwrap(), 7, Some(cipher))
+                .await
+                .unwrap();
+        assert_eq!(verdict, Some(GroupVerdict::Commit));
+    }
+
+    /// 密钥不同源（或无密钥）→ 扫描失败向上传播，由调用方归并为点名组 id
+    /// 与主库路径的显式失败（A12 失败面，不静默）。
+    #[tokio::test]
+    async fn sealed_primary_decision_unreadable_with_wrong_or_missing_key() {
+        let dir = NamedTempFile::new().unwrap();
+        let db_path = dir.path().to_path_buf();
+        write_sealed_decision(&db_path, [5u8; 32], 7).await;
+
+        let wrong = Arc::new(PageCipher::new([6u8; 32]));
+        assert!(
+            RecoveryManager::query_group_decision(db_path.to_str().unwrap(), 7, Some(wrong))
+                .await
+                .is_err(),
+            "wrong key must fail the scan explicitly"
+        );
+        assert!(
+            RecoveryManager::query_group_decision(db_path.to_str().unwrap(), 7, None)
+                .await
+                .is_err(),
+            "missing key on a sealed WAL must fail the scan explicitly"
+        );
+    }
+
+    /// 干净扫描无本组决议 → `Ok(None)`（中性化分支）；他组决议不误匹配。
+    #[tokio::test]
+    async fn clean_scan_without_this_group_decision_is_ok_none() {
+        let dir = NamedTempFile::new().unwrap();
+        let db_path = dir.path().to_path_buf();
+        write_sealed_decision(&db_path, [5u8; 32], 99).await;
+        let cipher = Arc::new(PageCipher::new([5u8; 32]));
+        let verdict =
+            RecoveryManager::query_group_decision(db_path.to_str().unwrap(), 7, Some(cipher))
+                .await
+                .unwrap();
+        assert_eq!(verdict, None);
+    }
+
+    /// 主库 WAL 文件缺失 → `Err`（IoError 形态，A12 失败面）。
+    #[tokio::test]
+    async fn missing_primary_wal_is_err() {
+        let dir = NamedTempFile::new().unwrap();
+        let db_path = dir.path().to_path_buf();
+        let verdict =
+            RecoveryManager::query_group_decision(db_path.to_str().unwrap(), 7, None).await;
+        assert!(matches!(verdict, Err(WalError::IoError(_))));
     }
 }

@@ -3,9 +3,9 @@
 //! 负责从磁盘读取 WAL 记录
 //! 支持旧格式 (type+len+data) 和新格式 (lsn+type+len+body+crc32)
 
-use super::record::{WalError, WalRecord, WalRecordType};
 #[cfg(feature = "crypto")]
 use super::record::{wal_frame_aad, SEALED_FRAME_MAGIC};
+use super::record::{WalError, WalRecord, WalRecordType};
 #[cfg(feature = "crypto")]
 use crate::storage::crypto::{PageCipher, NONCE_SIZE};
 use std::fs::File;
@@ -60,7 +60,7 @@ impl WalReader {
     /// 旧格式无内嵌 LSN，退化为读取时的文件偏移。
     ///
     /// 格式判别（逐帧无歧义）：新格式帧首字节是内嵌 LSN 的最低有效字节，
-    /// 当文件偏移低字节落在合法 type 值域 (0x01-0x09) 时，byte[0] 无法单独
+    /// 当文件偏移低字节落在合法 type 值域 (0x01-0x0C) 时，byte[0] 无法单独
     /// 判别格式——先按新格式解析并以 CRC32 为接受判据，失败则 seek 回帧首
     /// 按旧格式重试；两路皆败显式报错。非歧义偏移（byte[0] 非合法 type）
     /// 必为新格式。

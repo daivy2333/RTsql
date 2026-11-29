@@ -68,6 +68,10 @@ pub enum PlanError {
     AttachStatement(String),
     /// ANALYZE 拒绝。载荷是 `Plan error:` 前缀之后的全文，SQLSTATE 0A000。
     AnalyzeStatement(String),
+    /// 未注册的调用方操作 / arity 不符（MS60 Iter004 T12：CALL 计划臂名字与
+    /// arity 检查）。载荷是 `Plan error:` 前缀之后的全文，SQLSTATE 42883
+    ///（undefined_object——PG 未定义对象同族）。
+    UndefinedOperation(String),
 }
 
 impl fmt::Display for PlanError {
@@ -136,6 +140,7 @@ impl fmt::Display for PlanError {
             PlanError::TransactionStatement(msg) => write!(f, "{}", msg),
             PlanError::AttachStatement(msg) => write!(f, "{}", msg),
             PlanError::AnalyzeStatement(msg) => write!(f, "{}", msg),
+            PlanError::UndefinedOperation(msg) => write!(f, "{}", msg),
         }
     }
 }
@@ -161,6 +166,7 @@ impl PlanError {
             PlanError::TableNotFound(_) => "42P01",
             PlanError::ColumnNotFound(_) | PlanError::GroupByColumnNotFound(_) => "42703",
             PlanError::AmbiguousColumn(_) => "42702",
+            PlanError::UndefinedOperation(_) => "42883",
             _ => "58000",
         }
     }
@@ -192,6 +198,10 @@ mod tests {
                 "0A000",
             ),
             (PlanError::TableNotFound("t".into()), "42P01"),
+            (
+                PlanError::UndefinedOperation("operation 'x' is not registered".into()),
+                "42883",
+            ),
             (PlanError::ColumnNotFound("c".into()), "42703"),
             (PlanError::GroupByColumnNotFound("c".into()), "42703"),
             (PlanError::AmbiguousColumn("c".into()), "42702"),
