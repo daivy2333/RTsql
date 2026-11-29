@@ -184,6 +184,7 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 | `rtsql stats <db> <table>` | 汇总行数、空值率、去重值、范围和数值分位数 |
 | `rtsql sample <db> <table> [n]` | 使用蓄水池抽样；默认 `n` 为 10 |
 | `rtsql profile <db> <table> [--top n]` | 输出列画像和 String 高频值；默认 top 为 5，最大 20 |
+| `rtsql serve <db> --listen <addr>` | 以 PostgreSQL 3.0 线缆协议向 TCP 客户端提供数据库服务，直到停机信号；见[数据库服务](#数据库服务) |
 | `rtsql completions <bash\|zsh\|fish>` | 生成补全脚本；该命令不出现在 `--help` 中 |
 
 ### 交互会话
@@ -247,6 +248,21 @@ rtsql app "ATTACH 'orders' AS o; \
 - **非法值**：非数字、负数与溢出在打开数据库**之前**拒绝，报错文案点名变量名并回显非法值（退出码 `2`），不创建任何文件。
 - **失败传播**：自动 checkpoint 失败时，触发该边界的语句收到点名 checkpoint 失败的错误（退出码 `3`）。该语句已提交的数据保持可用——提交先于 checkpoint 完成 fsync，后续提交边界会自然重试。
 - **只读与内存会话**：两者都不持有 WAL 通道，该设置对其无效。
+
+### 数据库服务
+
+`rtsql serve <db> --listen <addr>` 以读写模式打开数据库，在 TCP 地址上向 PostgreSQL 3.0 线缆协议客户端提供服务，而不是执行后退出。语句保持与 one-shot 相同的完整 SQL 面，每个连接共用单写者引擎，进程持续运行直到收到停机信号。
+
+```bash
+rtsql serve app --listen 127.0.0.1:5432
+rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
+```
+
+- **监听地址**：`--listen` 默认 `127.0.0.1:5432`。无法按 `ip:port` 解析的值在开库之前以退出码 `2` 拒绝（回显非法值）；无法绑定的地址（如端口已被占用）以退出码 `1` 拒绝，文案点名该地址。
+- **连接上限**：`--max-connections`（默认 16）限制同时执行的连接数。超出的连接在 TCP 层被接受但排队：其握手响应等到有空位后才到达，不会被拒绝。`0` 为用法错误（退出码 `2`）。
+- **打开选项**：数据库与主命令一样以读写模式打开，`--key` / `--password-file` / `RTSQL_KEY`、`--busy-timeout` / `RTSQL_BUSY_TIMEOUT` 以及 WAL 与查询内存环境变量照常生效。`:memory:` 与 `--readonly` 为用法错误（退出码 `2`）；库不存在退出 `1` 并指引 `rtsql new`；密钥错误退出 `5`；文件被其他写者独占时在 busy-timeout 预算耗尽后退出 `4`。
+- **优雅停机**：`SIGINT` 或 `SIGTERM` 停止接受新连接并关闭全部连接——未提交的语句按引擎取消合同被丢弃——随后执行 `close()`（checkpoint）并以退出码 `0` 结束；已提交数据重开完好。数据库仍在打开阶段时，同样的信号以 `130` / `143` 退出且不执行 `close()`，与 one-shot 一致。`SIGKILL` 没有优雅路径。
+- **范围**：监听面是 RTsql SQL 面之上的 PostgreSQL 3.0 线缆协议（简单查询与扩展查询）。不执行客户端认证——启动报文中的任意用户名与数据库名都被接受——也不支持 TLS。
 
 ### 输出格式
 

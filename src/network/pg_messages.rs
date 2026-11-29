@@ -266,6 +266,104 @@ pub fn error_response(severity: &str, code: &str, message: &str) -> Vec<u8> {
     bytes
 }
 
+// ---------------------------------------------------------------------------
+// MS59 T2：Extended Query 协议响应 builder（design D12）
+// ---------------------------------------------------------------------------
+
+/// ParseComplete message: '1' + length(4)
+pub fn parse_complete() -> Vec<u8> {
+    vec![b'1', 0, 0, 0, 4]
+}
+
+/// BindComplete message: '2' + length(4)
+pub fn bind_complete() -> Vec<u8> {
+    vec![b'2', 0, 0, 0, 4]
+}
+
+/// ParameterDescription message: 't' + length + param_count(i16) + OIDs(i32)*
+pub fn parameter_description(oids: &[i32]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.push(b't');
+
+    let mut fields_data = Vec::new();
+    fields_data.extend_from_slice(&(oids.len() as i16).to_be_bytes());
+    for oid in oids {
+        fields_data.extend_from_slice(&oid.to_be_bytes());
+    }
+
+    let length = 4 + fields_data.len();
+    bytes.extend_from_slice(&(length as i32).to_be_bytes());
+    bytes.extend(fields_data);
+    bytes
+}
+
+/// NoData message: 'n' + length(4)
+pub fn no_data() -> Vec<u8> {
+    vec![b'n', 0, 0, 0, 4]
+}
+
+/// PortalSuspended message: 's' + length(4)
+pub fn portal_suspended() -> Vec<u8> {
+    vec![b's', 0, 0, 0, 4]
+}
+
+/// CloseComplete message: '3' + length(4)
+pub fn close_complete() -> Vec<u8> {
+    vec![b'3', 0, 0, 0, 4]
+}
+
+/// RowDescription from typed column metadata: 'T' + length + field_count + fields
+///
+/// 列名真实；`column_type` 缺失（类型不可得的槽）时 OID 0、type size 0——
+/// 诚实表示，不虚构类型。声明类型的 OID 映射与 sample-value 版
+/// [`row_description`] 同表（Int 23、String 25、Float 701、Bool 16、
+/// Date 1082、Timestamp 1114、Decimal 1700、Blob 17）。
+pub fn row_description_from_meta(columns: &[crate::result::ColumnMeta]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.push(b'T');
+
+    let mut fields_data = Vec::new();
+    fields_data.extend_from_slice(&(columns.len() as i16).to_be_bytes());
+
+    for column in columns {
+        // Field name (null-terminated)
+        fields_data.extend_from_slice(column.name.as_bytes());
+        fields_data.push(0);
+
+        // Table OID (Int32 BE): 0
+        fields_data.extend_from_slice(&0i32.to_be_bytes());
+
+        // Column attr (Int16 BE): 0
+        fields_data.extend_from_slice(&0i16.to_be_bytes());
+
+        // Type OID (Int32 BE): 与 sample-value 版同表；未知槽 0。
+        let (type_oid, type_size) = match &column.column_type {
+            Some(crate::storage::ColumnType::Int) => (23i32, 4i16),
+            Some(crate::storage::ColumnType::String(_)) => (25i32, -1i16),
+            Some(crate::storage::ColumnType::Float) => (701i32, 8i16),
+            Some(crate::storage::ColumnType::Bool) => (16i32, 1i16),
+            Some(crate::storage::ColumnType::Date) => (1082i32, 4i16),
+            Some(crate::storage::ColumnType::Timestamp) => (1114i32, 8i16),
+            Some(crate::storage::ColumnType::Decimal { .. }) => (1700i32, -1i16),
+            Some(crate::storage::ColumnType::Blob) => (17i32, -1i16),
+            None => (0i32, 0i16),
+        };
+        fields_data.extend_from_slice(&type_oid.to_be_bytes());
+        fields_data.extend_from_slice(&type_size.to_be_bytes());
+
+        // Type modifier (Int32 BE): -1
+        fields_data.extend_from_slice(&(-1i32).to_be_bytes());
+
+        // Format code (Int16 BE): 0 (text)
+        fields_data.extend_from_slice(&0i16.to_be_bytes());
+    }
+
+    let length = 4 + fields_data.len();
+    bytes.extend_from_slice(&(length as i32).to_be_bytes());
+    bytes.extend(fields_data);
+    bytes
+}
+
 /// Map error to PostgreSQL SQLSTATE code
 ///
 /// Returns (severity, code) where:

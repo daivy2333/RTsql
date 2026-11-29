@@ -159,3 +159,106 @@ fn test_sqlstate_mapping() {
     assert_eq!(code, "58000");
     assert_eq!(severity, "ERROR");
 }
+
+// ---------------------------------------------------------------------------
+// MS59 T2：Extended Query 消息 builder 字节断言（design D12）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_parse_complete_serialization() {
+    // ParseComplete: '1' + length(4)
+    let bytes = pg_messages::parse_complete();
+    assert_eq!(bytes, vec![b'1', 0, 0, 0, 4]);
+}
+
+#[test]
+fn test_bind_complete_serialization() {
+    // BindComplete: '2' + length(4)
+    let bytes = pg_messages::bind_complete();
+    assert_eq!(bytes, vec![b'2', 0, 0, 0, 4]);
+}
+
+#[test]
+fn test_parameter_description_serialization() {
+    // ParameterDescription: 't' + length + param_count(i16) + OIDs(i32)*
+    let bytes = pg_messages::parameter_description(&[23i32, 25i32]);
+    assert_eq!(bytes[0], b't');
+    let length = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    assert_eq!(length, 14); // 4 + 2 (count) + 4 + 4
+    assert_eq!(bytes[5..7], [0, 2]); // param count = 2
+    assert_eq!(&bytes[7..11], &23i32.to_be_bytes());
+    assert_eq!(&bytes[11..15], &25i32.to_be_bytes());
+    assert_eq!(bytes.len(), 15);
+}
+
+#[test]
+fn test_no_data_portal_suspended_close_complete_serialization() {
+    assert_eq!(pg_messages::no_data(), vec![b'n', 0, 0, 0, 4]);
+    assert_eq!(pg_messages::portal_suspended(), vec![b's', 0, 0, 0, 4]);
+    assert_eq!(pg_messages::close_complete(), vec![b'3', 0, 0, 0, 4]);
+}
+
+#[test]
+fn test_row_description_from_meta_serialization() {
+    // RowDescription from ColumnMeta: 声明类型 → OID 映射与 sample-value 版同表；
+    // `column_type: None` → OID 0、type size 0。
+    let columns = vec![
+        rtsql::result::ColumnMeta {
+            name: "id".to_string(),
+            column_type: Some(rtsql::storage::ColumnType::Int),
+        },
+        rtsql::result::ColumnMeta {
+            name: "note".to_string(),
+            column_type: None,
+        },
+    ];
+    let bytes = pg_messages::row_description_from_meta(&columns);
+    assert_eq!(bytes[0], b'T');
+    let length = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    // len = 4 + 2 (count) + field("id", Int) + field("note", None)
+    assert_eq!(length, 50);
+
+    let mut pos = 5;
+    let count = i16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
+    assert_eq!(count, 2);
+    pos += 2;
+
+    // Field 1: "id" Int → OID 23, size 4
+    let mut end = pos;
+    while bytes[end] != 0 {
+        end += 1;
+    }
+    assert_eq!(&bytes[pos..end], b"id");
+    pos = end + 1;
+    assert_eq!(&bytes[pos..pos + 4], &0i32.to_be_bytes()); // table OID
+    pos += 4;
+    assert_eq!(&bytes[pos..pos + 2], &0i16.to_be_bytes()); // column attr
+    pos += 2;
+    assert_eq!(&bytes[pos..pos + 4], &23i32.to_be_bytes()); // type OID
+    pos += 4;
+    assert_eq!(&bytes[pos..pos + 2], &4i16.to_be_bytes()); // type size
+    pos += 2;
+    assert_eq!(&bytes[pos..pos + 4], &(-1i32).to_be_bytes()); // type modifier
+    pos += 4;
+    assert_eq!(&bytes[pos..pos + 2], &0i16.to_be_bytes()); // format code (text)
+    pos += 2;
+
+    // Field 2: "note" 未知类型 → OID 0, size 0
+    let mut end = pos;
+    while bytes[end] != 0 {
+        end += 1;
+    }
+    assert_eq!(&bytes[pos..end], b"note");
+    pos = end + 1;
+    pos += 4; // table OID (0)
+    pos += 2; // column attr (0)
+    assert_eq!(&bytes[pos..pos + 4], &0i32.to_be_bytes()); // type OID
+    pos += 4;
+    assert_eq!(&bytes[pos..pos + 2], &0i16.to_be_bytes()); // type size
+    pos += 2;
+    assert_eq!(&bytes[pos..pos + 4], &(-1i32).to_be_bytes());
+    pos += 4;
+    assert_eq!(&bytes[pos..pos + 2], &0i16.to_be_bytes());
+    pos += 2;
+    assert_eq!(pos, bytes.len());
+}

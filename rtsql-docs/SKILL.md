@@ -161,6 +161,7 @@ It creates no `.db`, `.wal`, or `.checkpoint` file, `close()` and `checkpoint()`
 | `stats` | `rtsql stats demo people` | Per-column row count, null rate, distinct count, min/max, numeric percentiles. |
 | `sample` | `rtsql sample demo people 5` | Reservoir sample of N rows; default 10, `N` of `0` or a non-integer is a usage error. |
 | `profile` | `rtsql profile demo people --top 10` | Frequent values for String columns; default top 5, maximum 20. |
+| `serve` | `rtsql serve demo --listen 127.0.0.1:5433` | Serve the database to PostgreSQL 3.0 wire clients on a TCP address until `SIGINT`/`SIGTERM`; see [Serve the database over TCP](#serve-the-database-over-tcp). |
 
 ### Environment variables
 
@@ -470,6 +471,21 @@ RTSQL_WAL_CHECKPOINT_BYTES=1048576 rtsql demo "INSERT INTO log (id, line) VALUES
 - A non-numeric, negative, or overflowing value is refused before the database opens: exit code `2` with a message naming the variable and the rejected value, and no file is created. Fix the value or unset the variable.
 - If the automatic checkpoint fails, the statement that triggered it reports the failure and names the checkpoint (exit code `3`). Committed data is unaffected — the commit is fsynced first, and a later commit retries. Treat a repeated `checkpoint failed` message as a disk or file-system problem on the database's directory and check the free space and write permissions of the `.wal` and `.checkpoint` sidecars.
 - Read-only and `:memory:` sessions hold no WAL, so the setting does nothing there.
+
+## Serve the database over TCP
+
+`rtsql serve <db> --listen <addr>` opens the database read-write and keeps running as a PostgreSQL 3.0 wire-protocol server for RTsql's SQL surface (simple and extended query) instead of exiting after one statement. Use it when a client that speaks the PostgreSQL wire protocol — not the `rtsql` CLI — should read and write an RTsql database file.
+
+```bash
+rtsql serve demo --listen 127.0.0.1:5433
+rtsql serve demo --listen 127.0.0.1:5433 --max-connections 32
+```
+
+- **Listen address:** `--listen` defaults to `127.0.0.1:5432`. A value that does not parse as `ip:port` is refused before the database opens with exit `2` (the rejected value is echoed); an address that cannot be bound, such as an already-used port, is refused with exit `1` and the message names the address.
+- **Connection limit:** `--max-connections` (default 16) caps concurrent executing connections. Connections beyond the limit are accepted at the TCP layer and queued — the handshake is answered once a slot frees — never refused. `0` is a usage error (exit `2`).
+- **Open options and failures:** the open is the read-write main-command open, so `--key` / `--password-file` / `RTSQL_KEY`, `--busy-timeout` / `RTSQL_BUSY_TIMEOUT`, and the WAL and query-memory environment variables apply unchanged. `:memory:` and `--readonly` are usage errors (`2`); a missing database exits `1` with the `rtsql new` hint; a wrong key exits `5`; a file held by another writer exits `4` after the busy-timeout budget.
+- **Graceful shutdown:** `SIGINT` or `SIGTERM` stops the accept loop and closes every connection — a statement that has not committed is discarded (the engine's cancellation contract) — then runs `close()` (checkpoint) and exits `0`; committed data survives a reopen. While the database is still opening, the same signals exit `130` / `143` without `close()`, like the one-shot command. `SIGKILL` has no graceful path; there is no second-signal special case.
+- **Scope:** no client authentication (any startup user and database name are accepted) and no TLS. One process serves one database file with the single-writer engine — it is not a general PostgreSQL server.
 
 ## Uninstall
 

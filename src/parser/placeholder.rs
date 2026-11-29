@@ -8,7 +8,11 @@
 //! 查询保留名（`__scalar_subquery_{i}`）无碰撞。
 //!
 //! 拒绝面：
-//! - 非裸形态（`?N` / `$N` / `:name` / `@name`）——点名拒绝，一套位置式方言。
+//! - 非裸命名形态（`?N` / `:name` / `@name`）——点名拒绝，一套命名式方言。
+//! - `$N` 位置式（MS59 T1）：PG Extended Query 的参数引用语法。改写为显式
+//!   索引 `__param_{N-1}`（N ≥ 1），参数个数 = 已见最大 N；重复引用同一
+//!   `$N` 各处注入同一参数值；稀疏（`$2` 无 `$1`）合法；`$0` 与裸 `?`
+//!   混用 `$N` 点名拒绝。裸 `?` 的顺序编号语义不变；两种形态不得混用。
 //! - DDL 语句内的占位符——点名拒绝（CTAS / 视图源 / 索引列位）。
 //! - 标识位——维持 sqlparser 既有 parse 拒绝面（解析期即拒绝，不静默）。
 //!
@@ -101,6 +105,19 @@ pub fn assign_placeholder_indices(stmt: &mut Statement) -> Result<usize, PlanErr
     Ok(walker.count)
 }
 
+/// 混用裸 `?` 与 `$N` 的拒绝文案（MS59 T1）——两种形态都点名。
+const MIXED_PLACEHOLDER_FORMS: &str =
+    "mixed placeholder forms: bare '?' and positional '$N' cannot be combined in one statement";
+
+/// 解析 `$N` 位置式占位符文本（MS59 T1）：`$` 后全为 ASCII 数字时返回参数号。
+fn dollar_positional_number(text: &str) -> Option<usize> {
+    let digits = text.strip_prefix('$')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
 /// 占位符遍历器。
 struct Walker {
     /// 计数模式（不改写、不做形态拒绝）/ 分配模式。
@@ -109,8 +126,12 @@ struct Walker {
     ddl: bool,
     /// 下一个待分配序号（分配模式）。
     next_index: usize,
-    /// 已见占位符个数。
+    /// 已见占位符个数（裸 `?` 按出现次数；`$N` 取已见最大 N——两种模式同源）。
     count: usize,
+    /// 已见裸 `?`（混用检测）。
+    saw_bare: bool,
+    /// 已见 `$N` 位置式占位符（混用检测）。
+    saw_dollar: bool,
 }
 
 impl Walker {
@@ -120,6 +141,8 @@ impl Walker {
             ddl: false,
             next_index: 0,
             count: 0,
+            saw_bare: false,
+            saw_dollar: false,
         }
     }
 
@@ -138,21 +161,51 @@ impl Walker {
             self.count += 1;
             return Ok(());
         }
-        if text != "?" {
-            if self.assign {
-                return Err(PlanError::ParseError(format!(
-                    "unsupported placeholder form '{text}': only bare '?' is supported"
-                )));
+        if let Some(n) = dollar_positional_number(text) {
+            if n == 0 {
+                if self.assign {
+                    return Err(PlanError::ParseError(format!(
+                        "unsupported placeholder form '{text}': positional parameter numbers start at 1"
+                    )));
+                }
+                // 计数模式：不做形态拒绝（形态拒绝只属分配模式）。
+                self.count += 1;
+                return Ok(());
             }
-            // 计数模式：非裸形态同样计入占位符总数（形态拒绝由分配模式承担）。
-            self.count += 1;
+            if self.assign && self.saw_bare {
+                return Err(PlanError::ParseError(MIXED_PLACEHOLDER_FORMS.to_string()));
+            }
+            self.saw_dollar = true;
+            // 参数个数 = 已见最大 N——重复引用不重复计数（分配与计数两模式
+            // 同一规则，MS59 T1）。
+            self.count = self.count.max(n);
+            if self.assign {
+                // 显式索引改写：`$N` → `__param_{N-1}`——计划面与执行面按
+                // 序号注入，重复引用各得同一参数值。
+                *text = format!("{PARAM_PREFIX}{}", n - 1);
+            }
             return Ok(());
         }
-        self.count += 1;
-        if self.assign {
-            *text = format!("{PARAM_PREFIX}{}", self.next_index);
-            self.next_index += 1;
+        if text == "?" {
+            if self.assign && self.saw_dollar {
+                return Err(PlanError::ParseError(MIXED_PLACEHOLDER_FORMS.to_string()));
+            }
+            self.saw_bare = true;
+            self.count += 1;
+            if self.assign {
+                *text = format!("{PARAM_PREFIX}{}", self.next_index);
+                self.next_index += 1;
+            }
+            return Ok(());
         }
+        // 其余非裸形态（`?N` / `:name` / `@name`）——既有拒绝面不变。
+        if self.assign {
+            return Err(PlanError::ParseError(format!(
+                "unsupported placeholder form '{text}': only bare '?' is supported"
+            )));
+        }
+        // 计数模式：非裸形态同样计入占位符总数（形态拒绝由分配模式承担）。
+        self.count += 1;
         Ok(())
     }
 
@@ -756,5 +809,177 @@ impl Walker {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlparser::ast::SelectItem;
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::parser::Parser;
+
+    /// 与 `parse_sql`（`src/parser/ast.rs`）同方言——测试内独立构造语句。
+    fn parse_one(sql: &str) -> Statement {
+        Parser::parse_sql(&GenericDialect {}, sql)
+            .expect("test sql must parse")
+            .remove(0)
+    }
+
+    /// 投影位的占位符文本探针（`SELECT <expr>, ...`）。
+    fn projection_placeholder_texts(stmt: &Statement) -> Vec<String> {
+        let Statement::Query(query) = stmt else {
+            return Vec::new();
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return Vec::new();
+        };
+        select
+            .projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::UnnamedExpr(Expr::Value(sqlparser::ast::Value::Placeholder(text))) => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// WHERE 位的占位符文本探针（谓词形态下递归找第一个占位符）。
+    fn selection_placeholder_text(stmt: &Statement) -> Option<String> {
+        fn find_in_expr(expr: &Expr) -> Option<String> {
+            match expr {
+                Expr::Value(sqlparser::ast::Value::Placeholder(text)) => Some(text.clone()),
+                Expr::BinaryOp { left, right, .. } => {
+                    find_in_expr(left).or_else(|| find_in_expr(right))
+                }
+                Expr::Nested(inner) => find_in_expr(inner),
+                _ => None,
+            }
+        }
+        let Statement::Query(query) = stmt else {
+            return None;
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return None;
+        };
+        select.selection.as_ref().and_then(find_in_expr)
+    }
+
+    /// 混用文案：两种形态都点名。
+    fn is_mixed_form_error(message: &str) -> bool {
+        message.contains("'?'") && message.contains("'$N'")
+    }
+
+    /// MS59 T1：`$1` 改写为显式索引 `__param_0`，个数 1。
+    #[test]
+    fn dollar_n_rewrites_to_explicit_index() {
+        let mut stmt = parse_one("SELECT name FROM t WHERE id = $1");
+        let count = assign_placeholder_indices(&mut stmt).expect("$1 must be accepted");
+        assert_eq!(count, 1);
+        assert_eq!(
+            selection_placeholder_text(&stmt).as_deref(),
+            Some("__param_0")
+        );
+    }
+
+    /// MS59 T1：个数 = 已见最大 N；重复引用同一 `$N` 落同一索引（同值）。
+    #[test]
+    fn dollar_n_counts_max_n_and_repeats_share_index() {
+        let mut stmt = parse_one("SELECT $2, $2, $3 FROM t");
+        let count =
+            assign_placeholder_indices(&mut stmt).expect("positional forms must be accepted");
+        assert_eq!(count, 3);
+        assert_eq!(
+            projection_placeholder_texts(&stmt),
+            vec![
+                "__param_1".to_string(),
+                "__param_1".to_string(),
+                "__param_2".to_string()
+            ]
+        );
+    }
+
+    /// MS59 T1：稀疏（`$2` 无 `$1`）合法，参数个数 = 2。
+    #[test]
+    fn sparse_dollar_n_is_valid_and_counts_max() {
+        let mut stmt = parse_one("SELECT a FROM t WHERE b = $2");
+        let count = assign_placeholder_indices(&mut stmt).expect("sparse $2 must be accepted");
+        assert_eq!(count, 2);
+        assert_eq!(
+            selection_placeholder_text(&stmt).as_deref(),
+            Some("__param_1")
+        );
+    }
+
+    /// MS59 T1：裸 `?` 与 `$N` 混用计划期点名拒绝（两种出现顺序）。
+    #[test]
+    fn mixed_bare_question_and_dollar_n_rejected() {
+        let mut stmt = parse_one("SELECT ?, $1 FROM t");
+        let error =
+            assign_placeholder_indices(&mut stmt).expect_err("mixed forms must be rejected");
+        assert!(is_mixed_form_error(&error.to_string()), "got: {error}");
+
+        let mut stmt = parse_one("SELECT $1, ? FROM t");
+        let error =
+            assign_placeholder_indices(&mut stmt).expect_err("mixed forms must be rejected");
+        assert!(is_mixed_form_error(&error.to_string()), "got: {error}");
+    }
+
+    /// MS59 T1：`$0` 点名拒绝（参数号从 1 起）。
+    #[test]
+    fn dollar_zero_rejected() {
+        let mut stmt = parse_one("SELECT $0 FROM t");
+        let error = assign_placeholder_indices(&mut stmt).expect_err("$0 must be rejected");
+        let message = error.to_string();
+        assert!(message.contains("'$0'"), "got: {message}");
+        assert!(
+            message.contains("1"),
+            "must name the start number, got: {message}"
+        );
+    }
+
+    /// MS59 T1：`?N` / `:name` 的既有拒绝面与文案不变。
+    #[test]
+    fn named_forms_rejection_message_unchanged() {
+        for text in ["?1", ":name"] {
+            let mut stmt = parse_one(&format!("SELECT {text} FROM t"));
+            let error =
+                assign_placeholder_indices(&mut stmt).expect_err("named forms must stay rejected");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Parse error: unsupported placeholder form '{text}': only bare '?' is supported"
+                ),
+                "form: {text}"
+            );
+        }
+    }
+
+    /// MS59 T1：计数模式对 `$N` 取已见最大 N（与分配模式同源同遍历）——
+    /// 重复引用不重复计数。
+    #[test]
+    fn count_placeholders_counts_max_n_for_dollar_forms() {
+        let stmt = parse_one("SELECT $2, $2, $3 FROM t");
+        assert_eq!(count_placeholders(&stmt), 3);
+        let stmt = parse_one("SELECT $1 FROM t");
+        assert_eq!(count_placeholders(&stmt), 1);
+        let stmt = parse_one("SELECT $1, $1, $1 FROM t");
+        assert_eq!(count_placeholders(&stmt), 1);
+    }
+
+    /// MS59 T1：裸 `?` 的顺序编号与个数语义零变化。
+    #[test]
+    fn bare_question_semantics_unchanged() {
+        let mut stmt = parse_one("SELECT ?, ? FROM t");
+        let count = assign_placeholder_indices(&mut stmt).expect("bare ? must stay accepted");
+        assert_eq!(count, 2);
+        assert_eq!(
+            projection_placeholder_texts(&stmt),
+            vec!["__param_0".to_string(), "__param_1".to_string()]
+        );
+        let stmt = parse_one("SELECT ?, ? FROM t");
+        assert_eq!(count_placeholders(&stmt), 2);
     }
 }

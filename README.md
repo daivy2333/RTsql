@@ -184,6 +184,7 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 | `rtsql stats <db> <table>` | Summarize count, null rate, distinct values, ranges, and numeric percentiles |
 | `rtsql sample <db> <table> [n]` | reservoir-sample rows; default `n` is 10 |
 | `rtsql profile <db> <table> [--top n]` | Profile columns and frequent String values; default top count is 5, maximum 20 |
+| `rtsql serve <db> --listen <addr>` | Serve the database to PostgreSQL 3.0 wire clients until a shutdown signal; see [Database server](#database-server) |
 | `rtsql completions <bash\|zsh\|fish>` | Generate a completion script; this command is hidden from `--help` |
 
 ### Interactive session
@@ -247,6 +248,21 @@ A read-write session checkpoints the WAL automatically once the bytes appended s
 - **Invalid values:** a non-numeric, negative, or overflowing value is refused before the database is opened, with a message naming the variable and the rejected value (exit code `2`); no file is created.
 - **Failures:** if the automatic checkpoint fails, the statement that triggered it reports the error and names the checkpoint failure (exit code `3`). The data it committed stays durable — the commit is fsynced before the checkpoint runs, and a later commit retries.
 - **Read-only and in-memory sessions:** they hold no WAL, so the setting has no effect there.
+
+### Database server
+
+`rtsql serve <db> --listen <addr>` opens the database read-write and serves PostgreSQL 3.0 wire clients on a TCP address instead of exiting. Statements keep the full one-shot SQL surface, every connection shares the single-writer engine, and the process runs until it receives a shutdown signal.
+
+```bash
+rtsql serve app --listen 127.0.0.1:5432
+rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
+```
+
+- **Listen address:** `--listen` defaults to `127.0.0.1:5432`. A value that does not parse as an `ip:port` address is refused before the database opens with exit code `2` (the rejected value is echoed), and an address that cannot be bound — for example an already-used port — is refused with exit code `1`, with the message naming the address.
+- **Connection limit:** `--max-connections` (default 16) caps how many connections execute concurrently. Extra connections are accepted at the TCP layer but queued: their handshake is answered only after a slot frees, and they are never refused. `0` is a usage error (exit code `2`).
+- **Open options:** the database is opened read-write like the main command, so `--key` / `--password-file` / `RTSQL_KEY`, `--busy-timeout` / `RTSQL_BUSY_TIMEOUT`, and the WAL and query-memory environment variables apply unchanged. `:memory:` and `--readonly` are usage errors (exit `2`), a missing database exits `1` with the `rtsql new` hint, a wrong key exits `5`, and a file locked by another writer exits `4` after the busy-timeout budget.
+- **Graceful shutdown:** `SIGINT` or `SIGTERM` stops the accept loop and closes all connections — a statement that has not committed is discarded by the engine's cancellation contract — then runs `close()` (checkpoint) and exits `0`; committed data survives a reopen. While the database is still opening, the same signals exit `130` / `143` without running `close()`, exactly like the one-shot command. `SIGKILL` has no graceful path.
+- **Scope:** the listener speaks the PostgreSQL 3.0 wire protocol (simple and extended query) for RTsql's SQL surface. No client authentication is performed — any startup packet user and database name are accepted — and there is no TLS.
 
 ### Output formats
 

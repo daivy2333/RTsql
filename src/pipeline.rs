@@ -2010,6 +2010,24 @@ async fn execute_executor(
     }
 }
 
+/// MS59 T2（design D5）：预编译语句 describe 的计划级列描述助手。
+///
+/// `open_rows` 同一条 plan 级列描述链（`is_row_producing` →
+/// `get_plan_output_columns` → `plan_type_slots` → `resolve_type_slots` →
+/// `declared_column_metadata`），不构造执行器、不执行语句。非行语句返回
+/// `None`（协议面产 NoData），不透传 `STREAMING_REQUIRES_ROWS` 拒绝。
+pub(crate) async fn describe_plan_columns(
+    database: &Database,
+    plan: &PhysicalPlan,
+) -> Option<Vec<ColumnMeta>> {
+    if !is_row_producing(plan) {
+        return None;
+    }
+    let names = PlanBuilder::new().get_plan_output_columns(plan);
+    let types = resolve_type_slots(database, &RoutedTables::new(), plan_type_slots(plan)).await;
+    Some(declared_column_metadata(names, types))
+}
+
 /// 游标列元数据只保留声明类型。未知槽保持 `None`，不按结果行推导。
 fn declared_column_metadata(names: Vec<String>, types: Vec<ResolvedType>) -> Vec<ColumnMeta> {
     names
