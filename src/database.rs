@@ -3,6 +3,7 @@
 //! M7: Single entry point for opening databases, creating tables, and executing SQL.
 //! M11: WAL integration for crash recovery.
 
+use crate::executor::query_budget::SharedBudget;
 use crate::executor::{PhysicalPlan, Value};
 use crate::plan_cache::PlanCache;
 use crate::result::{ColumnMeta, RowCursor, SqlError, SqlOutcome};
@@ -19,7 +20,9 @@ use crate::transaction::group::{abort_member, GroupCoordinator, GroupMember};
 use crate::transaction::{IsolationLevel, Snapshot, Transaction, TransactionManager};
 use crate::wal::{CheckpointManager, RecoveryManager, WALBuffer, WalReader, WalRecord, WalWriter};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -225,6 +228,13 @@ pub struct Database {
     /// 臂的写尝试面（A2：仅发起过写尝试的附加文件进组）；消费点在 T9 的
     /// `commit` / `rollback` 组分流。
     in_tx_participants: Arc<Mutex<HashMap<u64, Vec<InTxParticipant>>>>,
+    /// MS60 Iter004（T11/D12/D13）：调用方操作注册表——操作名（小写归一）→
+    /// 注册条目（arity + handler）。会话作用域内存面（A11 字面落点）：open 时
+    /// 空、克隆句柄共享同一 `Arc`（同一次打开）、close 后实例弃 → 重开为新
+    /// 实例空注册表；注册为纯内存插入——不写目录、无伴生文件、无 WAL 记录。
+    /// `register_operation` 是唯一写入面；计划期经 `operations_snapshot` 取
+    /// names+arity 快照，执行期经 `operation_handler` 取出。
+    operations: Arc<Mutex<HashMap<String, RegisteredOperation>>>,
     /// change 2026-10-24-open-defect-batch-storage-ddl-legacy-evidence
     /// Iteration 003（T10）：本会话的数据库文件路径——内存会话为占位值
     /// `":memory:"`。测试支撑的注入点按路径限定（并行测试二进制互不抢对方
@@ -320,6 +330,61 @@ impl MultiFileImplicitTxGuard {
 pub(crate) struct InTxParticipant {
     pub db: Arc<Database>,
     pub tx_id: u64,
+}
+
+/// MS60 Iter004（T11/D13）：一个调用方操作（MS60 Iteration 004，`operations`
+/// R7/R9/D12/D13）——arity 与 async handler。`arity` 在计划期被 CALL 臂消费
+/// （名字/arity 检查）；`handler` 在执行臂取出运行。
+#[derive(Clone)]
+pub struct RegisteredOperation {
+    /// 期望实参个数（`CALL name(实参…)` 计划期校验）。
+    pub arity: usize,
+    /// 操作体——async、future Send（语句 future 的 Send 合同）。
+    pub handler: OperationHandler,
+}
+
+/// MS60 Iter004（T11/D13）：操作体形态——语句执行臂构造
+/// [`OperationContext`] 后调用 handler；future `Output = Result<(), SqlError>`
+/// 且 `Send`（CALL 语句 future Send 合同）。
+pub type OperationHandler = Arc<
+    dyn Fn(
+            OperationContext,
+            Vec<Value>,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<(), SqlError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// MS60 Iter004（T12/D12/D13）：操作执行上下文——handler 的唯一工具集
+///（A10 最小面：按当前快照读行、经引擎写路径写行）。字段全 owned/Arc
+///（Send）；共享可变面（写行计数、参与守卫、参与登记去重）经 Arc 由执行
+/// 臂与 handler 两侧共同持有：执行臂在 handler 返回后读计数、解除守卫；
+/// CALL future 在 await 点被丢弃时两侧 Arc 一起析构 → 守卫 Drop 登记 →
+/// 各文件下一触发点既有回收路径中止（R9 放弃回收沿既有机制）。
+pub struct OperationContext {
+    /// 主库句柄（auto-commit 臂 / 显式事务臂的 `database`）。
+    pub(crate) database: Arc<Database>,
+    /// 附加库别名快照（`CallNode.route_dbs`；未路由路径为 `None`——全部
+    /// 按主库 flat 名解析）。
+    pub(crate) route_dbs: Option<HashMap<String, Arc<Database>>>,
+    /// 当前语句的主逻辑事务 id——auto-commit CALL = 语句隐式主 tx id
+    ///（参与键，臂尾 `commit`/`rollback` 现状分流组提交/组回滚）；显式
+    /// CALL = 会话事务 id（T8 现状通道）。
+    pub(crate) main_tx_id: u64,
+    /// 语句级查询内存预算（执行臂构造的同一实例）。
+    pub(crate) budget: SharedBudget,
+    /// 参与文件守卫容器（auto-commit 语境逐参与武装；守卫析构 → 该文件
+    /// 隐式事务登记 → 下一触发点回收）。
+    pub(crate) guards: Arc<Mutex<Vec<ImplicitTxGuard>>>,
+    /// 已武装守卫的参与库（`Arc::ptr_eq` 去重——每文件一守卫）。
+    pub(crate) armed_participants: Arc<Mutex<Vec<Arc<Database>>>>,
+    /// 是否为参与事务武装守卫：auto-commit CALL 臂为 `true`（放弃回收沿
+    /// 隐式事务机制）；显式事务臂为 `false`（会话事务拥有生命周期——与
+    /// 两叶子 DML 臂无守卫同判，语句 future 丢弃不回收会话事务）。
+    pub(crate) arm_participants: bool,
+    /// 经引擎写路径成功写下的行数（`write_row` 每行 1，机械累加——CALL
+    /// 完成标签 `AffectedRows` 的来源）。
+    pub(crate) write_count: Arc<AtomicU64>,
 }
 
 /// MS60 Iter003（T9）：组提交收敛等待——逐成员轮询其库活跃集至全部 tx id
@@ -749,6 +814,7 @@ impl Database {
             implicit_transactions: Arc::new(Mutex::new(HashSet::new())),
             pending_group_ids: Arc::new(Mutex::new(HashSet::new())),
             in_tx_participants: Arc::new(Mutex::new(HashMap::new())),
+            operations: Arc::new(Mutex::new(HashMap::new())),
             path: path.to_path_buf(),
             diagnostics: Arc::new(crate::diagnostics::Diagnostics::new()),
             session_stats: Arc::new(SessionStats::default()),
@@ -1446,6 +1512,49 @@ impl Database {
     pub fn arm_io_failure(&self, point: IoFailPoint) {
         *self.io_failpoint.lock().unwrap() = Some(point);
     }
+
+    /// MS60 Iter004（T11/D12）：注册一个调用方操作（lib API 唯一注册面）。
+    ///
+    /// - 键按操作名小写归一（与 `register_table` 表名纪律一致）。
+    /// - 重复名 → `Err` 点名，已有注册不受影响（不覆盖）。
+    /// - 纯内存插入：不写目录、无伴生文件、无 WAL 记录；有效期 per-open
+    ///   （克隆句柄共享、close 后重开为空）。
+    pub fn register_operation(
+        &self,
+        name: &str,
+        arity: usize,
+        handler: OperationHandler,
+    ) -> std::result::Result<(), SqlError> {
+        let key = name.to_lowercase();
+        let mut registry = self.operations.lock().unwrap();
+        if registry.contains_key(&key) {
+            return Err(SqlError {
+                message: format!("Operation '{}' is already registered", key),
+                sqlstate: None,
+            });
+        }
+        registry.insert(key, RegisteredOperation { arity, handler });
+        Ok(())
+    }
+
+    /// MS60 Iter004（T11）：计划期快照——操作名（小写）→ arity。CALL 计划臂
+    /// 的名字/arity 检查消费（`set_operations` 注入）；空表即 serve/CLI 形态
+    /// 的恒空注册表（计划期 42883 点名拒绝）。
+    pub(crate) fn operations_snapshot(&self) -> HashMap<String, usize> {
+        self.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.arity))
+            .collect()
+    }
+
+    /// MS60 Iter004（T11）：执行期 handler 取出（`Arc` 克隆，注册表不被持有）。
+    /// 计划与执行之间注册表被清（同一次打开内无删除面，防御性兜底）或名字
+    /// 不存在时为 `None`。
+    pub(crate) fn operation_handler(&self, name: &str) -> Option<RegisteredOperation> {
+        self.operations.lock().unwrap().get(name).cloned()
+    }
 }
 
 /// 公开 `checkpoint` 被取消时恢复刷盘循环。
@@ -1870,6 +1979,69 @@ mod tests {
         // 取出即清册：再取为空、查询为 None。
         assert!(main.take_in_tx_participants(1).is_empty());
         assert_eq!(main.in_tx_participant_tx_id(1, &other), None);
+    }
+
+    /// MS60 Iter004（T11）：操作注册表——登记（键小写归一）、重名点名（不覆盖）、
+    /// arity 快照、handler 取出、克隆句柄共享、per-open 有效期（重开为空）、
+    /// 注册零持久化（WAL 无新记录）。
+    /// RED = `register_operation` 符号不存在（编译失败）。
+    #[tokio::test]
+    async fn register_operation_registers_reports_duplicates_and_per_open_validity() {
+        let noop: OperationHandler = Arc::new(|_ctx, _args| Box::pin(async { Ok(()) }));
+
+        // 文件库：重开见 per-open 有效期与 WAL 零记录。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ops.db");
+        let wal_path = path.with_extension("wal");
+        {
+            let db = Database::open(&path).await.unwrap();
+            db.execute_sql("CREATE TABLE t (id INT)").await.unwrap();
+            db.checkpoint().await.unwrap();
+            let wal_bytes_before = std::fs::metadata(&wal_path).unwrap().len();
+
+            // (a) 登记：键小写归一。
+            db.register_operation("AddRow", 2, noop.clone())
+                .expect("first registration must succeed");
+            // (c) arity 经快照可查。
+            assert_eq!(db.operations_snapshot().get("addrow"), Some(&2));
+            // pub(crate) handler 取出：命中与未命中。
+            assert!(db.operation_handler("addrow").is_some());
+            assert!(db.operation_handler("nope").is_none());
+            // (b) 重复名 → Err 点名，已有注册不受影响（不覆盖）。
+            let duplicate = db
+                .register_operation("addrow", 3, noop.clone())
+                .expect_err("duplicate registration must fail");
+            assert!(duplicate.message.contains("addrow"));
+            assert_eq!(db.operations_snapshot().get("addrow"), Some(&2));
+            // (d) 同一次打开的克隆句柄共享注册表。
+            let clone = db.clone();
+            assert!(clone.operation_handler("addrow").is_some());
+            assert_eq!(clone.operations_snapshot().get("addrow"), Some(&2));
+            // (e) 注册不写 WAL：注册前后 WAL 字节不变。
+            assert!(!db.wal_pending_at_open());
+            assert_eq!(
+                std::fs::metadata(&wal_path).unwrap().len(),
+                wal_bytes_before,
+                "registration must not append any WAL record"
+            );
+
+            db.close().await.unwrap();
+        }
+        // (d) 重开的新实例查询为空（有效期 per-open）。
+        let reopened = Database::open(&path).await.unwrap();
+        assert!(
+            reopened.operations_snapshot().is_empty(),
+            "operations must not survive a reopen"
+        );
+        assert!(reopened.operation_handler("addrow").is_none());
+        reopened.close().await.unwrap();
+
+        // 内存库同样具备注册面（组装点单一）。
+        let memory = Database::open_in_memory().await.unwrap();
+        memory
+            .register_operation("op", 0, noop)
+            .expect("memory db registration must succeed");
+        assert_eq!(memory.operations_snapshot().get("op"), Some(&0));
     }
 
     /// MS60 Iter003（T9）：多文件隐式守卫组合面——组合守卫析构逐文件登记，

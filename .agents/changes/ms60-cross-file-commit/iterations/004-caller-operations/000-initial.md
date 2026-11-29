@@ -173,35 +173,77 @@ PASS（2026-11-29）。计划审查逐项通过：无 TBD/TODO（注册表键与
 
 ## Act Response
 
-- Status:（待 Act——本 Cycle 交付后填写）
+- Status: reported
 
 ### 实际改动
 
-（待 Act）
+**T11 操作注册表（`src/database.rs`）**
+
+- `Database` 新增单字段 `operations: Arc<Mutex<HashMap<String, RegisteredOperation>>>`（`in_tx_participants` 同型；`assemble` 单点初始化——open 族全部构造经此汇聚，readonly/memory 臂同点）。
+- 新类型：`RegisteredOperation{arity, handler}`、`OperationHandler`（`Arc<dyn Fn(OperationContext, Vec<Value>) -> Pin<Box<dyn Future<Output = Result<(), SqlError>> + Send>> + Send + Sync>`——语句 future Send 合同）、`OperationContext`（pub 结构、pub(crate) 字段全 owned/Arc：主库 `Arc<Database>`、`route_dbs: Option<HashMap<String, Arc<Database>>>`、`main_tx_id`、`budget: SharedBudget`、`guards: Arc<Mutex<Vec<ImplicitTxGuard>>>`、`armed_participants: Arc<Mutex<Vec<Arc<Database>>>>`、`arm_participants: bool`、`write_count: Arc<AtomicU64>`）。
+- 新 API：`pub fn register_operation(&self, name, arity, handler) -> Result<(), SqlError>`（键小写归一、重复名点名 Err 不覆盖、纯内存插入）；`pub(crate) fn operations_snapshot()`（names+arity 快照）；`pub(crate) fn operation_handler(name)`（执行期取出）。
+- 单元测试 `register_operation_registers_reports_duplicates_and_per_open_validity`（登记/重名/arity 快照/handler 取出/克隆共享/per-open 重开为空/WAL 字节不变）。
+
+**T12 CALL 语句面与执行桥**
+
+- `src/parser/placeholder.rs`：`walk_statement` 新增 `Statement::Call(function) => self.walk_function_args(...)` 臂（catch-all 前）——CALL 实参位占位符编号/计数与既有形态同源同序。
+- `src/parser/error.rs`：新增 `UndefinedOperation(String)` 变体（Display 消息即全文、`sqlstate()` → `42883`）+ `planerror_sqlstate_mapping` 映射测试行。
+- `src/parser/planner/mod.rs`：`PlanBuilder` 新增 `operations: HashMap<String, usize>` 字段 + `pub fn set_operations`（`set_existing_index_names` 同型注入通道）+ `build_plan` 新增 `Statement::Call` 臂 → 新方法 `build_call`（名字 flat 小写查快照 → 未注册/arity 不符 `UndefinedOperation` 42883 点名〔含期望/实际数〕；实参白名单 `Unnamed(Expr(Value))`——占位符位计划期置 `Value::Null` + `CallParamSlot` 槽、其余 `Value` 经 `value_from_sqlparser`、其余形态 `UnsupportedStatement("CALL ARGUMENT …")` 0A000 点名）。
+- `src/executor/plan.rs`：`PhysicalPlan::Call(CallNode)` 变体 + `CallNode{name, args, param_slots, route_dbs}`（手工 `Debug`——`Database` 无 Debug，别名快照只打印别名名单）+ `CallParamSlot{position, param_index}`；`src/executor/mod.rs` 导出两类型。
+- `src/pipeline.rs`：`plan_stage_impl` 新增 `Statement::Call` 专用臂（`set_operations(database.operations_snapshot())` → `build_plan` → `route_dbs = route.map(AttachRoute::dbs_snapshot)` 回填；CALL 恒不进 plan cache）；`AttachRoute` 新增 `pub(crate) fn dbs_snapshot()`；机械臂——`is_row_producing` 显式加 Call（非行产）、`readonly_rejection` 加 `Call(_) => "CALL"`（25006）、`materialize_params` 加 Call 槽位物化语义臂、`plan_type_slots`/`get_plan_output_columns`（query.rs）加 Call 平凡臂 `Vec::new()`、`create_executor_from_plan` 新增 Call 防御 Err（`StorageError::Internal("CALL should be executed by the statement orchestration arms")`）；`OperationContext` 工具集实现（`impl` 落 pipeline.rs，方法 pub）：`write_row`（解析规则 → 列数门〔`CALL write to '{t}' expects {n} values, got {m}` 镜像 `insert_count_error` 形态〕→ 附加目标 `open_or_reuse_participant`（键 = 主 tx id）+ auto-commit 语境参与守卫武装（`Arc::ptr_eq` 去重）→ 单项 `RoutedTables` + `InsertExecutor` 全门在线 → 计数累加）与 `read_rows`（DataScan 全宽 + 既有扫描臂快照穿线——已参与按参与库自身快照、未参与附加维持主快照穿线、主库按语句主 tx id 语句视图）；auto-commit CALL 编排臂（reclaim → begin 主库 → 主库守卫 → handler 取出〔防御性 42883 兜底〕→ 构造上下文运行 → 成功 `database.commit` + 全守卫解除 + `AffectedRows(写行计数)`；失败 `database.rollback` + 原错误返回 + 守卫解除〔回滚失败保持登记〕）。
+- `tests/caller_operation_test.rs` 新集成测试 11 例（S12 全链 + 重开 42883、空注册表/未注册名/arity 42883、实参形态 0A000、占位符全链 `execute_with_params`、UNIQUE 门上抛零副作用、`read_rows` 工具集、await 让出丢弃 → 守卫登记 → 下一条写前回收 → 重开无半途写、只读 CALL 25006、CLI 形态 42883）。
+
+**T13 事务归属**
+
+- `src/pipeline.rs`：`execute_stage_in_tx_routed` 新增 `PhysicalPlan::Call` 臂（`_` 臂前——handler + 会话主 tx id + 主库语句快照上下文，无 begin/commit，失败原错误返回事务保持活跃）；auto-commit 臂的组提交/组回滚经 `database.commit/rollback` 现状分流自动生效（上下文 `write_row` 的参与开启即 T8 注册表登记，零新机制）。
+- `tests/caller_operation_tx_test.rs` 新集成测试 7 例（S13 提交态〔组记录面 WAL 直读 + 重开两文件全有〕、S13 取消态〔`arm_group_prepare_window` + spawn commit + abort → unwind → 两文件无效、无 GroupDecision〕、S13 失败态〔CALL 内写失败 → 原错误返回事务保持活跃 → 回滚收口参与写消失〕、S14 组提交〔auto-commit CALL 写 o.u → 组记录面 + 重开见证〕、S14 route-first/未路由主库 flat 名〔42P01 点名 + 单文件字节见证——无组记录、有 CommitTxn〕、S14 放弃回收多文件〔写后挂起 handler → await 点丢弃 → 主库与参与 tx id 全部守卫登记 → 两文件下一写语句回收 → 重开无该写〕、S15 serve TCP 42883 点名）。
+
+**保留面核实**：`function.rs` REGISTRY 零触碰；`src/cli/**`、`src/network/**`、`src/wal/**` 产品代码零触碰（`git diff --stat` 在档）；两执行叶子既有臂、`create_executor_from_plan` 既有臂、`commit_dispatch`/`rollback`/`open_or_reuse_participant`/`participant_scan_snapshot` 零改动（只消费）；`is_cacheable` 语义不变（CALL 恒不读写缓存）；占位符既有形态拒绝面不变（`param_binding_test` 28 例绿）。
 
 ### 与计划的偏差
 
-（待 Act；无则整节省略）
-
-### 阻塞交接
-
-（正常完成整节省略；blocked 时填写）
+1. **机械臂清单补点（编译驱动，非实质）**：新增 `PhysicalPlan::Call` 变体后除 Plan 事实 13 点名的臂外，另有三处穷尽 match 需要平凡臂——`src/executor/correlated.rs::inject_correlated_values`（Call 叶清单臂：CALL 实参为纯 Value 无表达式子树，不经相关参数注入链）、`src/executor/plan_format.rs::render_node`（叶清单臂）与 `describe`（`Call {name}` 点名行——EXPLAIN 非 SELECT 在计划期先拒，Call 不达渲染，平凡臂仅为穷尽）。Plan 调查已核实 `plan_output_names`（`_ => None`）与 `collect_scan_tables`（`_ => {}`）由既有兜底覆盖零改动——与预判一致。
+2. **显式事务臂不武装守卫**：Plan Context T13 注记「参与守卫 `Vec<ImplicitTxGuard>` 武装」按 auto-commit 臂落地（`arm_participants: true`）；显式事务臂 `arm_participants: false`——显式事务无「语句放弃回收」语义（与两叶子 DML 臂无守卫同判；武装将使 S5 取消形态的参与 tx 被提前回收、与会话事务所有权冲突，违反 S13「语句失败参与事务保持活跃」）。守卫语义钉死面（Risks：「语句全部 tx id 在放弃时登记回收」）仅适用 auto-commit 隐式事务，本轮如实落地并记录。
+3. **上下文共享面形态**：`guards`/`armed_participants`/`write_count` 以 `Arc` 由执行臂与 handler 两侧共同持有（Plan 合同「字段全 owned/Arc（Send）」的落地形态）——handler 按值消费 `OperationContext`，臂侧持克隆以在 handler 返回后读计数、解除守卫；CALL future 在 await 点丢弃时两侧 Arc 一起析构 → 守卫 Drop 登记。属 Risks 预留给 Act 的非实质形态选择。
+4. **非实质文案/落位**（Risks 授权自选）：列数门文案 `CALL write to '{t}' expects {n} values, got {m}`；防御 Err 文案 `CALL should be executed by the statement orchestration arms`（经 `executor_creation_error` 呈现 `internal error: ` 前缀、`sqlstate: None`）；`OperationContext` 类型定义在 database.rs、方法实现在 pipeline.rs（同 crate 跨模块 impl）。
+5. **TDD 全程 RED 形态如实观察**：T11 RED = 编译失败（`register_operation`/`operations_snapshot`/`operation_handler` 符号缺失，13 个编译错误在档）；T12 RED = S12 首个 CALL 失败于 `Plan error: Unsupported statement type: CALL`（0A000）——11 例全数以同因失败；T13 RED = S13 两态失败于防御 Err（`internal error: CALL should be executed by the statement orchestration arms`）。**S14 组提交变体与 S15 serve 用例为「书写即 GREEN」**（Plan Risks 预期，T10 先例）：`autocommit_call_group_commits_multi_file` 与 `serve_call_is_named_42883` 首跑即绿（T12 交付面成立），如实注明。
 
 ### 自检
 
-（待 Act；没有发现则整节省略）
+- 测试资产侧修正（Gate 3 内完成，非产品缺陷）：`caller_operation_tx_test` 初版四处测试自身错误已修——no-arg 操作误用双实参 handler（索引越界）、`solo` 注册 arity 0 却以 2 实参调用、fixed-handler 行值断言不符、auto-commit 种子行误判为随回滚消失、放弃回收用例误用「写完即返回」handler（CALL 完整走完组提交，无弃点——改为写后 `pending` 挂起）；`caller_operation_test` 两处（`known` arity、UNIQUE 约束仅 INT 列）。修正后两文件全绿。
+- 遗留 Minor（不阻塞，如实记录）：`OperationContext` 字段为 `pub(crate)` 而 `write_row`/`read_rows` 为 pub——lib API 面最小（A10）；`route_dbs` 在 `Debug` 中只呈现别名名单（`Database` 无 Debug 的诚实表示）。
 
 ### 验证
 
-（待 Act）
+全部命令当次真实运行、串行（`-j 2` / `--test-threads=1`）；执行顺序：T11 RED → 实现 → GREEN → T12 RED → 实现 → T12 GREEN → T13 RED → 实现 → T13 GREEN → 质量门（先于回归批）→ 广批次。
+
+| 批 | 命令 | 实际结果 |
+|---|---|---|
+| T11 RED | `cargo test -j 2 --lib --bins -- --test-threads=1` | 编译失败 13 errors（`register_operation` 等符号缺失，输出留档） |
+| T11 GREEN | 同上 | lib 557 passed / 0 failed / 1 ignored（基线 556 上行 +1）、bins 0/0/0 |
+| T12 RED | `cargo test -j 2 --test caller_operation_test -- --test-threads=1` | 11 failed / 0 passed——S12 首个 CALL 失败于 `Unsupported statement type: CALL`（0A000） |
+| T12 GREEN | 同上 | 11 passed / 0 failed |
+| T12 既有见证 | `cargo test -j 2 --test parser_test --test planner_test --test param_binding_test --test plan_cache_test --test insert_select_test -- --test-threads=1` | 全 0 failed（insert_select 10、param_binding 28〔ISS48 锚点全绿〕、parser 6、plan_cache 7、planner 107——合计 158） |
+| T13 RED | `cargo test -j 2 --test caller_operation_tx_test -- --test-threads=1` | 5 failed / 2 passed——S13 失败于 `internal error: CALL should be executed by the statement orchestration arms`（防御 Err；S14 组提交变体与 S15 serve 书写即 GREEN 如实注明） |
+| T13 GREEN | 同上 | 7 passed / 0 failed |
+| clippy 门 | `cargo clippy -j 2 --offline --locked --all-targets --message-format=short` | 退出码 0；触及文件仅剩基线 1 条（`pipeline.rs:309`——基线 `:301`「match expression looks like matches!」经本 Cycle 触及文件净 +8 行移位，同一条）；`query.rs:3890`（left_deep_join_steps 复杂类型）为未触代码区既有告警——query.rs diff 恰 +2 行且不涉该函数；新触文件 0 告警 |
+| fmt 门 | `rustfmt --check --edition 2021 --config skip_children=true <触及 10 个 src 文件 + 2 个新测试文件>` | 初检 3 处差异（database.rs handler 类型、pipeline.rs 两处）→ rustfmt 应用后复检 0 差异 |
+| 残留检查 | `grep -rn 'TODO\|FIXME\|unimplemented' <触及 12 文件>` | 无输出 |
+| B0 批 | `cargo test -j 2 --lib --bins -- --test-threads=1` | 557 / 0 / 1（全量最终态复跑） |
+| T12 批 | `cargo test -j 2 --test caller_operation_test -- --test-threads=1` | 11 / 0 / 0（最终态复跑） |
+| T13 批 | `cargo test -j 2 --test caller_operation_tx_test -- --test-threads=1` | 7 / 0 / 0（最终态复跑） |
+| 003/内建见证批 | `cargo test -j 2 --test cross_db_dml_test --test cross_db_query_test --test explicit_tx_test --test statement_cancellation_test --test tx_statement_test --test cli_session_test --test session_lifecycle_test --test attach_session_test --test readonly_session_test --test group_tx_session_test --test group_statement_matrix_test --test group_commit_protocol_test --test group_recovery_test -- --test-threads=1`（13 目标；首跑输出捕获仅见 9 目标，缺漏 4 目标以同一判据单独补跑取数，批内串行口径不变） | 12 文件全 0 failed：attach 11、cli_session 46、cross_db_dml 19、cross_db_query 21、explicit_tx 21、group_commit_protocol 10、group_recovery 5、group_statement_matrix 7、readonly 15、session_lifecycle 7、statement_cancellation 9、tx_statement 21；**`group_tx_session_test` 7/8——`s7_sigterm_rolls_back_participants` 失败**（见下方定向审计） |
+| 网络见证批 | `cargo test -j 2 --test pg_extended_test --test pg_messages_test --test pg_protocol_test --test pg_integration_test --test network_protocol_test --test network_server_test -- --test-threads=1` | 全 0 failed（network_protocol 5、network_server 0、pg_extended 10、pg_integration 6、pg_messages 14、pg_protocol 11——合计 46；ISS45–47 零回退 + 协议错误面字节） |
+
+合计 978 passed / 1 failed / 1 ignored。唯一失败 `s7_sigterm` 定向审计（公共规则›验证 异常条款——「当前步骤失败」）：失败形态 = 期望 SIGTERM → exit 143，实际子进程经 EOF 收尾路径 exit 0（stderr `uncommitted transaction was rolled back at exit`）；**决定性实验：stash 本 Cycle 全部改动后在基点 `8fc9fed`（产品码与 003 accepted 基线一致）重跑同一测试，3 次运行 2 失败 1 通过**——该测试在基点即不稳定（信号时序竞态），非本 Cycle 引入；本 Cycle 对 `src/cli/**`、`src/network/**`、信号面 diff 为空（`git diff --stat` 在档）。按「禁止重试直至通过」未再重跑；按「证据足以支持当前结论后停止」停止排查。零回退参照：003 基线 2756/0/3 中本批清单所涉各文件当次全绿（group_tx_session_test 的 003 记录为当日全绿，现环境呈现时序不稳定——已在基点复现）。
 
 ### Experience Candidates
 
-（待 Act；没有候选则整节省略）
+- **Issue 候选（本 change 范围外、有证据的实质缺陷）**：`tests/group_tx_session_test.rs::s7_sigterm_rolls_back_participants` 时序不稳定——SIGTERM 与 `drop(stdin)` 的 EOF 近同时到达子进程，biased select 期望 Term 臂（143）胜出，实际偶发走 EOF 收尾（exit 0），判定随环境负载漂移。证据：基点 `8fc9fed` 3 次运行 2 失败（本 Response「验证」段定向审计记录；003 当日记录为全绿）。是否登记 Issue、是否修测（kill 后延迟 drop stdin 或按信号确认同步）由 `experience-recorder` / 用户决定，Act 只报告不登记。
 
 ### 未解决问题
 
-（待 Act；没有则整节省略）
+- `s7_sigterm_rolls_back_participants` 的不稳定性（上述候选）不影响本 Iteration 任何 Acceptance 面（该测试属 003 交付见证面，其文件其余 7 例当次全绿）；处置交 Plan Review 与 Recorder。
 
 ## Plan Review
 

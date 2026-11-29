@@ -18,12 +18,12 @@ use crate::executor::{
     JoinSide, OrderByColumn, OutputColumn, PhysicalPlan, ProjectionItem, ProjectionNode,
     RangeSentinel, ScanNode, SetOpKind, SetOperationNode, SortNode, Value,
 };
-use crate::table_stats::{choose_left_deep_order, EqEdge, LeafCard, LeftDeepChoice};
 use crate::parser::ast::*;
 use crate::parser::error::PlanError;
 use crate::parser::placeholder::is_placeholder_value;
 use crate::parser::value::value_from_sqlparser;
 use crate::storage::page_format::{ColumnType, Key};
+use crate::table_stats::{choose_left_deep_order, EqEdge, LeafCard, LeftDeepChoice};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, JoinConstraint, JoinOperator, Query, Select, TableFactor,
 };
@@ -277,6 +277,8 @@ impl PlanBuilder {
             | PhysicalPlan::Upsert(_)
             | PhysicalPlan::InsertSelect(_)
             | PhysicalPlan::Update(_)
+            // MS60 Iter004：CALL 非行产语句——无输出列。
+            | PhysicalPlan::Call(_)
             | PhysicalPlan::Delete(_) => Vec::new(),
             PhysicalPlan::CreateTable(_)
             | PhysicalPlan::CreateIndex(_)
@@ -3664,10 +3666,7 @@ impl PlanBuilder {
                 plan: None,
             },
             LeftDeepChoice::Estimated { order, .. } => {
-                let same = order
-                    .iter()
-                    .map(String::as_str)
-                    .eq(written.iter().copied());
+                let same = order.iter().map(String::as_str).eq(written.iter().copied());
                 if same {
                     LeafOrderDecision {
                         label: Some(JOIN_ORDER_ESTIMATED),
@@ -3689,7 +3688,9 @@ impl PlanBuilder {
     }
 
     fn join_reorder_candidate(&self, query: &Query, select: &Select) -> bool {
-        if self.building_subquery || self.building_from_derived || !self.pending_cte_names.is_empty()
+        if self.building_subquery
+            || self.building_from_derived
+            || !self.pending_cte_names.is_empty()
         {
             return false;
         }
@@ -3812,7 +3813,11 @@ impl PlanBuilder {
     }
 
     /// 右子节点始终是一张基表扫描。最外层输出列仍按书写顺序取出。
-    fn rebuild_estimated_tree(&self, shape: &LeftDeepShape, order: &[String]) -> Option<PhysicalPlan> {
+    fn rebuild_estimated_tree(
+        &self,
+        shape: &LeftDeepShape,
+        order: &[String],
+    ) -> Option<PhysicalPlan> {
         if order.len() != shape.leaves.len() {
             return None;
         }
@@ -3829,8 +3834,7 @@ impl PlanBuilder {
         for step in 1..indexes.len() {
             let right_index = indexes[step];
             let placed = indexes[..step].to_vec();
-            let conditions =
-                conditions_for_step(&shape.leaves, &placed, right_index, &shape.edges);
+            let conditions = conditions_for_step(&shape.leaves, &placed, right_index, &shape.edges);
             if conditions.is_empty() {
                 return None;
             }
@@ -3885,7 +3889,11 @@ struct LeftDeepShape {
 
 fn left_deep_join_steps(
     plan: &PhysicalPlan,
-) -> Option<(Vec<OutputColumn>, ScanNode, Vec<(Vec<JoinCondition>, ScanNode)>)> {
+) -> Option<(
+    Vec<OutputColumn>,
+    ScanNode,
+    Vec<(Vec<JoinCondition>, ScanNode)>,
+)> {
     let output_columns = match plan {
         PhysicalPlan::Join(node) | PhysicalPlan::SortMergeJoin(node) => node.output_columns.clone(),
         _ => return None,

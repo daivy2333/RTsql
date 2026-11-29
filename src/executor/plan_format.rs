@@ -93,6 +93,9 @@ fn render_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
         | PhysicalPlan::AlterTable(_)
         | PhysicalPlan::Truncate(_)
         | PhysicalPlan::CreateView(_)
+        // MS60 Iter004：CALL 无子计划（EXPLAIN 非 SELECT 在计划期先拒，
+        // Call 不达渲染——平凡臂仅为穷尽）。
+        | PhysicalPlan::Call(_)
         | PhysicalPlan::DropView(_)
         | PhysicalPlan::DropTable(_)
         | PhysicalPlan::SingleRow => {}
@@ -372,6 +375,9 @@ fn describe(plan: &PhysicalPlan) -> String {
             format!("Projection (columns=[{}])", names.join(", "))
         }
         PhysicalPlan::Distinct(_) => "Distinct".to_string(),
+        // MS60 Iter004：EXPLAIN 非 SELECT 在计划期先拒——Call 不达渲染
+        //（平凡臂仅为穷尽）。
+        PhysicalPlan::Call(node) => format!("Call {}", node.name),
         PhysicalPlan::SetOperation(node) => format!(
             "SetOperation [{}{}] (columns=[{}])",
             match node.op {

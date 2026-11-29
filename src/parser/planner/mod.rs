@@ -17,12 +17,17 @@ mod expression;
 mod query;
 mod subquery;
 
-use crate::executor::{AnalyzeNode, ExplainNode, PhysicalPlan, Value};
-use crate::table_stats::ColumnStat;
+use crate::executor::{AnalyzeNode, CallNode, CallParamSlot, ExplainNode, PhysicalPlan, Value};
 use crate::parser::ast::unsupported_statement_name;
 use crate::parser::error::PlanError;
+use crate::parser::placeholder::{is_placeholder_value, placeholder_index};
+use crate::parser::value::value_from_sqlparser;
 use crate::storage::page_format::ColumnType;
+use crate::table_stats::ColumnStat;
 use sqlparser::ast::Expr;
+use sqlparser::ast::Function;
+use sqlparser::ast::FunctionArg;
+use sqlparser::ast::FunctionArgExpr;
 use sqlparser::ast::ObjectType;
 use sqlparser::ast::Statement;
 use sqlparser::ast::Value as SqlValue;
@@ -250,6 +255,12 @@ pub struct PlanBuilder {
     pub(crate) table_stats: BTreeMap<String, Vec<ColumnStat>>,
     /// 合格连接的 EXPLAIN 决定行。文本是 `JoinOrder estimated` 或 `JoinOrder written`。
     pub(crate) join_order: Option<String>,
+    /// MS60 Iter004（T12/D12）：语句级操作注册表快照——操作名（小写归一）→
+    /// arity。由 pipeline 的 Call 专用臂在 `build_plan` 前注入（`Database`
+    /// 注册表快照，`set_existing_index_names` 同型先例）；CALL 计划臂据此做
+    /// 计划期名字/arity 检查（未注册/不符 42883）。加性通道：无注入（空表）
+    /// 时其余语句面行为逐字节不变。
+    pub(crate) operations: HashMap<String, usize>,
 }
 
 /// MS21 Iter005 (T5-b/D12)：一个已注册的持久化视图定义。列名清单 = 显式
@@ -301,6 +312,7 @@ impl PlanBuilder {
             table_not_null: HashMap::new(),
             table_stats: BTreeMap::new(),
             join_order: None,
+            operations: HashMap::new(),
         }
     }
 
@@ -429,6 +441,13 @@ impl PlanBuilder {
     /// 注入本语句计划时的基表统计快照。
     pub(crate) fn set_table_stats(&mut self, stats: BTreeMap<String, Vec<ColumnStat>>) {
         self.table_stats = stats;
+    }
+
+    /// MS60 Iter004（T12/D12）：注入语句级操作注册表快照（`Database` 注册表
+    /// 的 names+arity 快照；pipeline Call 专用臂在 `build_plan` 前一次性注入
+    /// ——`set_existing_index_names` 同型）。键为小写归一操作名。
+    pub fn set_operations(&mut self, operations: HashMap<String, usize>) {
+        self.operations = operations;
     }
 
     /// MS20 T3：标记一个限定名为附加库引用（pipeline 路由分支调用）。
@@ -606,6 +625,12 @@ impl PlanBuilder {
                 *cache_metadata,
                 *noscan,
             ),
+            Statement::Call(function) => {
+                // MS60 Iter004（T12/D12）：CALL 计划臂——名字/arity 对注入的
+                // 注册表快照检查（42883 点名），实参形态白名单（字面量与
+                // 占位符；其余 0A000 能力名点名）。
+                self.build_call(function)
+            }
             _ => Err(PlanError::UnsupportedStatement(unsupported_statement_name(
                 stmt,
             ))),
@@ -660,6 +685,71 @@ impl PlanBuilder {
         Ok(PhysicalPlan::Analyze(AnalyzeNode {
             table_name: flat,
             columns,
+        }))
+    }
+
+    /// MS60 Iter004（T12/D12）：`CALL name(实参…)` 计划构建。
+    ///
+    /// - 名字按 flat 归一小写查注入的注册表快照：未注册 → `UndefinedOperation`
+    ///   点名 42883（空注册表同面——CLI/serve 形态的恒空拒绝点）。
+    /// - arity 不符 → 同变体点名 42883（含期望/实际数）。
+    /// - 实参白名单：`Unnamed(Expr(Value))`——占位符（已编号标记）→ 槽位
+    ///   （计划期置 `Value::Null`）；其余 `Value` → 字面量经
+    ///   `value_from_sqlparser`。列引用 / 子查询 / 命名参 / wildcard 等
+    ///   其余形态 → `UnsupportedStatement` 能力名点名 0A000（`reject_attached_write`
+    ///   同型先例）。
+    fn build_call(&mut self, function: &Function) -> Result<PhysicalPlan, PlanError> {
+        let name = crate::parser::ast::object_name_to_table_name(&function.name);
+        let arity = self.operations.get(&name).copied().ok_or_else(|| {
+            PlanError::UndefinedOperation(format!("operation '{name}' is not registered"))
+        })?;
+        if function.args.len() != arity {
+            return Err(PlanError::UndefinedOperation(format!(
+                "operation '{name}' expects {arity} argument(s), got {}",
+                function.args.len()
+            )));
+        }
+        let mut args = Vec::with_capacity(function.args.len());
+        let mut param_slots = Vec::new();
+        for (position, arg) in function.args.iter().enumerate() {
+            let expr = match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => expr,
+                _ => {
+                    return Err(PlanError::UnsupportedStatement(
+                        "CALL ARGUMENT (only literal values and placeholders are supported)".into(),
+                    ))
+                }
+            };
+            match expr {
+                Expr::Value(value) if is_placeholder_value(value) => {
+                    // 已编号标记（walker 改写产物）→ 槽位；计划期占位 NULL。
+                    let SqlValue::Placeholder(text) = value else {
+                        unreachable!("is_placeholder_value guarantees Placeholder");
+                    };
+                    let param_index = placeholder_index(text).ok_or_else(|| {
+                        PlanError::ParseError(
+                            crate::parser::placeholder::unsupported_placeholder_message(text),
+                        )
+                    })?;
+                    param_slots.push(CallParamSlot {
+                        position,
+                        param_index,
+                    });
+                    args.push(Value::Null);
+                }
+                Expr::Value(value) => args.push(value_from_sqlparser(value)?),
+                _ => {
+                    return Err(PlanError::UnsupportedStatement(
+                        "CALL ARGUMENT (only literal values and placeholders are supported)".into(),
+                    ))
+                }
+            }
+        }
+        Ok(PhysicalPlan::Call(CallNode {
+            name,
+            args,
+            param_slots,
+            route_dbs: None,
         }))
     }
 

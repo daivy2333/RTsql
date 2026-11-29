@@ -104,12 +104,66 @@ pub enum PhysicalPlan {
     Explain(ExplainNode),
     /// 会话内基表统计。执行面扫描可见行、保存统计并交回计数，不写目录或 WAL。
     Analyze(AnalyzeNode),
+    /// 调用方操作调用（MS60 Iter004 T12/D12）：`CALL name(实参…)` 的计划形态
+    /// ——名字/arity 已在计划期对注册表快照校验；实参为字面量或占位符位
+    /// （占位符位计划期置 `Value::Null` + `CallParamSlot` 槽）。执行由两个
+    /// 语句编排臂承担（auto-commit / 显式事务），本计划本体不进入执行器
+    /// 构造（防御臂点名）。
+    Call(CallNode),
     /// 无 FROM 虚拟单行输入节点（MS13 T9 — no-FORM SELECT）
     ///
     /// 恰产出一行空行（`vec![]`），供其上的 ProjectionNode 逐项求值；无负载
     /// 字段（design D13）。列引用在 no-FORM 分支编译期即 ColumnNotFound，
     /// 空行不可达（安全性质）。
     SingleRow,
+}
+
+/// 调用方操作节点（MS60 Iter004 T12/D12）。
+#[derive(Clone)]
+pub struct CallNode {
+    /// 操作名（小写归一——注册表键形态）。
+    pub name: String,
+    /// 实参值（字面量直传；占位符位计划期置 `Value::Null`，执行前由
+    /// `materialize_params` 按槽位物化）。
+    pub args: Vec<Value>,
+    /// 占位符槽位（`args[position]` ← `params[param_index]`）。
+    pub param_slots: Vec<CallParamSlot>,
+    /// 附加库别名快照——`plan_stage_impl` Call 臂从 `AttachRoute` 克隆
+    ///（CALL 语句计划无表引用，路由别名表由节点携带进执行臂；CALL 恒不进
+    /// plan cache，快照无跨语句污染）。`None` = 未路由路径（lib 直调）。
+    pub route_dbs: Option<HashMap<String, std::sync::Arc<crate::database::Database>>>,
+}
+
+/// `Debug` 手工实现——`Database` 无 `Debug`，别名快照只打印别名名单
+///（计划形状的调试可见面不含库实例）。
+impl std::fmt::Debug for CallNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut builder = f.debug_struct("CallNode");
+        builder.field("name", &self.name);
+        builder.field("args", &self.args);
+        builder.field("param_slots", &self.param_slots);
+        match &self.route_dbs {
+            Some(dbs) => {
+                let mut aliases: Vec<&String> = dbs.keys().collect();
+                aliases.sort();
+                builder.field("route_dbs", &aliases);
+            }
+            None => {
+                builder.field("route_dbs", &None::<Vec<String>>);
+            }
+        }
+        builder.finish()
+    }
+}
+
+/// CALL 实参占位符槽位（MS60 Iter004 T12）——`args[position]` 在计划期置
+/// `Value::Null` 占位，执行前由 pipeline 按参数序号物化真实值。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallParamSlot {
+    /// 实参位（`CallNode.args` 下标）。
+    pub position: usize,
+    /// 参数序号（`__param_{i}` 的 `i`）。
+    pub param_index: usize,
 }
 
 /// 全表扫描节点
