@@ -746,6 +746,14 @@ pub(crate) fn extract_aggregate_func(expr: &Expr) -> Result<Option<AggregateFunc
     match expr {
         Expr::Function(f) => {
             let name = f.name.to_string().to_uppercase();
+            // MS61 D1（ISS50）: 聚合带 OVER 计划期点名拒绝，不静默降级为普通
+            // 聚合。全部调用点经 `is_aggregate_expr` 门控，此处只命中聚合名。
+            if f.over.is_some() {
+                return Err(PlanError::ParseError(format!(
+                    "OVER (window function) is not supported for aggregate function '{}'",
+                    name
+                )));
+            }
             // MS25 D7: `GROUP_CONCAT(DISTINCT …)` 不在支持面（重复值不做去重
             // 折叠），落入既有的「未知名聚合」点名拒绝通道。
             if name == "GROUP_CONCAT" && has_distinct_quantifier(f) {

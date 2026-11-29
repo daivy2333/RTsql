@@ -128,9 +128,47 @@ Gate 2 全部 PASS（2026-11-29）：Step 5 审查 11 项逐项通过（无 TBD/
 
 ## Act Response
 
-- Status: pending
+- Status: blocked
 
-（Act 填写）
+### 阻塞交接（Gate 5：Task Definition 无法覆盖达成既有 Acceptance 所需的工作）
+
+**发现位置**：T1（聚合带 OVER 计划期点名拒绝）First test 的 S3 断言 → GREEN condition「新增三断言全绿」；Gate 3 自检发现 S3 无法达成，Gate 4 不通过，命中 Gate 5。
+
+**Plan 预期与实际情况对比**
+
+Plan 预期：`extract_aggregate_func` 入口检查即可覆盖 S1–S3 三形态（Investigation Facts 把聚合消费面定位在注册入口 `query.rs:1774/1816` 与 `register_aggregate_calls`（`aggregate.rs:620`，消费点 `query.rs:1790/1830/1866` = 嵌入表达式 / SELECT 项 / ORDER BY 预扫描），三者全部经 `is_aggregate_expr` 门控走 `extract_aggregate_func`）。
+
+实际：HAVING 子句中的聚合带 OVER 走的是**引用解析**路径，不经过 `extract_aggregate_func`：
+
+- `build_having`（`src/parser/planner/aggregate.rs:48-97`）→ `compile_aggregate_row_expr` 的 `Expr::Function` 聚合引用臂（`aggregate.rs:147-170`）：`is_aggregate_expr` 为真时按 `aggregate_ref_result_column`（`aggregate.rs:490`）取规范名，在已注册输出列中查找；OVER 字段被忽略。HAVING 内容不注册、不预扫描。
+- 该路径产生两个实测形态（2026-11-29 本 Cycle 实测，命令见下）：
+  1. 规范名匹配形态 `SELECT COUNT(*) FROM t HAVING COUNT(*) OVER (PARTITION BY v) > 0`：OVER 被忽略、静默消费，返回 1 行 `[[3]]`——ISS50/R1 缺陷类（静默降级）经 HAVING 仍然可达。
+  2. proposal S3 原形 `SELECT SUM(a) FROM t HAVING COUNT(*) OVER () > 0`：报 `HAVING references non-aggregated column: count_star`，SQLSTATE **58000**——是拒绝但通道与文案均不符合 A1（要求 42601、文案含 `OVER` 与 `aggregate`）。
+- 另注（现状描述偏差）：proposal S3 的 RED 栏「当前按普通聚合执行」与形态 2 的实测不符；该描述只对形态 1（规范名匹配）成立。
+
+**影响**：Task Definition 为 T1 命名的唯一代码目标 `extract_aggregate_func`（入口处）的检查已实现并使 S1/S2 达成，但结构上无法触及 S3 任一形态；A1 的三形态判定缺 S3，T1 GREEN condition 不满足。达成 A1 需要在 T1 Targets 之外的位置（`compile_aggregate_row_expr` 聚合引用臂或 `aggregate_ref_result_column`，同文件）新增点名拒绝——该符号超出 Task Definition 变更范围，且 T1 Forbidden「不新增计划变体或检查点」涉及边界调整，按派发授权视为未批准；Act 不自行补全 Plan 遗漏的设计。供 Plan 参考：同函数内 `aggregate.rs:201-206` 标量函数 OVER 点名拒绝是同型先例（`ParseError`，文案 `OVER (window function) is not supported for … '{}'`，42601）；`is_aggregate_expr` 分类函数不可改（T1 Preserve）。
+
+**任务状态**：T1 部分完成（先行测试已建立，S1/S2 断言 GREEN、S3 断言 RED 即阻塞现场）；T2、T3、T4 未开始（未触碰任何相关代码与测试）；受影响回归批与 CLI 端到端未执行（阻塞即停）。
+
+**修改文件与工作区状态**（分支 `changes/ms61-sql-declarations-and-system-tables`）：
+
+- `src/parser/planner/aggregate.rs`：`extract_aggregate_func` 入口（`Expr::Function` 臂 name 计算后、GROUP_CONCAT DISTINCT 检查前）新增 `f.over.is_some()` → `PlanError::ParseError("OVER (window function) is not supported for aggregate function '{}'", 42601)`；其余逐字节不变。
+- `tests/aggregate_extension_test.rs`：新增 `aggregate_over_is_named_rejected`（S1 断言：出错、文案含 `OVER`+`aggregate`、SQLSTATE 42601；S2 断言同型；S3 断言同型——当前 RED）。
+
+**已通过的 Gate 与验证记录**（真实运行，串行 `--test-threads=1`）：
+
+- 先行测试 RED（实现前）：`cargo test --test aggregate_extension_test aggregate_over_is_named_rejected -- --test-threads=1` → FAILED，S1 返回 `QueryResult { rows: [[Number(3)]] }`（与 Plan 预期 RED 及 ISS50 现状一致）。
+- 实现后：同命令 → S1/S2 断言通过，S3 断言 FAILED（`error_msg` 收到 `QueryResult { rows: [[Number(3)]] }`）——阻塞现场。整文件批 `cargo test --test aggregate_extension_test -- --test-threads=1` → `test result: FAILED. 39 passed; 1 failed`（唯一 failed 即本用例 S3 断言，既有用例零回归）。
+- `cargo test --test scalar_function_test -- --test-threads=1` → `ok. 32 passed; 0 failed`（标量函数 OVER 拒绝先例与既有面不回归，Preserve 保持）。
+- CLI 实测（`target/debug/rtsql :memory:`，多语句一次调用）：`CREATE TABLE t(a INT, b INT); INSERT …; SELECT SUM(a) FROM t HAVING COUNT(*) OVER () > 0` → 退出码 3，第三条报 `"HAVING references non-aggregated column: count_star"`，`"sqlstate":"58000"`。
+
+**Evidence**：`act-added / BLOCKED` Evidence：None required（偏差可由上述命令单步复现，Act Response 已含全部判定性输出）。
+
+**恢复条件**：Plan 对 S3 修复点给出执行依据（目标符号、错误通道、Preserve/Forbidden 相应调整）并创建 rework/replan Cycle 后继续；届时本用例的 S1/S2 断言（已 GREEN）与 S3 断言（RED 判据）覆盖未变化，可作为先行测试直接沿用；T2–T4 依据不变，从其各自 First test 的 RED 观察起步。
+
+**Experience Candidates**：None（S3 缺口属当前 change 范围内的计划问题，按阻塞交接处置，不构成范围外 Issue 候选）。
+
+**未解决问题**：S3 的修复位置与 Preserve/Forbidden 边界调整（返回 Plan 决策）；A1 在 S3 修复前不可判定；A2–A6 未验证。
 
 ## Plan Review
 
