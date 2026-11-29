@@ -139,4 +139,40 @@ None。
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查（2026-11-29，本 Review）：逐行读核 diff `a11e617..dabe51e`（2 文件——Cycle 产物文件本身 + `tests/param_binding_test.rs` +7/−8）与测试文件全文（28 个测试函数逐一清点，与 GREEN 28/0 及 B9 27+1 吻合），产品侧对照实读 `src/parser/placeholder.rs` 关键段，只读引用 master ISS48 条目。结论：T14 全部满足 Task Definition、Invariants 与 Acceptance，无阻塞 finding，无新增 finding。
+
+*重点核对项逐项裁定（dispatch 指定四点）*：
+
+1. **产品代码零改动不变量**：`git diff --stat a11e617..dabe51e` 仅 Cycle 产物文件与 `tests/param_binding_test.rs`，`src/**` 不在 diff——Invariants 首条成立。产品行为侧（`assign_placeholder_indices` :102-106、改写臂 :164-199）在 diff 中零出现。
+2. **断言语义正确**：`$1` 半段新断言 = MS59 D3 交付意图——`expect("$1 must be accepted")` + `assert_eq!(count, 1)` + `stmt.to_string().contains("a = __param_0")`，与模块单元 `dollar_n_rewrites_to_explicit_index`（:877-885：同 expect 文案、count 1、谓词位 `__param_0`）语义逐项一致；产品改写事实核实（`$N` → `__param_{n-1}` :185、count 取已见最大 N :181）。写法与同文件 t4 权威形态一致（`t5_bare_placeholder_is_indexed_in_text_order` :113-114 的 `to_string().contains("a = __param_…")` 容器断言）。`?1` 拒绝半段（:120-125）在 diff 中全部为未变更上下文行——逐字保留核实。过期声称清零核实（grep）：全文件 `$N`/`$1` 仅存 :5、:119（同步后注释）与 :127-129（新断言），无「`$N` 点名拒绝」残留。同步后注释不引入新的不实声称：文件头 :5 各条目均有本文件用例见证；:119 混用拒绝半句为真实产品事实（双向混用拒绝臂 :175-177/:189-191、文案常量 :108-110、模块单元 `mixed_bare_question_and_dollar_n_rejected` :918 见证）且落位于用例注释而非见证头——本文件无混用用例（读核证实），放见证头反而制造 ISS48 同型漂移，Act 的落位裁定正确。
+3. **ISS48 关闭条件可满足**：t5 同步后 GREEN（Act 验证表，dabe51e 同代码状态）；同文件无其他用例锚定旧 `$N` 拒绝面（grep 证实 `$N` 仅 t5 使用）；`?N` 拒绝用例（t5 `?1` 半段 + `t7_unreachable_placeholder_positions_are_rejected` :346-355）锚定的产品拒绝面仍然有效（:201-206 既有拒绝面不变，错误文案点名 `{text}`）——无 ISS48 同型漂移遗留。B9 失败源消除，Iteration 003 全量分批恢复可达「failed 0」。ISS48 条目的处置要求（`?1` 保留、`$1` 改接受+索引断言、具体形态由 Plan 定）已全部满足；条目本身在主仓库 master，关闭动作属 Recorder/Maintainer 职权，本 Review 不触碰。
+4. **Act 4 项偏差逐项定性（全部非实质）**：(1) 行号微漂移——diff hunk 核实旧文件头过期半句实位于旧 :5（Plan 记 :6 为 Plan 笔误，Act 纠正正确）；目标文本无歧义，同步面与 Plan 指定完全重合。(2) 混用事实落位用例注释——真实产品事实（见第 2 点），Plan (c) 未钉死落位行，落位理由（见证头条目一律对应本文件用例）成立且优于字面执行。(3) `to_string()` 容器断言——Plan 钉死语义即「语句改写含 `__param_0`」容器语义；`selection_placeholder_text`/`is_mixed_form_error` 为 `cfg(test)` 测试模块内部助手（无 `pub`，集成测试不可达——实读核实），集成文件内既有权威写法即 t4 容器断言。(4) 用例改名 + 保留单用例——Plan Targets 明示「测试名与用例组织为非实质选择留给 Act」；新名 `t5_numbered_placeholder_qn_rejected_dollar_n_accepted` 与同步后内容贴合；测试总数 28 不变。
+
+*结构与一致性自检*：tasks.md Iteration 002 行（验证边界分级理由在档）与 Plan Context/Act Response 一致；design D16 与已实现行为逐项一致（`?1` 逐字保留、`$1` 接受+索引断言、注释同步、产品代码零改动、验证默认档）；Iteration 002 / Cycle 000 文件齐全，Plan Context 未被改写。
+
+**Evidence**
+
+- diff 读核：`git diff --stat a11e617..dabe51e`（2 文件面）、`git diff a11e617..dabe51e` 全文（含 `?1` 半段未变更上下文核实）。
+- 代码读核（worktree @ `dabe51e`）：`tests/param_binding_test.rs` 全文 649 行（28 用例清点、t4/t5 用例体、grep `$N`/`$1`/「点名拒绝」全文件清点）；`src/parser/placeholder.rs` :100-210（`assign_placeholder_indices`、`dollar_positional_number`、改写臂与混用/`?N` 拒绝面）、:845-919（`selection_placeholder_text`、`is_mixed_form_error`、`dollar_n_rewrites_to_explicit_index`、混用单元）。
+- 只读引用：`git ls-tree master .agents/issues/` + `git show master:.agents/issues/ISS48-param-binding-test-stale-dollar-n-assertion.md`（master @ `9ae2a73`，处置与本次交付逐项对照）；change `tasks.md` Iteration 002 行；change `design.md` D16。
+- 验证沿用（覆盖未变化，来源注明）：Act Response 验证表 5 行（RED 复核 :128:55、GREEN 28/0、lib 554/0/1、clippy 退出 0、fmt 0 差异）在 `dabe51e` 同代码状态真实运行——`src/**` 在 a11e617..dabe51e 零变化，唯一变化文件即被测文件且 RED 先于其变更；本 Review 独立读核未发现矛盾、结论产生后被覆盖代码未变化，按公共规则 › 验证 沿用并在此注明，不重跑。本 Review 补充检查（Act 未覆盖项）：上列代码读核、grep 清点、master ISS48 对照、D16 一致性。
+
+**Acceptance Gaps**
+
+None。
+
+**Follow-up Decision**
+
+`accepted`：T14 满足全部既有 Acceptance（同步面 28 例全绿、回归面基线计数不回退、质量门退出 0），Act 4 项偏差全部非实质成立，Invariants（产品代码零改动、同步方向测试期望 → 产品现实、串行验证）逐项核实无违反。Iteration 002 完成——T14 覆盖该 Iteration 全部任务集，Iteration Plan 不变。ISS48 关闭条件可满足（B9 失败源消除；条目关闭留待 Recorder/Maintainer 按 goal 常设规则处置）。Minor findings：无新增（Act 自报 4 项偏差均已定性，不要求返工）。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`tasks.md` Iteration 003（显式多文件事务与取消联动，T8–T10）在 Map 中就绪——本次派发授权不含展开，留待后续派发；不收尾 change，不更新 milestones/tasks/SNAPSHOT。
