@@ -157,4 +157,33 @@ PASS（2026-11-29）。计划审查逐项通过：无 TBD/TODO（根因裁定、
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查（本 Review 完整读取 `754b4bf..956e38f` diff 与 `956e38f` 当前代码；偏差分类并入下述各项）：
+
+1. D17 形态符合（验证结论，非阻塞）：唯一代码改动为 `tests/group_tx_session_test.rs` 单 hunk（+2/−1）——基点 `drop(stdin);` 位于 `assert_eq!(rc, 0, "kill(SIGTERM) failed")` 之前，现删除该行，`stdin` 绑定存活至函数作用域尾，stdin 写端保持打开跨 `kill()` 与 `wait_cli(child)`（子进程收尸后句柄随作用域析构）；原 drop 位新增 2 行注释钉死「SIGTERM 是唯一退出刺激」意图防回归。D17 修复形态三要素（写端保持打开、信号唯一刺激、`wait_cli` 60s deadline 断裂 → 确定性 RED）逐一成立；`wait_cli` 与全部夹具助手不在任何 hunk 内。
+2. 断言面与夹具面逐字不变（验证结论，非阻塞）：143 断言、两文件重开无未提交写断言、doc 注释、:571 `wait_until_lock_held`、:572 `sleep(300ms)` 与基点 `754b4bf` 逐字一致（Forbidden sleep 掩盖核查——值未变且非修复机制）；同文件 `s7_interactive_eof_rolls_back_participants` 自身的 `drop(stdin); // EOF` 保持原样（EOF 本是其退出刺激，无竞态）；其余 7 例零改动；`src/**` 零行——diff 恰 2 文件（本 Cycle 文件 + 测试文件），范围闭合。
+3. GREEN 判定真实性抽查通过（非阻塞）：Act Response 的 10 连跑记录自洽——10 个独立运行结果逐次在列（exit 0 / 1 passed / 0 failed；`7 filtered out` 与全文件 8 例计数吻合），单次时长 0.45–0.47s 呈自然波动，无批量伪造迹象；本 Review 于 `956e38f` 同代码状态独立重跑同命令 2 次（见 Evidence）2/2 全绿，佐证当前确定性。
+4. 偏差 1（lib 命令双 `--` 分隔符）归类 **Plan 遗漏**（非阻塞 Minor）：Verification 表原命令 `cargo test -j 2 --lib -- -- --test-threads=1` 系计划笔误——第二个 `--` 被 libtest 当作过滤器使判定空转（0 run / 558 filtered）；Act 等价修正为单 `--` 属同一验证目标、同一判定基线（557/0/1 当场满足）的语法修正，非实质。
+5. 偏差 2（RED 以现状确认代替重建）合规：First test 条款明文「该测试的不稳定性即 RED 现场——证据在档」；Act 额外当场复现在册失败形态（Some(0) vs Some(143) + EOF 收尾文案），超出条款要求，如实记录。
+6. Minor（范围外既有状态，记录不处置、不构成 Issue）：clippy all-targets 对 `tests/join_reorder_test.rs`（3 条）与 `tests/caller_operation_test.rs`（2 条 unused import）的既有告警——只读 git 证实两文件均不在本 diff（最后触碰分别 `1e802bd`、`e1663c0`，皆早于本 Cycle 基点 `754b4bf`），单文件 +2/−1 diff 不可能引入他文件告警；属本 Cycle Excluded scope 与 Surgical Changes 范围外；普通 lint 非实质缺陷（公共规则 › 记录边界——Minor finding 不创建 Issue）。
+
+**Evidence**
+
+- 独立复检（本 Review @ `956e38f`，当前代码状态）：`cargo test -j 2 --test group_tx_session_test s7_sigterm -- --test-threads=1` 串行 2 次 → 均 ok，1 passed / 0 failed / 7 filtered out，单次 0.47s。
+- 沿用结论（Act Response 于同一代码状态真实运行，覆盖未变化）：s7 10 连跑 10/10 全绿（计划判定方式条款）；group_tx_session 8/8 + cli_session 46/46（MS58 会话/信号面零回退）；lib 修正命令 557/0/1（004 最终态基线逐字一致）；clippy all-targets exit 0、触及文件 0 告警；fmt 0 差异；残留 grep 无输出。
+- Map 闭合（只读核查）：Iteration 000（终态 `000-initial/001-rework.md` accepted）、001/002/003/004（各自 `Review Result: accepted`）全部 accepted，本轮 005 为 Map 最后一轮；RTM 覆盖全部已定义 requirement——R1–R12、R14、R15（R13 在编号中不存在，proposal/design/tasks 三处皆无此号）；T1–T15 全部落地。
+
+**Follow-up Decision**
+
+接受（accepted）：Acceptance 四项全部满足——s7 确定性（10/10 沿用 + 2/2 独立复检，断言面逐字不变）；回归默认档（8/8 + 46/46 + 557/0/1 沿用）；保持面（`src/**` 零行 diff 直查见证、MS58 143 断言与 cli_session 面见证、`wait_cli` 零改动）；质量门（触及文件 clippy 0 / fmt 0 / 残留 0 沿用）。全部 finding 均为非阻塞 Minor，无 Acceptance Gap，无需当前 Cycle 修复，不创建 rework/replan。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None——Iteration 005 完成，change `ms60-cross-file-commit` 全部 Iteration（000–005）完成：Map 六轮全 accepted，T1–T15 全落地，RTM 全部已定义 requirement（R1–R12、R14、R15）闭环，具备收尾条件（收尾与全局产物同步属 docs-maintainer 职责，不在本 Review 范围）。
