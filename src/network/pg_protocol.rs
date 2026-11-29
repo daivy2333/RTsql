@@ -235,8 +235,10 @@ impl PgProtocol {
                 if let Some(i) = n.as_i64() {
                     Value::Int(i)
                 } else {
-                    // Fallback for other number types
-                    Value::Int(n.as_f64().unwrap_or(0.0) as i64)
+                    // ISS46：非整型 Number 保真为 Float——Simple 路径 1.5
+                    // 不再向零截断为 Int；Float 渲染走 data_row/row_description
+                    // 既有 Float 臂。
+                    Value::Float(n.as_f64().unwrap_or(0.0))
                 }
             }
             serde_json::Value::String(s) => Value::String(s.clone()),

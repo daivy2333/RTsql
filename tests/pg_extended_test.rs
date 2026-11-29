@@ -3,7 +3,8 @@
 //! 协议行为经 lib `Server` 的真实 TCP 连接验收：简单查询字节不变与 Terminate
 //! 干净断开（S1）、扩展批全链（S4）、`Q` 与扩展批交错（S13）、并发连接写
 //! （S18）、启动协商 SSL/GSSENC/CancelRequest（S2/S3，T5）、Simple Query
-//! Bool 保真（S20，ISS45）、停机 drain 活动连接关闭（S15，T6）。
+//! Bool 保真（S20，ISS45）、Simple Query Float 保真（ISS46）、Simple
+//! RowDescription 声明列类型（ISS47）、停机 drain 活动连接关闭（S15，T6）。
 
 #![cfg(feature = "network")]
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// 端口段 15533–15540（既有 pg_integration_test 用 15433 段；测试串行 M19）。
+/// 端口段 15533–15542（既有 pg_integration_test 用 15433 段；测试串行 M19）。
 async fn start_test_server(port: u16) -> (Server, std::net::SocketAddr, NamedTempFile) {
     let temp_file = NamedTempFile::new().unwrap();
     let database = Arc::new(Database::open(temp_file.path()).await.unwrap());
@@ -572,6 +573,190 @@ async fn simple_query_bool_column_returns_t_f_over_tcp() {
         "id=3 RowDescription NULL sample"
     );
     assert_eq!(single_column_value(&data_row.1), None, "id=3 DataRow NULL");
+
+    // `X` 干净断开
+    client.write_all(TERMINATE_MESSAGE).await.unwrap();
+    let mut byte = [0u8; 1];
+    let n = client.read(&mut byte).await.unwrap();
+    assert_eq!(n, 0, "Terminate must close the connection cleanly");
+}
+
+// ── Simple Query Float 保真（ISS46）────────────────────────────────────
+
+/// FLOAT 列经 Simple Query 'Q' 读回小数形态 `1.5`/`-0.25`/NULL，RowDescription
+/// 样本 Float → OID 701 / size 8（ISS46）。
+#[tokio::test]
+async fn simple_query_float_column_roundtrips_over_tcp() {
+    let (server, addr, _temp_file) = start_test_server(15541).await;
+    let _task = spawn_server(server).await;
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    handshake(&mut client).await;
+
+    // 建表与数据（全部走 Simple 通道）
+    simple_query(&mut client, "CREATE TABLE f (id INT PRIMARY KEY, v FLOAT)").await;
+    simple_query(&mut client, "INSERT INTO f VALUES (1, 1.5)").await;
+    simple_query(&mut client, "INSERT INTO f VALUES (2, -0.25)").await;
+    simple_query(&mut client, "INSERT INTO f VALUES (3, NULL)").await;
+
+    // id=1：DataRow `1.5` + RowDescription (701, 8)
+    let responses = simple_query(&mut client, "SELECT v FROM f WHERE id = 1").await;
+    let row_desc = responses.iter().find(|(t, _)| *t == b'T').unwrap();
+    let data_row = responses.iter().find(|(t, _)| *t == b'D').unwrap();
+    assert_eq!(
+        first_field_oid_size(&row_desc.1),
+        (701, 8),
+        "id=1 RowDescription"
+    );
+    assert_eq!(
+        single_column_value(&data_row.1).as_deref(),
+        Some("1.5"),
+        "id=1 DataRow"
+    );
+
+    // id=2：DataRow `-0.25` + RowDescription (701, 8)
+    let responses = simple_query(&mut client, "SELECT v FROM f WHERE id = 2").await;
+    let row_desc = responses.iter().find(|(t, _)| *t == b'T').unwrap();
+    let data_row = responses.iter().find(|(t, _)| *t == b'D').unwrap();
+    assert_eq!(
+        first_field_oid_size(&row_desc.1),
+        (701, 8),
+        "id=2 RowDescription"
+    );
+    assert_eq!(
+        single_column_value(&data_row.1).as_deref(),
+        Some("-0.25"),
+        "id=2 DataRow"
+    );
+
+    // id=3：DataRow NULL；RowDescription 不断言（NULL 首行样本 OID 属 RowDescription
+    // 声明类型面，非 ISS46 范围）
+    let responses = simple_query(&mut client, "SELECT v FROM f WHERE id = 3").await;
+    let data_row = responses.iter().find(|(t, _)| *t == b'D').unwrap();
+    assert_eq!(single_column_value(&data_row.1), None, "id=3 DataRow NULL");
+
+    // `X` 干净断开
+    client.write_all(TERMINATE_MESSAGE).await.unwrap();
+    let mut byte = [0u8; 1];
+    let n = client.read(&mut byte).await.unwrap();
+    assert_eq!(n, 0, "Terminate must close the connection cleanly");
+}
+
+// ── Simple RowDescription 声明列类型（ISS47）────────────────────────────
+
+/// RowDescription 载荷 → 逐字段 (type_oid, type_size)（按 PG 3.0 布局解析）。
+fn all_field_oid_sizes(payload: &[u8]) -> Vec<(i32, i16)> {
+    let field_count = i16::from_be_bytes(payload[0..2].try_into().unwrap()) as usize;
+    let mut pos = 2;
+    let mut fields = Vec::with_capacity(field_count);
+    for _ in 0..field_count {
+        // 字段名（cstr）
+        while payload[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+        // table OID (i32) + column attr (i16)
+        pos += 6;
+        let type_oid = i32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
+        let type_size = i16::from_be_bytes(payload[pos + 4..pos + 6].try_into().unwrap());
+        fields.push((type_oid, type_size));
+        // type OID (i32) + type size (i16) + type modifier (i32) + format code (i16)
+        pos += 12;
+    }
+    fields
+}
+
+/// DataRow 载荷 → 逐列 Some(text)；NULL（长度 -1）→ None。
+fn data_row_columns(payload: &[u8]) -> Vec<Option<String>> {
+    let column_count = i16::from_be_bytes(payload[0..2].try_into().unwrap()) as usize;
+    let mut pos = 2;
+    let mut columns = Vec::with_capacity(column_count);
+    for _ in 0..column_count {
+        let len = i32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        if len < 0 {
+            columns.push(None);
+        } else {
+            columns.push(Some(
+                String::from_utf8_lossy(&payload[pos..pos + len as usize]).to_string(),
+            ));
+            pos += len as usize;
+        }
+    }
+    columns
+}
+
+/// 声明列类型可得的列，Simple RowDescription OID/size 取声明类型（Decimal 1700 /
+/// Blob 17 / Date 1082 / Timestamp 1114 / Bool 16），NULL 首行不再退化 (0,0)；
+/// 表达式槽（`SELECT 1`）回退样本 (23,4)；DataRow 值字节不变（ISS47）。
+#[tokio::test]
+async fn simple_query_row_description_uses_declared_types_over_tcp() {
+    let (server, addr, _temp_file) = start_test_server(15542).await;
+    let _task = spawn_server(server).await;
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    handshake(&mut client).await;
+
+    // 建表与数据（全部走 Simple 通道）
+    simple_query(
+        &mut client,
+        "CREATE TABLE mix (id INT PRIMARY KEY, d DECIMAL(4,2), bl BLOB, dt DATE, ts TIMESTAMP, flag BOOL)",
+    )
+    .await;
+    simple_query(
+        &mut client,
+        "INSERT INTO mix VALUES (1, 1.50, x'48', '2026-01-02', '2026-01-02 03:04:05', TRUE)",
+    )
+    .await;
+    simple_query(
+        &mut client,
+        "INSERT INTO mix VALUES (2, NULL, NULL, NULL, NULL, NULL)",
+    )
+    .await;
+
+    // Case A（id=1 非空首行）：四列声明类型逐列生效，DataRow 文本字节同现状
+    let responses = simple_query(&mut client, "SELECT d, bl, dt, ts FROM mix WHERE id = 1").await;
+    let data_row = responses.iter().find(|(t, _)| *t == b'D').unwrap();
+    assert_eq!(
+        data_row_columns(&data_row.1),
+        vec![
+            Some("1.50".to_string()),
+            Some("48".to_string()),
+            Some("2026-01-02".to_string()),
+            Some("2026-01-02 03:04:05".to_string()),
+        ],
+        "Case A DataRow bytes unchanged"
+    );
+    let row_desc = responses.iter().find(|(t, _)| *t == b'T').unwrap();
+    assert_eq!(
+        all_field_oid_sizes(&row_desc.1),
+        vec![(1700, -1), (17, -1), (1082, 4), (1114, 8)],
+        "Case A RowDescription declared types"
+    );
+
+    // Case B（id=2 NULL 首行）：声明 Bool → (16,1)，DataRow NULL
+    let responses = simple_query(&mut client, "SELECT flag FROM mix WHERE id = 2").await;
+    let data_row = responses.iter().find(|(t, _)| *t == b'D').unwrap();
+    assert_eq!(
+        data_row_columns(&data_row.1),
+        vec![None],
+        "Case B DataRow NULL"
+    );
+    let row_desc = responses.iter().find(|(t, _)| *t == b'T').unwrap();
+    assert_eq!(
+        first_field_oid_size(&row_desc.1),
+        (16, 1),
+        "Case B RowDescription declared Bool"
+    );
+
+    // Case C（回退见证）：表达式槽类型不可得 → 既有样本 (23,4)
+    let responses = simple_query(&mut client, "SELECT 1").await;
+    let row_desc = responses.iter().find(|(t, _)| *t == b'T').unwrap();
+    assert_eq!(
+        first_field_oid_size(&row_desc.1),
+        (23, 4),
+        "Case C fallback sample"
+    );
 
     // `X` 干净断开
     client.write_all(TERMINATE_MESSAGE).await.unwrap();

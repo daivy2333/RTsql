@@ -123,31 +123,64 @@ PASS（2026-11-29）。计划审查 11 项逐条通过（无 TBD；无未批准�
 
 ## Act Response
 
-- Status:（待 Act——本 Cycle 交付后填写）
+- Status: blocked
+
+### 阻塞交接（Gate 5：实际代码与 Task Definition 存在实质冲突——范围）
+
+- 发现位置：T2 实施步（Phase 3 第 3 步，`Response::QueryResult` 增 `#[serde(skip)] columns` 字段）；Gate 5。
+- Plan 预期：Investigation Fact 3——「`QueryResult` 构造点全仓仅两处；match 点 `pg_protocol.rs:303` 与 protocol.rs 单元测试——改动面封闭，编译器强制穷尽」；T2 Targets 限 `protocol.rs`、`pg_protocol.rs`、`tests/pg_extended_test.rs` 三文件。
+- 实际情况（编译器证据）：临时加入字段后 `cargo check -j 2 --offline --locked --all-targets --keep-going --message-format=short` 实测 **198 errors（193 E0027 穷尽模式缺 `columns` + 5 E0063 构造缺字段），波及 86 个文件，全部在 `tests/`**。src 侧仅 3 处（`pg_protocol.rs:305` 模式、`protocol.rs:74` `to_response` 构造、`protocol.rs:196` 测试模式），均可机械修正。E0063 五处为 `tests/pg_protocol_test.rs` ×4 与 `tests/executor_test.rs` ×1。
+- 影响：不修这 86 个测试文件，T2 GREEN 条件不可能满足——network 批的 `pg_protocol_test`（4 处构造点编译失败）与 change 级质量门 clippy `--all-targets`（86 文件编译失败）都不可运行。修正本身机械（模式补 `..`、构造补 `columns: Vec::new()`，零行为变化），但会把本 Cycle 改动面从 3 文件扩到约 89 文件，超出 Task Definition Targets 与 Gate 2「无关范围未触碰」的记载依据。
+- 未擅自处置的理由：goal 授权声明——超出当前 Cycle 执行依据（Task Definition / Excluded scope）的工作视为未批准，停止并在 Act Response 中回报；且穿线形态存在设计备选（(a) 接受机械穷尽面并修订执行依据；(b) 独立 variant 仅 Simple 路径消费以避免穷尽面——`to_response` 保持现状、PG 会话改用新转换器；(c) Protocol trait 形态——触碰 `pg_extended.rs`，命中原 Stop-when 第 2 条），形态选择属 Plan/design 裁量，Act 不自行补全设计。
+- 恢复条件：Plan 审定 T2 穿线形态（Plan Review 要求当前 Cycle 有限修复并修订执行依据，或创建 rework/replan Cycle）。T1 已完成且独立成立，不受本阻塞影响；T2 先行测试已就绪（RED 已按计划形态确认，且与具体实现形态无关——断言在线字节），恢复后可直接进入实施。
+- 临时诊断编辑已全部精确回退；工作区仅含 T1 修复与 T1/T2 先行测试（见下）。
 
 ### 实际改动
 
-（待 Act）
+- T1（ISS46，完成）：
+  - `src/network/pg_protocol.rs::json_to_value` Number 臂：非整型分支 `Value::Int(n.as_f64().unwrap_or(0.0) as i64)` → `Value::Float(n.as_f64().unwrap_or(0.0))`（+ISS46 注释，6 行 diff）。String/Bool（ms59 ISS45 成果）/Null/`_` 回退臂逐字节未动；`Response`/`to_response`/`value_to_json`/`JsonProtocol`/`pg_messages`/`pg_extended.rs` 未动。
+  - `tests/pg_extended_test.rs` 新增 `simple_query_float_column_roundtrips_over_tcp`（端口 15541，头注释端口段顺延 15533–15541、场景清单补 ISS46）：id=1 DataRow `1.5` + RowDescription (701,8)、id=2 `-0.25` + (701,8)、id=3 DataRow NULL（RowDescription 不断言，按计划属 T2 面）；`X` 干净断开。
+- T2（ISS47，先行测试就绪，实施阻塞）：
+  - `tests/pg_extended_test.rs` 新增 `simple_query_row_description_uses_declared_types_over_tcp`（端口 15542，头注释顺延 15533–15542）与载荷解析助手 `all_field_oid_sizes`/`data_row_columns`：Case A（id=1 非空首行）DataRow 文本字节断言（`1.50`/`48`/`2026-01-02`/`2026-01-02 03:04:05`）+ RowDescription 逐列 (1700,-1)/(17,-1)/(1082,4)/(1114,8)；Case B（id=2 NULL 首行）(16,1) + DataRow NULL；Case C `SELECT 1` 回退 (23,4)；`X` 干净断开。
+  - 实现三处（字段、`to_response` 穿线、`write_response` 装配切换）与 ISS45 用例 id=3 断言 (0,0)→(16,1) 更新：未开始。
 
 ### 与计划的偏差
 
-（待 Act；无则整节省略）
+1. T2 测试 DDL 用 `DECIMAL(4,2)` 替代 Task Definition 书写的 `d DECIMAL`：本方言 DECIMAL 必须带精度（`Parse error: DECIMAL requires precision`，`src/parser/planner/ddl_dml.rs:36`），属计划留给 Act 的「INSERT 语句书写形态」非实质选择。首次 RED 因此在 DataRow 缺失处失败（非计划形态），修正后 RED 与计划完全一致。
+2. T2 实施未执行（见阻塞交接）。
 
 ### 自检
 
-（待 Act；没有发现则整节省略）
+- T1 Gate 3：diff 仅 Number 臂 else 分支与测试新增；需求符合（R10/S18 目标行为完整：DataRow 小数形态、RowDescription (701,8)、NULL 语义、非 Float 字节不变由既有 8 例含 S1 62 字节见证保证）；先行测试 RED→GREEN 证明目标行为；无计划外修改、无新增 clippy 告警、fmt 0 差异、无残留标记。
+- 实质发现（阻塞原因）：Plan Investigation Fact 3「改动面封闭」与实际不符——`tests/` 下 `Response::QueryResult` 穷尽式模式与构造点遍布 86 文件（静态 grep 约 200 处，编译器实测 198 errors 相符）。分类归 Plan Review 裁定（Plan 遗漏/Plan 错误）。
+- 诊断方法说明：为取得编译器证据，曾临时加入字段并机械补齐 src 三处以越过 fail-fast（`--keep-going` 取全量错误），随即全部精确回退；`git diff` 确认工作区仅含上述 T1/T2 测试改动，protocol.rs 与 HEAD 一致。
 
 ### 验证
 
-（待 Act）
+全部真实运行，构建 `-j 2`、测试 `--test-threads=1`（M19）。
+
+| 目的 | 命令 | 实际结果 |
+|---|---|---|
+| T1 RED | `cargo test -j 2 --test pg_extended_test -- --test-threads=1` | 新例失败于 id=1 RowDescription `(23,4) ≠ (701,8)`，8 passed / 1 failed——与计划 RED 形态一致 |
+| T1 GREEN | 同命令 | 9 passed / 0 failed |
+| 库单元批 | `cargo test -j 2 --lib --bins -- --test-threads=1` | 540 passed / 0 failed / 1 ignored（基线计数不回退） |
+| network 批 | `cargo test -j 2 --test pg_extended_test --test pg_messages_test --test pg_protocol_test --test pg_integration_test --test connection_limit_test --test network_protocol_test -- --test-threads=1` | 9/14/11/6/3/5 全 0 failed |
+| clippy 门 | `cargo clippy -j 2 --offline --locked --all-targets --message-format=short` | 退出码 0；所涉文件 `pg_protocol.rs`/`pg_extended_test.rs`/`protocol.rs` 0 告警（全量告警均在未触碰文件，`pipeline.rs` 1 条与基线记载一致） |
+| fmt 门 | `rustfmt --check --edition 2021 src/network/pg_protocol.rs src/network/protocol.rs tests/pg_extended_test.rs` | 0 差异 |
+| 残留检查 | `grep -rn 'TODO\|FIXME\|unimplemented' src/network tests/pg_extended_test.rs` | 无输出 |
+| T2 RED | `cargo test -j 2 --test pg_extended_test -- --test-threads=1` | S19 失败于 Case A RowDescription `[(25,-1),(25,-1),(25,-1),(25,-1)] ≠ [(1700,-1),(17,-1),(1082,4),(1114,8)]`（Case A DataRow 字节断言先通过），9 passed / 1 failed——与计划 RED 形态一致（ISS45 用例旧断言此瞬间仍 GREEN） |
+| T2 冲突证据 | `cargo check -j 2 --offline --locked --all-targets --keep-going --message-format=short`（临时字段态） | 198 errors / 86 个 `tests/` 文件（193 E0027 + 5 E0063）；回退后 `git diff --stat` 仅 `pg_protocol.rs` 6 行 + `pg_extended_test.rs` +189 行 |
+
+未运行：T2 GREEN 及其后验证（实施阻塞，未开始）。变更前基线沿用 ms59 最终 Act Response（Starting point 记载，覆盖未变化部分）。
 
 ### Experience Candidates
 
-（待 Act；没有候选则整节省略）
+None（DECIMAL 精度语法属一次性语句书写事实；T2 穷尽面发现是计划产物核对事项，非 Runbook/Issue 候选）。
 
 ### 未解决问题
 
-（待 Act；没有则整节省略）
+- T2 穿线形态待 Plan 裁定（见阻塞交接）：86 文件机械穷尽面修正 vs 独立 variant 等避免穷尽面的形态。裁定前不实施，ISS47 保持未修复（先行测试 RED 即现状见证）。
+- Persisted Evidence：none（Plan 设省略；阻塞证据两条命令可低成本复现，未建 evidence 目录）。
 
 ## Plan Review
 
