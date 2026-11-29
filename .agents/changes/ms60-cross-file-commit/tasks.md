@@ -37,6 +37,7 @@
 ### T2 Simple RowDescription 列类型 OID 从声明列类型取得（ISS47）
 
 - Targets：`src/network/protocol.rs::Response::QueryResult`（增 `#[serde(skip)] columns: Vec<ColumnMeta>`）与 `to_response`（穿线 `SqlOutcome::Rows` 既有 `columns`）；`src/network/pg_protocol.rs::write_response` RowDescription 装配（:307-317 区域）；`tests/pg_extended_test.rs` 新增 S19 用例；ms59 ISS45 用例 id=3 RowDescription 断言 (0,0) → (16,1) 同根更新。
+- **形态修订（2026-11-29，Cycle 000 Plan Review 裁定，Cycle 001 rework 实施）**：机制载体修订为 describe 链会话侧信道——`src/network/handler.rs` 新增 PG 执行方法（执行入口 `execute_sql` 不变，声明列经 `Database::prepare` + `PreparedStatement::describe` 独立取得，失败降级 None → 样本臂）；`src/network/connection.rs` 'Q' 臂接线；`src/network/pg_protocol.rs` 固有渲染方法逐列切换；`Response`/`SqlOutcome`/pipeline/database/pg_extended 零变化。理由与被替代方案见 `iterations/000-initial/001-rework.md` Background 与 Cycle 000 Plan Review（原载体 198 errors/86 文件穷尽面 + `SqlOutcome.columns` 值推导混染）。上行 Targets 中 `protocol.rs` 两点不再触及；Required/边界保持各行继续有效（其中「`column_type: Some` 的列」自本注记起指 describe 链声明类型，非 `SqlOutcome.columns` 字段值）。
 - Current：Simple RowDescription 由首行样本 `json_to_value` 推导——Decimal/Blob/Date/Timestamp 经字符串往返后 OID 25（ISS47）；声明类型可得而首行 NULL 时 OID 0。
 - Required：`column_type: Some` 的列 OID/size 取元数据表（与 `row_description_from_meta` 同表，已核实同值）；`None` 或列数不齐 → 样本臂回退（字节不变）；列名维持 `col{i}`；DataRow 字节不变；JSON 协议线零变化（serde skip）。
 - 边界保持：Extended 路径（`row_description_from_meta` 消费者）不动；`SqlOutcome`/`ColumnMeta` 结构不动；类型不可得槽（聚合/表达式/派生列——`plan_type_slots` Unknown 槽）维持样本现状。

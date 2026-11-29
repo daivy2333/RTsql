@@ -184,4 +184,37 @@ None（DECIMAL 精度语法属一次性语句书写事实；T2 穷尽面发现�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: rework-required
+
+**Findings**
+
+1. **Plan 错误（Investigation Fact 3 失实——阻塞根因）**：「`QueryResult` 构造点全仓仅两处；match 点 `pg_protocol.rs:303` 与 protocol.rs 单元测试——改动面封闭，编译器强制穷尽」与实际不符。独立复现（本 Review @ `4a355b3`，临时加字段 + 机械补齐 src 三处后 `cargo check -j 2 --offline --locked --all-targets --keep-going --message-format=short`）：**198 errors（193 E0027 + 5 E0063），波及 86 个文件，全部在 `tests/`（src 侧 0），E0063 分布 `pg_protocol_test` ×4 + `executor_test` ×1**——与 Act 交接逐位一致，静态 grep（约 200 处）与之相符。Fact 3 的「全仓仅两处」调查方法（grep src/ 范围）遗漏 `tests/` 全量穷尽面，Gate 2 记载「调用者……已定位」随之失实。诊断编辑已精确回退，工作树干净（`git status --porcelain` 空、`git diff` 空）。
+2. **Plan 错误（本 Review 新发现——Fact 6/D14 映射规则同族失实）**：Fact 6「Aggregate/表达式槽 → Unknown → `column_type: None` → 回退样本臂」与 D14 规则「`column_type: Some` → 元数据表」把 `SqlOutcome.columns` 的 `Some` 当作「声明类型可得」。实际该字段由查询臂 `attach_column_metadata`（`src/pipeline.rs:2051-2076`，`_ =>` 查询臂 :726 调用）装配，`derive_types_from_rows`（:2075、:2093）对 Unknown 槽做**值推导兜底**——`SELECT 1` 的槽经推导为 `Some(Int)` 而非 None。若按原形态穿线 `SqlOutcome.columns`，值推导槽会被一并切到元数据表，在两个角落改变非目标字节：(α) Unknown 槽首行 NULL + 后续行一致非 NULL——现状样本 (0,0) → 推导 OID；(β) Unknown 槽 Int/Float 混值且首行 Int——现状 (23,4) → (701,8)。违反既有边界（tasks.md T2「`plan_type_slots` Unknown 槽维持样本现状」、本 Cycle Invariants「类型不可得槽字节不变」、Acceptance 3）。即：即便没有 86 文件穷尽面，原形态也无法按原样满足既有 Acceptance——rework 必须换声明 only 列源，而非仅扩 Targets。Cycle 000 Plan Context 不改写，本条留档。
+3. **Act 无偏离（正确行为）**：Gate 5 停止、临时诊断编辑精确回退、blocked 交接——符合执行约束与 goal 授权边界（不擅自扩大执行依据）。T1 交付独立核实通过：diff `b33667b..4a355b3` 中 Number 臂 else 分支精确改 `Value::Float(n.as_f64().unwrap_or(0.0))`（:238-241 + ISS46 注释），String（:244）/Bool（:245，ms59 ISS45 成果在位）/Null（:246）/`_`（:247）臂逐字节未动；`write_response` 装配（:305-330）与 `Response`/`to_response` 未触碰（T1 Forbidden 遵守）；S18/S19 用例断言与 PG 3.0 wire 布局一致，范围闭合（全 diff 仅 `pg_protocol.rs` + `pg_extended_test.rs` + change 文档）；T1 GREEN/lib 540/network 批/clippy/fmt 结论沿用 Act Response（当次真实运行 @ 同代码状态 `4a355b3`，覆盖未变化；最终态编译由 T2 RED 行真实运行覆盖——10 用例 9 passed + 预期 RED 1）。
+4. **非阻塞 Minor（Act 已自报，核实认可）**：S19 用例 DDL `d DECIMAL(4,2)` 替代计划书写的 `d DECIMAL`——本方言 DECIMAL 必须带精度（`src/parser/planner/ddl_dml.rs:36`），属计划留给 Act 的语句书写非实质选择；首次 RED 形态差异已由 Act 修正，最终 RED 与计划一致。不构成返工项。
+5. **形态裁定**：T2 穿线形态取**复用 MS59 describe 链的会话侧信道**（`Database::prepare` → `PreparedStatement::describe` → `describe_plan_columns` → `declared_column_metadata`，声明 only）——见 Next Cycle 与 `001-rework.md` Background（被替代方案 (a) 字段+穷尽面、(b) 独立 variant 消费混染列、(c) trait 形态、(d) 新增 describe 入口的裁定理由全文在该处）。Goal 派发语境按 › Scope Control 方案优先序取全局最优；本裁定是 A7「最小臂」与 D 系列约束下的机制形态选择，验收边界零变化——非范围变更，故为 rework 非 replan。
+
+**Acceptance Gaps**
+
+- R11 / S19（ISS47）未实施：Simple RowDescription 声明类型 OID/size 与 NULL 首行声明 OID 未落地。证据：S19 用例 RED 在位（Case A `[(25,-1)×4] ≠ [(1700,-1),(17,-1),(1082,4),(1114,8)]`、Case B `(0,0) ≠ (16,1)`——Cycle 000 Act Response T2 RED 行当次运行 @ `4a355b3`）；实现三处与 ISS45 用例 id=3 断言更新未开始（Act Response「实际改动」第 2 节）。
+- T1 部分（R10/S18，Acceptance 1）已闭合：S18 用例 GREEN（9/0 中的 passed 项）+ 上述 diff 独立核实。Acceptance 3/4 的 T2 依赖部分随 rework 闭合。
+
+**Evidence**
+
+- T1 diff 核实：`git diff b33667b..4a355b3` 全文（src 6 行 + 测试 189 行 + change 文档）；`json_to_value` 全函数（`pg_protocol.rs:232-249`）；`--stat` 范围闭合。
+- 阻塞复现（本 Review 当次运行 @ `4a355b3`）：`cargo check -j 2 --offline --locked --all-targets --keep-going --message-format=short`（临时字段态）→ 退出码 101，error 行计数 198；`error[E0027]` 193、`error[E0063]` 5；error 文件去重 86（src 0 / tests 86）；E0063：`tests/executor_test.rs` ×1、`tests/pg_protocol_test.rs` ×4。回退：`git restore src/network/protocol.rs src/network/pg_protocol.rs` → 工作树干净。
+- 新调查事实（@ `4a355b3` 逐处实读）：`attach_column_metadata` 值推导兜底（`pipeline.rs:2051-2076`，查询臂调用点 :726）；describe 链（`pipeline.rs:2019-2044` 声明 only、`database.rs:1064-1079` prepare 同源错误面文档 :1060-1063、`database.rs:1367-1374` describe、`PreparedDescription.columns: Option<Vec<ColumnMeta>>` :1292-1299、`plan_prepared` :1697 同 parse_stage/多语句拒绝）；双 OID 表同值（`pg_messages.rs:98-121` vs :340-350，modifier -1/format 0 一致）；调用者血统（`row_description` 产品调用仅 `pg_protocol.rs:320`；`row_description_from_meta` 仅 `pg_extended.rs:701`）；Simple 调用链（`connection.rs:81-86`、`handler.rs:14-31`、`server.rs:48`）。
+- 沿用结论（注明来源）：T1 RED/GREEN、lib 540、network 批 9/14/11/6/3/5、clippy 0、fmt 0、T2 RED——Cycle 000 Act Response 验证表（2026-11-29 当次真实运行 @ 本代码状态）；变更前基线——Cycle 000 Starting point（ms59 最终 Act Response 沿用链）。
+
+**Follow-up Decision**
+
+创建 rework Cycle 而非当前 Cycle 修复：T2 的失败是执行依据本身失实（Targets 的封闭面断言 + 列源语义），Act 恢复当前 Cycle 无法在原 Task Definition 内实施——需要新的 Current-State Evidence（describe 链与列源混染事实）、新 repair item 执行依据（新 Targets/Preserve/Forbidden/Stop-when）与重新 Gate 2，符合 rework-required 判据（iteration-planning › Review 分类第二行）。T1 已闭合、不重做；Iteration Plan 与验收边界零变化（形态机制选择不属目标/范围/验收/验证方式变化——非 replan）。后继 Cycle：`iterations/000-initial/001-rework.md`（Status: ready，Gate 2 PASS，批准来源 goal 注入同授权链）。design D14 与 tasks.md T2 摘要已附本日形态修订注记（原文保留，Map 结构未动）；design.md 机制载体与实现的一致性在 change 收尾自检时以注记为准。
+
+**Next Cycle**
+
+`iterations/000-initial/001-rework.md`（rework，承载 T2-R1——ISS47 既有验收，T1 不重做）
+
+**Next Iteration**
+
+None（Iteration 000 未完成——待 Cycle 001 Review Result 达成最终结论后按 Map 决定）
+
