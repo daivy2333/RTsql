@@ -1,6 +1,6 @@
 # Simple Query 路径 Bool 值经 JSON 往返丢失为 NULL
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-28
 - Source: change `ms59-network-service-session` 计划调查（design.md 背景、D12 与 iterations/000-initial/000-initial.md 的代码调查记录，2026-11-28）。本次登记沿用该调查，没有新跑测试。
 - Environment: Linux x86_64（WSL2），master revision `8dd3bb0`；调查现场为 change 分支 `changes/ms59-network-service-session`。
@@ -19,9 +19,13 @@
 
 None。缺陷由计划调查经代码检查发现，尚无运行故障现场。
 
+2026-11-29 修复收尾：change `ms59-network-service-session` Iteration 001 交付修复（`src/network/pg_protocol.rs::json_to_value` 新增 Bool 识别臂；验证入口为 S20 真实 TCP 验收 `tests/pg_extended_test.rs::simple_query_bool_column_returns_t_f_over_tcp`，BOOL 表 TRUE/FALSE/NULL 读回 t/f/NULL）。缺陷始终未有运行故障爆发。
+
 ## 处置
 
 2026-11-28 用户指令：并入活跃 change `ms59-network-service-session` 增补 Iteration 修复（同域缺陷并入活跃 change）。Issue 保持 open；修复完成且 change 收尾后另行关闭，届时处置指针改 `fixed → change ms59-network-service-session`。
+
+2026-11-29 关闭（用户 goal 指令，autopilot 派发 experience-recorder 执行）：修复由 change `ms59-network-service-session` 交付并收尾——Iteration 001 Review Result accepted（`1a201aa`），MS59 Status: completed（2026-11-29），change 已归档，全文在合并提交 `499b293` 第二父血统（`499b293^2^` = `07d1445`）。处置指针：fixed → ms59-network-service-session。
 
 ## 证据
 
