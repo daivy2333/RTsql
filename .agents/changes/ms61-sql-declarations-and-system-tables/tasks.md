@@ -56,8 +56,20 @@ MS61 建表声明可信与系统表可查询。需求、场景与目标行为见
 ### T8 非聚合查询 HAVING 点名拒绝（R13/ISS54，goal G2 增补）
 
 - Targets: `src/parser/planner/query.rs::build_query`（`:2468` 聚合分支前的单点前置守卫——`has_aggregates == false && select.having.is_some()` → ParseError 42601）。
-- 行为：S25 非聚合 HAVING（含/不含 OVER、含/不含 GROUP BY、子查询/CTAS/视图声明消费形态）计划期点名拒绝；S26 聚合 HAVING 既有面（含 Iteration 000 OVER 两检查点）零回归。相邻缺陷（非聚合 GROUP BY 静默忽略）不在本 task，按 G2 报告路径处置。
+- 行为：S25 非聚合 HAVING（含/不含 OVER、含/不含 GROUP BY、子查询/CTAS/视图声明消费形态）计划期点名拒绝；S26 聚合 HAVING 既有面（含 Iteration 000 OVER 两检查点）零回归。相邻缺陷（非聚合 GROUP BY 静默忽略）不在本 task，已登记 ISS56 并增补 Iteration 006（T10）解决，006 守卫与本 task 同点共存。
 - Iteration: 004（执行顺序在 002 之后、003 之前）
+
+### T9 GENERATED 计算列点名拒绝（R14/ISS55，goal G2 增补）
+
+- Targets: `src/parser/planner/ddl_dml.rs::extract_column_constraints` 的 `ColumnOption::Generated` 臂（`:1184-1199` 单点——`generation_expr.is_some()` 判别计算列族 → `UnsupportedConstraint("GENERATED AS (expr) computed column")` 0A000；`generation_expr.is_none()` 维持 IDENTITY 两文案）。
+- 行为：S28 计算列四形态（GENERATED+STORED/VIRTUAL/裸 (expr)/`AS (expr)` 简写）计划期点名拒绝（VIRTUAL/裸形态从误标 IDENTITY 文案改为计算列文案）；IDENTITY 两变体既有文案与通道不变；与 AUTOINCREMENT 消费臂共存（组合回归断言）。计算列语义实现不在本 task（design D10 被替代方案）。
+- Iteration: 005（执行顺序在 004 之后、006 之前）
+
+### T10 非聚合查询 GROUP BY 点名拒绝（R15/ISS56，goal G2 增补）
+
+- Targets: `src/parser/planner/query.rs::build_query`（004 守卫块内增补 GROUP BY 检查——`has_aggregates == false` 且 group_by 非空（`All` 或非空 `Expressions`）→ ParseError 42601 `"GROUP BY clause is not supported without aggregate functions"`；块内顺序 GROUP BY 先于 HAVING）、`::validate_group_by_qualifiers`（孤儿删除：函数 + `:1099-1102`「既有静默语义保持」doc 注释 + 唯一调用点 `:2834`）。
+- 行为：S29 非聚合 GROUP BY 全形态（裸键/限定键/All/子查询/CTAS/视图声明消费、与 HAVING 并存）计划期点名拒绝；聚合 GROUP BY 既有面（含 `All` 全列键）零回归。非聚合分组语义实现不在本 task（design D11 被替代方案）。
+- Iteration: 006（执行顺序在 005 之后、003 之前）
 
 ## Iteration Plan
 
@@ -98,11 +110,31 @@ MS61 建表声明可信与系统表可查询。需求、场景与目标行为见
 - Non-goals: 单组聚合语义实现（design D9 被替代方案）；非聚合 GROUP BY 静默忽略（相邻缺陷，只报告）。
 - 增补依据：ISS54（主仓库 `.agents/issues/ISS54-non-aggregate-having-silently-ignored.md`，goal G2 授权并入）；Cycle 见 `iterations/004-iss54-having-named-rejection/000-initial.md`。
 
+### Iteration 005: GENERATED 计算列点名拒绝（ISS55 增补）
+
+- Tasks: T9
+- Depends on: Iteration 004（分支串行前置，无代码依赖——改动面单臂单点在 ddl_dml.rs 的 Generated 臂，与 001 消费臂同文件不同臂、与 002/006 不相交）
+- Stable result: GENERATED 计算列族（STORED/VIRTUAL/裸/简写四形态）计划期 0A000 点名拒绝，VIRTUAL/裸形态误标 IDENTITY 文案修正；IDENTITY 两变体与全部已落地拒绝面零回归（ISS55 关闭）。
+- Verification boundary: 默认档——`tests/planner_test.rs` 新增用例 + planner_test、auto_increment_test、aggregate_extension_test、decimal_blob_test、constraint_enforcement_test 同域目标串行；one-shot CLI 端到端（四形态拒绝 + AUTOINCREMENT 健康对照 + 零副作用 42P01）纳入完成判据。
+- Diagnostic boundary: 失败排查限于 ddl_dml.rs Generated 臂与 planner_test；涉及 SQLSTATE 映射时查 `src/parser/error.rs`。
+- Non-goals: 计算列语义实现（design D10 被替代方案）。
+- 增补依据：ISS55（主仓库 `.agents/issues/ISS55-generated-stored-column-accepted-without-effect.md`，goal G2 授权并入）；Cycle 见 `iterations/005-iss55-generated-computed-column-named-rejection/000-initial.md`。
+
+### Iteration 006: 非聚合查询 GROUP BY 点名拒绝（ISS56 增补）
+
+- Tasks: T10
+- Depends on: Iteration 005（分支串行前置，无代码依赖——改动面单点在 query.rs 守卫块（004 已落地同点）与孤儿函数删除，与 002/005 不相交）
+- Stable result: 非聚合 GROUP BY 全形态计划期 42601 点名拒绝（含 All/限定键/子查询/CTAS/视图声明消费与 HAVING 并存形态），不再静默返回未分组全行；聚合 GROUP BY 既有面零回归；`validate_group_by_qualifiers` 及「既有静默语义保持」注释删除（ISS56 关闭，注释推翻处置见 design D11）。
+- Verification boundary: 默认档——`tests/aggregate_test.rs` 新增用例 + aggregate 同域目标（004 执行依据已列清单）、group_by_expr_test、planner_test 串行；one-shot CLI 端到端（拒绝形态 + 聚合对照零误伤）纳入完成判据。
+- Diagnostic boundary: 失败排查限于 query.rs 守卫块与 aggregate_test；涉及 SQLSTATE 映射时查 `src/parser/error.rs`。
+- Non-goals: 非聚合分组/去重语义实现（design D11 被替代方案）。
+- 增补依据：ISS56（主仓库 `.agents/issues/ISS56-non-aggregate-group-by-silently-ignored.md`，goal G2 授权并入）；Cycle 见 `iterations/006-iss56-group-by-named-rejection/000-initial.md`。
+
 ### Iteration 003: 收尾回归
 
 - Tasks: T7
-- Depends on: Iteration 001, 002, 004
-- Stable result: 全量分批回归 0 failed（M19 配方：批内 `--test-threads=1`、批间串行、逐批计数、覆盖对账），端到端场景表（proposal S1–S27 的 CLI 判定行）全部通过。
+- Depends on: Iteration 001, 002, 004, 005, 006
+- Stable result: 全量分批回归 0 failed（M19 配方：批内 `--test-threads=1`、批间串行、逐批计数、覆盖对账），端到端场景表（proposal S1–S29 的 CLI 判定行）全部通过。
 - Verification boundary: **全量档**。分级理由：本 change 触及跨模块公共面——catalog 行格式新增尾段（数据格式）与 DDL 计划公共臂（公共规则›验证 预算情形 1），全量套件分批执行按 `.agents/runbooks/m19-batched-full-regression.md`；受影响回归集（新增测试与改动模块共享目标）先行。端到端单独成类：四条拒绝 + 自增重启链 + 系统表查询经 `rtsql` 二进制真实入口，断言退出码与输出文本。
 - Diagnostic boundary: 失败按批定位；批内失败先单独复核再整批复核（Runbook 失败处理）；与改动无关的失败不修，按纪律记录并停止。
 - Non-goals: bench 对比、真机/网络面验证。
@@ -128,6 +160,8 @@ MS61 建表声明可信与系统表可查询。需求、场景与目标行为见
 | R11 `__columns` 可查 | T6 | `tests/system_table_test.rs::select_from_columns_lists_declared_columns`（S19 RED） |
 | R12 解析优先级与写拒绝 | T6 | `tests/system_table_test.rs::system_names_resolve_to_system_tables_and_stay_read_only`（S21/S22） |
 | R13 非聚合 HAVING 拒绝（ISS54 增补） | T8 | `tests/aggregate_test.rs::having_without_aggregates_is_named_rejected`（S25 RED；变更前 RED 已由 Plan 于 `3cce00b` CLI 实测） |
+| R14 GENERATED 计算列拒绝（ISS55 增补） | T9 | `tests/planner_test.rs::generated_computed_column_is_named_rejected`（S28 RED；变更前 RED 已由 Plan 于 `c47d5ed` CLI 实测） |
+| R15 非聚合 GROUP BY 拒绝（ISS56 增补） | T10 | `tests/aggregate_test.rs::group_by_without_aggregates_is_named_rejected`（S29 RED；变更前 RED 已由 Plan 于 `c47d5ed` CLI 实测） |
 | G2 增补处置路径 | （流程） | tasks.md 增补路径 + 各 Cycle 停止条件；无代码先行测试 |
 
 First Test 名称在 Act 建立测试时可按文件内既有命名风格微调，映射关系不变即满足 RTM。
@@ -139,4 +173,6 @@ First Test 名称在 Act 建立测试时可按文件内既有命名风格微调�
 - Iteration 002：读面功能，改动面与 001 不相交；单独成 Iteration 保有独立验收（S18–S22）与诊断域。
 - Iteration 003：纯验证轮，稳定结果 = 全量回归通过；与 002 合并会让功能 Iteration 背负全量档验证预算，档位切换语义混乱，不合并。
 - Iteration 004（增补）：单点守卫 + 同域回归断言，改动面一个函数、验证面 aggregate 同域测试 + 一条 CLI 端到端；与 002 不合并（稳定结果不同——系统表读面 vs 缺陷拒绝面）且满足「现有执行依据不能覆盖」（ISS54 在本 change 计划时不存在，无既有 repair item 可承载）。
-- 首个 Iteration 不承载整个 change（Map 四轮）；每 task 只归属一个 Iteration；依赖只指向同或更早 Iteration。
+- Iteration 005（增补）：单臂单点 + 四形态断言，验证面 planner 同域 + 已落地拒绝面回归批；与 004 不合并（缺陷对象不同——GENERATED 声明面 vs HAVING 子句面，稳定结果各自可验收），不并入 001（AUTOINCREMENT 消费臂已 accepted 交接，同函数不同臂的两轮返工违反「已交接 Cycle 不改写」）。
+- Iteration 006（增补）：守卫块增项 + 孤儿清理，验证面 aggregate 同域 + 聚合对照；与 004 同成因面但缺陷对象不同（GROUP BY vs HAVING）、执行顺序在 005 后，不并轮（各自独立 RED 与验收，004 执行依据已交接不得扩写）；与 002 不合并（稳定结果不同）。
+- 首个 Iteration 不承载整个 change（Map 六轮）；每 task 只归属一个 Iteration；依赖只指向同或更早 Iteration。执行顺序：000 → 001 → 002 → 004 → 005 → 006 → 003（003 收尾全量保持最后；编号是依赖顺序，004–006 为增补插入）。

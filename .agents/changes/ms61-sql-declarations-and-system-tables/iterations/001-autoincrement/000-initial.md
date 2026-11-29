@@ -227,6 +227,58 @@ Gate 2 全部 PASS（2026-11-29）：Step 5 审查 11 项逐项通过（无 TBD/
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
-（Plan 填写）
+**Findings**
+
+独立检查完成：完整阅读 `c47d5ed` diff（20 文件，+957/−22），Act Response 声明与代码逐项核对一致；派发注记的六个关注点全部核实。
+
+偏差分类（对照 Act Response「与计划的偏差」1–7）：
+
+1. 偏差1（调用者清单不全）——**Plan 遗漏**，非阻塞：`create_table_with_constraints` 实际调用面比 Plan Context 多 CTAS 与 4 个测试文件 7 处、`executor_test.rs` 2 处夹具；编译器引导定位、全部传 `false`，行为面不变。记为流程学习项，无需修复。
+2. 偏差2（空树推导误判耗尽，先行测试抓到后当轮修复）——**非阻塞**：初版 `max.and_then(checked_add)` 合并「空树 None」与「i64::MAX 耗尽 None」两种语义；修正后 `auto_increment_derive` 显式 `match max { None => Some(1), Some(m) => m.checked_add(1) }`（已读码确认），TDD 流程按预期工作。
+3. 偏差3（S17 断言 3→4）——**Act 偏离**（初版断言与执行依据冲突后按执行依据修正），非阻塞，**不是测试放水**：Task Definition T5-c 明文「会话内计数器单调不回退；未提交分配值的复用许可按 D7/S16（重启推导后允许等于 n）」且 Preserve 禁改 MVCC/回滚协议——DO NOTHING/DO UPDATE 是非回滚丢弃，会话内不复用；id=4（1 落行、2/3 丢弃、4 落行）是执行依据语义，初版断言期待复用才是偏离。测试注释已注明分配序。
+4. 偏差4（结构断言用例随实现引入）——非阻塞：GREEN 条目本就要求计划标记结构断言，该断言需新字段可编译；RTM 尾注允许承载微调。
+5. 偏差5（A4 回滚用例增补）——非阻塞：A4 文本含回滚硬约束，named First test 未覆盖；无产品代码变更，`rollback_allocation_stays_above_committed` 断言「回滚行消失、表内无重复、分配值大于全部已提交值」与 A4 一致。
+6. 偏差6（行号漂移）——非实质，Act 按符号定位。
+7. 偏差7（回归批首跑输出未捕获，整批复跑一次）——**验证采集缺陷，符合公共规则›验证 复核条款**：首跑无观察即无结论（cargo 退出 0 但摘要不可见），不存在「已通过的验证被重复」；一次复核完成采集并已在 Response 注明。非阻塞。
+
+六项关注点独立核实（读 diff + 只读 grep，不重跑 Act 已通过验证）：
+
+- ① **catalog 尾段位置兼容性**：serialize 在 `write_secondary_generation_tail` 之后行末 push 标记字节（仅 true 写，`total` 计入，`debug_assert` 校验）；`read_secondary_generation_tail` 改返回消费字节数（防御分支返回 0、推断语义不变）；deserialize 读序 = kind → explicit_primary_key → 世代尾段（按消费偏移）→ 剩余恰 1 字节读标记（值非 1 读 false）。旧行在 explicit_primary_key 之后只有 0 字节或完整世代尾段（≥4 字节）两种形态，不存在 1 字节剩余——推断无歧义；G 格式（含世代尾段）旧行与截断旧布局行读 false 已有单测覆盖（`catalog_row_auto_increment_roundtrip` 混合形往返、`legacy_row_without_auto_increment_reads_false` 三形态）。G1/G2/G3 旧格式读路径兼容成立。
+- ② **Arc 计数器单元共享闭合**：六个同表重建路径全部 `old.auto_increment_counter.clone()`——`narrowed_meta` helper、`alter_add_column`、`replace_index_manager`、`replace_recovery_indexes`、`register_secondary_index`、`take_secondary_index`；create 与 `open_or_init` 全新 `Unseeded` 单元。与 narrowing 先例同型，闭合。
+- ③ **upsert `prepare_row` 改 async 调用面**：grep 确认全文件唯一调用点（`Executor::next` 内 :780）已补 `.await`，无其他调用者；错误面优先级由镜像门序结构性保持。
+- ④ **两种 None 分岔与溢出零副作用**：分岔见偏差2；`auto_increment_allocate` 在锁内先行推进、错误返回先于该行任何写入；`auto_increment_advance` 显式 i64::MAX 插入成功（溢出置 Exhausted 不报错）、其后分配点名 `AutoIncrementOverflow`；测试断言溢出插入零副作用（表内行数不变）。
+- ⑤ **S17 断言修正授权**：见偏差3，属执行依据语义而非放水。
+- ⑥ **首跑复跑合规**：见偏差7。
+
+非阻塞 Minor finding：
+
+- M1：`table_manager.rs` 六处重建路径结构体字面量中 4 处在 `auto_increment_counter: old.auto_increment_counter.clone(),` 后多出一行空行（表面格式，不影响行为与编译）。
+- M2：Plan Context 调用者清单不全（偏差1 的 Plan 侧根因），后继 Iteration 展开时调用面盘点以编译器引导为底、人工清单为辅。
+
+**Acceptance Gaps**
+
+（无——A1–A8 全部满足：测试文件与断言逐一读码核对存在且与 Acceptance 映射一致；验证结论沿用 Act Response 第 9、10 条——受影响回归批 17 目标 331 passed 0 failed、auto_increment_test 补跑 6/0、CLI 端到端 S11/S12/S14/S15/S27 全过，来源 `c47d5ed` Act Response，覆盖未变化。）
+
+**Evidence**
+
+- 完整 diff：`git show c47d5ed`（20 文件逐一阅读）；关键符号核对——`CatalogRow.auto_increment`、`serialize/deserialize_catalog_row` 尾段顺序、`read_secondary_generation_tail` 返回值、`TableMeta.auto_increment_assign/allocate/advance/derive`、`AutoIncrementCounter` 三分形态、六个重建路径 clone、`InsertExecutor::next`/`UpsertExecutor::prepare_row` 分配臂同位（DECIMAL/BLOB coerce 后、NOT NULL 门前）、`create_table_sql` 渲染臂、`extract_column_constraints` AUTOINCREMENT 消费臂与 `build_create_table` 位置校验。
+- `tests/auto_increment_test.rs` 6 用例、`tests/planner_test.rs` 新增 2 用例、`tests/upsert_test.rs` S17 用例断言与 Acceptance 映射逐一核对。
+- 验证结论沿用（公共规则›验证）：Act Response 第 1–10 条全部真实运行记录，本 Review 未重跑任何已通过验证。
+
+**Follow-up Decision**
+
+接受：既有 Acceptance 全部满足，全部偏差非阻塞，无需当前 Cycle 修复、无需 rework/replan。M1 为表面格式 Minor，不构成返工理由（公共规则›迭代 Review 分类：只有不阻塞 Acceptance 的 Minor finding → accepted）。
+
+**Iteration Plan Update**
+
+（无——Map 不变。）
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/002-system-tables/000-initial.md`（Status: ready，Gate 2 PASS；同一提交展开）

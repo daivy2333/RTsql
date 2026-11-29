@@ -1,7 +1,7 @@
 # Proposal: ms61-sql-declarations-and-system-tables
 
 - Milestone: MS61（`.agents/docs/milestones/MS61-sql-declarations-and-system-tables.md`，Status: ready）
-- Consumes: ISS50、ISS51、ISS52、ISS53、I104、I105
+- Consumes: ISS50、ISS51、ISS52、ISS53、ISS54、ISS55、ISS56、I104、I105
 - Branch: `changes/ms61-sql-declarations-and-system-tables`（基点 master 6e7884e）
 - Created: 2026-11-29（plan，autopilot goal 派发）
 
@@ -61,6 +61,14 @@
 
 SELECT 项不含聚合的查询带 HAVING 子句时计划期点名拒绝，不静默忽略返回未过滤行（ISS54 处置口径：「点名拒绝或正确执行，不得静默忽略」；裁定为拒绝，理由与被替代方案见 design D9）。裁定记录：目标行为取 (a) 点名拒绝——与 MS61 拒绝面主题一致、修复面最小；(b) 标准单组聚合语义执行——改动面与验收面显著更大且对 ISS54 全部可达形态的可观察结果收敛于拒绝，被否（见 design D9）。
 
+### R14 GENERATED 计算列点名拒绝（ISS55，2026-11-29 goal G2 增补）
+
+`GENERATED … AS (expr)` 计算列族（STORED/VIRTUAL/无修饰/`AS (expr)` 简写全部 GenericDialect 可达形态）计划期点名拒绝，不再静默接受为不生效的普通列（ISS55 处置口径：「计算列生效或点名拒绝，不得静默接受不生效」；裁定为拒绝，理由与被替代方案见 design D10）。VIRTUAL 与裸 (expr) 形态从误标的 IDENTITY 文案改为计算列文案；IDENTITY 两变体既有文案与通道不变。计算列语义实现不做（「明确不做」）。
+
+### R15 非聚合查询 GROUP BY 点名拒绝（ISS56，2026-11-29 goal G2 增补）
+
+SELECT 项与 ORDER BY 键均不含聚合的查询带 GROUP BY 子句（含 `GROUP BY ALL`、限定键、子查询/CTAS/视图声明消费形态）时计划期点名拒绝，不再静默忽略返回未分组全行（ISS56 处置口径：「正确分组执行或点名拒绝，不得静默忽略」；裁定为拒绝，理由与被替代方案见 design D11——与 ISS54/D9 同成因裁定，`query.rs:1099-1102`「既有静默语义保持」注释随修复删除推翻）。聚合查询的 GROUP BY 既有通路零回归。非聚合分组/去重语义实现不做（「明确不做」）。
+
 ## Goal 指令（流程性，无 task 行）
 
 - G1（用户 goal 原文）：开始规划实施当前规划的第一个 ms（MS61），遵守各种规范。
@@ -99,11 +107,14 @@ BDD 扫描覆盖 Happy Path / Sad Path / Edge Case / 组合路径 / 错误与兼
 | S25 | R13（增补） | 库 `t(a INT, b INT)` 含 3 行 | `SELECT a FROM t HAVING COUNT(*) > 0`；`SELECT a FROM t HAVING COUNT(*) OVER () > 0`；同形态经子查询/CTAS 源与 `CREATE VIEW` 声明 | 计划期报错 42601，文案含 `HAVING` 与 `aggregate`；不返回行 | 当前全部返回未过滤全行、退出 0（ISS54 静默忽略）——RED 观察点（2026-11-29 `3cce00b` Plan 实测） |
 | S26 | R13（增补） | 同 S25 | `SELECT COUNT(*) FROM t HAVING COUNT(*) > 0`；`SELECT COUNT(*) FROM t HAVING COUNT(*) OVER () > 0` | 聚合 HAVING 既有面零回归：前者按过滤语义返回 `count_star` 行，后者保持 Iteration 000 的 42601 OVER 点名拒绝 | 守卫不得误伤聚合查询 |
 | S27 | R7 | 文件库含自增表（已插 2 行） | `rtsql dump` → `rtsql restore` 到第二库 → 向第二库再插入 | dump DDL 含 `AUTOINCREMENT`；restore 后标记保持；分配值接续已提交最大值 + 1（3） | restore 重放 dump 文本——DDL 不渲染声明则标记丢失 |
+| S28 | R14（增补） | 空库 | `CREATE TABLE c (a INT, b INT GENERATED ALWAYS AS (a+1) STORED)`；`… VIRTUAL`；裸 `GENERATED ALWAYS AS (a+1)`；`AS (a+1) STORED` 简写；随后 `SELECT * FROM c` | 四形态计划期报 `Unsupported constraint: GENERATED AS (expr) computed column`（0A000），退出 3；表不存在（42P01，零副作用） | 当前 STORED/简写静默建表成功、VIRTUAL/裸误报 `GENERATED ALWAYS AS IDENTITY` 文案（ISS55 静默接受）——RED 观察点（2026-11-29 `c47d5ed` Plan 实测） |
+| S29 | R15（增补） | 库 `t(a INT, b INT)` 含 `(1,10),(2,10),(3,10)` | `SELECT b FROM t GROUP BY b`；`GROUP BY ALL`；限定键；子查询/CTAS 源与 `CREATE VIEW` 声明消费；`SELECT b FROM t GROUP BY b HAVING COUNT(*) > 0` | 计划期报错 42601，文案含 `GROUP BY` 与 `aggregate`；不返回行 | 当前全部返回未分组全行、退出 0（ISS56 静默忽略）——RED 观察点（2026-11-29 `c47d5ed` Plan 实测）；对照 `SELECT b, COUNT(*) FROM t GROUP BY b` = `[[10,3]]` 既有分组面零误伤 |
 
 ## 明确不做
 
 - 窗口函数（I106）；非 INT 类型的键编码（I107）——BLOB/DECIMAL 主键在其落地前保持拒绝；声明式 CHECK（I108）；临时表实现（I111）；`ADD COLUMN` 带约束（I112）。
 - `CREATE SEQUENCE` 语句、独立序列对象；`SERIAL` 作为 INT 别名或自增别名；`GENERATED ALWAYS AS IDENTITY` 的显式插入拒绝语义。
+- 计算列（GENERATED … AS (expr)）语义实现——按 R14/D10 裁定保持点名拒绝（2026-11-29 ISS55 增补裁定）；非聚合查询的分组/去重语义实现——按 R15/D11 裁定保持点名拒绝（ISS56 增补裁定）。
 - 自增计数器的独立持久化（目录或伴生文件）；SQLite 式「分配值永不复用」的单调合同。
 - 系统表写入、`__indexes` 等其余目录表、附加库限定名系统表（`att.__tables`）、`.tables`/`.schema` 元命令迁移、PG 协议面特殊化。
 - 旧库文件兼容义务（无在用库）；新增尾段字节按在库 compat 读模式处理。
