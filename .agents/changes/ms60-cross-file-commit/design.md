@@ -1,0 +1,109 @@
+# 跨文件一次提交与调用方操作：设计
+
+- 状态：Gate 2 已通过（2026-11-29，见 `tasks.md` Gate 记录）
+- 需求与场景：`proposal.md`（R1–R12、S1–S19）
+- 立项前置分析：`.agents/analysis/cross-file-commit-protocol.md`（现状事实、崩溃窗口枚举、spawn_blocking 清单、协议空间——本文件消费其结论，不复制枚举正文）
+- 行号基准：master @ `b7636ba`（`src/` 与分析 revision `ca50e82` 逐字节一致，本 plan 已核实）
+
+## 背景与现状
+
+当前没有任何一条语句写两个文件：跨文件语句（`INSERT INTO o.u SELECT …`、跨文件 JOIN 源）都是「读面路由 + 目标单文件事务」——源先物化，目标库单独 begin/commit（`src/pipeline.rs` DML 臂 578–691，`routed_db` 2484–2493）。多文件修改组 = 多条独立 auto-commit 语句的先后序列，崩溃窗口「A 有 B 无」与半提交并存（前置分析 D 节）。单文件提交的原子点是 `CommitTxn` 帧的 fsync 完成（`append_commit_and_wait`，`src/wal/buffer.rs:141-196`）；`flush_locked`（buffer.rs:336-426）在 `write_batch` 失败时**丢弃整批记录**并照常唤醒等待者、返回 Ok——提交声明基于尽力持久化（SNAPSHOT 记载的既有缺口）。恢复分类覆盖全部记录不因位点裁剪（`src/wal/recovery.rs:776-807`），未提交事务中性化、`redo_count > 0` 索引去信任重建；checkpoint 九步重写会物理丢弃位点前记录（`rewrite_truncate`，`src/wal/writer.rs:207-246`），这是未决组必须门控截断的机制根源。显式主库事务进行中附加库写入被 0A000 拒绝（`attached_write_in_tx_rejection`，pipeline.rs:801-821，消费点 1327）。
+
+## 目标与非目标
+
+目标：R1–R12（`proposal.md`）。核心机制 = 主本决议两阶段提交（选项 A，前置分析设计空间），按 Split signal 拆 WAL 基础阶段与语句/操作表露阶段；ISS46/47 修复为独立网络域轮。
+
+非目标：`proposal.md`「明确不做」全表。
+
+## 决定
+
+### D1 提交单元 = 事务（proposal A1）
+
+被替代方案与理由见 proposal A1。落点：显式事务（CLI `TransactionSession` / lib `Database::begin/commit/rollback/execute_in_tx`）是跨文件组提交的用户面；auto-commit CALL 的多文件写入集构成隐式多文件事务（D11）；单文件事务（无论隐式显式）不建组、走既有路径。
+
+### D2 组成员 = 写参与者（A2）
+
+组 = 本事务发生过写入的文件集合（主库有写则主库也是参与者之一）。只读附加文件不写准备记录、不入门控。决议记录的参与者清单 = 该写参与者集合。
+
+### D3 主库固定协调者与决议持有人（A3）
+
+协调状态（组注册表：组 id → 参与者清单与状态）在主库 `Database` 实例上；决议记录只写主库 WAL。参与者恢复的决议判定按准备记录携带的主库路径直读主库 WAL 文件（`WalReader`，不打开主库 `Database`、不取主库排他锁——S4 边界）。
+
+### D4 位点格式不变，会话内门控（A4）
+
+per-db 未决组集合（`Mutex<HashSet<group_id>>` 形态，随协议原语维护：准备落册、决议/中止出册）挂在各 `Database`；`checkpoint_under_session_gate`（`src/database.rs:1178-1207`）在集合非空时跳过截断（S8 判据 = 准备/决议记录物理保留）。崩溃恢复自描述：未决记录物理存活 + 恢复扫描判定（A4 被替代方案全文见 proposal）。
+
+### D5 跨文件快照维持现状口径（A5）
+
+不建统一跨文件快照。附加扫描臂可见性按其所在库自身事务管理器；逻辑事务内参与文件读走参与事务（D10），非参与文件读维持现状（无 tx）。
+
+### D6 刷盘失败面收紧限协议路径（A6）
+
+`WALBuffer` 新增检查等待通道（D9）；既有 `append_commit_and_wait` 行为逐字节不变。组协议三处持久化等待（准备/决议/参与者提交记录）全部走检查通道：`Err` 的处置矩阵见 R6。
+
+### D7 WAL 组记录编码（R4）
+
+追加两个类型，`ColumnNarrowing 0x0A` 先例（`src/wal/record.rs:33-36, 95-109`）：
+
+- `GroupPrepare = 0x0B`：`group_id: u64 + tx_id: u64 + primary_path: String(2B len)`。写于参与者文件，数据记录之后、决议之前。
+- `GroupDecision = 0x0C`：`group_id: u64 + verdict: u8(1=commit, 2=abort) + [tx_id: u64]…`（参与者 tx 清单）+ `timestamp: u64`。只写于主库。
+- 参与者提交复用既有 `CommitTxn`（决议后追加，带检查等待）——不新增第三类型；组归属由「同一事务此前存在 `GroupPrepare`」表达。
+
+既有 `0x01`–`0x0A` 编码与语义零改动；`WalRecordType::try_from` 白名单（record.rs:39-57）与 reader 帧嗅探（CRC 判据，`src/wal/reader.rs:53-129`）同步认识新类型；reader 注释中的「合法 type 值域」随表更新（歧义偏移判定集合随类型表增长，非阻塞）。加密库：组记录随所在文件 WAL 密封帧落地（同 key 策略下参与文件与主库同源密钥，`attach_database` 主库同源参数先例），决议查询用打开密钥解封主库 WAL（`WalReader::open_with_cipher` 路径）。
+
+### D8 恢复判定（R4）
+
+`full_recover` 分类循环（recovery.rs:776-807）新增两臂：`GroupPrepare{tx_id, …}` → 登记该文件的未决准备映射 `tx_id → (group_id, primary_path)`；`GroupDecision` → 主库自身分类不需动作（决议非事务生命周期记录，主库自己的参与事务靠自身 `CommitTxn` 分类）。既有的「uncommitted = all − committed − aborted」之后新增分支：uncommitted ∩ prepared → 决议查询（直读主库 WAL 全量帧，按 group_id 找 `GroupDecision`）——找到 commit → 并入 `committed_tx_ids`（走既有 redo / 索引重建 / tail 写回）；找到 abort 或无决议 → 既有中性化；主库 WAL 不可读/无该组记录 → 新显式错误（`WalError` 新变体，点名组 id 与主库路径，S4）。无准备记录的事务不触发查询（R4/R12 不变性）。
+
+### D9 检查等待通道（R6/D6）
+
+`CommitWaiter` 增结果槽（`write_batch` 结果回写：Ok 或该次 `WalError`），`flush_locked` 在唤醒前按本次 `write_batch` 实际结果回写。新公开方法形如 `append_and_wait_checked(&self, records/token…)`——组协议专用；既有 `append_commit_and_wait` 保持「无论成败唤醒后返回 Ok」逐字节不变（其等待者结果槽置 Ok 语义即现状）。注意：一次刷盘批可混组协议记录与普通记录——失败时**整批丢弃**是现状（flush_locked 取走缓冲后写失败不回灌），检查通道让组协议等待者感知失败并按矩阵处置；普通等待者维持 Ok（现状承诺）。协议原语在收到准备/决议 `Err` 时不得再推进（准备失败 → abort 决议；决议失败 → 按无决议 unwind）。
+
+### D10 显式事务参与面（R3）
+
+- 写目标命中附加路由时，在该附加 `Database` 开启参与事务（其自身 `transaction_manager.begin()`，每文件每逻辑事务一个，登记进主库组注册表），语句执行器在该文件的事务内运行（该文件的页池/WAL/索引）。
+- 逻辑事务内附加读臂：参与文件用其参与事务 id 做可见性（读己之写）；**不得**使用主库 tx id（tx-id 空间按库独立，误用会读到无关提交状态）；非参与文件维持现状（无 tx）。
+- COMMIT（`TransactionSession::commit` / `Database::commit` 检测组注册表非空）→ 两阶段：各参与者 `GroupPrepare` + 检查等待 → 主库 `GroupDecision(commit)` + 检查等待 → 各参与者 `CommitTxn` + 检查等待 → 各自 `commit_mark_versions`/出活跃集。主库自身有写则主库按同序作为参与者之一。
+- ROLLBACK / 会话退出活跃事务 → 各参与者既有 `abort_by_id`（`AbortTxn` + 版本还原）+ 主库同；组注册表清册。
+- 附加 DDL / CTAS 目标拒绝不变；语句级失败语义不变（失败语句回滚其参与文件的事务面——主库语句回滚主库、附加语句回滚该文件参与事务——事务保持活跃，S1 失败边界）。
+
+### D11 协调者骨架与测试缝（Iteration 001 交付形态）
+
+组协议原语收在 `src/transaction/` 新模块（组注册表、prepare/decide/commit/unwind、per-db 未决集合），**语句无关**：入参为参与者句柄（`Arc<Database>` + 已开启事务 id）。测试缝已核实可用（pub 面）：任一 `Database` 实例的 `begin()` + `execute_in_tx` 产生未决写入（`database.rs:795/1035`；附加库实例同 API）——两真实文件 + 协调者原语即可驱动 S2/S5 全矩阵；语句层接线（D10）属于 Iteration 002。受控暂停点新增两枚（组准备持久后/决议前、决议持久后/参与者提交前），形态沿 `ddl_commit_window.rs` / `add_column_*_wait.rs` 先例：路径限定、一次消费、默认不生效、仅测试装载、不携带运行身份——非身份证明机制，既有验收先例。
+
+### D12 CALL 语句面与操作桥（R7/D13）
+
+- 解析/计划：新语句臂 `CALL name(args)`；实参限字面量与占位符（列引用/聚合/子查询点名拒绝，proposal A9）；计划期对执行库的注册表做名字与 arity 检查（未注册 42883）。
+- 执行：CALL 臂构造操作上下文——快照读行（当前语句/事务快照）与写行（复用引擎写路径：类型门、NOT NULL、UNIQUE 全在线）；操作为 async（await 点即让出），其写行走所在文件的事务面：显式事务内 → 参与事务（D10）；auto-commit → 语句隐式事务（跨文件时建组，同 D10 机制；单文件走既有路径）。放弃回收：auto-commit CALL 各参与文件挂语句作用域守卫（`ImplicitTxGuard` 同形，R9）。
+- 注册表：`Database` 实例字段，`register_operation(name, arity, handler)` 形态 lib API；有效期 per-open；不写目录。网络 serve 与 CLI 的注册表默认空 → CALL 一律 42883（A11）。
+
+### D13 I099 交付面（A8/A10）
+
+增加操作全量交付（R7）；替换内建分发不预建（无点名项 → 无验收面 → 死代码；Split signal「增加操作先交付」）。操作工具集 = 读行 + 写行（A10）。
+
+### D14 ISS 修复形态（A7）
+
+- T1（ISS46）：`json_to_value` Number 臂非整型走 `Value::Float(n.as_f64())`（`src/network/pg_protocol.rs:234-241`，截断点 :239）。下游 `pg_messages::data_row` Float 臂既有（渲染 `1.5`），`row_description` 样本 Float 臂既有（701/8）。非有限 Float 沿 `value_to_json` 现状（JSON Null → Null），字节不变。
+- T2（ISS47）：`Response::QueryResult` 增 `columns: Vec<ColumnMeta>` 带 `#[serde(skip)]`（JSON 线零变化；skip 字段不参与序列化/反序列化，`Vec<ColumnMeta>` 有 Default）；`to_response` 从 `SqlOutcome::Rows` 既有 `columns` 字段穿线（该字段今天被 `to_response` 的 `{ rows, .. }` 模式丢弃）；`write_response` RowDescription 逐列：`column_type: Some` → 元数据表（与 `row_description_from_meta` 同表，`pg_messages.rs:321-365` 已核实同表同值）；`None` 或列数不齐 → 既有样本臂回退。列名维持 `col{i}` 合成（真实列名不在 ISS47 登记面，改即超出）；DataRow 渲染路径不动。声明/样本 OID 映射已逐表核实同值——字节变化恰好是 ISS47 缺陷面（四类 OID 25 → 真实 OID）加 NULL 首行同根修正（A14）；ms59 ISS45 用例 id=3 断言 (0,0) → (16,1) 更新。
+- 被替代：整体去 JSON 往返（原生 Value 直出）——协议边界重构 + 非有限 Float 渲染发散风险，proposal A7。
+
+### D15 风险记录
+
+- **版本门槛**：含组记录的库文件旧版 RTsql `InvalidRecordType` 打不开（recovery.rs 全量记录分类对未知类型同样失败）。如实呈现在模块文档与 R4，不建迁移。
+- **fsync 下限**：组提交每组 ≥ 3 次组内 fsync（准备/决议/参与者提交），组提交合并摊薄但下限高于现状每文件 1 次——如实存在，不做优化（proposal 明确不做）。
+- **混合批失败语义**：检查通道感知的是「本批失败」；组协议记录与普通记录同批失败时普通提交者维持 Ok（现状），组协议按矩阵中止——不对称是现状承诺（R12）与协议安全（R6）各自正确的组合，写入 D9 供 Review 对照。
+- **主库路径自描述**：准备记录携带主库路径为打开时字面路径；会话中 rename 主库文件后崩溃的窗口内决议查询按记录路径失败 → S4 显式失败（不静默）。
+- **加密**：附加库同源密钥策略（MS58 `attach_database`）下决议查询用打开密钥；密钥不匹配 → 解封失败 → S4 显式失败路径。
+
+## 风险与回滚
+
+- 风险：恢复判定分支与既有中性化/redo 的交互（补提交的事务 `redo_from` 门控——准备记录被门控保住、位点先于准备，`lsn >= redo_from` 成立）；Review 时对照 S2 四窗断言。
+- 风险：0A000 解除后 `cross_db_dml_test` 既有拒绝用例（S1 `attached_dml_in_active_tx_rejected_and_main_rolled_back`）按新语义重写——行为变更是本 change 需求本体（R3），用例更新在 Task Definition 显式登记。
+- 回滚：Iteration 边界即回滚边界——000（网络两文件）与 001–003（协议域）互不依赖，任一轮 rework 不回滚他轮；WAL 新类型一旦有库文件写入即不可简单回退（版本门槛），001 之前的代码回滚安全，001 合入后回滚需按 R4 语义评估。
+
+## 实现顺序及依赖原因
+
+1. **Iteration 000（ISS 修复）**：独立网络域，零协议依赖，最小风险先行交付（排轮理由见 tasks.md）。
+2. **Iteration 001（WAL 基础阶段）**：格式 + 恢复 + 门控 + 检查通道 + 协调者原语与协议级崩溃/取消矩阵——Split signal 的直接回答；不改任何单文件语句可观察行为（R12）。
+3. **Iteration 002（多文件事务）**：依赖 001 的原语与记录面——0A000 解除、参与事务、COMMIT/ROLLBACK/收口接线、语句级端到端崩溃/取消。
+4. **Iteration 003（调用方操作）**：依赖 002 的参与面与组提交——注册表、CALL 臂、工具集、提交归属与拒绝面。

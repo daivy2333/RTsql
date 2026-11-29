@@ -1,0 +1,154 @@
+# Iteration 000 / Cycle 000: ISS46/ISS47 网络域修复
+
+## Plan Context
+
+- Status: ready
+- Cycle Type: initial
+
+**Cycle Scope**
+
+- Change tasks: T1、T2
+- Inherited scope: 需求 R10、R11 与场景 S18、S19（`proposal.md`）；设计 D14（`design.md`）；change 级约束——可归因质量门（clippy all-targets 退出码 0、所涉文件 fmt 不高于基线）、验证分级 Iteration 000 默认档（`tasks.md` Iteration Plan）、测试串行（M19：`-j 2` 构建、`--test-threads=1`）、`proposal.md`「明确不做」全表。
+- Excluded scope: 协议域全部（Iteration 001–003）；真实列名替换 `col{i}` 合成名；DataRow 值渲染变化；Extended Query 路径（`pg_extended.rs` 与 `row_description_from_meta` 消费面）；JSON 协议线格式；ISS46/47 之外的一切往返行为（含非有限 Float 渲染）；ISS46/47 Issue 文件本身的关闭（Recorder 职责，change 收尾后处理）。
+
+**Objective**
+
+ISS46 关闭：FLOAT 列经 PG Simple Query（'Q'）读回小数形态（1.5 → `1.5`、-0.25 → `-0.25`），RowDescription 样本 Float → OID 701 / size 8；NULL 仍 NULL。ISS47 关闭：声明列类型可得的列，Simple RowDescription OID/size 取声明类型（Decimal 1700 / Blob 17 / Date 1082 / Timestamp 1114，size 对应元数据表），首行样本 NULL 不再退化为 (0,0)（ms59 ISS45 用例 id=3 断言随同根更新为 (16,1)，DataRow 仍 NULL）；类型不可得槽与 DataRow 值字节不变；JSON 协议线零变化。非目标值 Simple 响应字节不变（既有见证批全绿）。
+
+**Investigation Facts**
+
+- Starting point: 分支 `changes/ms60-cross-file-commit` @ `b7636ba`（基点 master，工作树干净）；`git diff ca50e82..b7636ba -- src/` 为空（2026-11-29 本 Cycle 创建时已核实）——MS59 最终 Act Response（2026-11-28 当次真实运行 @ ms59 分支最终代码状态，产品代码与本 Cycle 起点相同，ms59 归档全文 `499b293` 第二父血统）的变更前验证结论可沿用：lib+bins 540 passed / 0 failed / 1 ignored；network 批 `pg_extended_test`/`pg_messages_test`/`pg_protocol_test`/`pg_integration_test`/`connection_limit_test`/`network_protocol_test` = 8/14/11/6/3/5 全 0 failed；clippy all-targets 退出码 0（`pipeline.rs:301` 基线 1 条，`pg_protocol.rs`/`pg_extended_test.rs` 0 条）；fmt 基线 `pg_protocol.rs` 0、`pg_extended_test.rs` 0、`protocol.rs` 0。Linux x86_64（WSL2），cargo/rustc 1.99.1；构建一律 `-j 2`，测试一律 `-- --test-threads=1`（M19）。
+- Current-State Evidence（全部 2026-11-29 逐文件实读 @ `b7636ba`）：
+
+**缺陷链（ISS46）**
+
+1. Simple 路径两跳 JSON 转换：`to_response`（`src/network/protocol.rs:70`）逐值 `value_to_json`（`src/result.rs:82`，本跳无损：Float 1.5 → JSON number 1.5；Float NaN/Inf → JSON Null——result.rs:87-98 有意映射）→ `PgProtocol::write_response`（`src/network/pg_protocol.rs:295`）经 `json_to_value`（:232）转回 `Value` 再渲染。
+2. `json_to_value` Number 臂（:234-241）：`as_i64` 未中即 `Value::Int(n.as_f64().unwrap_or(0.0) as i64)`（:239）——1.5 → `Value::Int(1)` → DataRow "1"；-0.25 → `Value::Int(0)`（Rust `as i64` 向零截断）。Bool 识别臂 :243（ms59 ISS45 修复成果）、String :242、Null :244、`_` 回退 :245-246。
+3. 渲染复用既有臂：`pg_messages::data_row` Float 臂（`src/network/pg_messages.rs:165-170`，`f.to_string()` → `1.5`）；`row_description` 样本 Float 臂（:105 `701i32` / :117 区域 size 8）。**修复后无需新增任何渲染代码。**
+4. `json_to_value` 为 `PgProtocol` 私有 fn，全仓唯一消费者是 `write_response` 的 RowDescription 样本（:314）与 DataRow（:321）两处——影响面严格限于 Simple PG 路径。Extended 路径用原生 `Value` 直出（不经此往返）。
+5. 守护面核查（ms59 Iteration 001 已逐文件实读、本 Cycle 抽查复核）：`pg_extended_test` 既有 8 例（含 ISS45 的 S20；端口段头注释已声明 15533–15540）、`pg_protocol_test`（Number 用例 `json!(1..4)` 整型）、`pg_integration_test`、`pg_messages_test` 无任何非整型 Float 字节断言——修复不要求改写任何既有用例。
+
+**缺陷链与修复面（ISS47）**
+
+1. `SqlOutcome::Rows` 已携带 `columns: Vec<ColumnMeta>`（`src/result.rs:27-30`；`ColumnMeta { name, column_type: Option<ColumnType> }`，:18-21）——`to_response` 的模式 `Ok(SqlOutcome::Rows { rows, .. })`（protocol.rs:72）把它**丢弃**。
+2. `Response::QueryResult { rows }`（protocol.rs:36-40）derive `Serialize, Deserialize`；JSON 线由 `JsonProtocol::write_response`（protocol.rs:135-151 区域 `serde_json::to_vec(response)`）产出。增字段必须不进 JSON 线：`#[serde(skip)]`（序列化跳过、反序列化取 `Default`——`Vec<ColumnMeta>` 有 Default，**不要求 `ColumnMeta` 实现 serde trait**）。
+3. `QueryResult` 构造点全仓仅两处：`to_response`（protocol.rs:72）与 protocol.rs 单元测试（:194）；match 点 `pg_protocol.rs:303` 与 protocol.rs 单元测试——改动面封闭，编译器强制穷尽。
+4. Simple RowDescription 装配（pg_protocol.rs:307-317）：列名合成 `col{i}`（:310-311，**保持不变**——真实列名不在 ISS47 登记面）；样本经 `json_to_value` 后交 `row_description`（`pg_messages.rs:75-139`）。
+5. **OID 映射同表已逐行核实**：样本版 `row_description`（Int 23/4、String 25/-1、Float 701/8、Bool 16/1、Null 0/0、Date 1082/4、Timestamp 1114/8、Decimal 1700/-1、Blob 17/-1）与元数据版 `row_description_from_meta`（`pg_messages.rs:321-365`）对同型值产出**完全相同**的 (OID, size)——故「声明可得 → 元数据表」的切换只改变样本推导**错误**的字节：字符串往返四类（样本 String 25 → 声明 1700/17/1082/1114）与 NULL 首行（样本 0/0 → 声明值）。
+6. 声明类型可得性血统（`plan_type_slots`，`src/pipeline.rs:2171-2255` 已实读）：表扫描投影（含列别名——槽取底层列名）、Filter/Sort/Limit/Distinct 传播、Join 输出解析均可得；Aggregate/表达式/派生表/子查询求值槽 → `Unknown` → `column_type: None` → 回退样本臂（字节不变）。ISS47 修复面 = 声明可得形态；类型不可得槽维持现状（R11 原文边界）。
+7. ms59 ISS45 用例 `simple_query_bool_column_returns_t_f_over_tcp`（`tests/pg_extended_test.rs:518`）：id=3 断言 DataRow None + 样本 (0,0)——(0,0) 正是本缺陷要消除的样本推导行为；T2 将其 RowDescription 断言更新为 (16,1)（DataRow None 断言不变）。该用例是本缺陷的同根见证，更新属 R11 定义面（proposal A14）。
+8. DataRow 值字节不变性：四类值 `value_to_json` → JSON String → `json_to_value` String 臂 → `Value::String` → `data_row` String 臂——T2 不触碰该链，字节恒等（Date DA5 文本、Decimal/Blob `Display` 文本均与修复前逐字节相同）。
+
+**Code and Critical Path**
+
+T1 单点：`json_to_value` Number 臂（`pg_protocol.rs:234-241`）——非整型分支改产出 `Value::Float`。数据流：引擎 `Value::Float` → `value_to_json`（JSON number）→ `json_to_value`（新分支 `Value::Float`）→ 既有 `data_row`/`row_description` Float 臂。无状态、无并发、无错误路径变化。
+
+T2 三点：`Response::QueryResult` 增 `columns` 字段（serde skip）→ `to_response` 穿线 → `write_response` RowDescription 装配逐列切换来源（`column_type: Some` → 与 `row_description_from_meta` 同表的 (OID, size)；`None`/列数不齐/空 rows → 既有样本臂与既有早退路径不动）。DataRow 链路、命令完成标签、ReadyForQuery、错误路径全部不动。
+
+**Task Definitions**
+
+### T1: Simple Query 非整型 Float 经 JSON 往返保真（ISS46）
+
+- Requirement/Scenario: R10 / S18
+- Depends on: None
+- Targets: `src/network/pg_protocol.rs::json_to_value`（Number 臂非整型分支）；`tests/pg_extended_test.rs` 新增 `simple_query_float_column_roundtrips_over_tcp`（端口 15541，文件头注释段声明顺延为 15533–15541）
+- Current behavior: FLOAT 列经 'Q'：DataRow 值向零截断为整型文本（1.5 → `1`、-0.25 → `0`）；RowDescription 样本经 Number 臂变 Int → OID 23 / size 4（ISS46）。
+- Required behavior: Number 臂 `as_i64` 未中 → `Value::Float(n.as_f64().unwrap_or(0.0))`；DataRow `1.5` / `-0.25`（既有 `data_row` Float 臂 `f.to_string()`），RowDescription 样本 Float → 701 / 8；NULL 输入仍 NULL（DataRow 长度 -1）；非整型 JSON Number 之外的一切响应字节不变（含非有限 Float：`value_to_json` 产 JSON Null → DataRow NULL——现状保持，非本任务对象）。
+- Preserve: `json_to_value` 的 String / Bool（ms59 ISS45 成果）/ Null 臂与 `_` 回退臂逐字节不动；`Response`/`Request` 词表、`to_response`、`value_to_json`、`JsonProtocol` 不动；`pg_messages` 既有 builder 字节不动；`pg_extended.rs` 不动；SQLSTATE/错误路径、启动协商不动。
+- Forbidden: `json_to_value` 之外的产品行为变更；T1 不触碰 `Response`/`write_response` 装配（T2 领地，避免同 Cycle 两任务交叉改写）；Simple 路径任何非 Float 值的字节变化；Extended/JSON 路径任何改动。
+- First test: `tests/pg_extended_test.rs::simple_query_float_column_roundtrips_over_tcp`（复用 `start_test_server`/`handshake`/`simple_query`/`read_message` 助手与 S20 的载荷解析助手风格）：Simple 通道建 `f(id INT PRIMARY KEY, v FLOAT)` + INSERT (1, 1.5) / (2, -0.25) / (3, NULL) → 对 id=1/2/3 各发 `Q` `SELECT v FROM f WHERE id = N` → 断言 id=1 DataRow `1.5` + RowDescription (701, 8)、id=2 `-0.25` + (701, 8)、id=3 DataRow NULL；id=3 的 RowDescription 不断言（NULL 首行样本 OID 属 T2 面）→ `X` 干净断开。命令 `cargo test -j 2 --test pg_extended_test -- --test-threads=1`：先写后跑，现状 RED（`1.5` 处得 `1`、OID 23 ≠ 701），既有 8 例通过。
+- GREEN condition: 同命令 9 passed / 0 failed（基线 8 + 新增 1）；`cargo test -j 2 --lib --bins -- --test-threads=1` 退出码 0 failed（沿用基线计数不回退）；network 批六目标全 0 failed；clippy all-targets 退出码 0；`pg_protocol.rs` / `pg_extended_test.rs` fmt 0 差异。
+- Verification: 见下方 Verification 表。
+- Stop when: 修复需要改动 `json_to_value` 之外的产品代码；引擎 FLOAT 列 SELECT 不产出 `Value::Float`（与 `result.rs` 测试矛盾——调查有误）；既有 network 批出现失败（存在未识别的字节依赖）。
+
+### T2: Simple RowDescription 列类型 OID 从声明列类型取得（ISS47）
+
+- Requirement/Scenario: R11 / S19
+- Depends on: T1（同文件 `pg_protocol.rs` 与同测试文件，顺序执行避免交叉改写；T2 的 RowDescription 断言以 T1 的 Float 臂在位为前提）
+- Targets: `src/network/protocol.rs::Response::QueryResult`（增 `#[serde(skip)] columns: Vec<ColumnMeta>`）与 `to_response`（穿线）；`src/network/pg_protocol.rs::write_response` RowDescription 装配（:307-317）；`tests/pg_extended_test.rs` 新增 `simple_query_row_description_uses_declared_types_over_tcp`（端口 15542，头注释顺延）；既有 `simple_query_bool_column_returns_t_f_over_tcp` id=3 RowDescription 断言 (0,0) → (16,1)
+- Current behavior: RowDescription 列类型 OID 由首行样本运行时类型推导——Decimal/Blob/Date/Timestamp 列（`value_to_json` 渲染为 JSON String → `Value::String`）OID 25（ISS47）；声明类型可得而首行 NULL 时 OID 0 / size 0。
+- Required behavior: `write_response` 装配逐列：`columns[i].column_type` 为 `Some` → (OID, size) 取元数据表（与 `row_description_from_meta` 同表同值，`pg_messages.rs:321-365`）；`None` 或 `columns.len() != rows[0].len()` → 既有样本臂（字节不变）；空 rows 早退路径（`SELECT 0` 无 RowDescription）不变；列名 `col{i}` 合成不变；DataRow 值链路不动（字节恒等）；JSON 线零变化（serde skip；`response_error_json_omits_none_sqlstate` 等既有 JSON 形态测试不改）。
+- Preserve: `SqlOutcome`/`ColumnMeta`/`ColumnType` 结构与 `row_description_from_meta` 不动；Extended 路径不动；`data_row` 及 DataRow 渲染链不动；除 RowDescription (OID, size) 外 Simple 响应字节不变。
+- Forbidden: 真实列名替换；`plan_type_slots`/`resolve_type_slots` 改动；聚合/表达式槽的类型虚构；`ColumnMeta` 加 serde derive（skip 语义下不需要）；T1 已落地的 Float 臂回退。
+- First test: `tests/pg_extended_test.rs::simple_query_row_description_uses_declared_types_over_tcp`：Simple 通道建 `mix(id INT PRIMARY KEY, d DECIMAL, bl BLOB, dt DATE, ts TIMESTAMP, flag BOOL)` + 两行——(1, 1.50, x'48', '2026-01-02', '2026-01-02 03:04:05', TRUE) / (2, NULL, NULL, NULL, NULL, NULL) → Case A（id=1 非空首行）：`SELECT d, bl, dt, ts FROM mix WHERE id = 1` 断言 RowDescription 逐列 (1700,-1)/(17,-1)/(1082,4)/(1114,8) 且 DataRow 文本字节同现状；Case B（id=2 NULL 首行）：`SELECT flag FROM mix WHERE id = 2` 断言 RowDescription (16,1) + DataRow NULL；Case C（回退见证）：`Q` `SELECT 1` 断言 (23,4) 不变 → `X`。命令同 T1：先写后跑，现状 RED（Case A 得 25、Case B 得 (0,0)），既有用例通过（ms59 ISS45 用例此时仍 (0,0) 断言——其更新与实现同提交批，更新后该用例 GREEN）。
+- GREEN condition: 同命令 10 passed / 0 failed（8 基线 + T1 + T2）；lib+bins / network 批 / clippy / fmt 条件同 T1。
+- Verification: 见下方 Verification 表。
+- Stop when: serde skip 在 `Response` 上不可行（反序列化路径编译失败且无法用 `#[serde(default)]` 等标准形态解决——需返回 Plan）；`ColumnMeta` 穿线需要改 `SqlOutcome` 或 `pg_extended.rs`；既有 JSON 形态测试出现字节变化；列数不齐形态在真实结果中可复现（调查有误——`SqlOutcome` 不变量被破坏）。
+
+**Invariants**
+
+- 非 Float/非目标列的 Simple 响应字节逐字节不变：S1 62 字节见证例（`SELECT 1`）与 `pg_protocol_test`/`pg_integration_test`/`pg_messages_test` 既有断言全部继续成立；T2 落地后 `SELECT 1` 的 RowDescription 仍 (23,4)（`column_type: None` → 样本臂）。
+- NULL 语义不变：NULL 值 DataRow 仍长度 -1；DataRow 值渲染链零变化。
+- JSON 协议线零变化（serde skip；既有 JSON 形态测试零改写）；Extended Query 路径零变化。
+- ms59 ISS45 的 Bool 臂修复成果不被回退（Bool 识别臂、其用例 DataRow 断言保持）。
+- SQLSTATE/错误路径、启动协商、库执行语义零变化；不新增身份证明机制或判定层。
+
+**Acceptance**
+
+1. S18：FLOAT 列 'Q' 读回 `1.5`/`-0.25`/NULL，RowDescription 样本 Float → (701,8)。映射 R10、T1、`simple_query_float_column_roundtrips_over_tcp`。
+2. S19：声明类型可得列 RowDescription (1700,-1)/(17,-1)/(1082,4)/(1114,8)/(16,1)（含 NULL 首行）；`SELECT 1` 回退 (23,4)；DataRow 字节不变。映射 R11、T2、`simple_query_row_description_uses_declared_types_over_tcp` 与 ISS45 用例 id=3 更新后 GREEN。
+3. 非 Float 值与类型不可得槽的 Simple 字节不变：既有 network 批全绿（含 S1 62 字节逐字节断言与 JSON 形态测试）。映射 Invariants、R11 边界。
+4. 质量门：clippy all-targets 退出码 0；`pg_protocol.rs`/`pg_extended_test.rs`/`protocol.rs` fmt 不高于基线（三文件基线均 0）；无 TODO/FIXME/unimplemented 残留。映射 tasks.md Iteration Plan 000 验证边界、Invariants。
+
+**Verification**
+
+全部命令串行执行，带 `-- --test-threads=1`；构建一律 `-j 2`。
+
+| 目的 | 命令 | 通过条件 |
+|---|---|---|
+| T1 RED | `cargo test -j 2 --test pg_extended_test -- --test-threads=1`（新增 S18 用例后、修复前） | S18 失败（DataRow `1` ≠ `1.5`、OID 23 ≠ 701），既有 8 例通过 |
+| T1 GREEN | 同命令 | 9 passed / 0 failed |
+| T2 RED | 同命令（新增 S19 用例后、T2 实现前） | S19 失败（Case A OID 25 ≠ 1700；Case B (0,0) ≠ (16,1)），其余通过（ISS45 用例此瞬间仍旧断言 GREEN） |
+| T2 GREEN（含 ISS45 用例更新） | 同命令 | 10 passed / 0 failed |
+| 库单元批 | `cargo test -j 2 --lib --bins -- --test-threads=1` | 退出码 0，failed 0（不回退沿用基线 540 passed / 1 ignored） |
+| network 批 | `cargo test -j 2 --test pg_extended_test --test pg_messages_test --test pg_protocol_test --test pg_integration_test --test connection_limit_test --test network_protocol_test -- --test-threads=1` | 退出码 0，各目标 failed 0（`pg_extended_test` 10、其余 14/11/6/3/5） |
+
+注：T1 RED/GREEN 行的 `pg_extended_test` 通过数依次为 9（8 基线 + S18）、10（+S19 与 ISS45 用例更新）；表中 T2 GREEN 行即最终态。
+| clippy | `cargo clippy -j 2 --offline --locked --all-targets --message-format=short` | 退出码 0（`pipeline.rs:301` 基线 1 条保留） |
+| fmt 门 | `rustfmt --check --edition 2021 src/network/pg_protocol.rs src/network/protocol.rs tests/pg_extended_test.rs` | 0 差异 |
+| 残留检查 | `grep -rn 'TODO\|FIXME\|unimplemented' src/network tests/pg_extended_test.rs` | 无输出 |
+
+**Gate 2 Readiness**
+
+PASS（2026-11-29）。计划审查 11 项逐条通过（无 TBD；无未批准裁剪；tasks/design/Cycle 三者一致；Current-State Evidence 来自 `b7636ba` 逐文件实读与 ms59 最终 Act Response 沿用基线〔`git diff ca50e82..b7636ba -- src/` 为空已核实，覆盖未变化〕；T1/T2 含完整执行依据〔缺陷链、行号、RED 形态、GREEN 条件、命令齐备〕；调用者〔`json_to_value` 私有、唯一消费点 `write_response`；`QueryResult` 构造点仅 2 处〕、影响范围〔Simple 路径 Float 值与 RowDescription 元数据〕与测试入口〔`pg_extended_test` 端口 15541/15542，头注释顺延〕已定位；无关范围未触碰；Iteration Plan 覆盖全部 13 任务并通过平衡审计；新 Act 只读公共规则与本 Cycle 即可建立先行测试；非实质未知项〔T2 装配的内部结构形态〕留在 Risks；验证直接证明目标行为、scenario 走真实 TCP，无身份证明机制与判定层）；RTM 无 Missing / 无 Simplified（R10 → T1 → S18 用例；R11 → T2 → S19 用例）；设计闭合（D14：修复臂、行为变化边界、被替代方案）；Persisted Evidence 省略（none，Act Response 足以承载）。批准来源：autopilot goal 注入（授权声明：本 change 的 Gate 1/Gate 2 用户批准检查点视为已批准，检查标准不降低）。SKIPPED：仓库级 `cargo fmt --check` 与 deny clippy（基点既红，可归因质量门替代，ms58/ms59 先例，授权来源同前两 Gate）。无 BLOCKED。
+
+**Risks and Notes**
+
+- T2 的 serde skip 语义已按 serde 标准语义核实（skip 字段序列化跳过、反序列化取 Default，不要求字段类型实现 serde trait）；若 Act 发现本仓 serde 版本行为差异（编译错误），属 Stop when 首条，返回 Plan 而非自行改 `ColumnMeta` derive。
+- RowDescription 样本值语义（现状即如此）：Simple 路径 OID 推导基准是**首行**样本；T2 落地后声明可得列不再依赖首行，类型不可得列维持首行推导（如聚合列首行 NULL → (0,0)）——现状边界，非本修复对象。
+- `SELECT 1`（S1 见证）的 `column_type` 为 `None`（表达式槽，`plan_type_slots` Unknown）——回退臂保证其 (23,4) 不变；该结论来自 `plan_type_slots` 逐行实读，若 Act 发现该形态实际可得声明类型（调查有误），按 Stop when 处置并回报，不得静默改断言。
+- ms59 ISS45 用例的断言更新方向只有一种（(0,0) → (16,1)）；其 DataRow None 断言与 `t`/`f` 断言不得改动。
+- 留给 Act 的非实质选择：T2 装配的内部结构（逐列循环内的 match 形态、元数据表查表函数是否内联）；TCP 断言构造方式（复用文件内助手）；INSERT 语句书写形态；T1 分支的 match 书写位置。
+- 变更前验证沿用来源：ms59 最终 Act Response（2026-11-28 当次真实运行，产品代码与本 Cycle 起点相同——`git diff ca50e82..b7636ba -- src/` 为空，只读 git 核对）；GREEN 后按 Verification 表重跑受影响批。
+
+## Act Response
+
+- Status:（待 Act——本 Cycle 交付后填写）
+
+### 实际改动
+
+（待 Act）
+
+### 与计划的偏差
+
+（待 Act；无则整节省略）
+
+### 自检
+
+（待 Act；没有发现则整节省略）
+
+### 验证
+
+（待 Act）
+
+### Experience Candidates
+
+（待 Act；没有候选则整节省略）
+
+### 未解决问题
+
+（待 Act；没有则整节省略）
+
+## Plan Review
+
+- Review Result: pending
