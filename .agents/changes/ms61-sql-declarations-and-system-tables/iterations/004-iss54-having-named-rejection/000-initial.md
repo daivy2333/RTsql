@@ -85,9 +85,58 @@ Gate 2 全部 PASS（2026-11-29）：Step 5 审查 11 项逐项通过（无 TBD/
 
 ## Act Response
 
-- Status: pending
+- Status: reported
 
-（Act 填写）
+### 实际改动
+
+**T8: 非聚合查询 HAVING 计划期点名拒绝**
+
+- `src/parser/planner/query.rs::build_query`：`let plan_with_aggregate = if has_aggregates {`（实施时 `:2499`）之前的单点前置守卫——`if !has_aggregates && select.having.is_some()` → `PlanError::ParseError("HAVING clause is not supported without aggregate functions")`（42601，句式沿无 FROM 先例同族），附四行成因注释（聚合清单注册面、HAVING 唯一聚合臂消费点、静默忽略成因、先例句式）。无第二检查点；`aggregate.rs` 与 `error.rs` 未触碰（git status 见证：本 Cycle 改动仅 query.rs + aggregate_test.rs 两文件）。
+- `tests/aggregate_test.rs`：HAVING 段末新增 `having_without_aggregates_is_named_rejected`（First test 点名用例）。断言面：
+  - S25 形态 1：`SELECT a FROM t HAVING COUNT(*) > 0` → `Response::Error`、message 含 `HAVING` 与 `aggregate`、`sqlstate == "42601"`（Error 变体即零行——计划期拒绝无行集）。
+  - S25 形态 2：`HAVING COUNT(*) OVER () > 0`（SELECT 仍无聚合）→ 同面文案断言。
+  - S25 形态 3：`GROUP BY a HAVING COUNT(*) > 0` → 同面（GROUP BY 不改变 `has_aggregates`）。
+  - S25 消费形态：子查询源（`WHERE a IN (SELECT b FROM t HAVING …)`）、CTAS 源（`CREATE TABLE t3 AS SELECT … HAVING …`）、INSERT SELECT 源（`INSERT INTO t2 SELECT … HAVING …`）、视图声明（`CREATE VIEW v AS SELECT … HAVING …`）各一条同面文案断言。
+  - S26 对照 1：`SELECT COUNT(*) FROM t HAVING COUNT(*) > 0` → 1 行 `3`（聚合 HAVING 过滤面保持）。
+  - S26 对照 2：`SELECT COUNT(*) FROM t HAVING COUNT(*) OVER () > 0` → 42601、文案含 `OVER` 与 `aggregate`（Iteration 000 OVER 拒绝面保持）。
+
+### 与计划的偏差
+
+1. **（行号漂移，非实质）**：Plan Context 行号基于 `3cce00b`；本 Cycle 实施于 `48c8fb3`（其间 F1 修复 `eb3887c` 使 query.rs 移位 87 行）。按符号定位复核：`has_aggregates` 赋值 `:1857`、聚合/非聚合分支 `let plan_with_aggregate` `:2499`、聚合臂 HAVING 消费 `:2756`、非聚合臂 `:2862`（只做 `validate_group_by_qualifiers`）、无 FROM 拒绝 `:3288`——与 Investigation Facts 结构一致，守卫落点为分支前单点。
+2. **（回归批构成澄清，非实质）**：Plan Verification 点名目标（`aggregate_test`、`aggregate_extension_test`、`aggregate_output_shape_test`、`planner_test`、`group_by_expr_test`、`no_from_select_test`、`select_distinct_test`、`e2e_test`）经 `ls tests/` 实测全部存在，无需替换；Plan 括注的名称 grep 模式额外命中的 `group_commit_protocol_test`/`group_recovery_test`/`group_statement_matrix_test`/`group_tx_session_test` 经逐文件 grep 各 0 处 HAVING/GROUP BY 断言（事务组域，非查询 GROUP BY 域），按同域替换规则不纳入。
+3. **（无 FROM 优先级实测，非实质）**：既有合同成立——`build_query` `:1558` 对无 FROM 形态提前 return 进 `build_no_from_select`，其 `:3288` HAVING 拒绝（"…without FROM"）先于新守卫，新守卫对该形态不可达；`no_from_select_test` 批内 0 failed 见证。Preserve 条款「无 FROM 形态先于本守卫在既有位置拒绝」分支成立。
+4. **（First test 断言扩容，非实质）**：First test 最低面为 3 组断言（裸形态 + OVER 形态 + S26 对照）；Required behavior 与 A1 点名的 GROUP BY 形态、子查询/CTAS/INSERT SELECT/视图声明消费形态并入同一用例补足断言（A1 映射点名本用例承载）。全部断言在 GREEN 一轮通过，无放水（每断言对应计划期拒绝或既有行为对照）。
+
+### 自检发现（Gate 3）
+
+- 需求符合：守卫条件、文案、通道（ParseError→42601）、落点（分支前单点）与 Task Definition 逐项一致；Invariants 逐项核对——拒绝发生在计划期（守卫位于任何计划节点装配之前，零执行器副作用、零行返回）；`error.rs` 词表与映射未改；Iteration 000 OVER 两检查点未触碰（`aggregate.rs` 无改动）；聚合 HAVING 与无 HAVING 非聚合查询路径零变化（守卫只在 `!has_aggregates && having.is_some()` 时返回，聚合臂与 having=None 路径不触）；测试串行（`--test-threads=1`）；无身份证明机制、无判定层。
+- Code quality：diff 仅守卫块（10 行含注释）+ 测试用例（95 行）；`cargo build --bin rtsql` 无新警告（唯一 warning 为环境级 `~/.cargo/config` 弃用提示，非本仓代码）；错误路径、边界与资源生命周期无新增分支；测试不以错误原因通过（RED 观察到具体漏网行集）。
+- Critical/Important 发现：无。遗留 Minor：无。
+- `select.having` 消费点全仓复核恰两处（聚合臂 `:2756`、无 FROM `:3288`）——守卫前置后非聚合臂仍不消费 HAVING，静默面关闭且无第二静默通道。
+
+### 验证命令与实际结果（全部真实运行，串行）
+
+1. **T8 RED**：`cargo test --test aggregate_test -- --test-threads=1 having_without_aggregates_is_named_rejected` → FAILED：`non-aggregate HAVING must be named-rejected, got: QueryResult { rows: [[Number(1)], [Number(2)], [Number(3)]] }`——3 行未过滤返回，与 Plan 于 `3cce00b` CLI 实测的静默形态一致（19 filtered）。
+2. **T8 GREEN**：`cargo test --test aggregate_test -- --test-threads=1` → **20 passed 0 failed**（既有 19 + 新用例 1；既有 HAVING/GROUP BY 用例含 `test_having_count` 等全绿）。
+3. **受影响回归批（一批一次调用，8 目标全串行）**：`cargo test --test aggregate_test --test aggregate_extension_test --test aggregate_output_shape_test --test planner_test --test group_by_expr_test --test no_from_select_test --test select_distinct_test --test e2e_test -- --test-threads=1` → 8 条 `test result: ok` 合计 **240 passed 0 failed**（其中 `aggregate_extension_test` 40/0 与 Iteration 000 沿用结论计数一致、`aggregate_test` 20/0、`planner_test` 112/0 与 `e2e_test` 27/0 与 Iteration 002 批计数一致；其余四目标摘要序列 8/12/9/12 全 0 failed）。
+4. **CLI 端到端（真实入口，`cargo build --bin rtsql` 产物 `target/debug/rtsql :memory:`，退出码与 JSON 输出实测）**：
+   - S25 形态 1：建表 + 3 行 INSERT + `SELECT a FROM t HAVING COUNT(*) > 0` → `{"error":"statement 5 failed: Parse error: HAVING clause is not supported without aggregate functions; …","sqlstate":"42601"}`，EXIT=3（非 0）。
+   - S25 形态 2：同建库 `SELECT a FROM t HAVING COUNT(*) OVER () > 0` → 同文案同 `"sqlstate":"42601"`，EXIT=3（同面拒绝；CLI 首错中止，两形态分次调用）。
+   - S26 对照：同建库 `SELECT COUNT(*) FROM t HAVING COUNT(*) > 0` → `{"columns":["count_star"],"rows":[[3]]}`，EXIT=0（聚合 HAVING 正常过滤）。
+5. **构建**：`cargo build --bin rtsql` → Finished dev profile，无代码警告。
+
+### Persisted Evidence
+
+Mode: none（Plan Context 设定），未创建 Evidence 目录。
+
+### Experience Candidates
+
+- Runbook 候选：None（串行测试配方沿用既有 `.agents/runbooks/m19-batched-full-regression.md`，无新可重复操作路径）。
+- Issue 候选：None（本 Cycle 未新发现 change 范围外实质缺陷）。Cycle Risks and Notes 点名的相邻缺陷（非聚合查询 GROUP BY 静默忽略）已登记为 ISS56 并增补 Iteration 006（T10，见 change `tasks.md` T8/T10 条目），非新候选；act 于当前 HEAD（守卫落地后）one-shot CLI 复核确认该相邻面仍存在——`SELECT a FROM t GROUP BY a` 返回全部 3 行 `[[1],[2],[3]]`、EXIT=0，为 Iteration 006 的 RED 基线提供现行证据。
+
+### 未解决问题
+
+None。（Plan Review 已记录的 F10 为非阻塞 finding，不在本 Cycle 处置范围。）
 
 ## Plan Review
 

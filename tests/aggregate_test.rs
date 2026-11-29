@@ -356,6 +356,101 @@ async fn test_having_filters_all() {
     assert_eq!(r.len(), 0, "HAVING should filter out all groups");
 }
 
+/// MS61 Iteration 004 T8 (ISS54): a HAVING clause on a query whose SELECT
+/// list has no aggregate functions must be named-rejected at plan time
+/// (42601, zero rows) instead of being silently ignored. Covers the bare
+/// form, the OVER form, the GROUP BY form, and the subquery / CTAS /
+/// INSERT SELECT / view declaration consumers. Aggregate queries keep
+/// their existing HAVING behavior (control assertions at the end).
+#[tokio::test]
+async fn having_without_aggregates_is_named_rejected() {
+    let db = open_db().await;
+    exec(&db, "CREATE TABLE t (a INT, b INT)").await;
+    exec(&db, "INSERT INTO t VALUES (1, 10)").await;
+    exec(&db, "INSERT INTO t VALUES (2, 20)").await;
+    exec(&db, "INSERT INTO t VALUES (3, 30)").await;
+    exec(&db, "CREATE TABLE t2 (a INT)").await;
+
+    // S25 form 1: bare HAVING aggregate on a non-aggregate query.
+    let resp = exec(&db, "SELECT a FROM t HAVING COUNT(*) > 0").await;
+    match &resp {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("HAVING") && message.contains("aggregate"),
+                "message must name HAVING and aggregate, got: {message}"
+            );
+            assert_eq!(sqlstate.as_deref(), Some("42601"), "SQLSTATE 42601");
+        }
+        other => panic!("non-aggregate HAVING must be named-rejected, got: {other:?}"),
+    }
+
+    // S25 form 2: HAVING with an OVER aggregate, SELECT list still
+    // aggregate-free (the Iteration 000 OVER face must not shadow this).
+    let msg = error_msg(exec(&db, "SELECT a FROM t HAVING COUNT(*) OVER () > 0").await);
+    assert!(
+        msg.contains("HAVING") && msg.contains("aggregate"),
+        "OVER form must be named-rejected on the same face, got: {msg}"
+    );
+
+    // S25 form 3: GROUP BY does not change has_aggregates — same face.
+    let msg = error_msg(
+        exec(&db, "SELECT a FROM t GROUP BY a HAVING COUNT(*) > 0").await,
+    );
+    assert!(
+        msg.contains("HAVING") && msg.contains("aggregate"),
+        "GROUP BY form must be named-rejected on the same face, got: {msg}"
+    );
+
+    // S25 consumer 1: subquery source.
+    let msg = error_msg(
+        exec(&db, "SELECT a FROM t WHERE a IN (SELECT b FROM t HAVING COUNT(*) > 0)").await,
+    );
+    assert!(
+        msg.contains("HAVING") && msg.contains("aggregate"),
+        "subquery source must be named-rejected, got: {msg}"
+    );
+
+    // S25 consumer 2: CTAS source (rejected at CREATE plan time).
+    let msg = error_msg(exec(&db, "CREATE TABLE t3 AS SELECT a FROM t HAVING COUNT(*) > 0").await);
+    assert!(
+        msg.contains("HAVING") && msg.contains("aggregate"),
+        "CTAS source must be named-rejected, got: {msg}"
+    );
+
+    // S25 consumer 3: INSERT SELECT source.
+    let msg = error_msg(exec(&db, "INSERT INTO t2 SELECT a FROM t HAVING COUNT(*) > 0").await);
+    assert!(
+        msg.contains("HAVING") && msg.contains("aggregate"),
+        "INSERT SELECT source must be named-rejected, got: {msg}"
+    );
+
+    // S25 consumer 4: view declaration (rejected when the view plan is built).
+    let msg = error_msg(exec(&db, "CREATE VIEW v AS SELECT a FROM t HAVING COUNT(*) > 0").await);
+    assert!(
+        msg.contains("HAVING") && msg.contains("aggregate"),
+        "view declaration must be named-rejected, got: {msg}"
+    );
+
+    // S26 control 1: aggregate query HAVING keeps its filtering behavior.
+    let r = rows(exec(&db, "SELECT COUNT(*) FROM t HAVING COUNT(*) > 0").await);
+    assert_eq!(r.len(), 1, "aggregate HAVING must still return its row");
+    assert_eq!(r[0][0], serde_json::json!(3));
+
+    // S26 control 2: aggregate HAVING with OVER keeps the Iteration 000
+    // named rejection (42601, OVER wording).
+    let resp = exec(&db, "SELECT COUNT(*) FROM t HAVING COUNT(*) OVER () > 0").await;
+    match &resp {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("OVER") && message.contains("aggregate"),
+                "aggregate OVER HAVING must keep the OVER rejection, got: {message}"
+            );
+            assert_eq!(sqlstate.as_deref(), Some("42601"), "SQLSTATE 42601");
+        }
+        other => panic!("aggregate HAVING OVER must stay named-rejected, got: {other:?}"),
+    }
+}
+
 // =============================================================================
 // 4. Combination queries
 // =============================================================================

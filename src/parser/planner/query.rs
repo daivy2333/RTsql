@@ -2495,6 +2495,16 @@ impl PlanBuilder {
         // 快照——聚合分支装配前从 `aggregates` 采集（该清单随后移入
         // AggregateNode），ORDER BY 编译点在分支之后仍可消费。
         let mut aggregate_canonical_names: Vec<String> = Vec::new();
+        // MS61 Iteration 004 T8（ISS54）：非聚合查询的 HAVING 计划期点名拒绝。
+        // 聚合清单仅由 SELECT 项分类与 ORDER BY 预扫描注册，`select.having`
+        // 只在下方聚合臂内被 `build_having` 消费——SELECT 无聚合时 HAVING
+        // 此前被静默忽略（ISS54）。单点前置守卫，句式沿无 FROM 先例
+        // （"HAVING clause is not supported without …"，ParseError → 42601）。
+        if !has_aggregates && select.having.is_some() {
+            return Err(PlanError::ParseError(
+                "HAVING clause is not supported without aggregate functions".to_string(),
+            ));
+        }
         // Build aggregate plan if needed
         let plan_with_aggregate = if has_aggregates {
             // Build column index mapping from input plan.
