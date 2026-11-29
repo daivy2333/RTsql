@@ -172,6 +172,49 @@ Plan 预期：`extract_aggregate_func` 入口检查即可覆盖 S1–S3 三形�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: rework-required
 
-（Plan 填写）
+**Findings**
+
+独立检查（b3de310 完整 diff + 相关代码读码，不以 Act 自检代替）：
+
+1. Act Response 声明与代码一致，无 Act 偏离：
+   - diff 仅 `src/parser/planner/aggregate.rs`（+8：`extract_aggregate_func` 入口 `f.over.is_some()` → `ParseError`，文案/通道与 T1 Required behavior 逐字一致，位置在 name 计算后、GROUP_CONCAT DISTINCT 检查前）与 `tests/aggregate_extension_test.rs`（+52：`aggregate_over_is_named_rejected`，S1 断言出错+文案+42601、S2 混排项、S3 规范名匹配形态）；Act Response 同轮入库；T2–T4 相关文件零改动；工作区干净（HEAD = b3de310）。
+   - Preserve 保持核实：`is_aggregate_expr`（aggregate.rs:468-473）、标量 OVER 先例（:201-206）未动。
+   - S3 缺口核实：HAVING 在 query.rs:2725-2733 直接进 `build_having`（aggregate.rs:48-95）→ `compile_aggregate_row_expr`（:117）聚合引用臂（:144-168）：`is_aggregate_expr` 为真即按 `aggregate_ref_result_column`（:490-534，`COUNT(*)`→`count_star`）在已注册规范名中查找，`f.over` 全程无人消费——规范名命中 → OVER 静默消费返回行（形态 1，测试内 S3 断言 RED 现场）；未命中 → `HavingNonAggregatedReference`（error.rs:119/:219 → 58000，形态 2 = proposal S3 原形）。聚合清单只来自 SELECT 项分类（query.rs:1772-1855）与 ORDER BY 键预扫描（:1863-1874）；HAVING 内容不注册、不预扫描。Act 的阻塞交接、两形态实测、修复方向建议全部成立。
+2. 阻塞 A1 的偏差，分类 **Plan 错误**：本 Cycle Plan Context 的调查事实把 HAVING 聚合通路定位在 `register_aggregate_calls` 注册预扫描（称 query.rs 消费点含 HAVING；实际 :1790/:1830 为 UnnamedExpr/ExprWithAlias 嵌入表达式、:1866 为 ORDER BY），导致 T1 为 S3 指定了结构性不可达的目标符号。Act 正确按 Gate 5 停止、未越权补设计——处置符合执行约束。
+3. 非阻塞 Minor：proposal S3 失败边界栏「当前按普通聚合执行」只对形态 1（规范名匹配）成立；proposal 原形（`SUM(a)` SELECT + `COUNT(*)` HAVING）实际报 `HAVING references non-aggregated column: count_star`（58000）。A1 目标行为不变，proposal 不改写（Gate 1 已批准产物）；修正后的现状观察已自包含写入后继 Cycle 的 Investigation Facts，Act 以该文件为准。
+4. 新证据（范围外实质缺陷 → **Issue 候选，只报告不登记**）：非聚合查询的 HAVING 被静默忽略——本 Review 于 b3de310 定向实测（`./target/debug/rtsql :memory:`）：`SELECT a FROM t HAVING COUNT(*) > 0`（建表 3 行后）返回全部 3 行、退出码 0；`HAVING COUNT(*) OVER () > 0` 同面。与 OVER 无关（无 OVER 同样忽略），成因是聚合清单仅由 SELECT 项/ORDER BY 键注册决定、非聚合分支不消费 `select.having`（query.rs:2468 起 wrap 条件、非聚合臂不触及 having）。超出 A1/R1 场景定义（S1–S3 的 SELECT 均含聚合），不在本 change Iteration 000 修复；建议后续由 experience-recorder 登记。
+5. design D1 修正：拒绝通道决定（ParseError 42601、该文案）不受影响并自然延伸到引用臂；其「单点覆盖全部入口」机制描述被本轮实测纠正——已在 design.md D1 追加带日期修正注记（决定字段不动，属事实修正非设计变更）。
+
+**Acceptance Gaps**
+
+- A1（R1/S1–S3）：S3 两形态均未满足「报 42601 且文案含 OVER、aggregate」。证据：`tests/aggregate_extension_test.rs::aggregate_over_is_named_rejected` S3 断言 RED（形态 1 收到 rows [[3]]）；CLI 实测 proposal 原形报 58000 `HAVING references non-aggregated column: count_star`（来源：父 Cycle Act Response 阻塞交接，b3de310 本会话真实运行；覆盖未变化——HEAD 未动、工作区干净）。
+- A2–A6：未执行（T2–T4 未开始）。非缺口，属本 Iteration 既有任务，由后继 Cycle 携带完成，执行依据不变。
+
+**Evidence**
+
+- 代码（本 Review 独立读码，行号逐一核对）：aggregate.rs :37-44/:48-95/:117-168/:201-206/:468-473/:490-534/:617-660/:745-754；query.rs :1772-1874/:2468/:2680-2689/:2725-2733/:2840-2870；error.rs :119/:153-172/:219；ddl_dml.rs :1040/:1116/:1144-1148/:1255/:1388-1398/:1833-1835；mod.rs :522-537；tests/decimal_blob_test.rs :276/:454；tests/planner_test.rs :178-198/:884。
+- git 只读核对：提交链 6e7884e → 52551ce → b3de310；b3de310 diff 限 3 文件；工作区干净。
+- 沿用验证（来源：Act Response 阻塞交接，b3de310）：先行测试 RED（S1 rows [[3]]）；实现后 aggregate_extension_test 39 passed / 1 failed（唯一 failed 即 S3 断言）；scalar_function_test 32 passed / 0 failed；CLI S3 原形退出码 3、58000。
+- 新增定向检查（本 Review）：CLI 非聚合 HAVING 忽略探针两次（见 Findings 4）——Act 未覆盖的检查，Plan 补跑。
+
+**Follow-up Decision**
+
+创建 rework Cycle（`iterations/000-initial/001-rework.md`，Status: ready）：
+
+- A1 缺口源于执行依据为 S3 指定了不可达目标符号（Plan 错误），需新的 Current-State Evidence、repair item（T1-R1：`compile_aggregate_row_expr` 聚合引用臂开头 OVER 检查，同文案同 42601）、调整 T1 Forbidden（「不新增检查点」按单点插入放行）并重新 Gate 2——超出当前 Cycle 修复边界（› iteration-planning Review 分类第 2 行）。
+- 不走 replan：A1、Iteration Map、需求与验证方式均不变；design 拒绝通道决定不变（仅追加事实修正注记）。本 Acceptance gap 的第一次计划修正，正常创建 rework。
+- 沿用安排：父 Cycle 落地的 T1 入口检查保留为 A1 机制第一检查点；S1/S2 断言 GREEN 沿用；现存 S3 断言（RED）即 T1-R1 先行测试；T2–T4 执行依据原样重述于后继 Cycle（自包含），从各自 First test 的 RED 观察起步。
+
+**Iteration Plan Update**
+
+（省略——rework 不修改 Iteration Map）
+
+**Next Cycle**
+
+`.agents/changes/ms61-sql-declarations-and-system-tables/iterations/000-initial/001-rework.md`
+
+**Next Iteration**
+
+None（Iteration 000 未完成，不展开后继 Iteration）

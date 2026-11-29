@@ -15,6 +15,7 @@
 - **决定**：在 `extract_aggregate_func`（`src/parser/planner/aggregate.rs:745`）入口处对 `f.over.is_some()` 点名拒绝：`PlanError::ParseError("OVER (window function) is not supported for aggregate function '{NAME}'")`（SQLSTATE 42601）。
 - **理由**：聚合的全部注册路径都经过该函数——`query.rs:1774`（UnnamedExpr 直取）、`query.rs:1816`（ExprWithAlias 直取）、`aggregate.rs:620`（`register_aggregate_calls`，被 query.rs:1790/1830/1866 消费：嵌入表达式、HAVING、ORDER BY 预扫描）。单点检查覆盖 SELECT 项、别名项、嵌入表达式、HAVING 与 ORDER BY 全部入口，不引入第二处语义源。错误通道与文案形状沿标量函数先例（`aggregate.rs:201-206`、`expression.rs:609-611` 同为 ParseError 42601、同句式），一致面优先。
 - **备选**：(a) 在 `register_aggregate_calls` 与 query.rs 两个直取点分别检查——三处重复，漏一处即回归静默形态；(b) 用 `UnsupportedConstraint` 0A000——与标量 OVER 的既有通道不一致，同类错误两种分类无收益。被否。
+- **修正（2026-11-29，Iteration 000 Cycle 000 Review）**：原文「聚合的全部注册路径都经过该函数」「单点检查覆盖……HAVING……全部入口」与实测不符——HAVING 内容不注册、不预扫描（`register_aggregate_calls` 的 query.rs 消费点 :1790/:1830 为嵌入表达式、:1866 为 ORDER BY 预扫描），HAVING 聚合经 `build_having` → `compile_aggregate_row_expr` 聚合引用臂（`aggregate.rs:144-168`）按规范名解析为已注册输出列，OVER 被静默消费（规范名命中）或误报 58000（未命中）。拒绝通道与文案决定不变：在聚合引用臂开头（`aggregate_ref_result_column` 之前）补第二检查点，同文案、同 42601。注册面（SELECT 项、嵌入表达式、ORDER BY 预扫描）仍由入口检查单点覆盖。
 
 ### D2 SERIAL 与 IDENTITY 的拒绝通道（R2/R3）
 
