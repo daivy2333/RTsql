@@ -1090,19 +1090,10 @@ fn quote_ident(name: &str) -> String {
 /// schema/dump DDL 与 stats/profile 输出的列类型渲染——SQL 标准长名
 /// （ISS12：INT→INTEGER、STRING→TEXT、BOOL→BOOLEAN；FLOAT/DATE/TIMESTAMP
 /// 不变）。解析器接受长名，dump→restore 往返与多代幂等保持。
+/// MS61 Iteration 002 (T6-a)：词表单源化到 `page_format::ColumnType::sql_name`，
+/// 本函数只转发——cli 三消费面输出逐字节不变。
 fn column_type_sql(column_type: &ColumnType) -> String {
-    match column_type {
-        ColumnType::Int => "INTEGER".to_string(),
-        ColumnType::Float => "FLOAT".to_string(),
-        ColumnType::Bool => "BOOLEAN".to_string(),
-        ColumnType::Date => "DATE".to_string(),
-        ColumnType::Timestamp => "TIMESTAMP".to_string(),
-        ColumnType::String(_) => "TEXT".to_string(),
-        ColumnType::Decimal { precision, scale } => {
-            format!("DECIMAL({precision},{scale})")
-        }
-        ColumnType::Blob => "BLOB".to_string(),
-    }
+    column_type.sql_name()
 }
 
 fn blob_sql_literal(value: &serde_json::Value) -> String {

@@ -14,8 +14,8 @@ use crate::executor::{
     JoinConfig, JoinExecutor, JoinRelatedConfig, LimitExecutor, NestedLoopJoinExecutor,
     OutputColumn, PhysicalPlan, ProjectionExecutor, ScalarSubqueryFilterExecutor, ScanExecutor,
     SemiJoinExecutorV2, SetOperationExecutor, SingleRowExecutor, SortExecutor,
-    SortMergeJoinExecutor, SubqueryEvalExecutor, TruncateExecutor, UpdateExecutor, UpsertExecutor,
-    UpsertNode, UpsertValueExpr, Value, ValueParamSlot,
+    SortMergeJoinExecutor, SubqueryEvalExecutor, SystemScanExecutor, TruncateExecutor,
+    UpdateExecutor, UpsertExecutor, UpsertNode, UpsertValueExpr, Value, ValueParamSlot,
 };
 use crate::parser::placeholder::{assign_placeholder_indices, count_placeholders, PARAM_PREFIX};
 use crate::parser::planner::ViewDef;
@@ -2983,6 +2983,20 @@ pub(crate) fn create_executor_from_plan<'a>(
             }
 
             PhysicalPlan::Scan(node) => {
+                // MS61 Iteration 002 (T6-c/D8)：系统目录名执行期单点拦截——
+                // 在 `load_table_meta` 之前换 `SystemScanExecutor`，经 catalog
+                // 在执行期取当前行（S20 新鲜度）。精确匹配系统名才进新分支，
+                // 非系统名逐字节走既有通道；附加库路由在计划期已把系统限定名
+                // 点名拒绝（flat 串含点不命中系统名），routed 不可能含系统名。
+                if node.table_name == crate::storage::TABLES_SYSTEM_NAME
+                    || node.table_name == crate::storage::COLUMNS_SYSTEM_NAME
+                {
+                    let catalog = database.table_manager.catalog().clone();
+                    let executor = SystemScanExecutor::scan(&catalog, &node.table_name)
+                        .await?
+                        .with_projection(node.projection);
+                    return Ok(Box::new(executor) as Box<dyn Executor + Send>);
+                }
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
                 // MS60 Iter003（T8）：参与文件的快照按参与库自身解析（RR 下
@@ -4547,7 +4561,17 @@ async fn register_table(
         return Ok(());
     }
 
-    for table_ref in table_names {
+    // MS61 Iteration 002 (T6-b/D8)：写目标豁免——INSERT 的首个 ref 是写目标、
+    // UPDATE/DELETE 的全部 ref 是写目标（`extract_all_table_names` 的既有
+    // 次序契约）；系统名拦截只对读源 ref 生效，写目标维持计划期
+    // TableNotFound 逐字节不变。
+    let write_target_refs = match stmt {
+        Statement::Insert { .. } => 1,
+        Statement::Update { .. } | Statement::Delete { .. } => usize::MAX,
+        _ => 0,
+    };
+
+    for (ref_pos, table_ref) in table_names.into_iter().enumerate() {
         // MS20 T2：路由判定只在 `ObjectName` 分段尚存处进行。三段及以上且首段
         // 命中别名 → 点名拒绝（无 schema 层级概念）。
         let attached = match (route, table_ref.parts.len()) {
@@ -4592,6 +4616,18 @@ async fn register_table(
             continue;
         }
 
+        // MS61 Iteration 002 (T6-b/D8)：读源命中系统目录名 → 跳过 flat
+        // get_table，虚拟注册后 continue。限定名 `att.__tables` 的 flat 串
+        // 含点不等于系统名，天然不命中（附加限定名有别名时已被上方路由
+        // 处理 → 42P01，S22 零改动）。
+        if ref_pos >= write_target_refs
+            && (table_ref.flat == crate::storage::TABLES_SYSTEM_NAME
+                || table_ref.flat == crate::storage::COLUMNS_SYSTEM_NAME)
+        {
+            register_system_catalog(builder, &table_ref.flat);
+            continue;
+        }
+
         match database.table_manager.get_table(&table_ref.flat).await {
             Ok(table_meta) => {
                 register_table_schema(builder, &table_meta.name, &table_meta);
@@ -4613,6 +4649,67 @@ async fn register_table(
     }
 
     Ok(())
+}
+
+/// MS61 Iteration 002 (T6-b/D8)：系统目录表的计划期虚拟注册电池——外部列
+/// 清单与逐列声明类型（design D8 含本 Cycle 修正增补的 `auto_increment`
+/// 列）。pk 传空串（`has_pk_equality` 取 `""`，无 Identifier 等于空串 →
+/// 恒 false → 无 PK 等值索引路由）、not_null 全 false；不注册 defaults/
+/// unique/secondary/explicit pk → 无二级索引路由、无
+/// `extract_pk_from_where_gated` IndexScan。行值构建在执行器侧
+/// `SystemScanExecutor`（列序以本清单为准）。
+fn register_system_catalog(builder: &mut PlanBuilder, name: &str) {
+    use crate::storage::page_format::ColumnType as CatalogColumnType;
+
+    let (columns, types): (Vec<&'static str>, Vec<CatalogColumnType>) =
+        if name == crate::storage::TABLES_SYSTEM_NAME {
+            (
+                vec![
+                    "name",
+                    "kind",
+                    "pk_column",
+                    "column_count",
+                    "explicit_primary_key",
+                    "auto_increment",
+                    "view_sql",
+                ],
+                vec![
+                    CatalogColumnType::String(255),
+                    CatalogColumnType::String(255),
+                    CatalogColumnType::String(255),
+                    CatalogColumnType::Int,
+                    CatalogColumnType::Bool,
+                    CatalogColumnType::Bool,
+                    CatalogColumnType::String(255),
+                ],
+            )
+        } else {
+            (
+                vec![
+                    "table_name",
+                    "column_index",
+                    "column_name",
+                    "column_type",
+                    "not_null",
+                    "unique",
+                    "default_value",
+                ],
+                vec![
+                    CatalogColumnType::String(255),
+                    CatalogColumnType::Int,
+                    CatalogColumnType::String(255),
+                    CatalogColumnType::String(255),
+                    CatalogColumnType::Bool,
+                    CatalogColumnType::Bool,
+                    CatalogColumnType::String(255),
+                ],
+            )
+        };
+
+    let width = columns.len();
+    builder.register_table(name, columns.into_iter().map(String::from).collect(), "");
+    builder.set_table_column_types(name, types);
+    builder.set_table_not_null(name, vec![false; width]);
 }
 
 /// Check if a statement is cacheable

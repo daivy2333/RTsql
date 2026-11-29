@@ -2393,15 +2393,24 @@ impl PlanBuilder {
                     })
                 } else if contains_or(where_expr) {
                     let input = match base_plan {
-                        PhysicalPlan::Scan(scan_node) => PhysicalPlan::DataScan(DataScanNode {
-                            table_name: scan_node.table_name,
-                            columns: scan_node.columns,
-                            predicate: None,
-                            scan_cap: None,
-                            // The Filter wrapper above owns the projection trim
-                            // (or the Sort node when ORDER BY is present).
-                            projection: Vec::new(),
-                        }),
+                        // MS61 Iteration 002 (T6-b/D8 修正注)：系统目录名不换
+                        // DataScan 臂——`other => other` 保持 Scan 基座，外层
+                        // Filter 原样包裹（谓词留在 FilterExecutor 对全列行
+                        // 求值），形状与「has_pk_eq 非简单形态」既有保形臂
+                        // 同族。
+                        PhysicalPlan::Scan(scan_node)
+                            if !is_system_catalog_name(&scan_node.table_name) =>
+                        {
+                            PhysicalPlan::DataScan(DataScanNode {
+                                table_name: scan_node.table_name,
+                                columns: scan_node.columns,
+                                predicate: None,
+                                scan_cap: None,
+                                // The Filter wrapper above owns the projection trim
+                                // (or the Sort node when ORDER BY is present).
+                                projection: Vec::new(),
+                            })
+                        }
                         other => other,
                     };
                     PhysicalPlan::Filter(FilterNode {
@@ -2416,13 +2425,19 @@ impl PlanBuilder {
                     // Filter wrapper (they are not the single-table scan the
                     // predicate was built against).
                     match base_plan {
-                        PhysicalPlan::Scan(scan_node) => PhysicalPlan::DataScan(DataScanNode {
-                            table_name: scan_node.table_name,
-                            columns: scan_node.columns,
-                            predicate: Some(predicate),
-                            scan_cap: None,
-                            projection: proj_or_empty.clone(),
-                        }),
+                        // MS61 Iteration 002 (T6-b/D8 修正注)：系统目录名落入
+                        // `other` 臂 → Filter(Scan)，谓词留在 Filter。
+                        PhysicalPlan::Scan(scan_node)
+                            if !is_system_catalog_name(&scan_node.table_name) =>
+                        {
+                            PhysicalPlan::DataScan(DataScanNode {
+                                table_name: scan_node.table_name,
+                                columns: scan_node.columns,
+                                predicate: Some(predicate),
+                                scan_cap: None,
+                                projection: proj_or_empty.clone(),
+                            })
+                        }
                         other => PhysicalPlan::Filter(FilterNode {
                             input: Box::new(other),
                             predicate,
@@ -2436,13 +2451,29 @@ impl PlanBuilder {
             // No WHERE clause — M19: route to DataScan (skip index layer).
             // Subqueries / derived scans keep their original plan.
             match base_plan {
-                PhysicalPlan::Scan(scan_node) => PhysicalPlan::DataScan(DataScanNode {
-                    table_name: scan_node.table_name,
-                    columns: scan_node.columns,
-                    predicate: None,
-                    scan_cap: None,
-                    projection: proj_or_empty.clone(),
-                }),
+                // MS61 Iteration 002 (T6-b/D8 修正注)：系统目录名不换臂——
+                // Scan 基座是执行期单点拦截（SystemScanExecutor）的臂。
+                PhysicalPlan::Scan(scan_node)
+                    if !is_system_catalog_name(&scan_node.table_name) =>
+                {
+                    PhysicalPlan::DataScan(DataScanNode {
+                        table_name: scan_node.table_name,
+                        columns: scan_node.columns,
+                        predicate: None,
+                        scan_cap: None,
+                        projection: proj_or_empty.clone(),
+                    })
+                }
+                // MS61 Iteration 002 (T6-c)：系统目录名守卫臂——保持 Scan
+                // 基座，并接管 DataScan 换臂本会携带的投影裁剪（否则
+                // SELECT 列表裁剪丢失、全列行逃逸）。ORDER BY 存在时
+                // `proj_or_empty` 为空、Sort 照旧持有裁剪，与换臂路径同语义。
+                PhysicalPlan::Scan(mut scan_node)
+                    if is_system_catalog_name(&scan_node.table_name) =>
+                {
+                    scan_node.projection = proj_or_empty.clone();
+                    PhysicalPlan::Scan(scan_node)
+                }
                 // MS26 T8: the derived base has no WHERE wrapper to own the
                 // trim, so the node itself carries the projection (mirrors the
                 // DataScan swap above; empty when Sort owns it).
@@ -4837,6 +4868,16 @@ fn resolve_projection_indices(
         }
     }
     Ok(Some(indices))
+}
+
+/// MS61 Iteration 002 (T6-b/D8 修正注)：系统目录名判定——三处 Scan→DataScan
+/// 换臂的守卫条件。系统名不换臂：Scan 基座是执行期单点拦截
+/// （`SystemScanExecutor`）的臂，谓词留在 Filter（FilterExecutor 对全列行
+/// 求值通用），LIMIT 留在 Limit。常量复用 `crate::storage` 的系统名单一
+/// 字面量，不引入第二处。
+fn is_system_catalog_name(table_name: &str) -> bool {
+    table_name == crate::storage::TABLES_SYSTEM_NAME
+        || table_name == crate::storage::COLUMNS_SYSTEM_NAME
 }
 
 /// Check whether a WHERE expression contains a logical `OR` at any depth.

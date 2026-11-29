@@ -68,6 +68,31 @@ pub enum ColumnType {
     Blob,
 }
 
+impl ColumnType {
+    /// MS61 Iteration 002 (T6-a): the single authority for this column
+    /// type's SQL name — SQL standard long names (ISS12: INT→INTEGER,
+    /// STRING→TEXT, BOOL→BOOLEAN; FLOAT/DATE/TIMESTAMP unchanged), with
+    /// the declared `DECIMAL(p,s)` precision/scale payload. Previously this
+    /// word table lived only in `cli::lifecycle::column_type_sql`; the cli
+    /// renderer now forwards here so every consumer (schema/dump/`.schema`
+    /// and the `__columns.column_type` system-table projection) shares one
+    /// source.
+    pub fn sql_name(&self) -> String {
+        match self {
+            ColumnType::Int => "INTEGER".to_string(),
+            ColumnType::Float => "FLOAT".to_string(),
+            ColumnType::Bool => "BOOLEAN".to_string(),
+            ColumnType::Date => "DATE".to_string(),
+            ColumnType::Timestamp => "TIMESTAMP".to_string(),
+            ColumnType::String(_) => "TEXT".to_string(),
+            ColumnType::Decimal { precision, scale } => {
+                format!("DECIMAL({precision},{scale})")
+            }
+            ColumnType::Blob => "BLOB".to_string(),
+        }
+    }
+}
+
 /// Return the total number of bytes required to serialize the given values
 /// according to `schema`.  Panics when `values.len() != schema.len()`.
 pub fn compute_tuple_size(values: &[Value], schema: &[ColumnType]) -> usize {
@@ -625,6 +650,28 @@ pub fn deserialize_value_refs<'a>(
 mod tests {
     use super::*;
     use crate::executor::ValueRef;
+
+    /// MS61 Iteration 002 (T6-a): the eight SQL-name renderings match the
+    /// legacy `cli::lifecycle::column_type_sql` word table byte-for-byte
+    /// (INTEGER/TEXT/FLOAT/BOOLEAN/DATE/TIMESTAMP/DECIMAL(p,s)/BLOB).
+    #[test]
+    fn column_type_sql_name_matches_legacy_cli_word_table() {
+        assert_eq!(ColumnType::Int.sql_name(), "INTEGER");
+        assert_eq!(ColumnType::String(42).sql_name(), "TEXT");
+        assert_eq!(ColumnType::Float.sql_name(), "FLOAT");
+        assert_eq!(ColumnType::Bool.sql_name(), "BOOLEAN");
+        assert_eq!(ColumnType::Date.sql_name(), "DATE");
+        assert_eq!(ColumnType::Timestamp.sql_name(), "TIMESTAMP");
+        assert_eq!(
+            ColumnType::Decimal {
+                precision: 10,
+                scale: 2
+            }
+            .sql_name(),
+            "DECIMAL(10,2)"
+        );
+        assert_eq!(ColumnType::Blob.sql_name(), "BLOB");
+    }
 
     fn roundtrip_single(value: Value, col_type: ColumnType) -> Value {
         let schema = [col_type];

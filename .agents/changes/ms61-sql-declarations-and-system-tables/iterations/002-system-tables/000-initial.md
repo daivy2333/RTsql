@@ -125,9 +125,78 @@ Gate 2 全部 PASS（2026-11-29）：Step 5 审查 11 项逐项通过（无 TBD/
 
 ## Act Response
 
-- Status: pending
+- Status: reported
 
-（待 Act 填写）
+### 实际改动
+
+**T6-a 类型名渲染单源**
+
+- `src/storage/page_format/tuple.rs`：`ColumnType` 新增 `impl` 块与 `pub fn sql_name(&self) -> String`——八变体词表（INTEGER/TEXT/FLOAT/BOOLEAN/DATE/TIMESTAMP/`DECIMAL(p,s)`/BLOB）逐字取自原 `column_type_sql`，无 cli 依赖；测试模块新增 `column_type_sql_name_matches_legacy_cli_word_table`（八变体逐一断言）。
+- `src/cli/lifecycle.rs`：`column_type_sql` 改为单行转发 `column_type.sql_name()`（函数与 doc 保留，`create_table_sql` 其余渲染、`typed_datetime_literal`/`blob_sql_literal`/`sql_literal` 未动）。
+
+**T6-b 计划期接缝**
+
+- `src/pipeline.rs::register_table`：`extract_all_table_names` 产物循环改 `enumerate`；语句级写目标豁免计数（`Statement::Insert` → 1 个写目标 ref、`Update`/`Delete` → 全部、其余 → 0）；拦截条件 `ref_pos >= write_target_refs && (flat == TABLES_SYSTEM_NAME || flat == COLUMNS_SYSTEM_NAME)`，置于附加库路由分支**之后**、flat `get_table` 之前——限定名 flat 串含点天然不命中，附加路由顺序保持。命中即 `register_system_catalog` 后 `continue`。
+- `src/pipeline.rs::register_system_catalog`（新私有函数）：虚拟注册电池——`builder.register_table(name, 外部列名清单, "")`（pk 空串）、`set_table_column_types`（page_format::ColumnType：TEXT → `String(255)` 代码库默认载荷）、`set_table_not_null(全 false)`；不注册 defaults/unique/secondary/explicit pk。两清单列序与 Plan Context 一致（`__tables` 7 列含 `auto_increment`、`__columns` 7 列）。
+- `src/parser/planner/query.rs`：新增 `is_system_catalog_name`（复用 `crate::storage::TABLES_SYSTEM_NAME`/`COLUMNS_SYSTEM_NAME` 常量，无第二处字面量）；三处 Scan→DataScan 换臂加模式守卫——无 WHERE M19 臂与 OR 臂、下推臂的 `PhysicalPlan::Scan(scan_node) if !is_system_catalog_name(...)` 模式，系统名分别落入 `other => other`（保持 Scan，外层 Filter 原样包裹）与 `other => Filter(other)`（Filter(Scan)）。
+- **守卫臂投影接管**（T6-c GREEN 首轮发现的实现遗漏，见偏差 2）：无 WHERE 臂新增互补守卫臂 `Scan(mut scan_node) if is_system_catalog_name(...)` → `scan_node.projection = proj_or_empty.clone()` 保持 Scan 返回——接管 DataScan 换臂本会携带的 SELECT 列表裁剪；ORDER BY 存在时 `proj_or_empty` 为空、Sort 照旧持有裁剪，与换臂路径同语义。OR/下推两形态无需同改（FilterNode 自带 `projection: proj_or_empty`，Filter 求值后裁剪）。
+
+**T6-c 执行器与拦截**
+
+- `src/executor/system_scan.rs`（新建）：`SystemScanExecutor { rows: IntoIter<Vec<Value>>, projection }`；`scan(catalog, table_name)` 构造期一次性物化行集（`next` 无 IO）；`with_projection` 与 ScanExecutor 同语义内联裁剪；`Executor` 实现逐行产出 `ExecResult::Row`。行构建：`tables_rows`——`scan_tables()` 基表行（`column_count` 逐表 `scan_columns().len()`）+ `scan_views()` 视图行（pk_column/column_count NULL、view_sql 非空），`HashSet` 表达「基表优先于视图」防御性去重；`columns_rows`——每基表 `scan_columns` 声明序展开，`column_type` 经 T6-a `sql_name()`，`default_value` 经 `default_literal_text`（镜像 `sql_literal` 语义：NULL/TRUE/FALSE/数值原样/String 单引号+`''` 转义/Blob `X'hex'`/日期族 DA5 文本单引号包裹，复用 `unpack_decimal`/`format_decimal`/`format_blob_hex`/`format_date`/`format_timestamp` pub(crate) 助手，不依赖 cli 模块）。
+- `src/executor/mod.rs`：`mod system_scan;` + `pub use system_scan::SystemScanExecutor;`。
+- `src/pipeline.rs::create_executor_from_plan` 的 `PhysicalPlan::Scan` 臂：`load_table_meta` 之前插系统名精确匹配拦截——命中即 `database.table_manager.catalog().clone()` → `SystemScanExecutor::scan(...).with_projection(node.projection)`，提前返回；非系统名逐字节走既有通道（routed/snapshot/ScanExecutor 装配未动）。DataScan 臂不拦截（T6-b 守卫后系统名不可达）。
+
+**测试**
+
+- 新建 `tests/system_table_test.rs`（6 用例）：`system_tables_plan_as_virtual_scan`（计划树断言：`Scan("__tables")` 基座 / `Filter(Scan("__columns"))`，Debug 树无 DataScan/IndexScan 族）、`write_targets_keep_plan_time_rejection`（INSERT/UPDATE/DELETE 计划期 42P01 同文案 + CREATE TABLE 保留名拒绝）、`select_from_system_tables_lists_catalog_rows`（S18：空库 COUNT=0、表+视图两行 kind、视图行 NULL 语义、自增表 true）、`select_from_columns_lists_declared_columns`（S19：声明序 INTEGER/TEXT、DEFAULT `'x'` 字面量文本/无 DEFAULT NULL）、`system_names_resolve_to_system_tables_and_stay_read_only`（S21/S22：SELECT 恒走系统表、INSERT 42P01、`att.__tables` 42P01、CREATE VIEW 保留名拒绝）、`read_combinations_and_freshness`（S20：WHERE/ORDER BY/LIMIT/JOIN 用户表/派生表/CTAS/INSERT SELECT 七形态 + 同文本查询缓存命中一致 + 建表后重建计划看到新表行）。
+
+### 与计划的偏差
+
+1. **（First test 驱动通道等价调整，非实质）**：T6-b First test 写「经 `PlanBuilder` 构建计划」；虚拟注册实际落在 pipeline 级 `register_table`（`PlanBuilder` 单独不经过该接缝），测试改经公开面 `rtsql::pipeline::plan_stage(&db, sql, &stmt)` 驱动后断言同一计划树。观察面等价（计划形状 + 表名 + 无 DataScan/IndexScan）。
+2. **（实现缺陷，先行测试抓到后当轮修复，非实质）无 WHERE 守卫臂丢投影裁剪**：初版三处守卫只做「不换臂」，守卫保持的 Scan 未接管 `proj_or_empty`——`SELECT name, kind FROM __tables`（无 WHERE 无 ORDER）全列 7 列行逃逸（`system_names_resolve...` 与 `read_combinations...` 首轮 RED 暴露）。修正见上「守卫臂投影接管」。Task Definition 预期 `ScanNode.projection` 承载裁剪（T6-c Implementation Guidance「投影内联应用」），属实现遗漏非设计缺口。
+3. **（调查事实措辞修正，非实质）`set_table_column_types` 参数类型**：Plan Context 注「executor 侧 ColumnType」；实际签名为 `page_format::ColumnType`（`planner/mod.rs:411` 从 `storage::page_format` 导入）。TEXT 载荷按代码库默认 255（`ColumnDef::to_schema_column` 同值）；该通道全部消费点按变体匹配忽略载荷，行为面无差。
+4. **（First test 断言两处按既有契约修正）**：DEFAULT 字面量断言初版写裸值 `x`，按 Implementation Guidance 的渲染语义（String→单引号包裹）修正为 `'x'`；CTAS 断言初版期待 `AffectedRows(0)`，实际 CTAS 收口返回物化行数（`pipeline.rs` CTAS 臂 `Ok(SqlOutcome::AffectedRows(count))` 既有契约），修正为 1（物化时目录仅 t 一表）。两处均为测试作者笔误，产品行为与执行依据一致。
+5. **（RED 观察面拆分，符合计划括注）**：`write_targets_keep_plan_time_rejection` 在 T6-b 实现前已绿（写目标 TableNotFound 经 get_table 缺表臂，可观察面与豁免臂相同）——本用例是保形锁定，RED 仅出现在 `system_tables_plan_as_virtual_scan`（`PlanFailure { message: "Table '__tables' not found: table not found: __tables", sqlstate: "42P01" }`），与 First test 预注一致。
+6. **（执行环境）行号漂移**：Plan Context 行号基于 `c47d5ed`，实现按符号定位（换臂三处以 `DataScan(` 构造 grep 复核恰三处、Scan 臂与 `load_table_meta` 按符号定位）；非实质。
+
+### 自检发现（Gate 3）
+
+- 已修复：偏差 2（守卫臂投影）、新文件 `use async_trait::async_trait` 未使用警告（属性用全限定路径，删除 import 后 `cargo build --bin rtsql` 无新警告）。
+- 遗留 Minor（只记录不处置，均在范围外或属既有语义）：①语句级 CTE 同名遮蔽——`WITH __tables AS (SELECT 1 AS x) SELECT * FROM __tables` 实测返回 CTE 行（exit 0）：MS25 语句作用域 CTE 对一切名字统一先于目录解析，CTE ref 不进 `register_table`；Task Definition 未含该形态，改动将触碰既有 MS25 语义，超本 Cycle 范围。②`__tables.pk_column` 对基表按 catalog 原值透传（无显式 PK 的表为隐式首列名，目录事实如此），与「外部表示诚实于 catalog」一致，无消费面缺口。
+- Preserve 逐项核对：非系统名注册/换臂/执行零变化（拦截以精确相等为门；附加库路由先于拦截的顺序、视图豁免臂、写目标 TableNotFound 文案与 42P01、CREATE TABLE/VIEW 保留名守卫、`has_pk_equality` 空串语义、EXPLAIN 普通表输出全部未动——planner/keyless/secondary/executor 四目标 0 failed 见证）；未新增 PhysicalPlan 变体；未改 `extract_all_table_names`；未给系统表注册 pk/unique/defaults/二级索引；`scan_tables`/`scan_columns`/`scan_views` 签名未动；`bump_schema_version` 失效机制未动；无身份证明机制、无判定层；`rtsql schema`/`.schema` 未迁移（Non-goal 保持）。
+
+### 验证命令与实际结果（全部真实运行，串行）
+
+1. **T6-a 改前 GREEN**：`cargo test --test schema_persistence_test --test cli_session_test --test cli_test -- --test-threads=1` → cli_test **162 passed 0 failed**（2 ignored）、schema_persistence_test **8 passed 0 failed**；cli_session_test 摘要被 tail 截断未捕获，单独补跑 `cargo test --test cli_session_test -- --test-threads=1` → **46 passed 0 failed**（三目标当次全绿见证）。
+2. **T6-a GREEN**：`cargo test --lib -- column_type_sql_name -- --test-threads=1` → **1 passed 0 failed**（560 filtered）；三目标改后复跑 → **46/0、162/0（2 ignored）、8/0**，与改前计数一致（输出逐字节由用例自身断言）。
+3. **T6-b RED**：`cargo test --test system_table_test -- --test-threads=1` → `system_tables_plan_as_virtual_scan` FAILED（上引 42P01 PlanFailure）；`write_targets_keep_plan_time_rejection` ok（保形面）。
+4. **T6-b GREEN**：同命令 → **2 passed 0 failed**；计划回归批 `cargo test --test planner_test --test keyless_eq_routing_test --test secondary_index_test --test executor_test -- --test-threads=1` → **112/0、14/0、27/0、39/0**。
+5. **T6-c RED**：同命令（新增 4 用例后）→ 4 FAILED（`SELECT name FROM __tables WHERE ...`: unexpected error `table not found: __tables`；`__columns` 同面）——计划成功、执行臂无通道的计划内 RED 现场。
+6. **T6-c GREEN**：实现后首轮 3 passed 3 FAILED（偏差 2 与偏差 4 暴露）；修复后 `cargo test --test system_table_test -- --test-threads=1` → **6 passed 0 failed**。
+7. **受影响回归批（一批一次调用）**：`cargo test --test system_table_test --test planner_test --test executor_test --test e2e_test --test cli_session_test --test schema_persistence_test --test upsert_test --test auto_increment_test --test aggregate_extension_test -- --test-threads=1` → **317 passed 0 failed**（system_table 6、planner 112、executor 39、e2e 27、cli_session 46、schema_persistence 8、upsert 33、auto_increment 6、aggregate_extension 40）。
+8. **CLI 端到端（真实入口，`cargo build --bin rtsql` 产物，临时目录文件库 `/tmp/ms61_e2e/app.db`，跨进程）**：
+   - S18：进程 1 `rtsql new` + `CREATE TABLE t (a INT, b TEXT DEFAULT 'hi')` + `CREATE VIEW v AS SELECT a FROM t`（各 exit 0）→ 进程 2 `SELECT name, kind FROM __tables ORDER BY name` → `{"rows":[["t","table"],["v","view"]]}` exit 0。
+   - S19：`SELECT table_name, column_index, column_name, column_type FROM __columns WHERE table_name='t' ORDER BY column_index` → `[["t",0,"a","INTEGER"],["t",1,"b","TEXT"]]` exit 0；同会话 `rtsql schema` 输出 `"a" INTEGER` / `"b" TEXT`——类型词逐字一致。
+   - S20：`SELECT name FROM __tables` 首跑 2 行（t,v）exit 0 → `CREATE TABLE fresh` exit 0 → 同文本查询第二跑 3 行（t,fresh,v）exit 0（第二次多一行）；`CREATE TABLE t2 (n TEXT)` + `INSERT INTO t2 SELECT name FROM __tables` → affected 4 exit 0；`SELECT COUNT(*) FROM t2` → 4。
+   - Minor 观察取证：`WITH __tables AS (SELECT 1 AS x) SELECT * FROM __tables` → 返回 CTE 行（自检遗留 Minor ①的现场）。
+
+### Acceptance 对照
+
+- A1（S18）✓ `select_from_system_tables_lists_catalog_rows` + CLI S18 两行 table/view、空库 COUNT=0、自增行 true。
+- A2（S19）✓ `select_from_columns_lists_declared_columns` + CLI S19 声明序两行、类型名与 `rtsql schema` 一致、DEFAULT `'x'`/NULL。
+- A3（S21）✓ `write_targets_keep_plan_time_rejection` + `system_names_resolve...`（INSERT/UPDATE/DELETE 计划期 42P01 同文案、CREATE TABLE/VIEW 保留名拒绝、SELECT 恒走系统表）。
+- A4（S20）✓ `read_combinations_and_freshness` 七形态 + 建表后第二次查询看到新表行 + CLI S20 跨进程新鲜度。
+- A5（S22）✓ 同 A3 用例：`att.__tables` 42P01（附加限定名点名保持）。
+- A6 ✓ 逐 task 命令 + 受影响回归批（上引第 1–7 条）全部 0 failed。
+
+### Experience Candidates
+
+None（当前 change 范围外未发现带证据的实质缺陷；自检遗留 Minor ①②为既有语义观察，不构成 Issue 候选——普通行为观察与 Minor finding 不登记）。
+
+### 未解决问题
+
+None（Persisted Evidence Mode: none，未创建 Evidence 目录；全量档回归属 Iteration 003，本 Cycle 未执行）。
 
 ## Plan Review
 
