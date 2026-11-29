@@ -1045,8 +1045,14 @@ pub(crate) fn create_table_sql(table: &CatalogRow, columns: &[CatalogColumnRow])
             // declaration was never enforced (keyless-row semantics), so
             // emitting it would produce DDL that the plan-time honest-
             // constraint face (T2) rejects. INTEGER pk output unchanged.
+            // MS61 Iteration 001 (T5-d/S27): AUTOINCREMENT 表在 PK 之后追加
+            // 声明——restore 重放该 DDL 经 planner 消费臂重建标记，往返闭合。
+            // 非自增表输出逐字节不变。
             if col.column_name == table.pk_column && matches!(col.column_type, ColumnType::Int) {
                 part.push_str(" PRIMARY KEY");
+                if table.auto_increment {
+                    part.push_str(" AUTOINCREMENT");
+                }
             }
             if col.not_null {
                 part.push_str(" NOT NULL");
@@ -1610,6 +1616,8 @@ mod tests {
             kind: crate::storage::CatalogKind::Table,
             view_sql: None,
             explicit_primary_key: false,
+            // MS61 Iteration 001：非自增表夹具——DDL 渲染不追加 AUTOINCREMENT。
+            auto_increment: false,
         }
     }
 

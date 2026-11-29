@@ -488,6 +488,10 @@ impl ColumnDef {
                 ColumnConstraint::NotNull => not_null = true,
                 ColumnConstraint::Unique => unique = true,
                 ColumnConstraint::DefaultValue(v) => default_value = Some(v.clone()),
+                // MS61 Iteration 001：AUTOINCREMENT 标记不经列 schema 携带——
+                // 由 CreateTableNode.auto_increment_column 消费（表级至多
+                // 一列，planner 位置校验保证）。
+                ColumnConstraint::AutoIncrement => {}
             }
         }
 
@@ -510,6 +514,10 @@ pub enum ColumnConstraint {
     Unique,
     /// 默认值
     DefaultValue(Value),
+    /// MS61 Iteration 001（R7/S11）：AUTOINCREMENT 声明标记（SQLite 拼写，
+    /// `DialectSpecific` 消费臂产出）。无携带值——表级至多一列，planner
+    /// 位置校验保证该列必为显式声明的 INTEGER 主键列。
+    AutoIncrement,
 }
 
 /// 创建表节点
@@ -521,6 +529,10 @@ pub struct CreateTableNode {
     pub columns: Vec<ColumnDef>,
     /// 主键列名
     pub primary_key: Option<String>,
+    /// MS61 Iteration 001（R7）：AUTOINCREMENT 主键列名。planner 位置校验
+    /// 保证 `Some` 值等于 `primary_key`；执行器侧再校验一次属内部一致性
+    /// 防御（不等时 `StorageError::Internal`）。
+    pub auto_increment_column: Option<String>,
 }
 
 /// CTAS 节点（MS20 T4）：`CREATE TABLE <name> AS <SELECT>` 物化到主库

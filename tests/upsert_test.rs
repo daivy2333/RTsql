@@ -1235,3 +1235,57 @@ async fn replace_dangling_slot_entry_removed_by_hit_key() {
 
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }
+
+// ===========================================================================
+// MS61 Iteration 001 — 自增主键 upsert 分配臂（S17）
+// ===========================================================================
+
+/// S17（R7）：upsert 含 NULL 主键位先分配后走既有仲裁——DO NOTHING 冲突行
+/// 命中（分配值丢弃、零行插入）；DO UPDATE 同面更新既有行；无冲突路径分配
+/// 值落行。
+#[tokio::test]
+async fn upsert_null_pk_slot_allocates_before_arbitration() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    expect_affected(
+        &db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, code INT UNIQUE, b TEXT)",
+        0,
+    )
+    .await;
+    // 种子行经自动分配得 id=1
+    expect_affected(&db, "INSERT INTO t (code, b) VALUES (1, 'seed')", 1).await;
+
+    // DO NOTHING：NULL 主键位 + 唯一列冲突 → 分配后仲裁命中 → 忽略，零行插入
+    expect_affected(
+        &db,
+        "INSERT INTO t (id, code, b) VALUES (NULL, 1, 'x') ON CONFLICT DO NOTHING",
+        0,
+    )
+    .await;
+    expect_count(&db, "t", 1).await;
+
+    // DO UPDATE：NULL 主键位 + 唯一列冲突 → 分配后仲裁 → 更新既有行
+    expect_affected(
+        &db,
+        "INSERT INTO t (id, code, b) VALUES (NULL, 1, 'y') ON CONFLICT (code) DO UPDATE SET b = excluded.b",
+        1,
+    )
+    .await;
+    expect_count(&db, "t", 1).await;
+    expect_cell(&db, "SELECT b FROM t WHERE code = 1", 0, serde_json::json!("y")).await;
+
+    // 无冲突：NULL 主键位分配值落行。前两步 DO NOTHING / DO UPDATE 丢弃的
+    // 分配值不复用——会话内计数器单调不回退（D7/S16：不改回滚协议），分配
+    // 序为 1（种子落行）、2（DO NOTHING 丢弃）、3（DO UPDATE 丢弃）、4（落行）。
+    expect_affected(
+        &db,
+        "INSERT INTO t (id, code, b) VALUES (NULL, 2, 'z') ON CONFLICT DO NOTHING",
+        1,
+    )
+    .await;
+    expect_cell(&db, "SELECT id FROM t WHERE code = 2", 0, serde_json::json!(4)).await;
+    expect_count(&db, "t", 2).await;
+
+    db.close().await.unwrap();
+}

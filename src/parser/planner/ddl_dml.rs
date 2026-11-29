@@ -1159,10 +1159,25 @@ impl PlanBuilder {
                 sqlparser::ast::ColumnOption::ForeignKey { .. } => {
                     return Err(PlanError::UnsupportedConstraint("FOREIGN KEY"));
                 }
-                sqlparser::ast::ColumnOption::DialectSpecific(_) => {
-                    return Err(PlanError::UnsupportedConstraint(
-                        "dialect-specific column options",
-                    ));
+                sqlparser::ast::ColumnOption::DialectSpecific(tokens) => {
+                    // MS61 Iteration 001（R7/S11）：AUTOINCREMENT（SQLite 拼写）
+                    // 从方言拒绝通道分离——声明必须恰好是 AUTOINCREMENT 单关键
+                    // 字 token；其余方言 token（含 MySQL 拼写 AUTO_INCREMENT）
+                    // 维持既有点名拒绝（`test_create_table_dialect_specific_
+                    // rejected` 见证用例同面，S14 校验在 build_create_table）。
+                    let is_autoincrement = tokens.len() == 1
+                        && matches!(
+                            &tokens[0],
+                            sqlparser::tokenizer::Token::Word(word)
+                                if word.keyword == sqlparser::keywords::Keyword::AUTOINCREMENT
+                        );
+                    if is_autoincrement {
+                        constraints.push(ColumnConstraint::AutoIncrement);
+                    } else {
+                        return Err(PlanError::UnsupportedConstraint(
+                            "dialect-specific column options",
+                        ));
+                    }
                 }
                 // MS61 D2（ISS51）: IDENTITY 声明点名拒绝——执行器不消费自增
                 // 语义，静默忽略即「建表成功但声明永不生效」。
@@ -1440,6 +1455,25 @@ impl PlanBuilder {
             }
         }
 
+        // MS61 Iteration 001（R7/S14）：AUTOINCREMENT 位置校验——PK 类型门
+        // 之后（顺序固定：`id TEXT PRIMARY KEY AUTOINCREMENT` 先落上面的
+        // NON-INTEGER PRIMARY KEY 门）。声明 AUTOINCREMENT 的列必须就是显式
+        // 声明的主键列；`id INT AUTOINCREMENT`（未声明 PK）在此拒绝。隐式
+        // 首列主键表不满足——create 路径的 PK 必须显式声明。
+        let auto_increment_column = column_defs.iter().find_map(|col| {
+            col.constraints
+                .iter()
+                .any(|c| matches!(c, ColumnConstraint::AutoIncrement))
+                .then(|| col.name.clone())
+        });
+        if let Some(ai_col) = &auto_increment_column {
+            if primary_key.as_deref() != Some(ai_col.as_str()) {
+                return Err(PlanError::UnsupportedConstraint(
+                    "AUTOINCREMENT (INTEGER PRIMARY KEY columns only)",
+                ));
+            }
+        }
+
         // MS23-T02: 表级 CHECK/FOREIGN KEY/Index 类点名拒绝——PRIMARY KEY 继续
         // 由 extract_primary_key 消费，表级 UNIQUE 属 MS23 Iteration 001。
         for constraint in constraints {
@@ -1519,6 +1553,7 @@ impl PlanBuilder {
             table_name,
             columns: column_defs,
             primary_key,
+            auto_increment_column,
         }))
     }
 

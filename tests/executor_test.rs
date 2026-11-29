@@ -748,6 +748,8 @@ async fn test_create_table_executor_success() -> Result<()> {
             ColumnDef::new("name".to_string(), ColumnType::String),
         ],
         primary_key: Some("id".to_string()),
+        // MS61 Iteration 001：非自增表夹具。
+        auto_increment_column: None,
     });
 
     let mut executor = CreateTableExecutor::new(plan, database);
@@ -783,6 +785,8 @@ async fn test_create_table_executor_already_exists() -> Result<()> {
         table_name: "users".to_string(),
         columns: vec![ColumnDef::new("id".to_string(), ExecColumnType::Int)],
         primary_key: Some("id".to_string()),
+        // MS61 Iteration 001：非自增表夹具。
+        auto_increment_column: None,
     });
 
     let mut executor = CreateTableExecutor::new(plan, database);

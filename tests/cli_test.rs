@@ -1681,6 +1681,7 @@ async fn test_dump_pk_rendering_matches_enforced_semantics() {
                 ],
                 "name",
                 false,
+                false
             )
             .await
             .unwrap();
@@ -1693,6 +1694,7 @@ async fn test_dump_pk_rendering_matches_enforced_semantics() {
                 ],
                 "id",
                 false,
+                false
             )
             .await
             .unwrap();
@@ -1810,6 +1812,7 @@ async fn non_integer_unique_stock_dump_roundtrips_without_the_constraint() {
                 ],
                 "id",
                 false,
+                false
             )
             .await
             .unwrap();
@@ -5348,6 +5351,7 @@ async fn legacy_bool_pk_dump_form_restores() {
                 ],
                 "pk",
                 false,
+                false
             )
             .await
             .unwrap();

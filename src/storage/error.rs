@@ -140,6 +140,11 @@ pub enum StorageError {
     #[error("constraint violation: {0}")]
     ConstraintViolation(String),
 
+    /// MS61 Iteration 001（T5-c/S23）：AUTOINCREMENT 计数器越过 i64::MAX——
+    /// 分配尝试点名拒绝，语句零副作用（分配先于该行任何写入），不回绕为负。
+    #[error("AUTOINCREMENT counter overflow for table '{table}'")]
+    AutoIncrementOverflow { table: String },
+
     #[error("invalid column type: {0}")]
     InvalidColumnType(String),
 

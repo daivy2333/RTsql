@@ -1147,7 +1147,9 @@ async fn execute_ctas_routed(
         .collect();
     if let Err(e) = database
         .table_manager
-        .create_table_with_constraints(&node.table_name, columns, &pk, false)
+        // MS61 Iteration 001：CTAS 无 AUTOINCREMENT 声明面（列清单 + query
+        // 混合形态已计划期拒绝）——恒 false。
+        .create_table_with_constraints(&node.table_name, columns, &pk, false, false)
         .await
     {
         return Err(SqlError {

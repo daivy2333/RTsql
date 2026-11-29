@@ -142,9 +142,88 @@ Gate 2 全部 PASS（2026-11-29）：Step 5 审查 11 项逐项通过（无 TBD/
 
 ## Act Response
 
-- Status: pending
+- Status: reported
 
-（Act 填写）
+### 实际改动
+
+**T5-a 声明面**
+
+- `src/executor/plan.rs`：`ColumnConstraint` 新增 `AutoIncrement` 变体（无携带值）；`CreateTableNode` 新增 `auto_increment_column: Option<String>`；`to_schema_column` 的约束匹配补 `AutoIncrement => {}`（标记不经列 schema 携带）。
+- `src/parser/planner/ddl_dml.rs`：`extract_column_constraints` 的 `DialectSpecific(tokens)` 臂改为——tokens 恰为单 `AUTOINCREMENT` keyword（`Token::Word(word)` 且 `word.keyword == Keyword::AUTOINCREMENT`，sqlparser 0.44 的 `DialectSpecific` 载荷是 `Token::Word` 不是 `Token::Keyword` 变体）→ 产出 `ColumnConstraint::AutoIncrement`；其余方言 token（含 MySQL 拼写 `AUTO_INCREMENT`）维持既有 `UnsupportedConstraint("dialect-specific column options")`。`build_create_table` 在 PK 类型门之后插入位置校验：AutoIncrement 列必须等于 `extract_primary_key` 产物，否则 `UnsupportedConstraint("AUTOINCREMENT (INTEGER PRIMARY KEY columns only)")`（0A000）；相等则装配 `auto_increment_column = Some(pk 列名)`。
+
+**T5-b 持久化面**
+
+- `src/storage/catalog.rs`：`CatalogRow` 新增 `auto_increment: bool`；`serialize_catalog_row` 在 `write_secondary_generation_tail` **之后**行末 push 1 字节（仅 true 写，false 不写——非自增行字节面与旧版一致），`total` 计入；`read_secondary_generation_tail` 改为返回消费字节数 `usize`（防御分支返回 0，成功返回 `off`，防御语义不变）；`deserialize_catalog_row` 读序 = kind → explicit_primary_key → 世代尾段（按消费偏移）→ 剩余恰 1 字节读为标记（缺失/非 1 读 false）；视图行（`insert_view_row`）与测试 `sample_row` 夹具补 `auto_increment: false`。
+- `src/storage/data/table_manager.rs`：`TableMeta` 新增 `auto_increment: bool` 与 `auto_increment_counter: Arc<Mutex<AutoIncrementCounter>>`（三分形态 `Unseeded | Ready(next) | Exhausted`，非实质内部表示按 Plan 留给 Act 的授权选定）；8 个构造点补字段——clone helper、alter_add_column、replace_index_manager、replace_recovery_indexes、register_secondary_index、take_secondary_index 六个同表重建路径共享 `old.auto_increment_counter.clone()`（narrowing 先例同型），create 与 open_or_init 给全新 `Unseeded` 单元；`create_table_with_constraints` 新参数 `auto_increment: bool`（参数序在 `explicit_primary_key` 之后），CatalogRow 装配；legacy wrapper `create_table` 传 false。
+- `src/executor/create_table.rs`：`CreateTableExecutor::next` 校验 `auto_increment_column != primary_key` 时 `StorageError::Internal`（防御），以 `node.auto_increment_column.is_some()` 传参。
+- 编译器引导补参（全部传 `false`，行为不变）：`src/pipeline.rs:1150` CTAS 调用点、`src/cli/lifecycle.rs` 测试夹具 `table()`、`tests/sort_merge_join_test.rs`、`tests/cli_test.rs`（4 处）、`tests/constraint_enforcement_test.rs`、`tests/datetime_type_test.rs`、`tests/keyless_eq_routing_test.rs`、`tests/executor_test.rs`（2 处 `CreateTableNode` 夹具）、`src/storage/data/table_manager.rs` 测试模块（7 处调用 + 1 处 CatalogRow 字面量）。
+
+**T5-c 分配面**
+
+- `src/storage/data/table_manager.rs`：`AutoIncrementCounter` 枚举 + `auto_increment_advance_from` helper；`TableMeta` 新增 `pub(crate) async fn auto_increment_assign(&self, pk_value)`（`Value::Null` → 分配返回 `Some(v)`；`Value::Int(v)` → 推进返回 `None`；其他变体 `None` 不触碰）、私有 `auto_increment_allocate`（Unseeded 先推导 + 二次加锁吸收并发安装；Exhausted/越过 i64::MAX → `AutoIncrementOverflow`）、`auto_increment_advance`（`next = max(next, v+1)` checked，溢出置 Exhausted 不报错；Unseeded 先推导——不推导的会话内小显式值会把计数器锁在已提交大值之下）、`auto_increment_derive`（`scan_all` 逐键取前 8 字节大端 i64 数值最大，`next = max+1`，空树 → `Some(1)`，max = i64::MAX → `None` 耗尽）。
+- `src/storage/error.rs`：`StorageError::AutoIncrementOverflow { table }`，Display `AUTOINCREMENT counter overflow for table '{table}'`（执行期既有 None-SQLSTATE 通道，映射不改）。
+- `src/executor/insert.rs`：`InsertExecutor::next` 分配臂——DECIMAL/BLOB coerce 之后、NOT NULL 门之前（同位）；`if table_meta.auto_increment` 门控。
+- `src/executor/upsert.rs`：`prepare_row` 改 async（唯一调用点 `:765` 补 `.await`），同位分配臂插在 DECIMAL/BLOB coerce 之后、NOT NULL 门之前，分配先于仲裁；前置门 doc 注记同步。
+
+**T5-d dump 渲染面**
+
+- `src/cli/lifecycle.rs`：`create_table_sql` 在 INTEGER PK 列的 ` PRIMARY KEY` 之后按 `table.auto_increment` 追加 ` AUTOINCREMENT`（引号/类型渲染不动；非自增表输出逐字节不变）。
+
+**测试**
+
+- 新建 `tests/auto_increment_test.rs`（6 用例）：`autoincrement_pk_allocates_distinct_values`（S11）、`explicit_values_advance_counter`（S12/S13）、`counter_derives_from_table_max_after_reopen`（S15/S16 含显式 10 变体）、`autoincrement_counter_overflow_is_named_error`（S23 边界可分配 + 点名溢出 + 零副作用）、`dump_restore_preserves_autoincrement_marker`（S27，dump/restore 子进程 + stdin 管道）、`rollback_allocation_stays_above_committed`（A4 回滚硬约束）。
+- `tests/planner_test.rs`：新增 `autoincrement_declaration_is_position_and_type_checked`（S14 两形态顺序）、`autoincrement_plan_carries_auto_increment_column`（计划标记结构断言）。
+- `tests/upsert_test.rs`：新增 `upsert_null_pk_slot_allocates_before_arbitration`（S17，DO NOTHING / DO UPDATE / 无冲突三面）。
+
+### 与计划的偏差
+
+1. **（Plan 遗漏，非实质）`create_table_with_constraints` 调用者清单不全**：Plan Context 列出执行器 + legacy wrapper + table_manager 测试 7 处；实际另有 CTAS（`pipeline.rs:1150`）与 4 个测试文件 7 处调用、`executor_test.rs` 2 处 `CreateTableNode` 夹具。编译器引导定位（T5-b Target 本就注明「编译器引导补字段」），全部传 `false`，非自增行为面不变。
+2. **（实现缺陷，先行测试抓到后当轮修复）空树推导语义合并**：初版 `auto_increment_derive` 返回 `max.and_then(checked_add)`，把「空树 max=None」与「max=i64::MAX 耗尽」合并为 `None`——空表首次分配被误判耗尽直接报溢出（auto_increment_test 首轮 4 例全 RED）。修正为 `match max { None => Some(1), Some(m) => m.checked_add(1) }`，两种 None 语义显式分岔。
+3. **（First test 断言与执行依据冲突，按执行依据修正断言）S17 期望值**：初版断言无冲突路径分配 id=3（期待丢弃分配值复用）；实现给出 id=4。Task Definition 明文「会话内计数器单调不回退；未提交分配值的复用许可按 D7/S16（重启推导后允许等于 n）」且 Forbidden 不改回滚协议——DO NOTHING/DO UPDATE 丢弃的分配值不复用是执行依据语义，修正断言为 4 并注明分配序（1 落行、2/3 丢弃、4 落行）。
+4. **（First test 之外的补充用例，GREEN 条目要求承载）** `autoincrement_plan_carries_auto_increment_column`：GREEN 条目要求「计划含标记（结构断言 `CreateTableNode.auto_increment_column == Some("id")`）」，该断言需新字段存在才可编译（编译失败形态会阻塞同文件其余用例的 RED 观察），随实现同一变更引入；RTM 尾注允许 First test 命名/承载微调。
+5. **（A4 验收覆盖增补）`rollback_allocation_stays_above_committed`**：A4 文本含「回滚场景分配值 ≥ n 且大于全部已提交值，表内两行不重复」，named First test 未含回滚子句；补一条进程内验证（无产品代码变更，T5-c 实现已过 RED→GREEN）。进程内无 BEGIN/ROLLBACK SQL 语句通道（`0A000` 既有拒绝），走 `Database::begin/execute_in_tx/rollback`（explicit_tx_test 同通道）。
+6. **（执行环境）行号漂移**：Plan Context 行号基于 `3cce00b`，实现按符号定位，未依赖行号；非实质。
+7. **（验证采集缺陷，非行为失败）回归批首跑输出未捕获**：受影响回归批第一次后台运行命令漏 `2>&1`，cargo 退出 0 但摘要未被观察——无观察即无结论，整批复跑一次完成采集（非重复增强信心）。另有批量补参脚本在 7 处带尾逗号调用点产生 `false,,` 编译错误，当场逐处修正后批次才可运行。
+
+### 自检发现（Gate 3）
+
+- 已修复：偏差 2（空树推导）、偏差 3（S17 断言）、偏差 5（A4 回滚覆盖）、批量补参双逗号（7 处）。
+- 遗留 Minor：无。
+- Preserve 逐项核对：`AUTO_INCREMENT` 见证用例逐字节未动（`test_create_table_dialect_specific_rejected` 在 planner_test 112/0 中保持绿）；SERIAL（Custom 分支）、IDENTITY（Generated 臂）、TEMP、非 INTEGER PK 类型门四个 Iteration 000 拒绝面零改动；世代尾段写出条件与推断语义不变（仅返回值新增）；非自增表 catalog 行字节面不变（false 不写尾段）；非自增表插入/upsert 分配臂不可达；`AUTO_INCREMENT` 拼写维持拒绝；无身份证明机制、无判定层。
+
+### 验证命令与实际结果（全部真实运行，串行）
+
+1. **T5-a RED**：`cargo test --test auto_increment_test --test planner_test -- --test-threads=1` → auto_increment_test `autoincrement_pk_allocates_distinct_values` FAILED（`Plan error: Unsupported constraint: dialect-specific column options` 0A000，建表拒绝即计划点名的 RED 现场）；planner_test 单独跑 110 passed + `autoincrement_declaration_is_position_and_type_checked` FAILED（两形态均报 dialect-specific 文案）。
+2. **T5-a GREEN**：`cargo test --test planner_test -- --test-threads=1` → **112 passed 0 failed**（新增 2 用例绿；方言拒绝见证与 NULL/COMMENT 见证保持）。
+3. **T5-b RED**：`cargo test --lib -- catalog_row_auto_increment legacy_row_without_auto_increment -- --test-threads=1` → 编译失败 `E0609 no field auto_increment`（计划允许的 RED 形态）。
+4. **T5-b GREEN**：同过滤命令 → **2 passed 0 failed**（558 filtered）；`cargo test --test table_manager_test --test schema_persistence_test --test legacy_compat_test -- --test-threads=1` → **16/0、8/0、6/0**。
+5. **T5-c RED**：`cargo test --test auto_increment_test --test upsert_test -- --test-threads=1` → auto_increment_test 4 FAILED（分配断言：ids 落 NULL 无键行）；upsert_test `upsert_null_pk_slot_allocates_before_arbitration` FAILED（`SELECT id WHERE code=2` left Null）。
+6. **T5-c GREEN**：derive 修正后 `cargo test --test auto_increment_test …` → 4/0；S17 断言按执行依据修正后 upsert_test **33 passed 0 failed**；insert 族零回归一批 `--test insert_column_list_test --test insert_select_test --test subset_insert_test --test key_type_conformance_test --test write_type_conformance_test -- --test-threads=1` → **7/0、10/0、8/0、6/0、33/0**（InsertSelect 归一臂走同一通道的行为覆盖）。
+7. **T5-d RED**：`cargo test --test auto_increment_test dump_restore_preserves_autoincrement_marker -- --test-threads=1` → FAILED（dump 产物 `CREATE TABLE "t" ("id" INTEGER PRIMARY KEY, "b" TEXT);` 缺 AUTOINCREMENT）。
+8. **T5-d GREEN**：`cargo test --test auto_increment_test -- --test-threads=1` → 5/0（当时 5 用例）；`cargo test --test schema_persistence_test --test cli_session_test -- --test-threads=1` → **8/0、46/0**（`.schema` 复用同一渲染源零回归）。
+9. **受影响回归批（Iteration Plan 点名 17 目标，一批一次调用，`--test-threads=1`）**：`cargo test --test auto_increment_test --test planner_test --test upsert_test --test insert_column_list_test --test insert_select_test --test subset_insert_test --test key_type_conformance_test --test write_type_conformance_test --test alter_table_test --test table_manager_test --test schema_persistence_test --test legacy_compat_test --test catalog_durability_test --test decimal_blob_test --test constraint_enforcement_test --test default_declaration_test --test executor_test -- --test-threads=1` → cargo 退出 0，17 条 `test result:` 摘要全部 **0 failed**，合计 **331 passed**（16,5,4,26,8,14,39,7,10,8,16,112,8,6,6,33,13；无 FAILED 行）。该批之后仅 auto_increment_test 增补 1 用例（A4 回滚，test 文件局部），该目标以补跑结果为准：`cargo test --test auto_increment_test -- --test-threads=1` → **6 passed 0 failed**；其余 16 目标改动面未变化，批内结论沿用。
+10. **CLI 端到端（`cargo build --bin rtsql` 后 `target/debug/rtsql` 真实入口，断言退出码与输出文本）**：
+    - S11（`:memory:` 会话 4 语句 stdin 管道）：退出码 0，输出 `{"affected_rows":0} {"affected_rows":1} {"affected_rows":1} {"columns":["id"],"rows":[[1],[2]]}`。
+    - S12（`:memory:`：显式 10 → 再插 → 点查）：退出码 0，`{"rows":[[11]]}`。
+    - S14（one-shot 两形态）：两形态退出码均 3，stderr 含 `NON-INTEGER PRIMARY KEY` + `0A000` 与 `AUTOINCREMENT (INTEGER PRIMARY KEY columns only)` + `0A000`。
+    - S15（临时目录文件库两进程：`rtsql new` → 进程 1 会话建表插 2 行 EOF 退出 → 进程 2 会话再插 1 行 + 点查）：两进程退出码均 0，进程 2 输出 `{"rows":[[3]]}`。
+    - S27（进程 1 建自增表插 2 行 → `rtsql dump` 退出 0 且产物含 `CREATE TABLE "t" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "b" TEXT);` → `rtsql new` 第二库 → `rtsql restore <db2> -` stdin 管道退出 0 → 进程 3 向 db2 再插行点查）：退出码均 0，`{"rows":[[3]]}`（分配接续已提交最大 + 1）。
+
+### Acceptance 满足情况
+
+- A1（S11）✓ 用例 + CLI；A2（S12/S13）✓；A3（S14 顺序固定）✓ 用例 + CLI 两形态；A4（S15/S16 含回滚硬约束）✓ 两用例 + CLI；A5（S17 DO NOTHING/DO UPDATE 同面）✓；A6（S23 点名溢出 + 零副作用 + 不回绕）✓（边界值 i64::MAX 可分配，其后分配点名）；A7（S24 compat 读/跨重启 + S27 往返）✓（catalog 单测 2 例 + dump_restore 用例 + CLI）；A8（验证边界内 0 failed）✓（第 9、10 条）。
+
+### Persisted Evidence
+
+- none（Plan 设定；命令与结果如上，无白名单情形）。
+
+### Experience Candidates
+
+- None（本 Cycle 未发现 change 范围外的实质缺陷；沿用既有 Runbook 两件——`m19-batched-full-regression.md` 的串行分批纪律与 `in-process-reopen-testing.md` 的 close→reopen 夹具，均按配方一次成功，不构成新候选）。
+
+### 未解决问题
+
+- 无阻塞。待 Plan Review 独立核对完整 diff（Act 自检不能替代）。
 
 ## Plan Review
 

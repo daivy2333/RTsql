@@ -82,6 +82,17 @@ impl Executor for CreateTableExecutor {
             }
         };
 
+        // MS61 Iteration 001（T5-b/D6）：planner 位置校验保证 auto_increment_
+        // column 与 primary_key 相等；不等属内部一致性破坏，防御性点名。
+        if let Some(ai_col) = &node.auto_increment_column {
+            if node.primary_key.as_deref() != Some(ai_col.as_str()) {
+                return Err(StorageError::Internal(format!(
+                    "create_table: AUTOINCREMENT column '{}' is not the primary key",
+                    ai_col
+                )));
+            }
+        }
+
         // 调用 TableManager::create_table_with_constraints
         self.database
             .table_manager
@@ -90,6 +101,7 @@ impl Executor for CreateTableExecutor {
                 columns,
                 &pk,
                 node.primary_key.is_some(),
+                node.auto_increment_column.is_some(),
             )
             .await?;
 

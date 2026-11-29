@@ -888,6 +888,56 @@ fn test_create_table_dialect_specific_rejected() {
     }
 }
 
+/// MS61 Iteration 001（S14）：AUTOINCREMENT 位置/类型校验——顺序固定：
+/// `id TEXT PRIMARY KEY AUTOINCREMENT` 先落 PK 类型门（NON-INTEGER PRIMARY
+/// KEY），`id INT AUTOINCREMENT`（未声明 PK）报 AUTOINCREMENT
+/// (INTEGER PRIMARY KEY columns only)。
+#[test]
+fn autoincrement_declaration_is_position_and_type_checked() {
+    // 形态 1：TEXT PRIMARY KEY AUTOINCREMENT —— 类型门在前
+    let stmts = parse_sql("CREATE TABLE t (id TEXT PRIMARY KEY AUTOINCREMENT)").unwrap();
+    match PlanBuilder::new().build_plan(&stmts[0]) {
+        Err(e) => assert!(
+            e.to_string().contains("NON-INTEGER PRIMARY KEY"),
+            "TEXT PK + AUTOINCREMENT 必须先报 NON-INTEGER PRIMARY KEY，实际: {e}"
+        ),
+        Ok(plan) => panic!("Expected NON-INTEGER PRIMARY KEY rejection, got {:?}", plan),
+    }
+
+    // 形态 2：AUTOINCREMENT 列未声明 PRIMARY KEY —— 位置校验
+    let stmts = parse_sql("CREATE TABLE t (id INT AUTOINCREMENT)").unwrap();
+    match PlanBuilder::new().build_plan(&stmts[0]) {
+        Err(e) => assert!(
+            e.to_string()
+                .contains("AUTOINCREMENT (INTEGER PRIMARY KEY columns only)"),
+            "非 PK 列 AUTOINCREMENT 必须点名拒绝，实际: {e}"
+        ),
+        Ok(plan) => panic!("Expected AUTOINCREMENT position rejection, got {:?}", plan),
+    }
+}
+
+/// MS61 Iteration 001（R7 前半/S11）：AUTOINCREMENT PK 建表计划携带标记
+/// `CreateTableNode.auto_increment_column == Some(pk 列名)`。
+#[test]
+fn autoincrement_plan_carries_auto_increment_column() {
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT)";
+    let stmts = parse_sql(sql).unwrap();
+    let mut builder = PlanBuilder::new();
+    let plan = builder.build_plan(&stmts[0]).unwrap();
+
+    match plan {
+        PhysicalPlan::CreateTable(node) => {
+            assert_eq!(node.primary_key.as_deref(), Some("id"));
+            assert_eq!(
+                node.auto_increment_column.as_deref(),
+                Some("id"),
+                "plan must carry the AUTOINCREMENT pk marker"
+            );
+        }
+        other => panic!("Expected CreateTable, got {:?}", other),
+    }
+}
+
 /// MS23 1.1（Preserve 见证）：`NULL`/`COMMENT` 无语义期望选项维持忽略
 #[test]
 fn test_create_table_null_and_comment_options_still_ignored() {
