@@ -571,8 +571,9 @@ fn s7_sigterm_rolls_back_participants() {
     wait_until_lock_held(&dir.path().join("db/o.db"));
     std::thread::sleep(Duration::from_millis(300));
     let rc = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-    drop(stdin);
     assert_eq!(rc, 0, "kill(SIGTERM) failed");
+    // stdin 写端保持打开跨 kill 与 wait_cli（ISS49）：SIGTERM 是唯一退出刺激；
+    // 在此 drop 会引入并发 EOF 收尾刺激（exit 0），与信号路径竞态。
     let out = wait_cli(child);
     assert_eq!(
         out.code,

@@ -109,7 +109,51 @@ PASS（2026-11-29）。计划审查逐项通过：无 TBD/TODO（根因裁定、
 
 ## Act Response
 
-- Status: pending
+- Status: reported
+
+**实际改动**
+
+- `tests/group_tx_session_test.rs::s7_sigterm_rolls_back_participants`（唯一触及文件，+2/-1，`src/**` 零改动——D17 期望形态达成）：删除 `kill(SIGTERM)` 后立即的 `drop(stdin)`（原 :574，根因位），stdin 写端保持绑定至函数作用域尾——SIGTERM 到 `wait_cli(child)` 返回（子进程已收尸）期间子进程 stdin 写端保持打开，SIGTERM 成为唯一退出刺激（Risks 钉死语义）；新增 2 行注释在原 drop 位钉死「stdin 保持打开」意图与竞态机制（ISS49），防回归。:572 的 300ms sleep 保持原值未动（Forbidden：未作为修复机制加大）。断言面逐字不变（143 + 两文件重开无未提交写）；夹具助手与其余 7 例零改动。
+
+**与计划的偏差**
+
+1. lib 批命令笔误修正（非实质，等价调整）：Verification 表命令 `cargo test -j 2 --lib -- -- --test-threads=1` 双 `--` 分隔符使 libtest 将第二个 `--` 当作过滤器——实际运行结果 0 passed / 558 filtered out / 0.00s（零测试执行，判定无法满足）。等价修正为单 `--` 形式 `cargo test -j 2 --lib -- --test-threads=1` 重跑，通过条件（557/0/1）当场满足。同一验证目标、同一判定基线，仅命令语法修正。
+2. 无其他偏差。RED 现场按 First test 条款以现状确认代替重建：修复前首跑即失败（见验证记录），与在册不稳定证据一致。
+
+**自检发现与遗留**
+
+- 无 Critical / Important 问题。
+- Minor（范围外既有状态，报 Plan Review 知悉，不在本 Cycle 处置）：clippy all-targets 对未触及测试文件报告既有告警——`tests/join_reorder_test.rs` 3 条（lifetime 可省略 / contains 效率 / useless format!）、`tests/caller_operation_test.rs` 2 条（:16 `Write`、:18 `Child` unused import）。本 Cycle diff 仅 +2/-1 单测试文件，不可能引入他文件 unused import——先于本 Cycle 存在（004 交付态即含 caller_operation_test.rs），属 Excluded scope（其他测试泛化排查）与 Surgical Changes 范围外。触及文件 `tests/group_tx_session_test.rs` 自身 clippy 0 告警。
+
+**验证命令与实际结果**（全部串行：构建 `-j 2`、`--test-threads=1`）
+
+1. 现状确认（修复前，RED 重建豁免——在册证据 ISS48/ISS49 + 基点 3 跑 2 败）：`cargo test -j 2 --test group_tx_session_test s7_sigterm -- --test-threads=1` → **FAILED**，`assertion left == right failed: left: Some(0) right: Some(143)`，stderr 含 `uncommitted transaction was rolled back at exit`——与 004 定向审计在档失败形态逐字一致（EOF 收尾路径胜出），失败可复现当场确认。
+2. GREEN 判定（修复后，计划判定方式条款 N=10 逐次直跑）：
+
+   | 轮次 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+   |---|---|---|---|---|---|---|---|---|---|---|
+   | exit / result | 0 / 1 passed 0 failed | 0 / 1 passed | 0 / 1 passed | 0 / 1 passed | 0 / 1 passed | 0 / 1 passed | 0 / 1 passed | 0 / 1 passed | 0 / 1 passed | 0 / 1 passed |
+
+   **10/10 全绿**（单次 0.45–0.47s），无一次失败，无首跑失败复核情形。
+3. 全文件 + CLI 会话批：`cargo test -j 2 --test group_tx_session_test --test cli_session_test -- --test-threads=1` → group_tx_session **8 passed / 0 failed**（含 s7 两变体）、cli_session **46 passed / 0 failed**——MS58 会话/信号面零回退。
+4. lib 零回退：修正命令（见偏差 1）→ **557 passed / 0 failed / 1 ignored**（20.89s）——004 Act Response 最终态基线逐字一致。
+5. clippy 门：`cargo clippy -j 2 --offline --locked --all-targets --message-format=short` → 退出码 **0**；触及文件 grep 计数 **0** 告警；`pipeline.rs` 基线与 `query.rs:3890` 既有告警结论沿 004 Act Response 注明来源；范围外既有告警见自检 Minor。
+6. fmt 门：`rustfmt --check --edition 2021 --config skip_children=true tests/group_tx_session_test.rs` → 退出码 0，**0 差异**。
+7. 零触碰核查：`git status --short` → 仅 ` M tests/group_tx_session_test.rs`；`git diff --stat` → 1 file changed, +2/-1；`src/**` 无行。
+8. 残留检查：`grep -n 'TODO\|FIXME\|unimplemented' tests/group_tx_session_test.rs` → 无输出（exit 1）。
+
+**Acceptance 对照**
+
+1. s7 确定性：10/10 连续全绿，断言面与修复前逐字一致——达成（R15 / T15 / S21）。
+2. 回归面默认档：全文件 8/8 + CLI 46/46 + lib 557/0/1——零回退，达成。
+3. 保持面：`src/**` 零触碰（diffstat 见证）；MS58 合同由 143 断言与 cli_session_test 面见证——达成（D17）。
+4. 质量门：触及文件 clippy 0 告警 / fmt 0 差异 / 残留 grep 无输出——达成。
+
+**Persisted Evidence**：省略（Plan 既定 `none`，全部命令可低成本复现）。
+
+**Experience Candidates**：None。ISS49 已由 recorder 登记（`master` @ `7d5833b` 只读引用），本 Cycle 无新实质缺陷、无可登记的 Runbook 路径（一次性夹具修复 + 既有串行命令沿 Runbook/计划在册）。
+
+**未解决问题**：无阻塞。范围外既有 clippy 告警见自检 Minor，留 Plan Review 处置判断。
 
 ## Plan Review
 
