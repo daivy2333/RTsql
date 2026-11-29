@@ -1,7 +1,7 @@
 # Proposal: ms61-sql-declarations-and-system-tables
 
 - Milestone: MS61（`.agents/docs/milestones/MS61-sql-declarations-and-system-tables.md`，Status: ready）
-- Consumes: ISS50、ISS51、ISS52、ISS53、ISS54、ISS55、ISS56、I104、I105
+- Consumes: ISS50、ISS51、ISS52、ISS53、ISS54、ISS55、ISS56、ISS57、I104、I105
 - Branch: `changes/ms61-sql-declarations-and-system-tables`（基点 master 6e7884e）
 - Created: 2026-11-29（plan，autopilot goal 派发）
 
@@ -68,6 +68,10 @@ SELECT 项不含聚合的查询带 HAVING 子句时计划期点名拒绝，不�
 ### R15 非聚合查询 GROUP BY 点名拒绝（ISS56，2026-11-29 goal G2 增补）
 
 SELECT 项与 ORDER BY 键均不含聚合的查询带 GROUP BY 子句（含 `GROUP BY ALL`、限定键、子查询/CTAS/视图声明消费形态）时计划期点名拒绝，不再静默忽略返回未分组全行（ISS56 处置口径：「正确分组执行或点名拒绝，不得静默忽略」；裁定为拒绝，理由与被替代方案见 design D11——与 ISS54/D9 同成因裁定，`query.rs:1099-1102`「既有静默语义保持」注释随修复删除推翻）。聚合查询的 GROUP BY 既有通路零回归。非聚合分组/去重语义实现不做（「明确不做」）。
+
+### R16 AUTOINCREMENT 计数器溢出合同全形态落实（ISS57，2026-11-29 goal G2 增补）
+
+S23 的溢出合同（点名错误、分配失败、语句零副作用、不回绕为负、重启前后一致）在全部可达显式值形态下成立，含「显式 i64::MAX 为该表首个显式插入」形态——计数器尚未推导即遭遇 `explicit + 1` 溢出时置耗尽，其后自动分配点名 `AUTOINCREMENT counter overflow for table '<表名>'`（既有通道与文案；这是 design D7 合同与 `auto_increment_advance` 函数文档既有意图在 Unseeded 分支的落实）；既有 Ready 通路（显式 MAX-1 → 分配恰 MAX → 再分配报错）与分配成功路径不变。ISS57 处置口径：「越界分配必须点名溢出，不得错误写行」——目标行为已由 S23/D7 固定，本条是交付面缺陷（Iteration 001 引入，2026-11-29 Iteration 003 收尾 S23 场景行抓获）的修复映射，无新语义裁定。
 
 ## Goal 指令（流程性，无 task 行）
 

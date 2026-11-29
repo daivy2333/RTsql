@@ -71,6 +71,12 @@ MS61 建表声明可信与系统表可查询。需求、场景与目标行为见
 - 行为：S29 非聚合 GROUP BY 全形态（裸键/限定键/All/子查询/CTAS/视图声明消费、与 HAVING 并存）计划期点名拒绝；聚合 GROUP BY 既有面（含 `All` 全列键）零回归。非聚合分组语义实现不在本 task（design D11 被替代方案）。
 - Iteration: 006（执行顺序在 005 之后、003 之前）
 
+### T11 AUTOINCREMENT 显式 MAX 首插耗尽语义修正（R16/ISS57，goal G2 增补）
+
+- Targets: `src/storage/data/table_manager.rs::TableMeta::auto_increment_advance`（Unseeded 回落分支单点——`explicit.checked_add(1)` 为 `None` 时置 `AutoIncrementCounter::Exhausted` 并返回，替换 `:555-557` 的 `map_or` 派生值回退；HEAD `bb025ab` 行号）、`tests/auto_increment_test.rs`（新增「空树首插显式 MAX」用例）。
+- 行为：S23 溢出合同全形态成立——显式 i64::MAX 语句本身成功、其后自动分配点名 `AUTOINCREMENT counter overflow` 零副作用、重启前后一致；Ready 既有通路（MAX-1→MAX→再分配报错）与分配成功路径零回归（design D12）。
+- Iteration: 007（执行顺序在 006 之后、003 之前）
+
 ## Iteration Plan
 
 ### Iteration 000: 四种静默声明计划期点名拒绝
@@ -130,10 +136,20 @@ MS61 建表声明可信与系统表可查询。需求、场景与目标行为见
 - Non-goals: 非聚合分组/去重语义实现（design D11 被替代方案）。
 - 增补依据：ISS56（主仓库 `.agents/issues/ISS56-non-aggregate-group-by-silently-ignored.md`，goal G2 授权并入）；Cycle 见 `iterations/006-iss56-group-by-named-rejection/000-initial.md`。
 
+### Iteration 007: AUTOINCREMENT 显式 MAX 首插耗尽（ISS57 增补）
+
+- Tasks: T11
+- Depends on: Iteration 006（分支串行前置，无代码依赖——改动面单函数单分支在 table_manager.rs，与 001 分配通路同域但 001 已 accepted 交接，按增补路径新开、不并入已交接 Iteration）
+- Stable result: S23 溢出合同在全部可达显式值形态成立（含「空树首插显式 i64::MAX」）：显式语句成功、其后分配点名溢出零副作用、重启前后一致；ISS57 缺陷面闭合（条目关闭待 recorder 按用户指令执行）。
+- Verification boundary: 默认档定向——`tests/auto_increment_test.rs` 新增用例（RED→GREEN）+ 同文件既有 6 用例 + 受影响回归批（`--lib` + auto_increment_test + upsert_test + executor_test，一批一次调用、批内 `--test-threads=1`）；CLI 端到端不纳入本 Iteration 完成判据——S23 行的 CLI 判定由 003 恢复时承担（台账判定列不变），本 Iteration 的 lib 用例与 S23 同语义（点名/零副作用/重启一致），对应关系写入 Cycle 执行依据。
+- Diagnostic boundary: 失败排查限于 `auto_increment_advance` Unseeded 分支与 auto_increment_test 新用例；分配侧异常查 `auto_increment_allocate`（Preserve 不改）。
+- Non-goals: 分配成功路径与推导函数变更；计数器持久化；003 的全量重跑（恢复范围见 003 Review 后继条件）。
+- 增补依据：ISS57（主仓库 `.agents/issues/ISS57-autoincrement-explicit-max-first-insert-not-exhausted.md`，master `4e3b623`，goal G2 授权并入）；Cycle 见 `iterations/007-iss57-autoincrement-max-first-insert-exhaustion/000-initial.md`（2026-11-29 展开：Gate 2 PASS）。
+
 ### Iteration 003: 收尾回归
 
 - Tasks: T7
-- Depends on: Iteration 001, 002, 004, 005, 006
+- Depends on: Iteration 001, 002, 004, 005, 006, 007
 - Stable result: 全量分批回归 0 failed（M19 配方：批内 `--test-threads=1`、批间串行、逐批计数、覆盖对账），端到端场景表（proposal S1–S29 的 CLI 判定行）全部通过。
 - Verification boundary: **全量档**。分级理由：本 change 触及跨模块公共面——catalog 行格式新增尾段（数据格式）与 DDL 计划公共臂（公共规则›验证 预算情形 1），全量套件分批执行按 `.agents/runbooks/m19-batched-full-regression.md`；受影响回归集（新增测试与改动模块共享目标）先行。端到端单独成类：四条拒绝 + 自增重启链 + 系统表查询经 `rtsql` 二进制真实入口，断言退出码与输出文本。
 - Diagnostic boundary: 失败按批定位；批内失败先单独复核再整批复核（Runbook 失败处理）；与改动无关的失败不修，按纪律记录并停止。
@@ -163,6 +179,7 @@ MS61 建表声明可信与系统表可查询。需求、场景与目标行为见
 | R13 非聚合 HAVING 拒绝（ISS54 增补） | T8 | `tests/aggregate_test.rs::having_without_aggregates_is_named_rejected`（S25 RED；变更前 RED 已由 Plan 于 `3cce00b` CLI 实测） |
 | R14 GENERATED 计算列拒绝（ISS55 增补） | T9 | `tests/planner_test.rs::generated_computed_column_is_named_rejected`（S28 RED；变更前 RED 已由 Plan 于 `c47d5ed` CLI 实测） |
 | R15 非聚合 GROUP BY 拒绝（ISS56 增补） | T10 | `tests/aggregate_test.rs::group_by_without_aggregates_is_named_rejected`（S29 RED；变更前 RED 已由 Plan 于 `c47d5ed` CLI 实测） |
+| R16 AUTOINCREMENT 显式 MAX 首插耗尽（ISS57 增补） | T11 | `tests/auto_increment_test.rs::explicit_max_first_insert_exhausts_counter`（S23 Unseeded 形态 RED；变更前 RED 已由 003 CLI 双入口复现承载，`bb025ab`；CLI GREEN 判定由 003 恢复时 S23 行承担） |
 | G2 增补处置路径 | （流程） | tasks.md 增补路径 + 各 Cycle 停止条件；无代码先行测试 |
 
 First Test 名称在 Act 建立测试时可按文件内既有命名风格微调，映射关系不变即满足 RTM。
@@ -176,4 +193,5 @@ First Test 名称在 Act 建立测试时可按文件内既有命名风格微调�
 - Iteration 004（增补）：单点守卫 + 同域回归断言，改动面一个函数、验证面 aggregate 同域测试 + 一条 CLI 端到端；与 002 不合并（稳定结果不同——系统表读面 vs 缺陷拒绝面）且满足「现有执行依据不能覆盖」（ISS54 在本 change 计划时不存在，无既有 repair item 可承载）。
 - Iteration 005（增补）：单臂单点 + 四形态断言，验证面 planner 同域 + 已落地拒绝面回归批；与 004 不合并（缺陷对象不同——GENERATED 声明面 vs HAVING 子句面，稳定结果各自可验收），不并入 001（AUTOINCREMENT 消费臂已 accepted 交接，同函数不同臂的两轮返工违反「已交接 Cycle 不改写」）。
 - Iteration 006（增补）：守卫块增项 + 孤儿清理，验证面 aggregate 同域 + 聚合对照；与 004 同成因面但缺陷对象不同（GROUP BY vs HAVING）、执行顺序在 005 后，不并轮（各自独立 RED 与验收，004 执行依据已交接不得扩写）；与 002 不合并（稳定结果不同）。
-- 首个 Iteration 不承载整个 change（Map 六轮）；每 task 只归属一个 Iteration；依赖只指向同或更早 Iteration。执行顺序：000 → 001 → 002 → 004 → 005 → 006 → 003（003 收尾全量保持最后；编号是依赖顺序，004–006 为增补插入）。
+- Iteration 007（增补）：单函数单分支语义修正 + 单用例 + 同域回归批，稳定结果一句可验收（S23 合同全形态成立）；与 001 不合并（001 已 accepted 交接，同域缺陷按增补路径处理——「已交接 Cycle 不改写」）；与 003 不合并（003 纯验证轮全量档、007 缺陷修复轮默认档，档位与稳定结果不同）。
+- 首个 Iteration 不承载整个 change（Map 七轮）；每 task 只归属一个 Iteration；依赖只指向同或更早 Iteration。执行顺序：000 → 001 → 002 → 004 → 005 → 006 → 007 → 003（003 收尾全量保持最后；编号是依赖顺序，004–007 为增补插入）。
