@@ -17,9 +17,11 @@
 //!   R1/S2 约束错误沿用单库保证   attached_defaults_constraints_and_indexes
 //!        多行语句前行写入后行失败的回滚  attached_multi_row_failure_rolls_back_target
 //!   R2/S1 后续失败保留此前提交   independent_file_commits_survive_later_error
-//!   R3/S1 显式事务中拒绝附加写   attached_dml_in_active_tx_rejected_and_main_rolled_back
+//!   R3/S1 显式事务附加写参与开启与读己之写 attached_dml_in_active_tx_reads_own_writes_and_rolls_back_at_exit
+//!   R3/S6 lib 事务面参与与回滚   in_tx_attached_write_participates_reads_own_writes_rolls_back
+//!   R3/S6 RC 参与快照读己之写（D10 固化） rc_reads_own_writes_via_participant_snapshot
 //!   R3/S2 只读会话拒绝附加写     readonly_attached_dml_rejected
-//!   R3/R4 SQLSTATE 断言（0A000/25006）  routed_write_rejections_carry_sqlstate
+//!   R3/R4 SQLSTATE 断言（25006）  routed_write_rejections_carry_sqlstate
 //!   R4    DDL/CTAS 附加目标拒绝  existing_attached_ddl_and_ctas_rejections
 //!   R4/S6 名字与未命中           routing_names_and_zero_match
 //!   R5/S3 后续 SQL 错误仍关闭    attached_close_after_fail_fast
@@ -383,32 +385,48 @@ fn independent_file_commits_survive_later_error() {
 // R3 — explicit transaction / read-only boundaries
 // ---------------------------------------------------------------------------
 
-/// R3/S1：显式 BEGIN 会话内附加库写入点名拒绝（0A000），附加库不变，
-/// 主库未提交修改经既有错误收口回滚。
+/// R3/S1：显式 BEGIN 会话内附加库写入参与开启（0A000 拒绝面解除）——附加
+/// 目标语句成功，同事务后续 SELECT 读己之写；不提交结束 → 退出回滚丢弃
+/// 两文件写入（stderr 沿既有收尾文案）。
 #[test]
-fn attached_dml_in_active_tx_rejected_and_main_rolled_back() {
+fn attached_dml_in_active_tx_reads_own_writes_and_rolls_back_at_exit() {
     let dir = cross_db_fixture();
 
-    for attached_sql in [
-        "INSERT INTO o.u VALUES (5, 'z')",
-        "INSERT INTO o.u VALUES (5, 'z') ON CONFLICT (id) DO NOTHING",
-        "REPLACE INTO o.u VALUES (5, 'z')",
-        "UPDATE o.u SET tag = 'q' WHERE id = 1",
-        "DELETE FROM o.u WHERE id = 9",
-    ] {
-        let sql = format!("ATTACH 'o' AS o; BEGIN; INSERT INTO t VALUES (3, 'c'); {attached_sql}");
-        let out = run_cli(dir.path(), &["app", &sql]);
-        assert_failure(&out, 3, "inside a transaction", "attached write in tx");
-    }
+    let out = run_cli(
+        dir.path(),
+        &[
+            "app",
+            "ATTACH 'o' AS o; BEGIN; INSERT INTO t VALUES (3, 'c'); \
+             INSERT INTO o.u VALUES (5, 'z'); \
+             SELECT tag FROM o.u WHERE id = 5",
+        ],
+    );
+    assert_eq!(
+        out.code,
+        Some(0),
+        "attached write in explicit tx must participate: {}",
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("uncommitted transaction was rolled back at exit"),
+        "exit rollback notice expected, stderr: {}",
+        out.stderr
+    );
+    assert_rows(&out, r#""rows":[["z"]]"#, "read own write in tx");
 
-    // 主库事务已回滚、附加库未被写入。
+    // 未提交结束 → 退出回滚：两文件的写入均丢弃。
     let main_t = run_cli(dir.path(), &["app", "SELECT * FROM t ORDER BY id"]);
-    assert_rows(&main_t, r#""rows":[[1,"a"],[2,"b"]]"#, "main rolled back");
+    assert_rows(
+        &main_t,
+        r#""rows":[[1,"a"],[2,"b"]]"#,
+        "main write discarded",
+    );
     let o_u = run_cli(dir.path(), &["o", "SELECT * FROM u ORDER BY id"]);
     assert_rows(
         &o_u,
         r#""rows":[[1,"x"],[9,"y"]]"#,
-        "attached unchanged in tx",
+        "attached write discarded at exit",
     );
 }
 
@@ -926,9 +944,11 @@ async fn attached_commit_checkpoint_failure_preserves_data() {
     reopened.close().await.unwrap();
 }
 
-/// R3/R4（Plan Review F3）：routed 拒绝面直接断言 SQLSTATE——显式事务内
-/// 附加写 0A000（先于执行器构造）、只读会话 25006（含显式事务形态，只读
-/// 优先于附加写拒绝）；主库事务 + 附加源 SELECT 成功的既有组合保持。
+/// R3/R4（Plan Review F3）：routed 拒绝面直接断言 SQLSTATE——只读会话
+/// 25006（含显式事务形态，只读优先于附加写参与开启）；主库事务 + 附加源
+/// SELECT 成功的既有组合保持。显式事务内附加写的 0A000 拒绝面已随
+/// MS60 Iter003（R3 行为变更本体）解除——成功路径与读己之写见
+/// `in_tx_attached_write_participates_reads_own_writes_rolls_back`。
 #[tokio::test]
 async fn routed_write_rejections_carry_sqlstate() {
     let dir = tempdir().unwrap();
@@ -971,22 +991,6 @@ async fn routed_write_rejections_carry_sqlstate() {
         dbs.insert("o".to_string(), other.clone());
         let route = AttachRoute::new(dbs);
 
-        // 显式事务 + 附加写 → 0A000。
-        let tx = main.begin().await.unwrap();
-        let (plan, routed) = routed_plan(&main, &route, "INSERT INTO o.u VALUES (5, 'z')").await;
-        let resp = to_response(execute_stage_in_tx_routed(&main, plan, tx.id(), &routed).await);
-        match resp {
-            Response::Error { message, sqlstate } => {
-                assert_eq!(sqlstate.as_deref(), Some("0A000"), "sqlstate: {message}");
-                assert!(
-                    message.contains("transaction") && message.contains("o.u"),
-                    "rejection must name the transaction boundary and target, got: {message}"
-                );
-            }
-            other => panic!("expected Error in explicit tx, got {other:?}"),
-        }
-        main.rollback(tx).await.unwrap();
-
         // 主库事务 + 附加源 SELECT 成功（既有组合保持）。
         let tx = main.begin().await.unwrap();
         let (plan, routed) = routed_plan(&main, &route, "SELECT id FROM o.u").await;
@@ -1028,7 +1032,7 @@ async fn routed_write_rejections_carry_sqlstate() {
         other => panic!("expected readonly Error, got {other:?}"),
     }
 
-    // 只读 + 显式事务形态 → 25006 优先于附加写 0A000。
+    // 只读 + 显式事务形态 → 25006 优先于附加写参与开启（只读先于参与判定）。
     let tx = ro.begin().await.unwrap();
     let (plan, routed) = routed_plan(&ro, &route, "DELETE FROM o.u WHERE id = 1").await;
     let resp = to_response(execute_stage_in_tx_routed(&ro, plan, tx.id(), &routed).await);
@@ -1046,6 +1050,201 @@ async fn routed_write_rejections_carry_sqlstate() {
     drop(route);
     drop(other);
     drop(ro);
+}
+
+/// R3/S6（lib 形态）：显式事务附加写参与开启——路由 INSERT 成功，同事务
+/// 路由 SELECT 读己之写；`Database::rollback` 后重开两文件均不可见。
+#[tokio::test]
+async fn in_tx_attached_write_participates_reads_own_writes_rolls_back() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.db");
+    let other_path = dir.path().join("other.db");
+
+    // 种子块作用域：实例 drop 释放文件锁后才能重开。
+    {
+        let other = Database::open(&other_path).await.unwrap();
+        assert_ok(
+            to_response(
+                other
+                    .execute_sql("CREATE TABLE u (id INT PRIMARY KEY, tag VARCHAR)")
+                    .await,
+            ),
+            "create attached u",
+        );
+        assert_ok(
+            to_response(other.execute_sql("INSERT INTO u VALUES (1, 'x')").await),
+            "seed u",
+        );
+        other.checkpoint().await.unwrap();
+        other.close().await.unwrap();
+    }
+
+    // 主库（rw）段块作用域：主库注册表持有附加库 Arc 克隆，实例与注册表随
+    // 块一起释放文件锁后才能重开（close 只落盘不释放锁，先例
+    // `routed_write_rejections_carry_sqlstate`）。
+    {
+        let main = Database::open(&main_path).await.unwrap();
+        assert_ok(
+            to_response(
+                main.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+                    .await,
+            ),
+            "create main t",
+        );
+        let other = Arc::new(Database::open(&other_path).await.unwrap());
+        let mut dbs = HashMap::new();
+        dbs.insert("o".to_string(), other.clone());
+        let route = AttachRoute::new(dbs);
+
+        let tx = main.begin().await.unwrap();
+        // 附加写目标参与开启：INSERT 成功（0A000 拒绝面解除）。
+        let (plan, routed) = routed_plan(&main, &route, "INSERT INTO o.u VALUES (5, 'z')").await;
+        assert_ok(
+            to_response(execute_stage_in_tx_routed(&main, plan, tx.id(), &routed).await),
+            "in-tx attached insert",
+        );
+        // 读己之写：同逻辑事务路由 SELECT 可见本事务写入。
+        let (plan, routed) = routed_plan(&main, &route, "SELECT tag FROM o.u WHERE id = 5").await;
+        match to_response(execute_stage_in_tx_routed(&main, plan, tx.id(), &routed).await) {
+            Response::QueryResult { rows } => assert_eq!(
+                rows,
+                vec![vec![serde_json::json!("z")]],
+                "read own write in explicit tx"
+            ),
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+        main.rollback(tx).await.unwrap();
+
+        drop(route);
+        drop(other);
+        main.close().await.unwrap();
+    }
+
+    // 重开两文件：回滚丢弃参与写入。
+    let reopened_main = Database::open(&main_path).await.unwrap();
+    assert_eq!(
+        query(&reopened_main, "SELECT id FROM t").await,
+        Vec::<Vec<serde_json::Value>>::new(),
+        "main rollback discards in-tx write"
+    );
+    reopened_main.close().await.unwrap();
+    let reopened_other = Database::open(&other_path).await.unwrap();
+    assert_eq!(
+        query(&reopened_other, "SELECT id, tag FROM u ORDER BY id").await,
+        vec![vec![serde_json::json!(1), serde_json::json!("x")]],
+        "participant rollback discards attached write"
+    );
+    reopened_other.close().await.unwrap();
+}
+
+/// R3/S6 RC 见证（D10 固化）：主库与附加库均为 ReadCommitted——参与库
+/// 快照必须取附加库自身 `statement_snapshot`（参与 tx id 读者），读己之写
+/// 成立；主库快照穿线（主 tx id 读者）下该断言必然失败。
+#[tokio::test]
+async fn rc_reads_own_writes_via_participant_snapshot() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.db");
+    let other_path = dir.path().join("other.db");
+
+    {
+        let other = Database::open_with_isolation(&other_path, IsolationLevel::ReadCommitted)
+            .await
+            .unwrap();
+        assert_ok(
+            to_response(
+                other
+                    .execute_sql("CREATE TABLE u (id INT PRIMARY KEY, tag VARCHAR)")
+                    .await,
+            ),
+            "create attached u",
+        );
+        assert_ok(
+            to_response(other.execute_sql("INSERT INTO u VALUES (1, 'x')").await),
+            "seed u",
+        );
+        other.checkpoint().await.unwrap();
+        other.close().await.unwrap();
+    }
+
+    // 主库（rw）段块作用域：实例与主库注册表随块一起释放文件锁后才能重开。
+    {
+        let main = Database::open_with_isolation(&main_path, IsolationLevel::ReadCommitted)
+            .await
+            .unwrap();
+        assert_ok(
+            to_response(
+                main.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+                    .await,
+            ),
+            "create main t",
+        );
+        // 主库预耗两个事务 id（begin + rollback 两轮），保证主 tx id 与参与
+        // tx id 数值分离——快照读者身份的判定区分度不依赖分配器巧合。
+        for round in 0..2 {
+            let throwaway = main.begin().await.unwrap();
+            assert_ok(
+                to_response(
+                    main.execute_in_tx(
+                        &format!("INSERT INTO t VALUES ({})", 10 + round),
+                        &throwaway,
+                    )
+                    .await,
+                ),
+                "throwaway insert",
+            );
+            main.rollback(throwaway).await.unwrap();
+        }
+        let other = Arc::new(
+            Database::open_with_isolation(&other_path, IsolationLevel::ReadCommitted)
+                .await
+                .unwrap(),
+        );
+        let mut dbs = HashMap::new();
+        dbs.insert("o".to_string(), other.clone());
+        let route = AttachRoute::new(dbs);
+
+        let tx = main.begin().await.unwrap();
+        let (plan, routed) = routed_plan(&main, &route, "INSERT INTO o.u VALUES (5, 'z')").await;
+        assert_ok(
+            to_response(execute_stage_in_tx_routed(&main, plan, tx.id(), &routed).await),
+            "in-tx attached insert (RC)",
+        );
+        // 参与事务落在附加库自身事务管理器（per-file tx-id 空间）。
+        let active = other.transaction_manager.active_transactions().await;
+        assert_eq!(
+            active.len(),
+            1,
+            "participant tx must live in the attached file's own manager"
+        );
+        assert_ne!(
+            active[0],
+            tx.id(),
+            "participant tx id must differ from the main tx id (D10 witness precondition)"
+        );
+        // RC 读己之写：参与库快照（参与 tx id 读者）下本事务写入可见。
+        let (plan, routed) = routed_plan(&main, &route, "SELECT tag FROM o.u WHERE id = 5").await;
+        match to_response(execute_stage_in_tx_routed(&main, plan, tx.id(), &routed).await) {
+            Response::QueryResult { rows } => assert_eq!(
+                rows,
+                vec![vec![serde_json::json!("z")]],
+                "RC read own write via participant snapshot"
+            ),
+            other => panic!("expected QueryResult, got {other:?}"),
+        }
+        main.rollback(tx).await.unwrap();
+
+        drop(route);
+        drop(other);
+        main.close().await.unwrap();
+    }
+
+    let reopened_other = Database::open(&other_path).await.unwrap();
+    assert_eq!(
+        query(&reopened_other, "SELECT id, tag FROM u ORDER BY id").await,
+        vec![vec![serde_json::json!(1), serde_json::json!("x")]],
+        "RC participant rollback discards attached write"
+    );
+    reopened_other.close().await.unwrap();
 }
 
 /// R5/A5 运行形态组合：`:memory:` 主库经 ATTACH 路由写文件附加库，

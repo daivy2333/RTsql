@@ -139,8 +139,10 @@ fn wal_channel(member: &GroupMember) -> Result<Arc<WALBuffer>, GroupCommitError>
 }
 
 /// 单成员既有中止路径（`Database::rollback` 的解析同型：按该库
-/// `tx_version_tables` 解析表元数据后 `abort_by_id`）。
-async fn abort_member(member: &GroupMember) {
+/// `tx_version_tables` 解析表元数据后 `abort_by_id`）。MS60 Iter003（T9）
+/// pub(crate)：组回滚分流（`Database::rollback`）复用同一既有中止路径，
+/// 语义与签名不变。
+pub(crate) async fn abort_member(member: &GroupMember) {
     let mut tables = HashMap::new();
     for name in member
         .db

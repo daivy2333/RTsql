@@ -572,10 +572,11 @@ fn readonly_insert_select_rejected_before_source_evaluation() {
     );
 }
 
-/// R3：显式事务内附加目标 INSERT SELECT 点名拒绝（0A000 面），先于源求值
-/// 与目标 begin——会话事务沿既有失败收口回滚，主库未提交修改撤销。
+/// R3：显式事务内附加目标 INSERT SELECT 参与开启（0A000 拒绝面随
+/// MS60 Iter003 R3 行为变更解除）——源求值照常、目标文件参与事务开启，
+/// 同事务 SELECT 读己之写；不提交结束 → 退出回滚丢弃两文件写入。
 #[test]
-fn attached_target_insert_select_in_tx_rejected() {
+fn attached_target_insert_select_in_tx_participates_and_rolls_back_at_exit() {
     let dir = is_fixture();
 
     let out = run_cli(
@@ -583,20 +584,27 @@ fn attached_target_insert_select_in_tx_rejected() {
         &[
             "app",
             "ATTACH 'o' AS o; BEGIN; INSERT INTO t VALUES (3, 'c'); \
-             INSERT INTO o.dst SELECT id, tag FROM o.u",
+             INSERT INTO o.dst SELECT id, tag FROM o.u; \
+             SELECT COUNT(*) FROM o.dst",
         ],
     );
-    assert_failure(&out, 3, "inside a transaction", "attached target in tx");
+    assert_eq!(
+        out.code,
+        Some(0),
+        "attached-target INSERT SELECT in tx must participate: {}",
+        out.stderr
+    );
+    assert_rows(&out, r#""rows":[[2]]"#, "read own write (INSERT SELECT)");
 
-    // 主库事务已回滚、附加库目标未被写入。
+    // 未提交结束 → 退出回滚：主库与附加目标写入均丢弃。
     let main_t = run_cli(dir.path(), &["app", "SELECT * FROM t ORDER BY id"]);
     assert_rows(
         &main_t,
         r#""rows":[[1,"a"],[2,"b"]]"#,
-        "main tx rolled back",
+        "main tx rolled back at exit",
     );
     let dst = run_cli(dir.path(), &["o", "SELECT COUNT(*) FROM dst"]);
-    assert_rows(&dst, r#""rows":[[0]]"#, "attached target untouched in tx");
+    assert_rows(&dst, r#""rows":[[0]]"#, "attached target discarded at exit");
 }
 
 // ---------------------------------------------------------------------------
