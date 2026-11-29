@@ -156,9 +156,109 @@ Gate 2 全部 PASS（2026-11-29）：Step 5 审查逐项通过（无 TBD/TODO；
 
 ## Act Response
 
-- Status: reported（待 act 执行）
+- Status: blocked
 
-（act 填写）
+**阻塞交接（T7-b / S23 行 / Gate 4，2026-11-29，HEAD `6857ee3`）**
+
+- **发现位置**：T7-b S23（R8：计数器越过 i64 上界的分配）当轮 CLI 判定，Gate 4 验证失败。T7-a、T7-c 已完成，T7-b 完成 28/29 行，S23 一行失败 ⇒ 按 Task Definition 失败含义（「观察与判定不符即回归或台账有误 → 阻塞交接」）与 Invariants（「无产品代码变更：失败不修」「发现新的实质缺陷不就地修复」）阻塞，不就地修复。
+- **Plan 预期**：文件库两进程——进程 1 建自增表 + `INSERT INTO t VALUES (9223372036854775807,'x')` + `INSERT INTO t(b) VALUES('y')`，第三条报 `AUTOINCREMENT counter overflow for table 't'`、EXIT=3（前两条已提交）；进程 2 `SELECT COUNT(*) FROM t` = [[1]]（proposal S23：点名错误、分配失败、语句零副作用、不回绕为负；design D7：显式值 v 采纳且 next = max(next, v+1)，越过 i64::MAX 点名错误）。
+- **实际观察**（同一确定性形态复现两次，非偶发，无需复核）：
+  1. 文件库会话（`/tmp/ms61_cli_s23`）：三条语句全部成功 EXIT=0（第三条 `{"affected_rows":1}`）；进程 2 `SELECT id, b FROM t ORDER BY id` = `[[1,"y"],[9223372036854775807,"x"]]`，`SELECT COUNT(*) FROM t` = [[2]]——越过上界的分配**成功写行**（分配 id=1），无点名错误。
+  2. `:memory:` one-shot 同字面复现：第三条 affected 1、SELECT 全表 = `[[9223372036854775807,"x"],[1,"y"]]` EXIT=0。
+  3. 对照（单元用例路径）：先插显式 `9223372036854775806` 再分配——分配恰得 i64::MAX，**其后**分配报 `AUTOINCREMENT counter overflow for table 't'` EXIT=3（CLI one-shot 实测，与 `tests/auto_increment_test.rs::autoincrement_counter_overflow_is_named_error` 断言一致；该用例在全量批 B01 6/0 GREEN）——计数器机制经 Ready 路径工作正常，缺陷只在「显式 i64::MAX 为首次显式插入」这一路径。
+- **诊断读码（供 Plan，非结论）**：`src/storage/data/table_manager.rs` `TableMeta::auto_increment_assign` 的 `Value::Int(v)` 臂在语句写入前调用 `auto_increment_advance`（分配先于写行，函数文档亦然）；`auto_increment_advance` 的 Unseeded 分支先 `auto_increment_derive()`（此刻树尚无本语句行 ⇒ 空树 ⇒ `Some(1)`），随后 `let next = explicit.checked_add(1).map_or(next, |c| c.max(next));`——`explicit = i64::MAX` 时 `checked_add` 为 `None`，`map_or` 回退到派生值 1 并置 `Ready(1)`，而**未**置 `Exhausted`。同一函数的 Ready 快速路径分支对溢出正确置 `Exhausted`（`else { *unit = Exhausted }`），doc 注释明文「`explicit + 1` 溢出即耗尽」——Unseeded 派生分支未落实该意图。后果还有**重启不一致**：原进程计数器 Ready(1) 链继续分配 2,3,…；新进程推导（树含 MAX）⇒ Exhausted ⇒ 全部后续分配报错。
+- **影响与分类**：本 change 自身足迹（Iteration 001 / T5 / D7 面）的实质缺陷——单元套件未覆盖「显式 i64::MAX 先于任何分配」路径，收尾 CLI 行首次端到端命中；非老行为回归（AUTOINCREMENT 为本 change 新增）。不属台账有误（命令字面按 Plan Context 原样执行，proposal S23 判定列与 D7 合同一致）。按 goal G2 路径处置：由 experience-recorder 登记 Issue 后在本 change 增补 Iteration 修复（见 Experience Candidates）；修复后需重跑 S23 行（当轮）+ 受影响回归批（auto_increment_test 同域）。
+- **任务清单状态**：T7-a 完成（A1 全部成立，见下）；T7-b 部分完成（28/29 行通过，S23 失败）；T7-c 完成（四项核对成立，见下）。无未开始任务。
+- **工作区状态**：`src/`、`tests/` 零改动（git status 干净，本 Cycle 唯一写入 = 本文件 Act Response）；已通过 Gate：T7-a 的 Gate 3/4、T7-c 的 Gate 3/4；T7-b 的 Gate 4 在 S23 行失败。
+- **恢复条件**：用户裁定按 G2 路径推进（recorder 登记 Issue → plan 增补 Iteration → act 修复），或给出其他处置指令；本 Cycle 的 S23 行在修复 Iteration 落地后重跑收口。
+
+**实际改动**
+
+- 无。产品代码与测试文件零改动（T7 纯验证轮）；本 Cycle 唯一文件写入为本 Act Response。
+
+**T7-a 全量分批回归（A1 成立）**
+
+- 配方：M19（`.agents/runbooks/m19-batched-full-regression.md`）+ 等分规则 N=182 ⇒ B=16，前 10 批各 11 文件、后 6 批各 12 文件，B00 = `--lib --bins`，共 17 批；批内 `--test-threads=1`、批间严格串行、`CARGO_BUILD_JOBS=2`（沿 2026-11-17 实例环境：32 CPU / 7.6GiB）、`CARGO_TERM_COLOR=never`；每批一次独立 `cargo test` 调用；计数读法 `^test result: `（冒号后恰一空格）。
+- 批次表（每批 cargo 退出码 0；目标列表为执行时 `ls tests/*.rs | sort` 字典序切片，序号为清单行号）：
+
+| 批 | 目标 | 退出码 | passed | failed | ignored |
+|---|---|---|---|---|---|
+| B00 | `--lib --bins`（lib 560 + bin 0） | 0 | 560 | 0 | 1 |
+| B01 | 序 1–11（aggregate_extension_test…busy_timeout_test） | 0 | 157 | 0 | 0 |
+| B02 | 序 12–22（cache_perf_test…checkpoint_test） | 0 | 71 | 0 | 0 |
+| B03 | 序 23–33（cli_main_profiling_test…crypto_off_build_test；含 cli_test 162 passed / 2 ignored） | 0 | 310 | 0 | 2 |
+| B04 | 序 34–44（ctas_test…decimal_blob_test；decimal_blob = 8） | 0 | 119 | 0 | 0 |
+| B05 | 序 45–55（default_declaration_test…drop_table_free_test） | 0 | 109 | 0 | 0 |
+| B06 | 序 56–66（e2e_test…gc_test） | 0 | 190 | 0 | 0 |
+| B07 | 序 67–77（group_by_expr_test…index_page_ownership_test） | 0 | 73 | 0 | 0 |
+| B08 | 序 78–88（index_range_routing_test…keyless_eq_routing_test） | 0 | 103 | 0 | 0 |
+| B09 | 序 89–99（keyless_row_test…nested_loop_join_test） | 0 | 74 | 0 | 0 |
+| B10 | 序 100–110（network_protocol_test…pg_messages_test） | 0 | 128 | 0 | 0 |
+| B11 | 序 111–122（pg_protocol_test…query_memory_test；planner_test = 113） | 0 | 242 | 0 | 0 |
+| B12 | 序 123–134（readonly_session_test…runtime_test） | 0 | 75 | 0 | 0 |
+| B13 | 序 135–146（scalar_function_test…sort_test） | 0 | 172 | 0 | 0 |
+| B14 | 序 147–158（sql_differential_test…system_table_test；system_table_test = 6） | 0 | 156 | 0 | 0 |
+| B15 | 序 159–170（table_alias_resolution_test…version_chain_test；table_alias_resolution = 19、upsert = 33） | 0 | 163 | 0 | 0 |
+| B16 | 序 171–182（view_test…write_type_conformance_test） | 0 | 98 | 0 | 0 |
+
+- **批次目标配对（机械核实，判定依据）**：各批 `.out` 内 `Running` 行与 `test result:` 行逐一配对（awk 单步管道），实际切片与等分规则完全一致——B00=lib+main.rs；B01=序1–11（aggregate_extension 40、aggregate_output_shape 8、aggregate 21、alter_table 16、attach_session 11、auto_increment 6、btree_merge 10、btree_scale 5、btree_split 12、btree 10、busy_timeout 18）；B02=序12–22（1/11/7/5/4/9/11/6/9/6/2）；B03=序23–33（10/46/162+2ig/7/6/10/3/26/19/21/0）；B04=序34–44（17/14/8/8/19/16/3/6/11/9/8，decimal_blob=8）；B05=序45–55（14/5/26/8/10/14/6/3/6/11/6）；B06=序56–66（27/15/39/10/21/24/14/4/12/11/13）；B07=序67–77（12/10/5/7/8/3/12/7/3/1/5）；B08=序78–88（7/7/5/7/10/9/19/8/9/8/14）；B09=序89–99（4/16/5/15/1/1/3/4/5/11/9）；B10=序100–110（5/0/9/7/16/27/28/6/10/6/14）；B11=序111–122（11/17/7/4/planner 113/23/3/14/16/6/16/12）；B12=序123–134（15/6/6/3/3/4/3/5/2/9/16/3）；B13=序135–146（32/16/8/3/27/12/6/17/7/21/15/8）；B14=序147–158（10/9/21/12/8/6/5/25/46/6/2/system_table 6）；B15=序159–170（table_alias 19/6/12/7/21/17/1/14/11/upsert 33/19/3）；B16=序171–182（19/5/11/5/4/2/14/7/4/3/11/13）。
+- 汇总：**17 批全部退出码 0、failed 全 0**；passed 合计 **2800**、failed **0**、ignored **3**；`test result:` 行合计 **184** = 183 目标（182 文件 + lib + bin）+ 1（B00 一批两行）——双口径：**183 个测试目标 / 184 条摘要行**。
+- 覆盖对账：missing **0** / extra **0** / duplicate **0**——各批 `Running` 行合并恰为 182 文件各一次 + `unittests src/lib.rs` + `unittests src/main.rs`，与执行时清单 diff 为空；执行前后 `ls tests/*.rs | sort` diff 为空（清单未漂移）。
+- ignored 归因（预期 2、实际 3，记录不判失败）：cli_test.rs 2 例 = 长期 `#[ignore]` 校准/诊断用例 `calibration_recovery_time`、`diagnostic_wal_parse`（与历次全量一致，B03 摘要 162 passed / 2 ignored）；第 3 例为 lib 单测 `storage::file_storage::tests::contiguous_dirty_page_write_measure`（B00）——由基点祖先提交 `99c98a9` 引入（`git merge-base --is-ancestor` 核实），属参考基线漂移，非本 change 足迹。
+- 差额归因（M19 基线失效处理）：runbook 最近全量实例（2026-11-17 ms52）未记录 passed 总数且对本分支已陈旧，不作通过判据；以分支基点 `6e7884e` 逐文件计数归因——planner_test 107→113（+6）、aggregate_test 19→21（+2，004/006 各 +1）、upsert_test 32→33（+1，S17）、decimal_blob_test 8→8（0，断言改写）、table_alias_resolution_test 19→19（0，断言更新）、新增 auto_increment_test +6、新增 system_table_test +6，合计 **+21 用例**，与「本 change 测试足迹」一致。
+- RTM 首测 GREEN（全量批实测）：aggregate_extension_test 40/0（R1）、planner_test 113/0（R2/R3/R4/R14）、decimal_blob_test 8/0（R5/R6）、auto_increment_test 6/0（R7/R8/R9）、system_table_test 6/0（R10/R11/R12）、aggregate_test 21/0（R13/R15）；R1–R15 的 15 个 First Test 函数名逐一 grep 在位。失败批处置：无（无一批复核）。
+
+**T7-b S1–S29 逐行判定（28/29 通过；S23 阻塞）**
+
+- 沿用行（18 行，来源与覆盖未变化依据经本轮 git 只读核对成立，不重跑）：
+  - S1、S3（000/001-rework `3cce00b`）：`git log 3cce00b..HEAD -- src/parser/planner/aggregate.rs` 为空——OVER 两检查点（:152 聚合引用臂、:763 入口）其后零触碰。
+  - S4（SERIAL）、S7（TEMP）、S9/S10（NON-INTEGER PK 门）（`3cce00b`）：`git diff 3cce00b..HEAD -- ddl_dml.rs` 全 diff 中 SERIAL/TEMPORARY/NON-INTEGER 关键字仅命中 001 新增的一条注释行（AUTOINCREMENT 门说明），三个拒绝臂行为行零触碰。
+  - S5/S6（IDENTITY 两文案）、S28（计算列四形态）（005）：`git log 7d850c9..HEAD -- ddl_dml.rs` 为空——Generated 臂其后零触碰；文案逐字节在位（:1203/:1208/:1197/:1215）。**指针更正（非实质）**：Plan Context 台账写「005（`eddf506`）」——`eddf506` 实为 004 Review 提交（005 Act 起点前 HEAD），S28 判定证据的交付提交为 005 Act `7d850c9`；两锚点下「覆盖未变化」均成立。
+  - S11/S12/S14/S15（001 `c47d5ed`）：`git diff --stat c47d5ed..HEAD -- src/executor/insert.rs src/executor/upsert.rs src/storage/data/table_manager.rs` 为空——分配/推进面其后零触碰；S14 校验顺序块（:1440–1500 区段）不在 `c47d5ed..HEAD` 仅有的两个 hunk（:1179–1221，005 Generated 臂）内，零触碰。
+  - S27（dump→restore，`c47d5ed`）：`git log c4ff6b1..HEAD -- src/cli/lifecycle.rs` 为空，且 `git show c4ff6b1 -- src/cli/lifecycle.rs | grep -c create_table_sql` = 0（002 的 lifecycle 触碰仅在 `column_type_sql` 转发）——`create_table_sql` 渲染面其后零触碰，AUTOINCREMENT 渲染在位（:1054）。
+  - S18/S19/S20（002 `eb3887c`，F1 修复后）：`git log eb3887c..HEAD -- src/executor/system_scan.rs src/storage/page_format/ src/pipeline.rs` 全为空——系统读面其后零触碰；`__tables` 七列含 auto_increment（system_scan.rs:51/:69）与 D8 修正注一致。
+  - S26（004 `3d4f49d`）、S29 裸键/ALL/对照（006 `36aab42`）：`git log 36aab42..HEAD -- src/parser/planner/query.rs` 为空——守卫块其后零触碰；004 形态 1/2 的 group_by 为空 ⇒ 006 守卫 no-op（006 Review 已独立核实），消费/并存经同一 `build_query` 单点。
+- 当轮行（真实入口 `target/debug/rtsql`，`cargo build --bin rtsql` 重建后——构建退出码 0 无代码警告；B00 批 `--bins` 已按同源编译二进制，构建复核为 0.13s up-to-date；逐条顺序执行，不并发）：
+  - **S2 ✓**：one-shot `:memory:` 建表 3 行 + `SELECT a, COUNT(*) OVER () FROM t` → `Parse error: OVER (window function) is not supported for aggregate function 'COUNT'`、sqlstate 42601、EXIT=3、不返回行。
+  - **S8 ✓**：`CREATE TEMP TABLE tmp(a INT)` → `Unsupported statement type: TEMPORARY TABLE` 0A000 EXIT=3；`CREATE TEMP VIEW v AS SELECT 1` → `Unsupported statement type: TEMPORARY VIEW` 0A000 EXIT=3。
+  - **S13 ✓**：自增表 + `INSERT INTO t VALUES (NULL,'q')` + `SELECT id FROM t` → rows [[1]] EXIT=0。
+  - **S16 ✓**：进程 1 stdin 会话 CREATE + `BEGIN`/INSERT/`ROLLBACK`（EXIT=0）；进程 2 INSERT + `SELECT id FROM t` → rows [[1]] EXIT=0（未提交分配值复用，表内不重复）。
+  - **S17 ✓**：按 `tests/upsert_test.rs::upsert_null_pk_slot_allocates_before_arbitration` SQL 字面 one-shot 重放：DO NOTHING affected 0、COUNT [[1]]；DO UPDATE affected 1、COUNT [[1]]、`SELECT b WHERE code=1` = [["y"]]——与用例断言逐项一致，EXIT=0。
+  - **S21 ✓**：`CREATE TABLE __tables(x INT)` → `reserved table name` EXIT=3；`INSERT INTO __tables VALUES(1)` → 42P01 TableNotFound EXIT=3；`SELECT COUNT(*) FROM __tables` → rows [[0]] EXIT=0。
+  - **S22 ✓**：临时目录两库，stdin 会话 `ATTACH '<att>' AS att;` + `SELECT * FROM att.__tables` → `Table 'att.__tables' not found in attached database 'att'` 42P01 EXIT=3（v1 边界点名不静默）。**语法微调（非实质）**：CLI 无 `.attach` 元命令（`.help` 8 行与 `src/cli/session.rs` 核实），附加经 ATTACH SQL 语句（Plan Context Risks 预案授权的实际能力微调）。
+  - **S23 ✗ 阻塞**：见阻塞交接。首跑即失败、`:memory:` 形态复现同结果（确定性，非偶发，不适用一次复核条款）。
+  - **S24 ✓**：两进程两表插入均 EXIT=0；进程 2 `SELECT id FROM t ORDER BY id` = [[1],[2]]（标记跨重启保持、接续分配）。
+  - **S25 当轮四子形态 ✓**（共享 set-up `t(a INT,b INT)` 3 行）：子查询源 / CTAS 源 / `CREATE VIEW v AS SELECT a FROM t HAVING COUNT(*) > 0` 均 `HAVING clause is not supported without aggregate functions` 42601 EXIT=3 不返回行；并存 `GROUP BY a HAVING …` 报 **GROUP BY** 文案 42601 EXIT=3（块内先序，与 006 用例形态④同面）。形态 1/2 沿用 004。
+  - **S29 当轮四子形态 ✓**（共享同 set-up）：限定键 `GROUP BY t.b` / 子查询源 / CTAS 源 / `CREATE VIEW v2 AS SELECT b FROM t GROUP BY b` 均 `GROUP BY clause is not supported without aggregate functions` 42601 EXIT=3 不返回行。裸键/ALL/聚合对照沿用 006。
+- **set-up 字面更正（非实质）**：S2/S25/S29 的 3 行 set-up 首次以 `(10,1),(10,2),(10,3)` 执行命中 `Duplicate key`（首列隐式键重复），按 proposal S29 行明示的行形状 `(1,10),(2,10),(3,10)` 更正后执行（判定列不变；006 对照 `[[10,3]]` 同源）。
+
+**T7-c change 结构自检（A3：四项成立）**
+
+1. `tasks.md` 与实际完成一致：Map 六实施 Iteration 的 Review Result 全部 `accepted`（000-initial `rework-required` → `001-rework.md` accepted；001/002/004/005/006 accepted），T1–T10 全部有 Iteration 归属且所属 Iteration accepted（T7 = 本 Iteration，进行中）；RTM R1–R15 的 15 个 First Test 函数逐一 grep 在位且在全量批 GREEN（计数见 T7-a 节）。
+2. `design.md` 与已实现行为一致：D1 OVER 两检查点（aggregate.rs:152/:763）；D2 SERIAL（ddl_dml.rs:1121）+ IDENTITY 两文案（:1203/:1208）；D3 TEMPORARY TABLE（:1353，mod.rs:529/538 传参）；D4 decimal_blob 合同改写（R5/R6 首测在位）；D5 AUTOINCREMENT 臂（:1491）；D6 catalog 尾段（catalog.rs:129/:1321/:1359/:1608–1633）+ `create_table_sql` 渲染（lifecycle.rs:1054）；D7 计数器 `Arc<Mutex<AutoIncrementCounter>>` 惰性推导（table_manager.rs:454/:478/:517）；D8 两接缝 + SystemScanExecutor（pipeline.rs:2987–2995/:4625 区、system_scan.rs 在位、`__tables` 七列含 auto_increment）+ 渲染单源转发（tuple.rs:76 注释、lifecycle.rs:1095）；D9 HAVING 守卫（query.rs:2503）；D10 generation_expr 判别（ddl_dml.rs:1184–1215）；D11 GROUP BY 守卫先于 HAVING（query.rs:2493 < :2503）+ `validate_group_by_qualifiers` 全仓 grep 零匹配（孤儿与注释已删）。含 D8 修正注（七列增补）与 D11 注释推翻处置的落地。
+3. Iteration 与 Cycle 文件齐全：`iterations/` 七目录——000 含 `000-initial.md`（Act Response `blocked`，被其 rework 取代）+ `001-rework.md`（`reported`），001/002/004/005/006 各一 Cycle（`ready` + `reported`），003 本 Cycle（`ready` + 本 Response）；Act Response `Status` / Plan Review `Review Result` 字段与流程状态一致。
+4. `Review Result` 与流程状态一致：终态 `accepted` ×6 + `rework-required` ×1（000-initial，对应 rework 链）；唯一 `pending` = 本 Cycle 的 Plan Review（完成前流程内状态，不属不一致）；无其他 `pending` 遗留。
+
+**与计划的偏差（全部非实质）**
+
+1. S2/S25/S29 set-up 字面更正（见上）；2. S22 经 ATTACH SQL 语句执行（CLI 无 `.attach` 元命令，Risks 预案授权）；3. S28 沿用来源指针 `eddf506` → 实证提交 `7d850c9`（两锚点下覆盖未变化均成立）；4. ignored 实际 3 vs 预期 2（第 3 例为基点祖先引入的 lib 测量用例，按 Plan Context 预案记录归因不判失败）；5. 执行纪律说明：批次驱动为串行编排脚本（/tmp 下，非仓库文件）——每批仍是独立 cargo 调用、批内 `--test-threads=1`、批间串行，判定只读 cargo 退出码与原生摘要行（grep 单步管道），无判定层/身份机制；6. 执行 slip 披露：两次 `cargo build --bin rtsql` 因 shell 默认 cwd 误在主仓库 `/home/daivy/projects/RTsql` 执行——仅写入该库 gitignored 的 `target/` 构建缓存，零源码/文档影响，随后已以显式路径在 change worktree 完成构建。
+
+**验证命令与实际结果（摘要）**
+
+- 全量批：`cargo test [--lib --bins | --test <f1> …] -- --test-threads=1` ×17 批，退出码全 0，摘要行 failed 全 0（批次配对与计数见 T7-a 节）。
+- 对账：`ls tests/*.rs | sort`（前后 diff 空）+ 各批 `Running`/`test result:` awk 配对（0/0/0）。
+- CLI：`target/debug/rtsql` one-shot 与 stdin 会话逐条执行，退出码与 JSON 输出见 T7-b 节（S23 除外全过）。
+- `cargo build --bin rtsql`（worktree，显式路径）：退出码 0，无代码警告。
+
+**Persisted Evidence**：none（按 Plan Context Mode: none；批次表与判定记录在 Act Response，不建 evidence 目录；阻塞现场可低成本复现——三条命令见阻塞交接）。
+
+**Experience Candidates**
+
+- Issue 候选（当前 change 范围内、随 G2 路径登记）：**AUTOINCREMENT 计数器在「显式 i64::MAX 为首个显式插入」时未置耗尽，后续分配错误地复用派生值 1**——`src/storage/data/table_manager.rs::auto_increment_advance` Unseeded 分支：写行前派生（空树 ⇒ Some(1)）+ `explicit.checked_add(1)` 溢出时 `map_or` 回退派生值，未按同函数 Ready 分支与 doc 注释（「`explicit + 1` 溢出即耗尽」）置 `Exhausted`。违反 proposal S23（R8：点名错误、分配失败、语句零副作用）与 design D7 显式值采纳合同；附加重启不一致（新进程推导 Exhausted 报错 vs 原进程继续分配）。证据：本 Response 阻塞交接三条 CLI 实测 + 单元对照（`autoincrement_counter_overflow_is_named_error` MAX-1 路径 GREEN，缺陷路径未被单元覆盖）。普通验证失败不计；本条为有证据的实质缺陷候选，登记与关闭由 recorder/用户指令执行。
+
+**未解决问题**
+
+- S23 行未通过，Iteration 003 / 本 Cycle 不能声明完成；全量批与结构自检结论不受影响（T7-a、T7-c 证据独立成立），但收尾稳定结果「一次达成」被 S23 阻断。等待用户按 goal G2 路径裁定（登记 Issue → 增补 Iteration 修复 → 重跑 S23 与受影响回归批）。
 
 ## Plan Review
 
