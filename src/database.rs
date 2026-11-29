@@ -213,6 +213,11 @@ pub struct Database {
     /// 回收入口在下一个触发点（下一条隐式写语句、checkpoint、自动 checkpoint
     /// 判定）中止它。登记与摘除本身不做 I/O。
     implicit_transactions: Arc<Mutex<HashSet<u64>>>,
+    /// T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）：本会话
+    /// 的未决组登记集合（A4——会话内内存集合，不落盘、不进位点）。组协议
+    /// 原语（T7）在准备记录追加**之前**登记、终局记录持久**之后**注销；
+    /// 未决组存在时 `checkpoint_under_session_gate` 整体跳过（R5/S8）。
+    pending_group_ids: Arc<Mutex<HashSet<u64>>>,
     /// change 2026-10-24-open-defect-batch-storage-ddl-legacy-evidence
     /// Iteration 003（T10）：本会话的数据库文件路径——内存会话为占位值
     /// `":memory:"`。测试支撑的注入点按路径限定（并行测试二进制互不抢对方
@@ -579,13 +584,10 @@ impl Database {
             .await
             .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
             #[cfg(not(feature = "crypto"))]
-            let recovery_result = RecoveryManager::full_recover(
-                path,
-                buffer_pool.clone(),
-                table_manager.clone(),
-            )
-            .await
-            .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
+            let recovery_result =
+                RecoveryManager::full_recover(path, buffer_pool.clone(), table_manager.clone())
+                    .await
+                    .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
             pending_wal_at_open = recovery_result.wal_had_tx_records;
 
             // MS09 Iter000 001-replan (D10/T6-R3): advance the tx id allocator
@@ -646,12 +648,8 @@ impl Database {
                 checkpoint_cipher,
             );
             #[cfg(not(feature = "crypto"))]
-            let manager = CheckpointManager::new(
-                path,
-                wal_writer,
-                buffer_pool.clone(),
-                pending_wal_at_open,
-            );
+            let manager =
+                CheckpointManager::new(path, wal_writer, buffer_pool.clone(), pending_wal_at_open);
             Some(Arc::new(manager))
         } else {
             None
@@ -672,6 +670,7 @@ impl Database {
             query_memory_limit: Arc::new(AtomicU64::new(0)),
             io_failpoint,
             implicit_transactions: Arc::new(Mutex::new(HashSet::new())),
+            pending_group_ids: Arc::new(Mutex::new(HashSet::new())),
             path: path.to_path_buf(),
             diagnostics: Arc::new(crate::diagnostics::Diagnostics::new()),
             session_stats: Arc::new(SessionStats::default()),
@@ -1196,6 +1195,15 @@ impl Database {
         //
         // 发布失败 ⇒ 不截断（返回错误）⇒ 意图仍在 WAL 中。循环此时尚未暂停。
         self.table_manager.publish_committed_narrowings().await?;
+        // T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）：未决
+        // 组存在 → 跳过 quiesce 与九步（整体跳过——S8 判据「位点不动或整体
+        // 跳过」，WAL 与位点文件字节不动，准备/决议记录物理保留）。集合空 →
+        // 既有行为逐字节不变。回收（上）与窄化发布（上）照常先行；显式
+        // `checkpoint`、`close` 与 `maybe_auto_checkpoint` 三个消费点经本点
+        // 自动同门控。
+        if self.has_pending_groups() {
+            return Ok(());
+        }
         if let Some(wal) = &wal {
             wal.quiesce_for_checkpoint().await;
         }
@@ -1204,6 +1212,24 @@ impl Database {
             .await
             .map(|_captured_lsn| ())
             .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))
+    }
+
+    /// T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）：未决组
+    /// 登记——幂等。必须在准备记录追加**之前**调用（先落册后落记录，堵住
+    /// 「准备记录已落而门控未生效」的截断窗口；T7 组协议原语消费）。
+    pub(crate) fn register_pending_group(&self, group_id: u64) {
+        self.pending_group_ids.lock().unwrap().insert(group_id);
+    }
+
+    /// T6（ms60）：未决组注销——存在即删。必须在终局记录持久**之后**调用
+    /// （T7 组协议原语消费）。
+    pub(crate) fn unregister_pending_group(&self, group_id: u64) {
+        self.pending_group_ids.lock().unwrap().remove(&group_id);
+    }
+
+    /// T6（ms60）：门控判定——未决组集合非空。
+    pub(crate) fn has_pending_groups(&self) -> bool {
+        !self.pending_group_ids.lock().unwrap().is_empty()
     }
 
     /// MS33 Iteration 001（T2.1）：受控 I/O 失败开关——arm 一次后，主库下一
@@ -1555,5 +1581,53 @@ mod tests {
         let columns = description.columns.unwrap();
         assert_eq!(columns.len(), 1);
         assert_eq!(columns[0].column_type, None);
+    }
+
+    // change ms60-cross-file-commit Iteration 001 / Cycle 000（T6 / R5-S8）：
+    // checkpoint 组门控。
+
+    /// 未决组存在 → checkpoint 整体跳过（WAL 与位点文件字节不动，记录物理
+    /// 保留）；注销后既有截断行为恢复。三个消费点（显式 checkpoint、close、
+    /// 自动水位）同走 `checkpoint_under_session_gate`，本点门控自动同效。
+    /// pre-fix：无门控 → 九步截断（RED）。
+    #[tokio::test]
+    async fn pending_group_blocks_checkpoint_truncation_until_unregistered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let db = Database::open(&path).await.unwrap();
+            db.execute_sql("CREATE TABLE t (id INT)").await.unwrap();
+            db.execute_sql("INSERT INTO t VALUES (1)").await.unwrap();
+            db.close().await.unwrap();
+        } // drop 释放 advisory 锁（catalog_durability_test 先例）
+
+        let db = Database::open(&path).await.unwrap();
+        db.execute_sql("INSERT INTO t VALUES (2)").await.unwrap();
+
+        let wal_path = path.with_extension("wal");
+        let site_path = path.with_extension("checkpoint");
+        let wal_len_before = std::fs::metadata(&wal_path).unwrap().len();
+        let site_before = std::fs::read(&site_path).unwrap();
+
+        db.register_pending_group(7);
+        db.checkpoint().await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            wal_len_before,
+            "a pending group must keep the WAL byte for byte (no truncation)"
+        );
+        assert_eq!(
+            std::fs::read(&site_path).unwrap(),
+            site_before,
+            "a pending group must keep the site file byte for byte"
+        );
+
+        db.unregister_pending_group(7);
+        db.checkpoint().await.unwrap();
+        assert!(
+            std::fs::metadata(&wal_path).unwrap().len() < wal_len_before,
+            "after unregister the existing truncation must happen again"
+        );
+        db.close().await.unwrap();
     }
 }

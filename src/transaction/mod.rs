@@ -3,6 +3,8 @@
 //! M3: Implement transaction ID allocation and MVCC snapshot read
 
 mod error;
+pub mod group;
+pub mod group_window;
 mod manager;
 mod row_lock;
 mod session;

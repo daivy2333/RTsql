@@ -228,31 +228,71 @@ PASS（2026-11-29）。计划审查逐项通过：无 TBD/TODO（载荷布局、
 
 ## Act Response
 
-- Status:（待 Act——本 Cycle 交付后填写）
+- Status: reported
 
 ### 实际改动
 
-（待 Act）
+T3→T7 全部交付，工作树恰好 12 个文件（8 改 + 4 新增），全部在 Task Definition 目标面内：
+
+- **T3（`src/wal/record.rs`、`src/wal/reader.rs`、`src/wal/mod.rs`）**：`WalRecordType` 增 `GroupPrepare = 0x0B`/`GroupDecision = 0x0C`（白名单同步）；`WalRecord` 增两变体（字段按 D7 细化布局）；`GroupVerdict` 枚举（1=commit/2=abort，未知判定字节按版本门槛语义经 `InvalidRecordType` 拒绝）；`serialize_data`/`deserialize_data` 两臂、`record_type`/`tx_id`（`GroupDecision` 返回 0——`Checkpoint` 先例）/`Display` 同步；模块文档类型清单追加。reader.rs 仅 :62-66 值域注释随表更新（0x01-0x09 → 0x01-0x0C），嗅探逻辑零改动（谓词 :93 随白名单自动认识新类型）。
+- **T4（`src/wal/recovery.rs`、`record.rs`）**：分类循环增 `GroupPrepare` 登记臂（tx_id → (组 id, 主库路径)）与 `GroupDecision` 空臂；决议判定段插在 uncommitted 计算（原 :814）与 Step 1.5 窄化发布之间——uncommitted ∩ prepared 按 group_id 归组，`query_group_decision` 直读主库 WAL 全量帧（`read_all_with_lsn`，不打开主库 `Database`、不取其锁；加密库用打开密钥 `open_with_cipher`）：verdict commit → 补提交事务并入 `committed_tx_ids`/移出 uncommitted（窄化发布、`will_redo`、重放、tail、重建按既有机制覆盖）；verdict abort 或干净扫描无决议 → 留在 uncommitted 走既有中性化；扫描失败（文件缺失/I/O/帧损坏/密封认证）→ 新 `WalError::GroupDecisionUnavailable { group_id, primary_path, reason }` 显式失败点名组 id 与主库路径。无准备记录事务零查询（R12）。
+- **T5（`src/wal/writer.rs`、`buffer.rs`）**：`write_batch` 闭包顶部消费共享失败单元的 `WalFsync`（任何字节写入前，一次消费、整批失败、零字节落盘——S10 自愈分支前提）；`CommitWaiter` 增结果槽（`WaitResultSlot` 类型别名）；`flush_locked` 捕获本次 `write_batch` 实际结果并按先回写后唤醒次序回写检查等待者（普通等待者不带槽恒 `Ok`）；新公开 `append_and_wait_checked(record, wait_key)`。
+- **T6（`src/database.rs`）**：`Database` 增 `pending_group_ids: Arc<Mutex<HashSet<u64>>>`（A4 会话内内存集合）+ `pub(crate)` `register_pending_group`/`unregister_pending_group`/`has_pending_groups`（登记幂等、注销存在即删）；`checkpoint_under_session_gate` 在窄化发布之后、`quiesce` 之前插入门控（集合非空 → 整体跳过，回收与窄化发布照常先行）；显式 `checkpoint`/`close`/`maybe_auto_checkpoint` 三消费点经同一点自动同门控。`src/wal/checkpoint.rs` 零改动。
+- **T7（`src/transaction/group.rs`、`group_window.rs` 新建，`mod.rs` 导出）**：语句无关原语（入参 owned `GroupMember{db: Arc<Database>, tx_id}`）——组 id 进程内单调分配（A13）；`commit_group` 两段：决议前段持取消守卫（`PreparePhaseGuard`，`ResumeOnDrop` 先例）逐成员 `GroupPrepare` 追加 + 检查等待；暂停点一（准备持久后/决议前）；主库 `GroupDecision(commit)` 追加 + 检查等待；守卫解除；决议后段 `tokio::spawn` 分离驱动（外部 future 丢弃不取消——S5 决议后丢弃 → 提交完成）逐成员 `CommitTxn` 追加 + 检查等待 + `commit_mark_versions` + `commit_by_id` + 出册（成员提交批失败 → 跳过本地提交并**保留**其未决组登记——T6 门控继续保住准备记录供恢复自愈）；暂停点二（决议持久后/参与者提交前）。unwind = 既有 `abort_by_id` 路径（表解析与 `Database::rollback` 同型）+ 清册，不写 `GroupDecision(abort)`。两枚受控暂停点沿 `ddl_commit_window.rs` 形态（按主库路径布防、一次消费、默认不生效、不携带运行身份）。
+- **测试**：`tests/group_recovery_test.rs` 新建（T4 五分支矩阵）；`tests/group_commit_protocol_test.rs` 新建（S1、S2 四窗、S3、S4、S5 两态、R12 共 10 例）；`record.rs` 单元 +5（字节级 2 + 变体级 3）；`writer.rs` 单元 +1（密封帧组记录 roundtrip）；`recovery.rs` 新测试模块 +4（决议查询加密三形态 + 主库缺失）；`buffer.rs` 单元 +3（RED-a/RED-b/混合批）；`database.rs` 单元 +1（门控两段）。
 
 ### 与计划的偏差
 
-（待 Act；无则整节省略）
+1. **T5 结构细化**：`append_and_wait_checked` 的记录入队与等待者登记在同一 `flush_gate` 临界区内完成（绕过 `append` 的容量触发，闸内同义前置刷盘）——计划写「登记/唤醒与 `append_commit_and_wait` 同构」，但纯同构存在「先到的刷盘带走记录、后到的刷盘带回执」的假 `Ok` 窗口，与 Required behavior (b)「等待者拿到 Err 而非悬挂或假 Ok」冲突；闸内原子化是 (b) 的必要条件。诊断记账（Lock/Queue/Io/Schedule）与先回写后唤醒次序逐条沿用既有结构。已在 doc 注释载明。
+2. **T4 一行必要性改动**：`full_recover_inner` 主库 reader 构造点 `open_with_cipher(&wal_path, cipher.clone())`——同一把密钥在决议查询复用，需留出原值；其余行为逐字节一致。
+3. **T3 密封 roundtrip 落位**：计划 Targets 写 record.rs 单元 + `tests/wal_record_test.rs` 用例；密封夹具（`WalWriter::open_with_cipher` 为 `cfg(all(feature="crypto", test))` `pub(crate)`）只在 crate 内可达，Implementation Guidance 点名的夹具形态即 `writer.rs` 测试模块——密封用例落位于此（Integration Guidance 优先）。
+4. **T4 加密查询单元落位**：`recovery.rs` 新建 `#[cfg(all(test, feature="crypto"))]` 模块（计划明示该落位由 Act 定，非实质）。
+5. **T7 签名与命名**（计划留给 Act 的非实质选择）：`commit_group` 入参取所有权（可 `tokio::spawn` 驱动——取消测试经 `JoinHandle::abort` 在暂停点丢弃 future，`ResumeOnDrop` 先例语义）；`GroupVerdict`/`GroupCommitError` 命名；组 id 进程内静态单调计数（A13 会话内单调，跨会话残留窗按计划留档 D15/002）；S2 窗三/S3/S4 的确定性同步用 roster 顺序 + `wait_wal_has` 轮询（Plan 授权的同步原语自选）；S4 的「准备未决 + 主库 WAL 缺失」状态经准备窗定位后 unlink 主库 WAL + 失败成员布防构造（协议级真实状态，无手写记录）。
+6. **fmt 门执行工件**：`rustfmt` 对 `mod.rs` 会递归处理子模块——`checkpoint.rs`（非触及文件、Forbidden）被纯格式化，已 `git checkout` 恢复原状；触及文件检查最终以 `--config skip_children=true` 复核（0 差异）。`checkpoint.rs` 的基点 fmt 既红不在本轮范围。
+7. **T5 RED-b 测试内含成功路径见证**（未 arm → Ok + 记录在盘），与 GREEN condition 的「未 arm 时检查等待 Ok」合并于同一用例。
 
 ### 自检
 
-（待 Act；没有发现则整节省略）
+- clippy 门揪出 4 处 `wait_wal_has` 调用缺 `.await`（真实时序缺陷：等待会被跳过，测试靠时序侥幸通过）——质量门先于测试批的执行顺序（Iteration 000 Finding 1 教训）按计划兑现，修正后矩阵复跑全绿。
+- 其余已修复：S1 用例 `drop(&member)` 误丢引用（advisory 锁未释放，`DatabaseLocked`）；混合批用例初版与刷盘循环竞态（布防前循环已消费批次）——改为不启动循环 + 手动 `do_flush` 的确定性形态；`buffer.rs` 复杂类型与 doc 列表缩进告警（类型别名 + 文档格式）。
+- 遗留 Minor：无。
+- change 结构自检：tasks.md T3–T7 与 Iteration 001 对应且全部交付；design 与已实现行为一致（D7 布局、D8 中句消歧语义、D4 会话内集合、D9 整批丢弃不回灌、D10/D15 门控交互）；Iteration/Cycle 文件齐全；`Review Result` 保持 pending 待 Plan Review。
 
 ### 验证
 
-（待 Act）
+全部当次真实运行（串行：`-j 2` 构建、`--test-threads=1`）：
+
+| 验证 | 结果 |
+|---|---|
+| T3 RED（`cargo test -j 2 --lib -- --test-threads=1 wal::record`） | 2 failed（`InvalidRecordType(11)`/`(12)`）、5 passed → GREEN 10 passed / 0 failed（含变体级与 0x0D 门槛断言） |
+| T3 既有见证（`--test wal_record_test --test wal_writer_test`） | 14 + 4 全 0 failed，`tests/wal_record_test.rs` 零改动 |
+| T4 RED（`--test group_recovery_test`） | 2 failed（决议 commit 行不可见；主库 WAL 缺失 open 未失败）、3 passed → GREEN 5 passed / 0 failed |
+| T4 加密查询单元（`--lib group_decision`） | 6 passed / 0 failed（含同源密钥解封、异源/缺钥显式失败、干净扫描 None、主库缺失 IoError） |
+| T4 既有见证（`--test recovery_test --test wal_integration_test`） | 3 + 2 全 0 failed |
+| T5 RED（`--lib wal::buffer`） | 2 failed（记录在盘；stub 恒 Ok）、9 passed → GREEN 12 passed / 0 failed（RED-a/RED-b/混合批） |
+| T5 既有见证（`--test wal_buffer_test`） | 5 passed / 0 failed |
+| T6 RED→GREEN（`--lib pending_group_blocks`） | RED 1 failed（登记后截断发生）→ GREEN 1 passed（保留 + 注销后截断恢复两段） |
+| T6 既有见证（checkpoint 五目标批） | 6 / 9 / 6 / 2 / 11 全 0 failed |
+| T7 RED→GREEN（`--test group_commit_protocol_test`） | RED：S1 脚手架空转失败 → GREEN 10 passed / 0 failed（S1、S2 四窗、S3、S4、S5 两态、R12） |
+| T7 既有见证（`--test explicit_tx_test --test statement_cancellation_test --test index_write_atomicity_test`） | 21 / 5 / 9 全 0 failed |
+| clippy 门（`cargo clippy -j 2 --offline --locked --all-targets --message-format=short`） | 退出码 0；触及文件 0 告警；`pipeline.rs:301` 基线 1 条保留 |
+| fmt 门（触及 13 文件，`--config skip_children=true`） | 0 差异（先于测试批执行；修正后复跑触及批） |
+| 残留检查（grep TODO/FIXME/unimplemented） | 无输出 |
+| **B0 lib/bins** | 退出 0：**554 passed / 0 failed / 1 ignored**（基线 540 + 新增单元 14 = 554，计数不回退） |
+| **B1–B8、B10–B15**（14 个文件批，M19 等分 4×11 + 11×12，N=176 执行时点实算） | 各批退出 0、failed 0 |
+| **B9**（`param_binding_test` 所在批） | 退出 101：27 passed / **1 failed**——`t5_numbered_placeholder_form_is_rejected_by_name`（`tests/param_binding_test.rs:128`，`$1` 被 `assign_placeholder_indices` 判 `Ok(1)` 而非点名拒绝）。单例复核复跑仍失败（确定性）；**基点归因：`git stash -u` 后在 `3a484f4` 运行同一测试同样失败（同 panic 文案）——先于本 Cycle 的既有缺陷，与本轮改动零文件/语义交集** |
+
+覆盖对账：`ls tests/*.rs | sort` N=176（规划 174 + 本轮新增 2），B=15 文件批（4×11 + 11×12）+ B0，串行执行，逐批退出码与计数如上；批间无遗漏无重复（顺序切分构造性保证）。
+
+Persisted Evidence：none（计划既定，全部命令可低成本复现）。
 
 ### Experience Candidates
 
-（待 Act；没有候选则整节省略）
+- Issue 候选（当前 change 范围外、有证据的实质缺陷）：**解析面——编号占位符未按名拒绝**。`assign_placeholder_indices` 对 `$1` 返回 `Ok(1)`（应显式拒绝），`tests/param_binding_test.rs::t5_numbered_placeholder_form_is_rejected_by_name`（:128）确定性失败；同一失败在基点 `3a484f4` 复现（本 Cycle 全量收尾首次执行到该批，Iteration 000 基线仅含 lib/bins 批未覆盖）。证据见上表 B9 行与归因记录。候选类别：Issue（缺陷）。
 
 ### 未解决问题
 
-（待 Act；没有则整节省略）
+- 全量文件批 B9 的既有缺陷（见 Experience Candidates）导致「每批 failed 0」的字面通过条件对该批不成立；缺陷在 change 范围外（解析/参数绑定面，非 T3–T7 授权面），本 Cycle 不修复、不登记，交由用户/Recorder 处置。其余 15 批 + B0 全绿，本 Cycle 改动面（WAL/事务/database）所在各批全部 0 failed。
 
 ## Plan Review
 
