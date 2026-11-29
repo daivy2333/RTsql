@@ -552,9 +552,14 @@ impl TableMeta {
                 return Ok(());
             }
         };
-        let next = explicit
-            .checked_add(1)
-            .map_or(next, |candidate| candidate.max(next));
+        let next = match explicit.checked_add(1) {
+            Some(candidate) => candidate.max(next),
+            None => {
+                // 显式值 i64::MAX：耗尽（显式值可插入，分配必点名）。
+                *unit = AutoIncrementCounter::Exhausted;
+                return Ok(());
+            }
+        };
         *unit = AutoIncrementCounter::Ready(next);
         Ok(())
     }

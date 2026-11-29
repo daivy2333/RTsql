@@ -85,6 +85,46 @@ Gate 2 全部 PASS（2026-11-29）：Step 5 审查逐项通过（无 TBD/TODO；
 
 ## Act Response
 
-- Status: reported（待 act 执行）
+- Status: reported
 
-（act 填写）
+### 实际改动
+
+- `src/storage/data/table_manager.rs` `TableMeta::auto_increment_advance` Unseeded 回落分支（原 `:555-557`）：`explicit.checked_add(1).map_or(next, |candidate| candidate.max(next))` 展开为 match——`Some(candidate)` 臂保持 `candidate.max(next)`（与原 `map_or` 语义逐字节等价）；新增 `None` 臂置 `AutoIncrementCounter::Exhausted` + `return Ok(())`（与 derived-None 臂 `:549-553` 同构：显式语句本身成功、显式 i64::MAX 可插入），附一行注释沿同函数既有注释句式。doc 注释 `:513-516` 未改写。
+- `tests/auto_increment_test.rs`：新增 `explicit_max_first_insert_exhausts_counter`，Task Definition First test 断言 ①–⑤ 全覆盖（建自增表 → 显式 `9223372036854775807` 断言 affected 1 → 省略列分配断言 `Response::Error` 含 `AUTOINCREMENT counter overflow for table 't'` → `SELECT COUNT(*)` 断言 `[[1]]` 零副作用 → close→reopen 后再省略列分配断言同名错误）；文件头 scenario 映射表增一行 `R16-S23 …（ISS57）`（沿文件既有映射惯例的注释足迹）。既有 6 用例断言零改动。
+- Preserve 面核实（git diff 仅两文件）：`auto_increment_allocate`/`auto_increment_derive`/`auto_increment_assign`、Ready 快速路径（`:520-528`）、derived-None 臂、insert/upsert 执行器、`error.rs` 零改动；错误类型、SQLSTATE 与文案零变化。
+
+### 与计划的偏差
+
+- 无实质偏差。Targets、First test 断言、验证命令、批构成逐字按执行依据；文件头映射表加一行属新用例的注释足迹（Task Definition 未点名，沿文件惯例，非实质）。
+
+### 自检发现（Gate 3）
+
+- RED 失败点在 ③ 断言（分配成功写行 `AffectedRows { count: 1 }`），与 Plan Context RED 预测形态一致；② 显式语句先行通过——缺陷面确认为 Unseeded 回落单分支，Stop when 不触发。
+- `None` 臂与既有 derived-None 臂同构、`Some` 臂与原逻辑等价——成功路径零回归由回归批证实（upsert 33/0、executor 39/0、lib 560/0）。
+- 无新增代码警告（编译输出仅环境级 cargo config 弃用提示，非代码）；测试判别性成立（改前 RED、改后 GREEN，非因错误原因通过）。
+- 遗留 Minor：无。
+
+### 验证（真实运行）
+
+1. 先行测试 RED：`cargo test --test auto_increment_test explicit_max_first_insert_exhausts_counter -- --test-threads=1` → `test result: FAILED. 0 passed; 1 failed; 6 filtered out`，panic at `tests/auto_increment_test.rs:367:22`：`Expected named overflow error, got AffectedRows { count: 1 }`（越界分配成功写行 = ISS57 缺陷形态）。
+2. GREEN：`cargo test --test auto_increment_test -- --test-threads=1` → `test result: ok. 7 passed; 0 failed; 0 ignored`（新用例 ②③④⑤ 全过 + 既有 6 用例全过）。
+3. 受影响回归批（一批一次调用、批内串行 `--test-threads=1`）：`cargo test --lib --test auto_increment_test --test upsert_test --test executor_test -- --test-threads=1` → 退出码 0：lib `560 passed; 0 failed; 1 ignored`（ignored = 基线漂移项 `contiguous_dirty_page_write_measure`，003 台账已归因非本 change 足迹）、auto_increment_test `7 passed; 0 failed`、executor_test `39 passed; 0 failed`、upsert_test `33 passed; 0 failed`。
+4. 点名目标在位核实：执行前 `ls tests/upsert_test.rs tests/executor_test.rs` 均在位（Risks 预案替换未触发）。
+
+### Acceptance 对照
+
+- A1：First test 断言 ②③④⑤ 全部成立——显式语句成功；其后分配点名溢出；COUNT `[[1]]` 零副作用；reopen 后同点名（重启分叉消除）。
+- A2：既有 6 用例 + 受影响回归批（lib/upsert/executor）0 failed 成立。
+- S23 注记遵守：本 Cycle 未运行 CLI 判定（CLI GREEN 归 003 恢复时的 S23 行，台账判定列不变）。
+
+### Persisted Evidence
+
+- none（Plan Context 设 none；RED/GREEN 与批计数已记录于本 Response，无白名单情形，未建 evidence 目录）。
+
+### Experience Candidates
+
+- None（本 Cycle 无 change 范围外实质缺陷发现；ISS57 本体随本修复闭合，条目关闭归 recorder 按用户指令）。
+
+### 未解决问题
+
+- 无。

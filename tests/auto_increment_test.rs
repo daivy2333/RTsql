@@ -7,6 +7,7 @@
 //!   R7-R9-S12/S13 显式值推进/NULL 主键位分配  explicit_values_advance_counter
 //!   R8-S15/S16 reopen 推导已提交最大          counter_derives_from_table_max_after_reopen
 //!   R8-S23 i64::MAX 溢出点名、零副作用        autoincrement_counter_overflow_is_named_error
+//!   R16-S23 显式 i64::MAX 首插耗尽（ISS57）   explicit_max_first_insert_exhausts_counter
 //!   （S27 断言随 T5-d 落入本文件）
 
 #![cfg(all(feature = "network", feature = "cli"))]
@@ -330,4 +331,60 @@ async fn rollback_allocation_stays_above_committed() {
     assert_eq!(ids.len(), unique.len(), "no duplicate pk in table: {ids:?}");
     assert!(ids.contains(&allocated));
     db.close().await.unwrap();
+}
+
+/// S23（R16/ISS57）：显式 i64::MAX 为该表首个显式插入——语句本身成功（显式
+/// 值可插入），计数器置耗尽；其后自动分配点名
+/// `AUTOINCREMENT counter overflow for table '<表名>'` 且零副作用、不回绕
+/// 为负；close→reopen 后分配同样点名溢出（重启前后一致）。
+#[tokio::test]
+async fn explicit_max_first_insert_exhausts_counter() {
+    let dir = tempdir().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        expect_affected(
+            &db,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT)",
+            0,
+        )
+        .await;
+
+        // 显式 i64::MAX 首插：语句本身成功（显式值可插入）
+        expect_affected(
+            &db,
+            "INSERT INTO t (id, b) VALUES (9223372036854775807, 'max')",
+            1,
+        )
+        .await;
+
+        // 其后自动分配点名溢出（含表名），不回绕为负
+        match to_response(db.execute_sql("INSERT INTO t (b) VALUES ('never')").await) {
+            Response::Error { message, .. } => assert!(
+                message.contains("AUTOINCREMENT counter overflow for table 't'"),
+                "overflow must be named with the table, got: {message}"
+            ),
+            other => panic!("Expected named overflow error, got {other:?}"),
+        }
+
+        // 语句零副作用：溢出行未写入，表内仅显式 MAX 一行
+        let rows = query_rows(
+            to_response(db.execute_sql("SELECT COUNT(*) FROM t").await),
+            "count after overflow",
+        );
+        assert_eq!(rows[0][0], serde_json::json!(1), "overflowed insert must leave no row");
+        db.close().await.unwrap();
+    }
+    // 重启一致：close→reopen 后分配同样点名溢出
+    {
+        let db = Database::open(&path).await.unwrap();
+        match to_response(db.execute_sql("INSERT INTO t (b) VALUES ('never-2')").await) {
+            Response::Error { message, .. } => assert!(
+                message.contains("AUTOINCREMENT counter overflow for table 't'"),
+                "overflow must be named with the table after reopen, got: {message}"
+            ),
+            other => panic!("Expected named overflow error after reopen, got {other:?}"),
+        }
+        db.close().await.unwrap();
+    }
 }
