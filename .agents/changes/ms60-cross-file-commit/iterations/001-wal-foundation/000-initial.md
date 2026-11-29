@@ -296,4 +296,58 @@ Persisted Evidence：none（计划既定，全部命令可低成本复现）。
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查（2026-11-29，本 Review）：逐文件阅读 diff `3a484f4..3ee8702` 全部 13 文件（+2306/−43）的产品代码与测试，读核插入点下游消费链与等待/关闭路径，只读 git 复核归因。结论：T3–T7 全部满足 Task Definition、Invariants 与 Acceptance，无阻塞 finding。
+
+*重点解释点裁定——R4/D8 决议缺席语义消歧落地逐场景对照（Plan Context 标注的最需 Review 确认点）*：
+
+- **干净扫描无决议 → 中性化**：`recovery.rs` Step 1.25 决议段 `Ok(Some(Abort)) | Ok(None) => {}`——留在 uncommitted 走既有 `mark_uncommitted_aborted`（:932 Step 3）。场景对照：S2 窗二（`s2_window2_cancel_at_prepare_window_unwinds_all`——重开全体不生效）、S3 边界「主库尚无决议」（`group_recovery_test::clean_scan_without_group_decision_neutralizes_prepared_txn` + S5 态一重开断言）全数达成。与 D8 中句及 S2/S3/A12 权威一致，裁定正确。
+- **扫描失败 → 显式点名**：`Err(reason)` → `WalError::GroupDecisionUnavailable { group_id, primary_path, reason }`（Display 含 "group {id}" 与主库路径）。场景对照：S4（`s4_missing_primary_wal_fails_open_naming_group_and_path`——断言错误串含组 id 与主库路径）、单元三形态（`sealed_primary_decision_unreadable_with_wrong_or_missing_key` 异源/缺钥、`missing_primary_wal_is_err`）达成。A12 失败面不静默，裁定正确。
+- **commit 补提交流入链**：promoted 先移出 uncommitted、并入 `committed_tx_ids`（:887-890），下游按既有机制全覆盖——Step 1.5 窄化发布检查 `committed_tx_ids.contains`（:907）、`will_redo` 判定与重放（:930/:948）、`redo_count > 0` tail 写回与 `rebuild_pk_indexes`（:940/:955）。S3（参与者单独重开补提交行可见）与 S2 窗三（`s2_window3_..._self_heal`——失败成员行由恢复决议提升）达成；S3 亦覆盖「主库不 open 直读文件」的 S4 边界（测试主库句柄不 open）。
+- **分类登记臂**：`GroupPrepare` → `prepared` 映射（不因位点裁剪——与窄化意图同型）；`GroupDecision` 主库自身分类空臂（D8）；`uncommitted ∩ prepared` 才触发查询（无准备事务零查询——`plain_uncommitted_txn_without_prepare_does_not_query_decision` R12 见证）。同组多 prepared tx 经 `decision_groups` 归组、全有全无——协议语义正确。
+- 附带核实：abort 决议分支在恢复层可达且有测试（`decision_abort_neutralizes_prepared_txn`，手写 WAL 形态），尽管 T7 协调者按 R2 机制文不产生 abort 决议——两层语义一致，无缺口。
+
+*T5 检查通道机制核实*：`write_batch` 闭包顶部消费 `WalFsync`（任何字节写入前——S10 自愈前提的零字节落盘成立）；`append_and_wait_checked` 的记录入队与等待者登记在同一 `flush_gate` 临界区（偏差 1，见下）；`flush_locked` 按本次 `write_batch` 实际结果**先写结果槽、后唤醒**（:524-528/:540-542），普通等待者 `result: None` 恒 Ok；shutdown 与闸内 shutdown-flush 路径同样经 `flush_locked` 回写——检查等待者在一切唤醒路径上都先拿到结果（`.expect` 不会误触）；混合批不对称（D15 第三条）由 `mixed_batch_failure_is_asymmetric` 固化（不启动刷盘循环 + 手动 `do_flush` 的确定性形态——自检竞态修复已核实）。
+
+*T6 门控插位核实*：`checkpoint_under_session_gate` 门控插在窄化发布（:1198）之后、`quiesce`（:1202）之前——回收与窄化发布照常先行，集合非空整体跳过；三个消费点（`close`/`checkpoint`/`maybe_auto_checkpoint`）经同一点自动同门控；`src/wal/checkpoint.rs` 不在 diff（零改动核实）；单元测试两段（保留 + 注销后截断恢复）与 S8 判据一致。
+
+*T7 协调者骨架核实*：全员先落册后落记录（堵截断窗口）；准备段持取消守卫（`PreparePhaseGuard` Drop → spawn unwind，只写本地 `AbortTxn`、不写 `GroupDecision(abort)`——R2 机制文）；显式失败路径 unwind 已等待完成再返回（`wait_active_empty` + AbortTxn 断言）；决议持久化后 disarm 才派分离段（`tokio::spawn`——外部 future 丢弃不取消）；成员提交批失败 → 跳过本地提交并保留未决登记（T6 门控继续保住准备记录供恢复自愈——S10 闭环）；unwind 的 abort 失败以恢复中性化兜底（注释载明，协议安全）。暂停点形态（`group_window.rs`）：路径限定、一次消费、默认不生效、不携带运行身份——`ddl_commit_window.rs` 先例逐条对应；准备窗双用途（窗二取消定位点 + 窗三 `WalFsync` 一次消费预布防——准备持久后参与者唯一后续写是其 `CommitTxn`，预布防无竞态）与决议窗（S5 态二定位点）的测试接线经两测试文件核实。S1–S5 + R12 十例矩阵断言完整（S2 四窗、S4 真实丢失构造〔unlink + 失败成员布防——协议级真实状态〕、S5 两态 + 会话可用性、roster 序确定性锚点）。
+
+*Act 7 项偏差逐项定性*：
+
+1. **T5 闸内原子化**——Plan 遗漏（Implementation Guidance「同构」措辞不足）：纯同构存在「先到的刷盘带走记录、后到的刷盘带回执」的假 Ok 窗口，与 Required behavior (b)「不悬挂或假 Ok」直接冲突；闸内原子化是 (b) 的必要条件，Act 在执行依据内做结构性细化，机制核实成立（见上）。非阻塞，定性成立。
+2. **T4 `cipher.clone()`**——一行必要性改动：`open_with_cipher` 消费密钥，决议查询需复用同一把；`Option<Arc>` clone 廉价，行为逐字节一致。非阻塞。
+3. **T3 密封 roundtrip 落位 writer.rs 测试模块**——密封夹具（`open_with_cipher` 为 `cfg(test)` `pub(crate)`）仅 crate 内可达，Implementation Guidance 点名的夹具形态即此落位；Integration Guidance 优先。非实质，成立。
+4. **T4 加密查询单元落位 recovery.rs**——Plan 明示落位由 Act 定（非实质）。成立。
+5. **T7 签名/命名/组 id/S4 构造/同步原语**——全部属 Plan 明示留给 Act 的非实质选择：`commit_group` 取所有权使取消测试可经 `JoinHandle::abort` 在暂停点丢弃 future（ResumeOnDrop 先例语义）；组 id 进程内静态单调（蕴含会话内单调 + 并发协调者不撞 id，无跨会话持久——满足 A13）；S4 经「准备窗定位 + unlink 主库 WAL + 失败成员布防」构造协议级真实状态（优于手写记录）；roster 序 + `wait_wal_has` 为 Plan 授权的同步原语自选。成立。
+6. **fmt 门 rustfmt 递归误格式化 checkpoint.rs → `git checkout` 恢复**——`checkpoint.rs` 不在最终 diff（核实）；触及文件检查以 `--config skip_children=true` 复核 0 差异。处置正确，Minor（过程性）。
+7. **T5 RED-b 内含成功路径见证**——与 GREEN condition「未 arm 时检查等待 Ok」合并于同一用例，覆盖等价。非实质，成立。
+
+自检 4 处 `wait_wal_has` 缺 `.await`（真实时序缺陷）由 clippy 门先于测试批捕获并修正——质量门时序（Iteration 000 Finding 1 教训）按计划兑现，核实成立。
+
+*B9 裁定（Findings 记录，非 Acceptance Gap）*：B9 `param_binding_test::t5_numbered_placeholder_form_is_rejected_by_name` 单例确定性失败为**基点既有缺陷（ISS48），非本 Iteration Acceptance gap**。归因独立复核三层（只读 git）：①`git diff b7636ba..3ee8702 -- src/parser/ tests/param_binding_test.rs` 为空——本 Cycle 与整个 change 分支零触碰缺陷面；②`$1` 接受是 MS59 交付意图（合并 `499b293` 第二父血统 design D3 明文 + 模块单元 :877 `dollar_n_rewrites_to_explicit_index` 断言「$1 must be accepted」），过期断言源于 MS59 同步缺口（其调查事实「现有测试没有锚定 `$N` 拒绝文案的断言」漏掉此集成测试）；③基点 `b7636ba` 的 t5 仍锚定旧拒绝面（:127–131 `expect_err`）。与 Act 的 `git stash -u` 基点复现互洽。验证边界处置：全量结论 = B0 554/0/1 + 14 个文件批全绿 + B9 单例失败（基点既有、修复轮已排期——增补 Iteration 002 承载，M23 + goal 常设规则授权，已展开 ready）；确定性失败且归因双重复现，不重跑 B9。ISS48 已由 Recorder 登记（主仓库 master），本 Review 不重复登记。
+
+*Minor（不阻塞）*：fmt 门对触及文件整文件格式化波及 3 处既有非本轮代码行（`database.rs` recovery_result/`CheckpointManager::new` 两 hunk、`buffer.rs` 既有用例尾断言行合并）——rustfmt 触及文件的直接产物，逐处读核语义零变化；既有 9 例 buffer 单元测试断言语义不变（「不改一行」在格式化形式上破例、语义上成立）。记录在案，不要求返工。
+
+**Evidence**
+
+- diff 逐文件读核：`src/wal/{record,reader,recovery,writer,buffer}.rs`、`src/database.rs`、`src/transaction/{group,group_window,mod}.rs`、`src/wal/mod.rs`、`tests/{group_recovery_test,group_commit_protocol_test}.rs`（13 文件全量）；`tests/wal_record_test.rs`/`tests/wal_writer_test.rs` 不在 diff（T3 字节级见证「零改动」核实）。
+- 代码读核（worktree @ `3ee8702`）：`recovery.rs` :855-952（promoted 流入链）、:979-1016（`query_group_decision`）、buffer.rs :255-306（checked wait 闸内形态）、:395-427（shutdown/quiesce/wait_until_flush_allowed）、:470-545（flush_locked 取等待者/回写/唤醒次序）；group.rs / group_window.rs 全文；两测试文件全部用例体。
+- 只读 git：`git diff --stat 3a484f4..3ee8702`（13 文件面）；`git diff b7636ba..3ee8702 -- src/parser/ tests/param_binding_test.rs`（空）；`git log --format="%h %p %s" -1 499b293`（MS59 合并父）；`git show 499b293^2^:…ms59…/design.md` D3 节；`git show b7636ba:tests/param_binding_test.rs`（基点断言现状）。
+- 验证沿用（覆盖未变化，来源注明）：Act Response 验证表全部行（T3–T7 各任务 RED→GREEN、既有见证批、clippy 0、fmt 0、残留 0、B0 554/0/1、B1–B8/B10–B15 全绿）在 `3ee8702` 同代码状态真实运行，本 Review 独立读核未发现矛盾、被覆盖代码结论产生后未变化——按公共规则 › 验证 沿用并在此注明；B9 不重跑（确定性失败 + 归因双重复现 + 修复轮已排期）。
+- 沿用 Act 当次结论之外的本 Review 补充检查：上述代码读核与 git 取证（Act 未覆盖的解释点正确性与归因复核）。
+
+**Follow-up Decision**
+
+`accepted`：T3–T7 全部满足既有 Acceptance（格式/判定/通道/门控/协议矩阵五面逐一对照 Task Definition 与场景），无阻塞 finding；7 项偏差全部非实质或属执行依据内必要细化；B9 为基点既有缺陷（ISS48），按「基点既有失败 + 修复轮已排期」如实记录，不构成本 Iteration gap；Minor findings（fmt 波及 3 处既有行、checkpoint.rs 恢复过程）不阻塞不返工。按 M23 + 用户 goal 常设规则（goal 原话「后续在auto模式下发现的iss都直接登记后在当前存活change规划新iter进行解决，这是技能体系内允许的」），ISS48 修复以增补 Iteration 承载：tasks.md Map 已重编号（ISS48 修复 = 002，多文件事务 = 003，调用方操作 = 004——原 002/003 未展开，重编号零成本；003 验证含全量分批，过期断言必须先修复）、proposal 增补 R14/S20 与 Gate 记录增补行、RTM 增 R14 行（无 Missing、无 Simplified）。注意：历史 Cycle 产物中的「Iteration 002/003」字样指重编号前原编号（多文件事务/调用方操作），以 tasks.md 当前行为准。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/002-iss48-fix/000-initial.md`（增补轮 ISS48 修复，T14/R14/S20，Plan Context ready——Gate 2 经 goal 注入 + M23 批准）

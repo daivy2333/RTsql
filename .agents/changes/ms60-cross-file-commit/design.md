@@ -1,7 +1,7 @@
 # 跨文件一次提交与调用方操作：设计
 
 - 状态：Gate 2 已通过（2026-11-29，见 `tasks.md` Gate 记录）
-- 需求与场景：`proposal.md`（R1–R12、S1–S19）
+- 需求与场景：`proposal.md`（R1–R12、R14、S1–S20）
 - 立项前置分析：`.agents/analysis/cross-file-commit-protocol.md`（现状事实、崩溃窗口枚举、spawn_blocking 清单、协议空间——本文件消费其结论，不复制枚举正文）
 - 行号基准：master @ `b7636ba`（`src/` 与分析 revision `ca50e82` 逐字节一致，本 plan 已核实）
 
@@ -11,7 +11,7 @@
 
 ## 目标与非目标
 
-目标：R1–R12（`proposal.md`）。核心机制 = 主本决议两阶段提交（选项 A，前置分析设计空间），按 Split signal 拆 WAL 基础阶段与语句/操作表露阶段；ISS46/47 修复为独立网络域轮。
+目标：R1–R12、R14（`proposal.md`）。核心机制 = 主本决议两阶段提交（选项 A，前置分析设计空间），按 Split signal 拆 WAL 基础阶段与语句/操作表露阶段；ISS46/47 修复为独立网络域轮；ISS48 修复为独立解析域增补轮（纯测试期望同步，D16——Iteration 002）。
 
 非目标：`proposal.md`「明确不做」全表。
 
@@ -69,7 +69,7 @@ per-db 未决组集合（`Mutex<HashSet<group_id>>` 形态，随协议原语维�
 
 ### D11 协调者骨架与测试缝（Iteration 001 交付形态）
 
-组协议原语收在 `src/transaction/` 新模块（组注册表、prepare/decide/commit/unwind、per-db 未决集合），**语句无关**：入参为参与者句柄（`Arc<Database>` + 已开启事务 id）。测试缝已核实可用（pub 面）：任一 `Database` 实例的 `begin()` + `execute_in_tx` 产生未决写入（`database.rs:795/1035`；附加库实例同 API）——两真实文件 + 协调者原语即可驱动 S2/S5 全矩阵；语句层接线（D10）属于 Iteration 002。受控暂停点新增两枚（组准备持久后/决议前、决议持久后/参与者提交前），形态沿 `ddl_commit_window.rs` / `add_column_*_wait.rs` 先例：路径限定、一次消费、默认不生效、仅测试装载、不携带运行身份——非身份证明机制，既有验收先例。
+组协议原语收在 `src/transaction/` 新模块（组注册表、prepare/decide/commit/unwind、per-db 未决集合），**语句无关**：入参为参与者句柄（`Arc<Database>` + 已开启事务 id）。测试缝已核实可用（pub 面）：任一 `Database` 实例的 `begin()` + `execute_in_tx` 产生未决写入（`database.rs:795/1035`；附加库实例同 API）——两真实文件 + 协调者原语即可驱动 S2/S5 全矩阵；语句层接线（D10）属于 Iteration 003。受控暂停点新增两枚（组准备持久后/决议前、决议持久后/参与者提交前），形态沿 `ddl_commit_window.rs` / `add_column_*_wait.rs` 先例：路径限定、一次消费、默认不生效、仅测试装载、不携带运行身份——非身份证明机制，既有验收先例。
 
 ### D12 CALL 语句面与操作桥（R7/D13）
 
@@ -96,15 +96,20 @@ per-db 未决组集合（`Mutex<HashSet<group_id>>` 形态，随协议原语维�
 - **主库路径自描述**：准备记录携带主库路径为打开时字面路径；会话中 rename 主库文件后崩溃的窗口内决议查询按记录路径失败 → S4 显式失败（不静默）。
 - **加密**：附加库同源密钥策略（MS58 `attach_database`）下决议查询用打开密钥；密钥不匹配 → 解封失败 → S4 显式失败路径。
 
+### D16 ISS48 修复形态（R14，增补轮 Iteration 002）
+
+`tests/param_binding_test.rs::t5_numbered_placeholder_form_is_rejected_by_name` 的 `$1` 拒绝断言与 MS59 交付意图同步：`?1` 半段拒绝断言逐字保留，`$1` 半段改为断言接受与显式索引（count 1、改写 `__param_0`——形态照 `placeholder.rs` 模块单元 :877 既有权威写法），文件头见证面注释同步；产品代码零改动。裁定依据：产品行为（`$N` 接受 + 显式索引）是 MS59 design D3 的交付意图（模块单元已同步、集成测试遗漏——ISS48 根因 Confirmed），修复方向只能是测试期望向产品现实对齐，绝不反向。被替代：修改 `assign_placeholder_indices` 恢复旧拒绝面（推翻 MS59 已交付行为，破坏 Extended Query 参数面）；放宽/删除 `$1` 断言（掩盖而非同步）。验证默认档（param_binding_test + lib 批回归 + 质量门），不跑全量——全量绿由 003 的全量分批自然见证（理由入 Iteration Plan）。
+
 ## 风险与回滚
 
 - 风险：恢复判定分支与既有中性化/redo 的交互（补提交的事务 `redo_from` 门控——准备记录被门控保住、位点先于准备，`lsn >= redo_from` 成立）；Review 时对照 S2 四窗断言。
 - 风险：0A000 解除后 `cross_db_dml_test` 既有拒绝用例（S1 `attached_dml_in_active_tx_rejected_and_main_rolled_back`）按新语义重写——行为变更是本 change 需求本体（R3），用例更新在 Task Definition 显式登记。
-- 回滚：Iteration 边界即回滚边界——000（网络两文件）与 001–003（协议域）互不依赖，任一轮 rework 不回滚他轮；WAL 新类型一旦有库文件写入即不可简单回退（版本门槛），001 之前的代码回滚安全，001 合入后回滚需按 R4 语义评估。
+- 回滚：Iteration 边界即回滚边界——000（网络两文件）、002（ISS48 测试期望同步）与协议域轮（001、003、004）互不依赖，任一轮 rework 不回滚他轮；WAL 新类型一旦有库文件写入即不可简单回退（版本门槛），001 之前的代码回滚安全，001 合入后回滚需按 R4 语义评估。
 
 ## 实现顺序及依赖原因
 
 1. **Iteration 000（ISS 修复）**：独立网络域，零协议依赖，最小风险先行交付（排轮理由见 tasks.md）。
 2. **Iteration 001（WAL 基础阶段）**：格式 + 恢复 + 门控 + 检查通道 + 协调者原语与协议级崩溃/取消矩阵——Split signal 的直接回答；不改任何单文件语句可观察行为（R12）。
-3. **Iteration 002（多文件事务）**：依赖 001 的原语与记录面——0A000 解除、参与事务、COMMIT/ROLLBACK/收口接线、语句级端到端崩溃/取消。
-4. **Iteration 003（调用方操作）**：依赖 002 的参与面与组提交——注册表、CALL 臂、工具集、提交归属与拒绝面。
+3. **Iteration 002（ISS48 测试断言同步，增补轮）**：与协议域零耦合（纯测试期望同步、产品代码零改动），置于 003 之前——003 的验证含全量分批，过期断言必须先修复（M23 就地承载，2026-11-29 Plan Review 增补）。
+4. **Iteration 003（多文件事务）**：依赖 001 的原语与记录面——0A000 解除、参与事务、COMMIT/ROLLBACK/收口接线、语句级端到端崩溃/取消。
+5. **Iteration 004（调用方操作）**：依赖 003 的参与面与组提交——注册表、CALL 臂、工具集、提交归属与拒绝面。

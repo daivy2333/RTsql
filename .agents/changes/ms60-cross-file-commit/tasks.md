@@ -2,8 +2,8 @@
 
 - 状态：已闭合，Gate 2 已通过（2026-11-29 初次规划，autopilot goal 注入授权）。
 - 需求与场景：`proposal.md`。设计：`design.md`。
-- 当前展开的 Iteration：001（`iterations/001-wal-foundation/000-initial.md`，ready，2026-11-29 展开）。000 已完成（T1 + T2-R1 双 Cycle accepted，`Review Result: accepted` 见 `iterations/000-initial/001-rework.md`）。002–003 保留在本 Map，未展开。
-- Split signal 处置（MS60 条目「提交协议需要先改预写日志格式时，先拆出基础阶段」已触发——前置分析 WAL 节结论）：Iteration Map 以 WAL 基础阶段（001）先于表露阶段（002、003）；跨文件提交与调用方操作用同一组崩溃、取消测试判断（S13 与 S2 共用注入机制），I099 不拆后续里程碑；替换内建操作无点名项，交付面为空（proposal A8，Split signal「增加操作先交付」）。
+- 当前展开的 Iteration：002（ISS48 修复增补轮，`iterations/002-iss48-fix/000-initial.md`，ready，2026-11-29 展开——M23 + 用户 goal 常设规则授权，见「Gate 记录」增补行）。000 已完成（T1 + T2-R1 双 Cycle accepted，`Review Result: accepted` 见 `iterations/000-initial/001-rework.md`）；001 已完成（Cycle 000 accepted，`Review Result: accepted` 见 `iterations/001-wal-foundation/000-initial.md` Plan Review）。003–004 保留在本 Map，未展开。
+- Split signal 处置（MS60 条目「提交协议需要先改预写日志格式时，先拆出基础阶段」已触发——前置分析 WAL 节结论）：Iteration Map 以 WAL 基础阶段（001）先于表露阶段（003、004）；跨文件提交与调用方操作用同一组崩溃、取消测试判断（S13 与 S2 共用注入机制），I099 不拆后续里程碑；替换内建操作无点名项，交付面为空（proposal A8，Split signal「增加操作先交付」）。
 
 ## 任务清单
 
@@ -16,12 +16,13 @@
 | T5 | 检查等待通道（write_batch 失败上抛，协议专用） | R6 / S9、S10 | None | 001 |
 | T6 | checkpoint 组门控 | R5 / S8 | T3 | 001 |
 | T7 | 协调者骨架与协议级崩溃/取消矩阵 | R1、R2 / S1–S5、S17 | T3、T4、T5、T6 | 001 |
-| T8 | 显式事务附加库写入解除与参与事务（读己之写） | R3 / S1、S6 | T7 | 002 |
-| T9 | COMMIT/ROLLBACK 组接线与会话收口、回收扩展 | R3、R9 / S1、S6、S7 | T8 | 002 |
-| T10 | 语句级端到端崩溃/取消矩阵 | R1、R2、R12 / S2、S5、S10、S11 | T9 | 002 |
-| T11 | 操作注册表与有效期边界 | R7 / S12 | T7 | 003 |
-| T12 | CALL 语句面与操作执行桥 | R7 / S12、S15 | T11 | 003 |
-| T13 | 操作并入提交与拒绝面、崩溃/取消 | R7、R9 / S13、S14、S15 | T12 | 003 |
+| T8 | 显式事务附加库写入解除与参与事务（读己之写） | R3 / S1、S6 | T7 | 003 |
+| T9 | COMMIT/ROLLBACK 组接线与会话收口、回收扩展 | R3、R9 / S1、S6、S7 | T8 | 003 |
+| T10 | 语句级端到端崩溃/取消矩阵 | R1、R2、R12 / S2、S5、S10、S11 | T9 | 003 |
+| T11 | 操作注册表与有效期边界 | R7 / S12 | T7 | 004 |
+| T12 | CALL 语句面与操作执行桥 | R7 / S12、S15 | T11 | 004 |
+| T13 | 操作并入提交与拒绝面、崩溃/取消 | R7、R9 / S13、S14、S15 | T12 | 004 |
+| T14 | param_binding_test `$N` 断言与 MS59 交付意图同步（ISS48） | R14 / S20 | None | 002 |
 
 每个任务的完整 Task Definition 写在所属 Iteration 的 Cycle 里。下表是全部任务的执行依据摘要；后续 Iteration 展开时，Plan 以当时的代码补齐细节。
 
@@ -119,6 +120,13 @@
 - Required：S13（显式事务内 CALL 全有全无 + 取消联动）、S14（auto-commit CALL 组提交 + 放弃回收 + 单文件写入走既有路径）、S15 serve 拒绝面全绿。
 - 边界保持：非 CALL 语句零变化；网络 Simple/Extended 面零变化（CALL 在 serve 被拒绝属新面，协议字节对既有语句不变）。
 
+### T14 param_binding_test `$N` 断言与 MS59 交付意图同步（ISS48）
+
+- Targets：`tests/param_binding_test.rs::t5_numbered_placeholder_form_is_rejected_by_name`（:117–132，`$1` 半段 :127–131 断言同步、`?1` 半段 :120–124 保留）与文件头见证面注释（:6）。
+- Current：`$1` 半段 `expect_err("must reject $1")`（:128）实际收到 `Ok(1)`——确定性失败（B9 退出 101；ISS48 登记在册，根因 Confirmed）。
+- Required：仅测试期望同步——`?1` 拒绝断言保留；`$1` 改为断言接受与显式索引语义（count 1、改写 `__param_0`，MS59 design D3）；文件头注释不再声称 `$N` 点名拒绝。产品代码零改动。
+- 边界保持：`?N`/命名/DDL/混用拒绝面与 MS59 `$N` 语义不回退（`src/parser/**` 零触碰）；文件内其余 27 例不动。
+
 ## Iteration Plan
 
 ### Iteration 000: ISS46/ISS47 网络域修复（增补轮）
@@ -128,7 +136,7 @@
 - Stable result: Simple Query 路径 Float 保真（ISS46 关闭）与 RowDescription 声明类型 OID（ISS47 关闭，含 NULL 首行同根修正与 ISS45 用例断言更新）；JSON 协议与 Extended 路径零变化；非目标值 Simple 响应字节不变。
 - Verification boundary: 默认档受影响回归集。`cargo test -j 2 --lib --bins -- --test-threads=1`；network 批（`pg_extended_test`、`pg_messages_test`、`pg_protocol_test`、`pg_integration_test`、`connection_limit_test`、`network_protocol_test`）；clippy all-targets 退出码 0 与所涉文件 fmt 不高于基线（可归因质量门）。不跑全量套件：修复限于 Simple 响应装配的识别臂与元数据来源，不改存储格式、锁原语与公共执行面（ms59 Iteration 001 D15 同型理由）。
 - Diagnostic boundary: 失败时只查 `pg_protocol.rs::json_to_value`/`write_response` RowDescription 装配、`protocol.rs::to_response`/`Response`、新用例的期望字节构造。
-- Non-goals: 协议域全部（001–003）；真实列名替换 `col{i}` 合成名；DataRow 值渲染变化。
+- Non-goals: 协议域全部（001、003、004）；真实列名替换 `col{i}` 合成名；DataRow 值渲染变化。
 - 排轮理由（goal 指令要求记录）：与协议域零耦合（网络响应装配 vs 存储协议）、最小风险先行交付用户可见缺陷修复、ms59 Iteration 001 同域先例可沿用；若后置，协议域任一轮阻塞都会拖延两个已登记 Issue 的关闭。
 
 ### Iteration 001: WAL 组记录、恢复判定与协调者骨架（基础阶段）
@@ -138,23 +146,32 @@
 - Stable result: 两阶段协议的持久化与判定面可用——新 WAL 类型编解码、恢复决议判定（补提交/中性化/显式失败）、检查等待通道、checkpoint 组门控、语句无关协调者原语；两真实文件的协议级崩溃矩阵与取消两态全绿（S1–S5 协议级形态）；单文件行为不变（R12 协议级见证）。Split signal 第一问（WAL 格式先行）在本轮交付后闭合。
 - Verification boundary: **分批全量套件（M19 配方，`.agents/runbooks/m19-batched-full-regression.md`）**。理由：WAL 记录格式是跨模块公共数据格式面，恢复分类与 checkpoint 门控被全部写面共享（公共规则 › 验证 全量预算情形一）。批内 `--test-threads=1`、`-j 2`；全量结论 = 各批 0 failed 并保留计数；另跑可归因质量门（clippy all-targets、所涉文件 fmt）。
 - Diagnostic boundary: 失败时只查 `wal/record.rs` 编解码、`wal/recovery.rs` 分类与决议分支、`wal/buffer.rs` 等待通道、`database.rs` 门控点、事务组模块原语、暂停夹具与矩阵测试的两文件夹具。
-- Non-goals: 语句层接线（0A000 解除、COMMIT/ROLLBACK 组面——002）；调用方操作（003）；位点格式变更；性能优化。
+- Non-goals: 语句层接线（0A000 解除、COMMIT/ROLLBACK 组面——003）；调用方操作（004）；位点格式变更；性能优化。
 
-### Iteration 002: 显式多文件事务与取消联动（表露阶段一）
+### Iteration 002: ISS48 测试断言同步修复（增补轮）
+
+- Tasks: T14
+- Depends on: None
+- Stable result: `tests/param_binding_test.rs` 全绿（28 例）——`$1` 断言与 MS59 交付意图一致（接受 + `__param_0` 显式索引），`?1` 拒绝断言保留；全量分批的 `param_binding_test` 所在批（原 B9）恢复可达「failed 0」。ISS48 关闭。
+- Verification boundary: 默认档受影响回归集。`cargo test -j 2 --test param_binding_test -- --test-threads=1` 全绿；`cargo test -j 2 --lib -- -- --test-threads=1` 模块单元零回退（placeholder 相关单元在 lib 批内）；clippy all-targets 退出码 0 与触及文件 fmt 0 差异（可归因质量门，同 000 先例）。不跑全量套件：纯测试期望同步、单文件、产品代码零改动，无格式/原语/公共面触碰；全量绿由下一轮 003 的全量分批自然见证（排轮理由：003 验证含全量分批，过期断言必须先修复——置于 003 之前）。
+- Diagnostic boundary: 失败时只查 `tests/param_binding_test.rs` 同步断言与 MS59 交付语义的对照（`src/parser/placeholder.rs` 只读参照）。
+- Non-goals: 产品代码任何改动（含 `src/parser/**`）；占位符方言其他面（`?N`/命名/DDL/混用拒绝面）；测试组织重排（超出 t5 与文件头注释）。
+
+### Iteration 003: 显式多文件事务与取消联动（表露阶段一）
 
 - Tasks: T8, T9, T10
 - Depends on: Iteration 001（原语、记录面、门控）
 - Stable result: 显式事务跨文件写入全链可用——附加目标写参与事务、读己之写、COMMIT 两阶段、ROLLBACK/退出全员回滚、auto-commit 守卫多文件登记机制；语句级崩溃四窗、取消两态、刷盘失败自愈端到端全绿；单文件可观察行为不变（S11）。
 - Verification boundary: **分批全量套件（M19）**。理由：事务生命周期原语与恢复判定变化被全部写面与恢复面共享（公共规则 › 验证 全量预算情形一：并发与生命周期原语）；`cross_db_dml_test` 既有拒绝用例按 R3 重写属验收行为变更，需全量面核对无隐藏依赖。
 - Diagnostic boundary: 失败时只查 `pipeline.rs` in-tx 臂与读臂 tx 语义、事务组模块接线、`cli/mod.rs` 收口顺序、`session.rs` 事务分派、T10 测试夹具。
-- Non-goals: CALL 与操作注册（003）；附加 DDL/CTAS 解除；统一跨文件快照。
+- Non-goals: CALL 与操作注册（004）；附加 DDL/CTAS 解除；统一跨文件快照。
 
-### Iteration 003: 调用方操作（表露阶段二，I099）
+### Iteration 004: 调用方操作（表露阶段二，I099）
 
 - Tasks: T11, T12, T13
-- Depends on: Iteration 002（参与事务与组提交接线）
+- Depends on: Iteration 003（参与事务与组提交接线）
 - Stable result: 调用方可注册具名异步操作并经 `CALL` 调用：等待点让出、写入并入当前事务（显式事务 / auto-commit 组提交 / 单文件既有路径）、有效期 per-open、拒绝面（未注册 42883、实参形态、serve 路径）齐备；视图/触发器/CHECK 不调用（机制性）。MS60 全范围完成；替换内建交付面为空（proposal A8）。
-- Verification boundary: 默认档受影响回归集（广批次）：`cargo test -j 2 --lib --bins -- --test-threads=1`；parser/planner 相关批、`cross_db_dml_test`/`cross_db_query_test` 批、`statement_cancellation_test` 批、cli 会话批、network 批、新操作测试批；clippy all-targets 与所涉文件 fmt 门。不跑全量套件：CALL 为纯增量语句臂，既有解析/计划分派臂零改动，格式与生命周期原语未再触碰（001/002 已全量验证）；若 Review 发现共享面回归，按 replan 升级档位并记录理由。
+- Verification boundary: 默认档受影响回归集（广批次）：`cargo test -j 2 --lib --bins -- --test-threads=1`；parser/planner 相关批、`cross_db_dml_test`/`cross_db_query_test` 批、`statement_cancellation_test` 批、cli 会话批、network 批、新操作测试批；clippy all-targets 与所涉文件 fmt 门。不跑全量套件：CALL 为纯增量语句臂，既有解析/计划分派臂零改动，格式与生命周期原语未再触碰（001/003 已全量验证）；若 Review 发现共享面回归，按 replan 升级档位并记录理由。
 - Diagnostic boundary: 失败时只查 CALL 解析/计划臂、操作上下文与写路径复用点、注册表生命周期、T13 接线与测试夹具。
 - Non-goals: 替换内建分发（无点名项）；操作工具集扩展 API（过滤/连接/约束校验）；目录持久化操作。
 
@@ -162,8 +179,9 @@
 
 - 000：两缺陷同链同函数族（`json_to_value`/RowDescription 装配），一个内聚可验收结果（Simple 路径元数据与值保真），不拆。
 - 001：五个任务共同形成「两阶段协议持久化与判定面」单一稳定结果，协议级矩阵是共同验收；拆散则任一子面无法独立证明全有或全无。不拆。
-- 002：参与事务（T8）与提交/收口接线（T9）不可分——解除拒绝而无组提交面等于不可用；T10 是 002 验收的端到端判据非独立成果。不拆。
-- 003：注册表（T11）无调用面则不可验收，CALL 臂（T12）无提交归属则违反 I099 核心，T13 是其验收面。三者一个稳定结果（「增加操作可用且并入提交」）。不拆。
+- 002：ISS48 修复为单一测试期望同步（一个断言面、一个文件、零产品代码），与 000 同型增补轮（M23 就地承载）；拆分无意义。不拆。
+- 003：参与事务（T8）与提交/收口接线（T9）不可分——解除拒绝而无组提交面等于不可用；T10 是 003 验收的端到端判据非独立成果。不拆。
+- 004：注册表（T11）无调用面则不可验收，CALL 臂（T12）无提交归属则违反 I099 核心，T13 是其验收面。三者一个稳定结果（「增加操作可用且并入提交」）。不拆。
 - 跨模块不自动拆分：001 触及 wal/transaction/database 三模块但共同形成协议面（判定依据同前）。
 
 ## Requirements Traceability Matrix
@@ -182,10 +200,12 @@
 | R10 | T1 | `tests/pg_extended_test.rs::simple_query_float_column_roundtrips_over_tcp`（S18，先写 RED） |
 | R11 | T2 | `tests/pg_extended_test.rs::simple_query_row_description_uses_declared_types_over_tcp`（S19，先写 RED） |
 | R12 | T5、T6、T7、T10 | 既有回归面保持 GREEN：`statement_cancellation_test.rs`（9）、`index_write_atomicity_test.rs`（5）、wal/recovery 单元、cli 批；「写盘失败仍 Ok」见证（T5 单元 + T10） |
+| R14 | T14 | 既有 B9 失败即 RED 现场（`t5_numbered_placeholder_form_is_rejected_by_name`，基点 `3a484f4` 与 master 双重复现——ISS48）；GREEN = 同步断言后 `cargo test -j 2 --test param_binding_test` 全绿（28 例）+ lib 批零回退 |
 
-Scenario、Design、代码位置和 Iteration 分别由场景草图（S1–S19）、`design.md`、Task Definition 的 Targets 和上方 Iteration Plan 承载。无 Missing；无 Simplified——R11 的 NULL 首行同根修正与 ISS45 用例断言更新是修复面定义的组成部分（proposal A14，非裁剪）；替换内建交付面为空是 MS60 Scope 自身定义（「按需求批准时点名的项交付」，无点名项）+ Split signal「增加操作先交付」，非本 change 裁剪。
+Scenario、Design、代码位置和 Iteration 分别由场景草图（S1–S20）、`design.md`、Task Definition 的 Targets 和上方 Iteration Plan 承载。无 Missing；无 Simplified——R11 的 NULL 首行同根修正与 ISS45 用例断言更新是修复面定义的组成部分（proposal A14，非裁剪）；R14 为纯测试期望同步（产品代码零改动是需求本体，非裁剪）；替换内建交付面为空是 MS60 Scope 自身定义（「按需求批准时点名的项交付」，无点名项）+ Split signal「增加操作先交付」，非本 change 裁剪。
 
 ## Gate 记录
 
 - Gate 1：PASS（2026-11-29）。批准来源：autopilot goal 注入（授权声明见派发指令；用户 goal 原文存 `proposal.md` Gate 记录）。检查标准照常执行：BDD 缺口扫描完成；场景缺口以 A1–A15 默认假设补齐（goal 语境全局最优替代逐条询问，逐条可否决）；场景草图 S1–S19 齐备；change 目录与分支建立（基点 master @ `b7636ba`）。无 SKIPPED、无 BLOCKED。
 - Gate 2：PASS（2026-11-29）。批准来源：autopilot goal 注入——本 change 的 Gate 2 用户批准检查点视为已批准，检查标准不降低。计划审查 11 项逐条通过（无 TBD/TODO；无未批准裁剪〔A14 同根修正面在 R11 内显式定义〕；tasks/design/proposal 三者一致〔D1–D14 ↔ A1–A14 ↔ T1–T13 逐条对照〕；Current-State Evidence 来自 `b7636ba` 当日逐文件实读——json_to_value/write_response/pg_messages 双 OID 表/recovery 分类/flush_locked 失败语义/checkpoint 门控/pipeline 拒绝臂/Database pub API/`plan_type_slots` 血统，及 `git diff ca50e82..b7636ba -- src/` 为空的沿用合法性核实；每任务含完整执行依据摘要；调用者、影响范围与测试入口已定位〔含 `execute_stage_in_tx_routed`/`Database::begin` pub 测试缝核实〕；无关范围未触碰〔milestone Status、master 项目级产物不动〕；Iteration Plan 覆盖全部 13 任务并通过平衡审计〔四轮各为内聚可验收结果，审计理由逐轮记录〕，收尾验证分级明确〔001/002 全量分批、000/003 默认档，理由入档〕；新 Act 只读公共规则与 Cycle 000 即可建立先行测试〔缺陷链行号、RED 形态、命令、守护面核查齐备〕；非实质未知项留在 Cycle Risks〔CALL 臂内部结构、检查通道方法签名形态等留给 Act〕；验证直接证明目标行为、崩溃/取消 scenario 走真实文件与真实句柄丢弃、无身份证明机制与判定层〔暂停点沿 ddl_commit_window 验收先例，仅测试装载不携带运行身份〕）；RTM 无 Missing / 无 Simplified；设计闭合（行为差异、接口、错误语义与关键选择已定，D1–D15，无接口/错误语义 TBD）；Cycle 000 与 tasks/design 一致；Persisted Evidence 省略（none，Act Response 足以承载，四问无法回答 required 的项不存在）。SKIPPED：仓库级 `cargo fmt --check` 与 deny clippy（基点既红——ms58/ms59 已确立的可归因质量门替代并被用户接受，授权来源同前两 Gate）。无 BLOCKED。
+- 增补（2026-11-29，Iteration 001 Cycle 000 Plan Review 交付）：ISS48（`.agents/issues/ISS48-param-binding-test-stale-dollar-n-assertion.md`，根因 Confirmed——MS59 行为变更后集成测试断言未同步）按 M23 + 用户 goal 常设规则并入本 change 承载修复：新 Iteration 002（T14 / R14 / S20），原 002/003 顺延为 003/004（重编号零成本——两轮均未展开；003 的验证含全量分批，过期断言必须先修复）。授权视为已批准（goal 注入 + M23 常设规则），本轮 Gate 2 结论见 `iterations/002-iss48-fix/000-initial.md`； ISS48 修复轮验证取默认档、不跑全量（理由入档：全量绿由 003 全量分批自然见证）。
