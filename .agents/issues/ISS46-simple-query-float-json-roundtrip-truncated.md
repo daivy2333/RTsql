@@ -1,6 +1,6 @@
 # PG Simple 路径非整型 Float 经 JSON 往返截断为 Int
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-29
 - Source: MS59 Iteration 001 计划交付与 Plan Review（ISS45 修复 Cycle 报告的范围外实质缺陷候选；Review 确认无新证据）
 - Environment: 主仓库 master @ ca50e82（Rust，`src/network/pg_protocol.rs`）
@@ -25,9 +25,13 @@ PG Simple Query 路径的行值装配经两跳 JSON 转换：`to_response`（`sr
 
 None——MS59 实施期间由 plan 在调查中报告（design.md D16、Iteration 001 计划交付），Iteration 001 Plan Review 确认维持只报告不登记状态且无新证据；缺陷未实际引发故障。
 
+2026-11-29 修复收尾：change `ms60-cross-file-commit` Iteration 000 T1 交付修复——`json_to_value` Number 臂非整型产出 `Value::Float`（`src/network/pg_protocol.rs:243`），FLOAT 列经 Simple Query 往返保真；验证入口 `tests/pg_extended_test.rs::simple_query_float_column_roundtrips_over_tcp`（真实 TCP，先行测试 RED：DataRow `1` ≠ `1.5`、OID 23 ≠ 701 → GREEN）。缺陷始终未有运行故障爆发。
+
 ## 处置
 
 scheduled → MS60：将由 MS60 change 增补 Iteration 承载修复（用户 2026-11-29 指令 + M23 常设规则；MS59 change 已收尾归档，承载点为下一 change，change 名以实际建立为准）。登记时未随 ISS45 修复一并处理：Iteration 001 的 Forbidden 明确「ISS45 之外的往返缺陷修复（Float 截断）不触碰」。
+
+2026-11-29 关闭（用户 goal 指令，autopilot 派发 experience-recorder 执行）：修复由 change `ms60-cross-file-commit` 交付并收尾——act `4a355b3`（T1 RED→GREEN），Iteration 000 经 rework Cycle 完成、Review Result accepted（`cce1530`，T1+T2 覆盖全部 Task Definition），MS60 Status: completed（2026-11-29），change 已归档，全文在合并提交 `7dbb444` 第二父血统（`7dbb444^2^` = `7027bb4`）。处置指针：fixed → ms60-cross-file-commit。
 
 ## 证据
 

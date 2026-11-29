@@ -1,6 +1,6 @@
 # group_tx_session_test s7_sigterm 偶发走 stdin EOF 收尾路径——SIGTERM 与 EOF 两条退出路径竞态（根因待修复轮裁定）
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-29
 - Source: MS60 Iteration 004 Cycle 000 Act Response（003/内建见证批唯一失败 + 定向审计与基点归因决定性实验；Experience Candidates 登记）
 - Environment: Linux x64（WSL2），Rust / cargo；发现现场 change 分支 `changes/ms60-cross-file-commit` @ `e1663c0`，复现基点 `8fc9fed`（产品码与 003 accepted 基线一致）；复现命令 `cargo test -j 2 --test group_tx_session_test -- --test-threads=1`
@@ -31,11 +31,15 @@
 
 None——MS60 Iteration 004 回归批验证期间发现，未在发布面爆发。
 
+2026-11-29 修复收尾：change `ms60-cross-file-commit` Iteration 005 T15 交付修复——按夹具信号同步缺口处置：stdin 写端保持打开跨 kill/wait_cli（`tests/group_tx_session_test.rs::s7_sigterm_rolls_back_participants` 夹具），SIGTERM 成为子进程唯一退出刺激，产品代码零改动；GREEN 判据连续 10 次运行全绿逐次在档，Plan Review 独立重跑 2/2 佐证。
+
 ## 处置
 
 scheduled → ms60-cross-file-commit：并入当前存活 change 增补 Iteration 承载修复。修复 = 消除竞态：或修产品信号接线的安装窗口、或修测试夹具的信号同步点，以修复轮 Plan 调查对根因的裁定为准（本条两项根因假设均 unconfirmed）。
 
 登记依据：用户 2026-11-29 goal 常设规则（「后续在 auto 模式下发现的 iss 都直接登记后在当前存活 change 规划新 iter 进行解决」）+ M23（goal 派发实施期间发现的实质缺陷候选由 experience-recorder 直接登记）。2026-11-29 由 autopilot 派发 experience-recorder 登记为 ISS49。
+
+2026-11-29 关闭（用户 goal 指令，autopilot 派发 experience-recorder 执行）：修复由 change `ms60-cross-file-commit` 交付并收尾——Iteration 005 Review Result accepted（`792719f`，独立读核全量 diff 恰 2 文件、10 连跑记录自洽并独立重跑 2/2），MS60 Status: completed（2026-11-29），change 已归档，全文在合并提交 `7dbb444` 第二父血统（`7dbb444^2^` = `7027bb4`）。处置指针：fixed → ms60-cross-file-commit。
 
 ## 证据
 

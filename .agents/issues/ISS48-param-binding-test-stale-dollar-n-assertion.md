@@ -1,6 +1,6 @@
 # param_binding_test t5 的 $1 拒绝断言过期——未随 MS59 交付的 $N 接受行为同步，全量套件自 MS59 合并起必红
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-29
 - Source: MS60 Iteration 001 Cycle 000 Act Response（全量分批 B9 首次暴露 + `git stash -u` 基点归因；Experience Candidates 登记）
 - Environment: 主仓库 master @ b7636ba（Rust / cargo test；缺陷自 MS59 合并 `499b293` 起在主分支可见）
@@ -26,9 +26,13 @@
 
 None——MS60 Iteration 001 全量分批（B9）首次执行到该批暴露，未在发布面爆发。
 
+2026-11-29 修复收尾：change `ms60-cross-file-commit` Iteration 002 T14 交付修复——断言同步为 MS59 D3 意图语义（`$1` 接受并改写显式索引 `__param_0`，`?1` 拒绝断言保留）；验证入口 `cargo test -j 2 --test param_binding_test -- --test-threads=1` 28 例全绿，`param_binding_test` 所在全量分批批随之恢复可达 failed 0，由 Iteration 003 全量分批首个全量全绿基线 2756/0/3 见证。
+
 ## 处置
 
 scheduled → ms60-cross-file-commit：并入当前存活 change 增补 Iteration 承载修复（用户 2026-11-29 goal 常设规则 + M23）。修复 = 同步过期断言为 MS59 交付的意图行为：`?1` 拒绝断言保留、`$1` 改为接受与索引断言；具体形态由该 Iteration 的 Plan 定。
+
+2026-11-29 关闭（用户 goal 指令，autopilot 派发 experience-recorder 执行）：修复由 change `ms60-cross-file-commit` 交付并收尾——Iteration 002 Review Result accepted（`71f366d`，独立检查确认 `$1` 半段新断言与 MS59 D3 意图一致、产品代码零改动不变量成立），MS60 Status: completed（2026-11-29），change 已归档，全文在合并提交 `7dbb444` 第二父血统（`7dbb444^2^` = `7027bb4`）。处置指针：fixed → ms60-cross-file-commit。
 
 ## 证据
 
