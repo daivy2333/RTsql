@@ -2,14 +2,14 @@
 
 - 状态：Gate 1 已通过（2026-11-29，经 autopilot goal 注入授权，见「Gate 记录」）
 - 来源：`.agents/docs/milestones/MS60-cross-file-commit.md`（Status: ready，Scope = I098、I099）
-- 相关条目：`.agents/memory/improvements/I098-multi-file-single-commit.md`、`I099-caller-defined-operations.md`；增补需求 ISS46、ISS47（`.agents/issues/ISS46-simple-query-float-json-roundtrip-truncated.md`、`ISS47-rowdescription-sample-oid-degrades-to-text.md`，用户 2026-11-29 指令 + M23 就地承载）；增补需求 ISS48（`.agents/issues/ISS48-param-binding-test-stale-dollar-n-assertion.md`，用户 2026-11-29 goal 常设规则「后续在auto模式下发现的iss都直接登记后在当前存活change规划新iter进行解决」+ M23 就地承载）
+- 相关条目：`.agents/memory/improvements/I098-multi-file-single-commit.md`、`I099-caller-defined-operations.md`；增补需求 ISS46、ISS47（`.agents/issues/ISS46-simple-query-float-json-roundtrip-truncated.md`、`ISS47-rowdescription-sample-oid-degrades-to-text.md`，用户 2026-11-29 指令 + M23 就地承载）；增补需求 ISS48（`.agents/issues/ISS48-param-binding-test-stale-dollar-n-assertion.md`，用户 2026-11-29 goal 常设规则「后续在auto模式下发现的iss都直接登记后在当前存活change规划新iter进行解决」+ M23 就地承载）；增补需求 ISS49（`.agents/issues/ISS49-group-tx-session-s7-sigterm-eof-race.md`，同一常设规则 + M23 就地承载，2026-11-29 Iteration 004 Plan Review 交付）
 - 立项前置分析：`.agents/analysis/cross-file-commit-protocol.md`（revision `ca50e82`；本 change 基点 `b7636ba` 的 `src/` 与该 revision 逐字节一致——`git diff ca50e82..b7636ba -- src/` 为空，2026-11-29 本 plan 已核实，分析全部现状事实可沿用）
 - 基点：`master` @ `b7636ba`，分支 `changes/ms60-cross-file-commit`
 - 采集日期：2026-11-29
 
 ## 目标
 
-一个所有者打开的多个文件由同一次提交覆盖：崩溃之后每个文件都留下这次修改，或者每个文件都没有；调用方停止驱动这次提交时，还停得下来的操作一起停。调用方可以增加操作，这些操作在等待点让出并加入这次提交（替换内建操作按需求批准点名项交付——当前无点名项，交付面为空，Split signal「增加操作先交付」）。Split signal 已触发（提交协议需要先改预写日志格式）：Iteration Map 以 WAL 基础阶段先行，语句与操作表露阶段后行；ISS46/ISS47 修复为独立网络域增补轮；ISS48 修复为独立解析域增补轮（2026-11-29 增补，M23 就地承载）。本轮最重的阶段；ISS 修复轮独立于协议域，排轮理由见 `tasks.md` Iteration Plan。
+一个所有者打开的多个文件由同一次提交覆盖：崩溃之后每个文件都留下这次修改，或者每个文件都没有；调用方停止驱动这次提交时，还停得下来的操作一起停。调用方可以增加操作，这些操作在等待点让出并加入这次提交（替换内建操作按需求批准点名项交付——当前无点名项，交付面为空，Split signal「增加操作先交付」）。Split signal 已触发（提交协议需要先改预写日志格式）：Iteration Map 以 WAL 基础阶段先行，语句与操作表露阶段后行；ISS46/ISS47 修复为独立网络域增补轮；ISS48 修复为独立解析域增补轮（2026-11-29 增补，M23 就地承载）；ISS49 修复为独立会话测试域增补轮（Iteration 004 Review 交付，M23 就地承载）。本轮最重的阶段；ISS 修复轮独立于协议域，排轮理由见 `tasks.md` Iteration Plan。
 
 ## 需求
 
@@ -28,6 +28,7 @@
 | R11 | ISS47 修复（网络域增补）。Simple Query 路径 RowDescription 列类型 OID 改从声明列类型取得（声明类型可得的槽）：Decimal/Blob/Date/Timestamp 列读回 NUMERIC(1700)/BYTEA(17)/DATE(1082)/TIMESTAMP(1114) 而非 TEXT(25)；声明类型可得而首行样本为 NULL 时 OID 为声明类型（不再 0）——同一根因（样本推导 vs 声明类型）的必要修正面；类型不可得槽（聚合、表达式、派生列等 `column_type: None`）维持样本推导现状（字节不变）。DataRow 值字节不变。ms59 ISS45 验收用例中 NULL 首行 Bool 列的 RowDescription 断言由 (0,0) 同根更新为 (16,1)（DataRow 仍 NULL）。权威缺陷记录：`.agents/issues/ISS47-rowdescription-sample-oid-degrades-to-text.md`。 |
 | R12 | 单文件可观察行为不变。非组路径——单文件 auto-commit 语句、普通单库显式事务、无准备记录的恢复、无未决组的 checkpoint、普通提交的刷盘等待——的可观察行为（提交语义、取消合同、WAL/恢复行为、checkpoint 行为、诊断、错误分类与 SQLSTATE）不变；SNAPSHOT 既有承诺不回退。 |
 | R14 | ISS48 修复（解析域增补）。`tests/param_binding_test.rs::t5_numbered_placeholder_form_is_rejected_by_name` 的 `$1` 拒绝断言与 MS59 交付意图同步：`?1` 点名拒绝断言保留；`$1` 半段改为断言接受与显式索引语义（`$1` → `__param_0`、count 1——MS59 design D3）；文件头见证面注释不再声称 `$N` 点名拒绝。产品代码零改动；`?N`/命名/DDL/混用拒绝面与 MS59 `$N` 语义不回退。权威缺陷记录：`.agents/issues/ISS48-param-binding-test-stale-dollar-n-assertion.md`。 |
+| R15 | ISS49 修复（会话测试域增补）。`tests/group_tx_session_test.rs::s7_sigterm_rolls_back_participants` 的 SIGTERM 与 stdin EOF 竞态消除：夹具对子进程的退出刺激确定性化——信号路径按 MS58 design D7 合同稳定可观察（SIGTERM → exit 143、信号退出路径回滚联动参与文件），不再随环境负载漂移到 EOF 收尾路径（exit 0）。产品代码零改动（MS58 信号面 143/130 合同与信号优先 select 语义已验收且为本轮裁定保持面）；不以 sleep 加大窗口或任何时序掩盖方式处置，等待同步只用确定性锚点。修复判据 = 修复后连续 10 次运行全绿（不稳定验证的计划判定方式条款）。权威缺陷记录：`.agents/issues/ISS49-group-tx-session-s7-sigterm-eof-race.md`。 |
 
 ## 场景缺口决策
 
@@ -171,6 +172,14 @@ goal 派发语境（autopilot 注入，2026-11-29）：Think Before Coding 的�
 - 结果：28 例全绿——`?1` 半段点名拒绝断言保留；`$1` 半段断言接受（count 1）与改写 `__param_0`；文件头注释与 MS59 后现实一致。
 - 失败边界：无产品行为分支——同步断言若仍失败即产品回退 MS59 语义（产品代码零改动为不变量，返回 Plan 处置）。
 
+### 会话域增补（ISS49）
+
+**S21 s7 SIGTERM 退出路径稳定可观察**（ISS49；R15）
+- 前置：S7 夹具（两文件、ATTACH + 活跃事务 + 两写入已在子进程管道按序执行，`wait_until_lock_held(o.db)` 锚定）；产品 SIGTERM 信号源先于打开注册（`src/cli/mod.rs:834-836`，MS58 交付）。
+- 动作：对持有活跃多文件事务的子会话发送 SIGTERM（stdin 保持打开——删除「kill 后立即 drop stdin」的并发 EOF 刺激），等待子进程退出。
+- 结果：确定性 exit 143（`ExitStatus::Signaled(15)` → 128+15，`src/cli/mod.rs:92`）；信号退出路径回滚联动参与文件——重开两文件均无未提交写。
+- 失败边界：若信号源注册/流断裂（`NeverSignal` 形态），子进程不会自行退出 → `wait_cli` 60s deadline 超时 panic（`tests/group_tx_session_test.rs:164-167`）——确定性 RED 而非挂死或漂移；修复后任何一次运行失败即 RED 回炉（GREEN 判据 = 连续 10 次全绿）。
+
 ## 明确不做
 
 继承 MS60 Non-goals：写入目录、对下一个打开者生效的调用方操作；视图、触发器和 CHECK 默认调用调用方操作；网络服务上的附加库会话；另一个进程进入已打开的缓冲池；窗口函数、整套 PostgreSQL 方言和另一种查询语言。
@@ -190,3 +199,4 @@ goal 派发语境（autopilot 注入，2026-11-29）：Think Before Coding 的�
 
 - Gate 1：PASS（2026-11-29）。批准来源：autopilot goal 注入（用户 goal「继续做下一个ms，把那两个新发现的iss在规划在内进行解决，另外后续在auto模式下发现的iss都直接登记后在当前存活change规划新iter进行解决，这是技能体系内允许的」）——MS60 范围内阶段推进的显式授权，Gate 1 的「用户批准需求和范围」检查点视为已批准，检查标准照常执行：BDD 缺口扫描完成（Happy/Sad/Edge/组合/错误、取消、崩溃、兼容全类覆盖，S1–S19）；场景缺口按 goal 语境以 A1–A15 默认假设补齐并逐条记录可否决；场景草图齐备；change 目录与分支 `changes/ms60-cross-file-commit` 已建立（基点 master @ `b7636ba`）。SKIPPED：无。BLOCKED：无。需求覆盖核对：MS60 Scope 全项映射（提交协议 R1/R4、崩溃结果 R1、取消联动 R2/R9、事务与附加库路由 R3、各文件预写日志 R4/R6、被放弃语句回收 R9、五项内建保持 R8、调用方操作 R7、非 goals 全数入「明确不做」）；I098/I099 全项映射；ISS46 → R10、ISS47 → R11（用户指令「把那两个新发现的iss在规划在内进行解决」+ M23 就地承载）；Split signal 触发处置（WAL 先行）记于 Iteration Plan。
 - 增补（2026-11-29，Iteration 001 Cycle 000 Plan Review 交付）：ISS48 → R14/S20/T14（用户 goal 常设规则「后续在auto模式下发现的iss都直接登记后在当前存活change规划新iter进行解决」+ M23 就地承载——授权视为已批准；新 Iteration 002 承载，原 002/003 顺延为 003/004，见 `tasks.md` Gate 记录增补行与 `iterations/002-iss48-fix/000-initial.md`）。
+- 增补（2026-11-29，Iteration 004 Cycle 000 Plan Review 交付）：ISS49 → R15/S21/T15（同一 goal 常设规则 + M23 就地承载——授权视为已批准；新 Iteration 005 承载，Map 纯追加不重编号——既有 000–004 已全部展开或完成，见 `tasks.md` Gate 记录增补行与 `iterations/005-iss49-fix/000-initial.md`）。

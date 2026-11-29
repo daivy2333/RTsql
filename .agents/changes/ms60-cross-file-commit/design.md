@@ -1,7 +1,7 @@
 # 跨文件一次提交与调用方操作：设计
 
 - 状态：Gate 2 已通过（2026-11-29，见 `tasks.md` Gate 记录）
-- 需求与场景：`proposal.md`（R1–R12、R14、S1–S20）
+- 需求与场景：`proposal.md`（R1–R12、R14、R15、S1–S21）
 - 立项前置分析：`.agents/analysis/cross-file-commit-protocol.md`（现状事实、崩溃窗口枚举、spawn_blocking 清单、协议空间——本文件消费其结论，不复制枚举正文）
 - 行号基准：master @ `b7636ba`（`src/` 与分析 revision `ca50e82` 逐字节一致，本 plan 已核实）
 
@@ -11,7 +11,7 @@
 
 ## 目标与非目标
 
-目标：R1–R12、R14（`proposal.md`）。核心机制 = 主本决议两阶段提交（选项 A，前置分析设计空间），按 Split signal 拆 WAL 基础阶段与语句/操作表露阶段；ISS46/47 修复为独立网络域轮；ISS48 修复为独立解析域增补轮（纯测试期望同步，D16——Iteration 002）。
+目标：R1–R12、R14、R15（`proposal.md`）。核心机制 = 主本决议两阶段提交（选项 A，前置分析设计空间），按 Split signal 拆 WAL 基础阶段与语句/操作表露阶段；ISS46/47 修复为独立网络域轮；ISS48 修复为独立解析域增补轮（纯测试期望同步，D16——Iteration 002）；ISS49 修复为独立会话测试域增补轮（测试夹具确定性化，D17——Iteration 005）。
 
 非目标：`proposal.md`「明确不做」全表。
 
@@ -99,6 +99,16 @@ per-db 未决组集合（`Mutex<HashSet<group_id>>` 形态，随协议原语维�
 ### D16 ISS48 修复形态（R14，增补轮 Iteration 002）
 
 `tests/param_binding_test.rs::t5_numbered_placeholder_form_is_rejected_by_name` 的 `$1` 拒绝断言与 MS59 交付意图同步：`?1` 半段拒绝断言逐字保留，`$1` 半段改为断言接受与显式索引（count 1、改写 `__param_0`——形态照 `placeholder.rs` 模块单元 :877 既有权威写法），文件头见证面注释同步；产品代码零改动。裁定依据：产品行为（`$N` 接受 + 显式索引）是 MS59 design D3 的交付意图（模块单元已同步、集成测试遗漏——ISS48 根因 Confirmed），修复方向只能是测试期望向产品现实对齐，绝不反向。被替代：修改 `assign_placeholder_indices` 恢复旧拒绝面（推翻 MS59 已交付行为，破坏 Extended Query 参数面）；放宽/删除 `$1` 断言（掩盖而非同步）。验证默认档（param_binding_test + lib 批回归 + 质量门），不跑全量——全量绿由 003 的全量分批自然见证（理由入 Iteration Plan）。
+
+### D17 ISS49 修复形态（R15，增补轮 Iteration 005）
+
+`tests/group_tx_session_test.rs::s7_sigterm_rolls_back_participants` 的偶发失败（exit 0 而非 143，ISS49）根因裁定与修复形态。裁定依据（Plan @ `e1663c0` 当日逐行实读）：
+
+- **候选 (a) 产品信号安装窗口——证据排除**：SIGINT/SIGTERM 信号源在打开阶段之前创建（`src/cli/mod.rs:834-836`，design D7 注释「一对持久信号源先于打开创建」），打开窗口由 :839-842 的专用 select 覆盖；信号源注册前到达的 SIGTERM 走默认处置——进程被杀死，shell 观察到 143（128+15），与断言一致，不可能产出观察到的 exit 0。观察到的 exit 0 只有在 handler 已安装（信号被记录而非致死）时可达。
+- **候选 (b) 夹具同步缺口——成立**：主循环三处 `tokio::select!` 全部 `biased` 且信号分支在前（`src/cli/session.rs:312-319`、:369-376、:430-439）——信号通知已进入 tokio `Signal` 流时信号分支必胜。竞态窗口在通知到达机制的不对称：EOF 事件经无界 mpsc channel 的 waker 直接唤醒任务（`session.rs:36-49` 读线程 → channel），而 SIGTERM 经 signal-hook 自管道 → epoll → I/O driver → `Signal` 流 waker（`session.rs:84-96`，:110-119 `os_signal`），延迟到 runtime 下一次 reactor 轮询才可见。夹具 `kill()` 后立即 `drop(stdin)`（`tests/group_tx_session_test.rs:573-574`）——两个退出刺激同时在途、无顺序锚点，EOF waker 先于信号通知被处理时 Eof 分支胜出 → `rollback_at_exit` EOF 收尾（exit 0，`src/cli/mod.rs:1444` / `session.rs:602`）。产品侧无法锚定内核在途信号的通知顺序——任何产品侧「等一等再选」都是时序掩盖，不存在诚实的修复点。
+- **修复形态（全局最优）**：测试侧确定性化——stdin 写端保持打开跨 `kill()` 与 `wait_cli`（子进程退出观察后再处置），SIGTERM 成为唯一退出触发；信号路径断裂时 `wait_cli` 60s deadline 超时 panic（:164-167）= 确定性 RED。不改断言面（143、两文件重开无写）。
+- **被替代**：(i) sleep 加大窗口——掩盖不消除不确定性（禁止）；(ii) 产品侧重排（sigprocmask/signalfd/回滚后再查信号）——无法锚定内核在途顺序，且 MS58 已验收的 143/130 合同与信号优先 select 语义本就正确，改动即回退已验收行为；(iii) 只断言 stderr 文案区分路径——退出码才是合同判别面。
+- **产品代码零改动**为本轮期望形态；MS58 Stable result（信号退出码 143/130、信号路径回滚）零回退。验证默认档受影响回归集 + s7 连续 10 次全绿判定（不稳定验证的计划判定方式条款，公共规则 › 验证），不跑全量（理由：单测试夹具确定性修复、产品零改动——ISS48 轮 D16 同型理由）。
 
 ## 风险与回滚
 

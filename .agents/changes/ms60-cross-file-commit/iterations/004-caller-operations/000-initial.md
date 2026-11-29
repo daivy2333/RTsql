@@ -247,4 +247,39 @@ PASS（2026-11-29）。计划审查逐项通过：无 TBD/TODO（注册表键与
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查（2026-11-29，diff `8fc9fed..e1663c0` 逐行读核——13 文件 +1929/−35，产品 diff 11 文件 + 2 新测试文件；行号对应 `e1663c0`）：
+
+- **T11 注册表面成立**：`Database` 单字段 `operations: Arc<Mutex<HashMap<String, RegisteredOperation>>>`（`in_tx_participants` 同型）；初始化单点（全库唯一 `operations: Arc::new` 于 `assemble`——grep 核实 1 处，open 族全汇聚）；`register_operation`（database.rs :1523 区域）键小写归一、重名 `contains_key` 先查后插点名 Err 不覆盖、纯内存插入；`operations_snapshot`/`operation_handler` pub(crate)。单元 `register_operation_registers_reports_duplicates_and_per_open_validity` 断言面与计划 First test 一致（登记/重名不覆盖/arity 快照/handler 取出/克隆共享/per-open 重开为空/WAL 字节不变）。类型合同：`OperationHandler` future Send、`OperationContext` 字段全 owned/Arc。
+- **T12 CALL 面成立**：placeholder walker `Statement::Call` 臂（catch-all 前，复用 `walk_function_args`）；`PlanError::UndefinedOperation` + `sqlstate()` 42883 + `planerror_sqlstate_mapping` 映射测试行；planner `operations` 字段 + `set_operations`（`set_existing_index_names` 同型）+ `build_call`（flat 小写查快照、未注册/arity 不符 42883 点名含期望/实际、实参白名单 `Unnamed(Expr(Value))`、占位符位计划期置 `Value::Null` + `CallParamSlot{position, param_index}`、其余形态 `UnsupportedStatement("CALL ARGUMENT …")` 0A000）；`PhysicalPlan::Call(CallNode{name, args, param_slots, route_dbs})` + 手工 `Debug`（`Database` 无 Debug，别名快照只打印别名名单——Act 自检 Minor 如实）；`plan_stage_impl` Call 专用臂（`set_operations` 注入 + `AttachRoute::dbs_snapshot()` pub(crate) 快照回填 + 恒不进 plan cache——臂内无 cache put，`is_cacheable`/cache put 路径 diff 零触碰核实）；机械臂全部在位——`is_row_producing` 显式加 Call（非行产白名单）、`readonly_rejection` `Call(_) => "CALL"`（25006）、`materialize_params` Call 槽位物化语义臂、`plan_type_slots`/`get_plan_output_columns`（query.rs）平凡臂；`OperationContext` 工具集（`write_row`：resolve 规则 → 列数门〔文案镜像 `insert_count_error`〕→ 附加目标 `open_or_reuse_participant` 键 = 主 tx id + auto-commit 语境参与守卫武装 `Arc::ptr_eq` 去重 → 单项 `RoutedTables` + `InsertExecutor` 全门 → 计数累加；`read_rows`：DataScan 全宽 + 已参与按参与库自身快照、未参与附加主快照穿线、主库语句主 tx id 语句视图）；auto-commit CALL 编排臂（reclaim → begin → 主库守卫 → handler 取出〔防御性 42883 兜底〕→ 运行 → 成功 `database.commit` + 全守卫解除 + `AffectedRows(计数)`；失败 `database.rollback` + 原错误 + 守卫解除〔回滚失败保持登记〕）；`create_executor_from_plan` Call 防御 Err（编排面点名）。
+- **T13 提交归属成立**：显式事务臂（`execute_stage_in_tx_routed` `_` 臂前）——handler + 会话主 tx id + 主库语句快照上下文、无 begin/commit、失败 `?` 原错误返回事务保持活跃；auto-commit 臂组提交/组回滚经 `database.commit/rollback` 现状分流（`commit_dispatch`/`rollback`/`open_or_reuse_participant`/`participant_scan_snapshot` 零改动，只消费——diff hunks 逐一核实）；测试 7 例与 S13/S14/S15 对应（组提交 WAL 直读、决议前取消 unwind、失败保活、放弃回收多文件、route-first/未路由 flat 名字节见证、serve TCP 42883）。
+- **零触碰面逐一复核成立**：`src/cli/**`、`src/network/**`、`src/wal/**`、`src/executor/function.rs` diff 为空（`git diff 8fc9fed..e1663c0 -- <路径>` 无输出）；两执行叶子既有臂、`create_executor_from_plan` 既有臂零改动（Call 均为新增独立臂插入）；`plan_output_names`/`collect_scan_tables` 零 hunks（既有兜底覆盖，偏差 1 预判一致）。
+- **偏差 5 项逐项定性成立，全部非实质**：(1) 机械臂补点（correlated.rs 注入叶清单、plan_format.rs render/describe 穷尽臂）——编译驱动、注释钉死不可达理由，与计划机械臂清单同族；(2) 显式事务臂不武装守卫（`arm_participants: false`）——**Plan 遗漏的正确细化**：Plan Context T13 注记未区分两臂，而 S13「语句失败参与事务保持活跃」与显式事务所有权语义要求不武装（武装将使参与 tx 在语句 future 丢弃时被提前回收，违反 Acceptance），Act 的语义澄清与 Plan 自身 Risks 钉死的守卫语义（「语句全部 tx id 在放弃时登记回收」仅适用隐式事务）一致，验收面更准确；(3) 上下文 Arc 共享形态（guards/armed_participants/write_count 双侧 Arc）——Risks 预留的非实质选择，Send 合同满足；(4) 文案/落位自选——Risks 授权；(5) RED 形态如实（T11 编译 13 errors、T12 11 例同因、T13 防御 Err；S14 组提交变体/S15 serve 书写即 GREEN——Plan Risks 预期 + T10 先例，如实注明非隐瞒）。
+- **s7_sigterm 偶发失败裁定（唯一失败，非本轮 Acceptance gap）**：失败形态 = 期望 143 实得 exit 0（EOF 收尾文案）；Act 定向审计 + 决定性实验（stash 后基点 `8fc9fed` 产品码 3 跑 2 失败 1 通过）定性基点既有不稳定测试，非本 Cycle 引入——CLI/session/信号面 diff 为空（本轮复核同判）。本 Review @ `e1663c0` 补充根因锚点调查（design D17）：产品信号安装窗口候选被证据排除（`src/cli/mod.rs:834-836` 信号源先于打开注册；注册前 SIGTERM → 默认处置杀死进程 = 143，不可能产出 exit 0），夹具 `kill()` 后立即 `drop(stdin)` 的并发 EOF 刺激成立（EOF mpsc waker 与 SIGTERM 自管道通知路径不对称——D17 全文）。该测试属 003 交付见证面，其文件其余 7 例当次全绿——**不构成 Iteration 004 Acceptance gap**；按 M23 + 用户 goal 常设规则已由 recorder 登记 ISS49（`master` @ `7d5833b`），修复由本 change 增补 Iteration 005 承载（本次 Review 同批交付）。验证边界如实记录：003/内建见证批该文件 7/8 的结果按上述裁定采信，不重跑（禁止重试至通过）。
+- **Minor M1（不阻塞）——fmt 初检差异清单不完整（Act Response 记录面）**：Act fmt 行记「初检 3 处差异（database.rs handler 类型、pipeline.rs 两处）」，而 `query.rs` 基点（`8fc9fed`）本就非 rustfmt-clean（本 Review 实证：基点文件 `rustfmt --check` 报 7 处 hunks——import 序、:3664/:3689/:3812/:3829/:3885 区域行折行），最终 diff 中 query.rs 的整理化 hunks（numstat +18/−10，产品相关仅 Call 臂 +2 行）是 fmt 门要求「触及文件 0 差异」的机械产物——零语义（逐行核对均为既有内容的等价折行/import 重排，`query.rs:3890` clippy 告警所在 `left_deep_join_steps` 仅签名折行未涉语义）。定性与 Act clippy 行「query.rs diff 恰 +2 行」的语义口径一致，仅「3 处差异」计数不覆盖 query.rs——记录在案，无修复要求（Surgical Changes：质量门要求的触及文件格式化非无关清理）。
+- **Minor M2（不阻塞，Act 自检已如实记录）**：`OperationContext` 字段 pub(crate) 而方法 pub（lib API 最小面）；`route_dbs` Debug 只呈现别名名单——A10/A11 语境下的诚实边界。
+
+**Acceptance Gaps**
+
+无。Acceptance 1（T11 注册表面）经单元与代码核实满足；Acceptance 2（T12 CALL 面）经 11 例集成 + 代码核实满足；Acceptance 3（T13 事务归属面）经 7 例集成 + 代码核实满足；Acceptance 4（回归面 + 质量门 + 残留）按 Act Response 当次真实运行采信（同代码状态 `e1663c0`、覆盖未变化，来源注明沿用）——B0 557/0/1、T12 批 11/0/0、既有见证 158/0/0、T13 批 7/0/0、003/内建见证批 12 文件全 0 failed（s7 一例按上述裁定处置）、网络见证批 46/0/0（ISS45–47 零回退）、clippy 退出码 0（基线 1 条移位同条 + 未触区既有告警核实）、fmt 复检 0、残留 grep 无输出。
+
+**Evidence**
+
+- 独立 diff 读核：`git diff --stat` / `--numstat` / 逐文件 `git diff 8fc9fed..e1663c0` 全量读毕（本节 Findings 行号锚点）；零触碰面空 diff 直查；query.rs 基点 rustfmt 状态实证（`git show 8fc9fed:src/parser/planner/query.rs` + `rustfmt --check`，exit 1 报 7 hunks）。
+- 验证结论沿用来源：004 Act Response「验证」表全部 14 行（当次真实运行于 `e1663c0` 同代码状态；测试用临时目录随测随建，全部命令低成本可复现）——本 Review 未重复运行任何已通过验证（公共规则 › 验证：独立检查不含重复运行已沿用的验证）。
+- s7 裁定证据：004 Act Response 定向审计（基点 `8fc9fed` 3 跑 2 失败 1 通过 + 信号面 diff 空）+ 本 Review 根因锚点调查（design D17 引用的 `src/cli/mod.rs:834-843`、`src/cli/session.rs:312/:369/:430`、`:42-49`、`:84-119`、`tests/group_tx_session_test.rs:560-597/:138-173` 行号级实读）+ ISS49 登记（`master` @ `7d5833b`，recorder 产物）。
+
+**Follow-up Decision**
+
+接受（`accepted`）：T11–T13 全部满足既有 Acceptance，5 项偏差均非实质（偏差 2 为 Plan 遗漏的正确细化、验收面更准确），仅 2 项 Minor finding 不阻塞；唯一验证失败 s7 经证据裁定为基点既有不稳定测试、不在本轮 Acceptance 面，修复已按 M23 + 用户常设规则增补 Iteration 005（T15/R15/S21）承载——不是本轮返工对象，不构成 rework/replan 事由。**Iteration 004 至此完成；本 change 的 Iteration Map 完成以增补的 ISS49 修复轮（Iteration 005）完成并 accepted 为准**——005 已展开 ready（`iterations/005-iss49-fix/000-initial.md`），Map 完成前 change 不进入收尾。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/005-iss49-fix/000-initial.md`（ISS49 修复增补轮——M23 + 用户 goal 常设规则，Map 纯追加；本轮 Review 同批展开 ready）

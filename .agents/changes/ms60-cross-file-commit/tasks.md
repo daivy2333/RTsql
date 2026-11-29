@@ -2,7 +2,7 @@
 
 - 状态：已闭合，Gate 2 已通过（2026-11-29 初次规划，autopilot goal 注入授权）。
 - 需求与场景：`proposal.md`。设计：`design.md`。
-- 当前展开的 Iteration：004（调用方操作，`iterations/004-caller-operations/000-initial.md`，ready，2026-11-29 展开——autopilot goal 注入授权，见该 Cycle「Gate 2 Readiness」；本 change 最后一个 Iteration）。000 已完成（T1 + T2-R1 双 Cycle accepted，`Review Result: accepted` 见 `iterations/000-initial/001-rework.md`）；001 已完成（Cycle 000 accepted，`Review Result: accepted` 见 `iterations/001-wal-foundation/000-initial.md` Plan Review）；002 已完成（T14 accepted，`Review Result: accepted` 见 `iterations/002-iss48-fix/000-initial.md` Plan Review）；003 已完成（T8–T10 accepted，`Review Result: accepted` 见 `iterations/003-multi-file-tx/000-initial.md` Plan Review——ISS48 修复后首个全量全绿基线 2756/0/3 在档）。
+- 当前展开的 Iteration：005（ISS49 修复增补轮，`iterations/005-iss49-fix/000-initial.md`，ready，2026-11-29 追加展开——autopilot goal 注入授权 + M23 常设规则，见该 Cycle「Gate 2 Readiness」；Map 纯追加，000–004 不动；**本 change 收尾以全部 Iteration accepted 为条件，Map 完成以 005 accepted 为准**）。000 已完成（T1 + T2-R1 双 Cycle accepted，`Review Result: accepted` 见 `iterations/000-initial/001-rework.md`）；001 已完成（Cycle 000 accepted，`Review Result: accepted` 见 `iterations/001-wal-foundation/000-initial.md` Plan Review）；002 已完成（T14 accepted，`Review Result: accepted` 见 `iterations/002-iss48-fix/000-initial.md` Plan Review）；003 已完成（T8–T10 accepted，`Review Result: accepted` 见 `iterations/003-multi-file-tx/000-initial.md` Plan Review——ISS48 修复后首个全量全绿基线 2756/0/3 在档）；004 已完成（T11–T13 accepted，`Review Result: accepted` 见 `iterations/004-caller-operations/000-initial.md` Plan Review——s7_sigterm 偶发失败裁定为基点既有不稳定测试、非本轮 Acceptance gap，修复由 005 承载）。
 - Split signal 处置（MS60 条目「提交协议需要先改预写日志格式时，先拆出基础阶段」已触发——前置分析 WAL 节结论）：Iteration Map 以 WAL 基础阶段（001）先于表露阶段（003、004）；跨文件提交与调用方操作用同一组崩溃、取消测试判断（S13 与 S2 共用注入机制），I099 不拆后续里程碑；替换内建操作无点名项，交付面为空（proposal A8，Split signal「增加操作先交付」）。
 
 ## 任务清单
@@ -23,6 +23,7 @@
 | T12 | CALL 语句面与操作执行桥 | R7 / S12、S15 | T11 | 004 |
 | T13 | 操作并入提交与拒绝面、崩溃/取消 | R7、R9 / S13、S14、S15 | T12 | 004 |
 | T14 | param_binding_test `$N` 断言与 MS59 交付意图同步（ISS48） | R14 / S20 | None | 002 |
+| T15 | s7_sigterm 夹具退出刺激确定性化——SIGTERM 路径 10 连跑稳定（ISS49） | R15 / S21 | None | 005 |
 
 每个任务的完整 Task Definition 写在所属 Iteration 的 Cycle 里。下表是全部任务的执行依据摘要；后续 Iteration 展开时，Plan 以当时的代码补齐细节。
 
@@ -127,6 +128,13 @@
 - Required：仅测试期望同步——`?1` 拒绝断言保留；`$1` 改为断言接受与显式索引语义（count 1、改写 `__param_0`，MS59 design D3）；文件头注释不再声称 `$N` 点名拒绝。产品代码零改动。
 - 边界保持：`?N`/命名/DDL/混用拒绝面与 MS59 `$N` 语义不回退（`src/parser/**` 零触碰）；文件内其余 27 例不动。
 
+### T15 s7_sigterm 夹具退出刺激确定性化（ISS49）
+
+- Targets：`tests/group_tx_session_test.rs::s7_sigterm_rolls_back_participants`（:560–597——`kill` 后立即 `drop(stdin)` 的并发 EOF 刺激 :573–574 是裁定根因位）；夹具助手按需（`wait_cli` :138–173、`wait_until_lock_held` :177–192——只读参照或最小调整）。产品代码零改动为期望形态（design D17 根因裁定：产品信号安装窗口候选被证据排除——`src/cli/mod.rs:834-836` 先于打开注册，`src/cli/session.rs` 三处 select `biased` 信号分支在前；EOF mpsc waker 与 SIGTERM 自管道通知路径的不对称无法从产品侧锚定）。
+- Current：`kill()` 后立即 `drop(stdin)`——SIGTERM 与 EOF 两个退出刺激同时在途、无顺序锚点；EOF waker 先被处理时子进程走 EOF 收尾（exit 0 + `uncommitted transaction was rolled back at exit`）而非信号路径（143），断言偶发失败。基点 `8fc9fed` 3 跑 2 败在档（ISS49，根因裁定见 design D17）。
+- Required：stdin 写端保持打开跨 `kill()` 与 `wait_cli`（子进程退出观察后再处置）——SIGTERM 成为唯一退出触发；断言面不变（exit 143 + 重开两文件无未提交写）；GREEN 判据 = 修复后连续 10 次运行全绿（不稳定验证的计划判定方式条款），任何一次失败即 RED 回炉。
+- 边界保持：MS58 信号合同零回退（SIGTERM→143 / SIGINT→130 映射 `src/cli/mod.rs:92`、信号退出路径回滚联动）；同文件其余 7 例与夹具其余部分不动；产品代码 `src/**` 零触碰（Act 若取得推翻 D17 裁定的产品面证据，按 Task Definition Stop when 返回 Plan，不得自行改产品）；不以 sleep 加大窗口或任何时序掩盖处置。
+
 ## Iteration Plan
 
 ### Iteration 000: ISS46/ISS47 网络域修复（增补轮）
@@ -175,6 +183,15 @@
 - Diagnostic boundary: 失败时只查 CALL 解析/计划臂、操作上下文与写路径复用点、注册表生命周期、T13 接线与测试夹具。
 - Non-goals: 替换内建分发（无点名项）；操作工具集扩展 API（过滤/连接/约束校验）；目录持久化操作。
 
+### Iteration 005: ISS49 测试稳定性修复（增补轮）
+
+- Tasks: T15
+- Depends on: None（修复对象为既有测试夹具；与协议域零耦合。置于 004 之后是发现顺序——缺陷由 004 验证批暴露，ISS49 登记 `master` @ `7d5833b`）
+- Stable result: `group_tx_session_test` 全文件稳定全绿——s7 SIGTERM 路径确定性 exit 143（stdin 跨 kill/wait_cli 保持打开，信号为唯一退出触发），10 连跑判定通过；CLI/session 信号面产品零改动，MS58 143/130 合同零回退。ISS49 关闭。
+- Verification boundary: 默认档受影响回归集。s7 稳定性判定：`cargo test -j 2 --test group_tx_session_test s7_sigterm -- --test-threads=1` 连续 10 次（计划判定方式条款——不稳定验证的固定重复次数判定，任何一次失败即 RED）；全文件 `cargo test -j 2 --test group_tx_session_test --test cli_session_test -- --test-threads=1` 全绿；`cargo test -j 2 --lib -- -- --test-threads=1` 零回退；触及文件 clippy all-targets 退出码 0 与 fmt 0 差异、残留 grep。不跑全量套件：纯测试夹具确定性修复、产品代码零改动（D17 期望形态），无格式/原语/公共面触碰——ISS48 轮（002）同型理由；全量绿由 003 基线 2756/0/3 与 004 广批次在档结论承载（覆盖未变化时沿用）。
+- Diagnostic boundary: 失败时只查 s7 夹具时序与断言面、`wait_cli`/`wait_until_lock_held` 夹具助手；产品信号面（`src/cli/mod.rs:834-842`、`src/cli/session.rs` 信号源与三处 select）只读参照——除非 Act 取得推翻 D17 根因裁定的实证（Stop when 返回 Plan）。
+- Non-goals: 产品信号面任何语义变更；MS58 143/130 合同变更；sleep 加大窗口或任何时序掩盖；同文件其他用例与夹具的重排清理；其他 flaky 测试的泛化排查。
+
 ### 平衡审计
 
 - 000：两缺陷同链同函数族（`json_to_value`/RowDescription 装配），一个内聚可验收结果（Simple 路径元数据与值保真），不拆。
@@ -182,6 +199,7 @@
 - 002：ISS48 修复为单一测试期望同步（一个断言面、一个文件、零产品代码），与 000 同型增补轮（M23 就地承载）；拆分无意义。不拆。
 - 003：参与事务（T8）与提交/收口接线（T9）不可分——解除拒绝而无组提交面等于不可用；T10 是 003 验收的端到端判据非独立成果。不拆。
 - 004：注册表（T11）无调用面则不可验收，CALL 臂（T12）无提交归属则违反 I099 核心，T13 是其验收面。三者一个稳定结果（「增加操作可用且并入提交」）。不拆。
+- 005：ISS49 修复为单一测试夹具确定性化（一个刺激面、一个用例、零产品代码——D17 裁定），与 002 同型增补轮（M23 就地承载）。不拆。
 - 跨模块不自动拆分：001 触及 wal/transaction/database 三模块但共同形成协议面（判定依据同前）。
 
 ## Requirements Traceability Matrix
@@ -201,11 +219,13 @@
 | R11 | T2 | `tests/pg_extended_test.rs::simple_query_row_description_uses_declared_types_over_tcp`（S19，先写 RED） |
 | R12 | T5、T6、T7、T10 | 既有回归面保持 GREEN：`statement_cancellation_test.rs`（9）、`index_write_atomicity_test.rs`（5）、wal/recovery 单元、cli 批；「写盘失败仍 Ok」见证（T5 单元 + T10） |
 | R14 | T14 | 既有 B9 失败即 RED 现场（`t5_numbered_placeholder_form_is_rejected_by_name`，基点 `3a484f4` 与 master 双重复现——ISS48）；GREEN = 同步断言后 `cargo test -j 2 --test param_binding_test` 全绿（28 例）+ lib 批零回退 |
+| R15 | T15 | RED = ISS49 不稳定现场（基点 `8fc9fed` 3 跑 2 失败 1 通过，004 Act Response 定向审计在档）；GREEN = 夹具修复后 `cargo test -j 2 --test group_tx_session_test s7_sigterm -- --test-threads=1` 连续 10 次全绿（计划判定方式条款）+ group_tx_session_test/cli_session_test/lib 批零回退 |
 
-Scenario、Design、代码位置和 Iteration 分别由场景草图（S1–S20）、`design.md`、Task Definition 的 Targets 和上方 Iteration Plan 承载。无 Missing；无 Simplified——R11 的 NULL 首行同根修正与 ISS45 用例断言更新是修复面定义的组成部分（proposal A14，非裁剪）；R14 为纯测试期望同步（产品代码零改动是需求本体，非裁剪）；替换内建交付面为空是 MS60 Scope 自身定义（「按需求批准时点名的项交付」，无点名项）+ Split signal「增加操作先交付」，非本 change 裁剪。
+Scenario、Design、代码位置和 Iteration 分别由场景草图（S1–S21）、`design.md`、Task Definition 的 Targets 和上方 Iteration Plan 承载。无 Missing；无 Simplified——R11 的 NULL 首行同根修正与 ISS45 用例断言更新是修复面定义的组成部分（proposal A14，非裁剪）；R14 为纯测试期望同步（产品代码零改动是需求本体，非裁剪）；R15 为纯测试夹具确定性修复（产品代码零改动为 D17 裁定的期望形态，非裁剪）；替换内建交付面为空是 MS60 Scope 自身定义（「按需求批准时点名的项交付」，无点名项）+ Split signal「增加操作先交付」，非本 change 裁剪。
 
 ## Gate 记录
 
 - Gate 1：PASS（2026-11-29）。批准来源：autopilot goal 注入（授权声明见派发指令；用户 goal 原文存 `proposal.md` Gate 记录）。检查标准照常执行：BDD 缺口扫描完成；场景缺口以 A1–A15 默认假设补齐（goal 语境全局最优替代逐条询问，逐条可否决）；场景草图 S1–S19 齐备；change 目录与分支建立（基点 master @ `b7636ba`）。无 SKIPPED、无 BLOCKED。
 - Gate 2：PASS（2026-11-29）。批准来源：autopilot goal 注入——本 change 的 Gate 2 用户批准检查点视为已批准，检查标准不降低。计划审查 11 项逐条通过（无 TBD/TODO；无未批准裁剪〔A14 同根修正面在 R11 内显式定义〕；tasks/design/proposal 三者一致〔D1–D14 ↔ A1–A14 ↔ T1–T13 逐条对照〕；Current-State Evidence 来自 `b7636ba` 当日逐文件实读——json_to_value/write_response/pg_messages 双 OID 表/recovery 分类/flush_locked 失败语义/checkpoint 门控/pipeline 拒绝臂/Database pub API/`plan_type_slots` 血统，及 `git diff ca50e82..b7636ba -- src/` 为空的沿用合法性核实；每任务含完整执行依据摘要；调用者、影响范围与测试入口已定位〔含 `execute_stage_in_tx_routed`/`Database::begin` pub 测试缝核实〕；无关范围未触碰〔milestone Status、master 项目级产物不动〕；Iteration Plan 覆盖全部 13 任务并通过平衡审计〔四轮各为内聚可验收结果，审计理由逐轮记录〕，收尾验证分级明确〔001/002 全量分批、000/003 默认档，理由入档〕；新 Act 只读公共规则与 Cycle 000 即可建立先行测试〔缺陷链行号、RED 形态、命令、守护面核查齐备〕；非实质未知项留在 Cycle Risks〔CALL 臂内部结构、检查通道方法签名形态等留给 Act〕；验证直接证明目标行为、崩溃/取消 scenario 走真实文件与真实句柄丢弃、无身份证明机制与判定层〔暂停点沿 ddl_commit_window 验收先例，仅测试装载不携带运行身份〕）；RTM 无 Missing / 无 Simplified；设计闭合（行为差异、接口、错误语义与关键选择已定，D1–D15，无接口/错误语义 TBD）；Cycle 000 与 tasks/design 一致；Persisted Evidence 省略（none，Act Response 足以承载，四问无法回答 required 的项不存在）。SKIPPED：仓库级 `cargo fmt --check` 与 deny clippy（基点既红——ms58/ms59 已确立的可归因质量门替代并被用户接受，授权来源同前两 Gate）。无 BLOCKED。
 - 增补（2026-11-29，Iteration 001 Cycle 000 Plan Review 交付）：ISS48（`.agents/issues/ISS48-param-binding-test-stale-dollar-n-assertion.md`，根因 Confirmed——MS59 行为变更后集成测试断言未同步）按 M23 + 用户 goal 常设规则并入本 change 承载修复：新 Iteration 002（T14 / R14 / S20），原 002/003 顺延为 003/004（重编号零成本——两轮均未展开；003 的验证含全量分批，过期断言必须先修复）。授权视为已批准（goal 注入 + M23 常设规则），本轮 Gate 2 结论见 `iterations/002-iss48-fix/000-initial.md`； ISS48 修复轮验证取默认档、不跑全量（理由入档：全量绿由 003 全量分批自然见证）。
+- 增补（2026-11-29，Iteration 004 Cycle 000 Plan Review 交付）：ISS49（`.agents/issues/ISS49-group-tx-session-s7-sigterm-eof-race.md`，根因两项候选——Plan @ `e1663c0` 调查裁定候选 (b) 夹具同步缺口成立、候选 (a) 产品信号安装窗口被证据排除，见 design D17）按 M23 + 用户 goal 常设规则并入本 change 承载修复：新 Iteration 005（T15 / R15 / S21），Map 纯追加不重编号（000–004 已全部展开或完成，无顺延对象）。授权视为已批准（goal 注入 + M23 常设规则），本轮 Gate 2 结论见 `iterations/005-iss49-fix/000-initial.md`；ISS49 修复轮验证取默认档 + 10 连跑稳定性判定、不跑全量（理由入档：纯测试夹具修复、产品零改动，ISS48 轮同型）。**本 change 的 Map 完成以 Iteration 005 accepted 为准。**
