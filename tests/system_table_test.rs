@@ -89,7 +89,10 @@ async fn system_tables_plan_as_virtual_scan() {
 
 /// T6-b（R12/S21 写路径面锁定）：对系统名的写目标维持计划期 TableNotFound
 /// （42P01，文案逐字节同现状）；CREATE TABLE 保留名拒绝保持。写目标豁免
-/// （T6-b 拦截只对读源 ref 生效）不得改变该可观察面。
+/// （T6-b 拦截只对读源 ref 生效）不得改变该可观察面。F1 修复（Review
+/// Follow-up Decision）：`extract_all_table_names` 的 CreateIndex/AlterTable/
+/// Truncate 三臂产物是写目标 ref，同样豁免拦截——三形态的计划期拒绝面
+/// 一并锁定。
 #[tokio::test]
 async fn write_targets_keep_plan_time_rejection() {
     let (db, _dir) = open_db().await;
@@ -101,6 +104,9 @@ async fn write_targets_keep_plan_time_rejection() {
         ),
         ("UPDATE __tables SET kind = 'view'", "UPDATE"),
         ("DELETE FROM __tables", "DELETE"),
+        ("ALTER TABLE __tables ADD COLUMN x INT", "ALTER TABLE"),
+        ("TRUNCATE __tables", "TRUNCATE"),
+        ("CREATE INDEX idx1 ON __tables(name)", "CREATE INDEX"),
     ] {
         let stmts = parse_sql(sql).unwrap();
         let err = match plan_stage(&db, sql, &stmts[0]).await {

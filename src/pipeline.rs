@@ -4562,12 +4562,17 @@ async fn register_table(
     }
 
     // MS61 Iteration 002 (T6-b/D8)：写目标豁免——INSERT 的首个 ref 是写目标、
-    // UPDATE/DELETE 的全部 ref 是写目标（`extract_all_table_names` 的既有
-    // 次序契约）；系统名拦截只对读源 ref 生效，写目标维持计划期
-    // TableNotFound 逐字节不变。
+    // UPDATE/DELETE/CREATE INDEX/ALTER TABLE/TRUNCATE 的全部 ref 是写目标
+    // （`extract_all_table_names` 的既有次序契约；三 DDL 形态各臂产物为
+    // `vec![单写目标 ref]`，无读源）；系统名拦截只对读源 ref 生效，写目标
+    // 维持计划期 TableNotFound 逐字节不变。
     let write_target_refs = match stmt {
         Statement::Insert { .. } => 1,
-        Statement::Update { .. } | Statement::Delete { .. } => usize::MAX,
+        Statement::Update { .. }
+        | Statement::Delete { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::AlterTable { .. }
+        | Statement::Truncate { .. } => usize::MAX,
         _ => 0,
     };
 
