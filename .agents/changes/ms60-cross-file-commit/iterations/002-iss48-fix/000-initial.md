@@ -85,31 +85,57 @@ PASS（2026-11-29）。批准来源：autopilot goal 注入 + M23 常设规则�
 
 ## Act Response
 
-- Status:（待 Act——本 Cycle 交付后填写）
+- Status: reported
 
 ### 实际改动
 
-（待 Act；没有则整节省略）
+唯一触及文件 `tests/param_binding_test.rs`（+7/−8；`git diff --stat` 仅此一文件，`src/**` 零触碰）。T14 全部完成：
+
+- t5 用例改名 `t5_numbered_placeholder_form_is_rejected_by_name` → `t5_numbered_placeholder_qn_rejected_dollar_n_accepted`（Plan Targets 授权的非实质选择；保留单用例，测试总数 28 不变）。
+- `$1` 半段（原 :127–131）由 `expect_err("must reject $1")` 改为断言 MS59 D3 交付意图：`assign_placeholder_indices(&mut stmt).expect("$1 must be accepted")`（count = 1）+ `stmt.to_string().contains("a = __param_0")`（谓词位改写容器断言，同文件 t4 既有权威写法；语义照模块单元 `dollar_n_rewrites_to_explicit_index` :877——expect Ok + count 1 + `__param_0`）。
+- `?1` 半段（:120–125）拒绝断言逐字保留（`expect_err("must reject ?1")` + 错误串含 `?1`——diff 中为未变更上下文行）。
+- 用例注释 :119 同步：「`?N` / `$N` 点名拒绝——只支持一套位置式方言。」→「`?N` 点名拒绝、`$N` 接受并改写显式索引；混用裸 `?` 与 `$N` 仍点名拒绝（MS59 D3）。」并给 `$1` 半段新增注释「个数取已见最大 N，改写为显式索引 `__param_0`」。
+- 文件头见证面注释 :5 同步：「`?N`/`$N` 形态点名拒绝」→「`?N` 形态点名拒绝、`$N` 接受并改写显式索引」。
+- 全文件 `$N` 过期声称清零（grep 复核：仅存两处同步后注释，均无「`$N` 被点名拒绝」声称）。
 
 ### 与计划的偏差
 
-（待 Act；没有则整节省略）
+全部非实质、在执行依据内：
+
+1. 行号微漂移：文件头 `$N` 过期半句实位于 :5（Plan 记 :6）；t5 用例体实跨 :117–133（Plan 记 :117–132）。目标文本无歧义，同步面与 Plan 指定完全重合。
+2. 「混用点名拒绝」事实落位：Plan (c) 事实集含混用点名拒绝，但本文件无混用用例（grep 证实），故写入用例注释（真实产品事实，`placeholder.rs` 模块单元 `is_mixed_form_error` :870–873 见证）而非文件头见证列表——见证头条目一律对应本文件用例，避免制造新的「注释声称超出本文件测试」漂移（ISS48 同型风险）。
+3. 改写文本断言采用 `stmt.to_string()` 容器断言（含 `a = __param_0`）而非模块单元的 `selection_placeholder_text` 精确等值——Plan 钉死语义为「语句改写含 `__param_0`」（容器语义），且 `selection_placeholder_text` 是 `placeholder.rs` 测试模块内部助手、集成测试不可达；集成文件内既有权威写法即 t4 的 `to_string()` 容器断言。
+4. 测试名与用例组织（Plan 明示留给 Act）：保留单用例 + 改名（见实际改动第 1 条）。
 
 ### 自检
 
-（待 Act；没有则整节省略）
+- Gate 3（需求符合）：(a)(b)(c) 逐项落地；`src/**`、其余 27 例、`?N`/命名/DDL/混用拒绝面零触碰；禁止项（改 `src/**`、削弱 `?1` 断言、测试特判、触碰其他 Iteration 交付面）逐项未违反；Gate 证据覆盖 Task Definition 通过条件（见验证节）。
+- Gate 3（代码质量）：diff 无计划外修改（两处 hunk 均在 Plan 指定同步面内）；无新增告警（clippy 触及文件 0 条）；GREEN 非错误原因通过——RED（`expect_err` 收 `Ok(1)`）→ GREEN（断言翻转后产品现实满足）证明断言同步是失败消除的唯一变量。
+- Gate 4：Verification 表 5 行全部真实运行满足（见验证节）；Persisted Evidence `none`（计划既定，全部命令可低成本复现）。
+- change 结构自检：tasks.md 任务表无逐任务状态字段，本 Cycle 状态由 Act Response 承载（Iteration 001 前例 `3ee8702` 同型，未触碰 tasks.md）；design D16 与已实现行为一致；Iteration 002 / Cycle 000 文件齐全；Plan Review 保持 `pending` 未触碰。
+- 自检发现并修复：无。遗留 Minor：无。
 
 ### 验证
 
-（待 Act；没有则整节省略）
+全部串行（`-j 2`、`--test-threads=1`，M19）。环境：Linux x86_64（WSL2），cargo/rustc 1.99.1，worktree target/ 热。
+
+| 目的 | 命令 | 实际结果 |
+|---|---|---|
+| RED 复核（改动前） | `cargo test -j 2 --test param_binding_test -- --test-threads=1 t5_numbered_placeholder_form_is_rejected_by_name` | `panicked at tests/param_binding_test.rs:128:55: must reject $1: 1`——`expect_err` 收 `Ok(1)`，与 Plan Current behavior 一致；0 passed / 1 failed / 27 filtered out |
+| T14 GREEN | `cargo test -j 2 --test param_binding_test -- --test-threads=1` | 退出 0；28 passed / 0 failed / 0 ignored（含同步后 `t5_numbered_placeholder_qn_rejected_dollar_n_accepted`） |
+| 回归面 | `cargo test -j 2 --lib -- --test-threads=1` | 退出 0；554 passed / 0 failed / 1 ignored——基线计数不回退（`@3ee8702` = 554/0/1），placeholder 模块单元（含 `dollar_n_rewrites_to_explicit_index`）在批内全绿 |
+| clippy 门 | `cargo clippy -j 2 --offline --locked --all-targets --message-format=short` | 退出 0；`pipeline.rs:301` 基线 1 条保留；触及文件 0 告警（其余告警均在未触及既有文件） |
+| fmt 门 | `rustfmt --check --edition 2021 tests/param_binding_test.rs` | 退出 0——0 差异 |
+
+Acceptance 1/2/3 全部满足。未跑全量套件（验证档位默认档，Plan Verification boundary 既定理由：全量绿由 Iteration 003 全量分批自然见证）。
 
 ### Experience Candidates
 
-（待 Act；没有则整节省略）
+None。
 
 ### 未解决问题
 
-（待 Act；没有则整节省略）
+None。
 
 ## Plan Review
 

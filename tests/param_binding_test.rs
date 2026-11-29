@@ -2,7 +2,7 @@
 //!
 //! 见证面（delta spec `sql-parameter-binding` R1 七场景）：
 //! - T5「AST 占位符计数与不可达位拒绝面」：裸 `?` 计数与编号（SQL 文本序）、
-//!   `?N`/`$N` 形态点名拒绝、DDL 内占位符点名拒绝、标识位维持 parse 拒绝面、
+//!   `?N` 形态点名拒绝、`$N` 接受并改写显式索引、DDL 内占位符点名拒绝、标识位维持 parse 拒绝面、
 //!   DML 定位键位点名拒绝、参数个数不符点名（期望 N 实际 M，零副作用）。
 //! - T6「计划面占位符编译」：表达式位编译为参数表达式、DML 值位编译为槽位
 //!   （清单→表列映射）、含参语句不入 plan cache、两次不同参数执行无值残留。
@@ -115,8 +115,8 @@ fn t5_bare_placeholder_is_indexed_in_text_order() {
 }
 
 #[test]
-fn t5_numbered_placeholder_form_is_rejected_by_name() {
-    // `?N` / `$N` 点名拒绝——只支持一套位置式方言。
+fn t5_numbered_placeholder_qn_rejected_dollar_n_accepted() {
+    // `?N` 点名拒绝、`$N` 接受并改写显式索引；混用裸 `?` 与 `$N` 仍点名拒绝（MS59 D3）。
     let mut stmt = parse_one("SELECT a FROM t WHERE a = ?1");
     let error = assign_placeholder_indices(&mut stmt).expect_err("must reject ?1");
     assert!(
@@ -124,12 +124,11 @@ fn t5_numbered_placeholder_form_is_rejected_by_name() {
         "error must name the rejected form: {error}"
     );
 
+    // `$1` 接受：个数取已见最大 N，改写为显式索引 `__param_0`。
     let mut stmt = parse_one("SELECT a FROM t WHERE a = $1");
-    let error = assign_placeholder_indices(&mut stmt).expect_err("must reject $1");
-    assert!(
-        error.to_string().contains("$1"),
-        "error must name the rejected form: {error}"
-    );
+    let count = assign_placeholder_indices(&mut stmt).expect("$1 must be accepted");
+    assert_eq!(count, 1);
+    assert!(stmt.to_string().contains("a = __param_0"));
 }
 
 #[test]
