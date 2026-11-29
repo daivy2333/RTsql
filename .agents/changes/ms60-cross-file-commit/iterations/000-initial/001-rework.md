@@ -174,4 +174,46 @@ T1（S18/ISS46）既有 GREEN 结论沿用（Cycle 000 Act Response 验证表，
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+- Reviewed: 2026-11-29，diff `17e08ad..fa41856`（@ `fa41856`，工作树干净），Plan 独立阅读全部代码与 diff，不以 Act 自检代替。
+
+### 独立检查结果
+
+1. **形态符合裁定**（逐项对照 Plan Context Code and Critical Path）：
+   - `handler.rs` `execute_for_pg`：库执行入口 `execute_sql` 不变；声明列独立走 `prepare` → `describe` → `PreparedDescription.columns`；prepare/describe 任一 `Err` → `None` 失败安全；Ping/无 SQL 请求 → 既有 Response 原样 + `None`；既有 `SqlHandler::execute` 原样保留（diff 臂级核对）。
+   - `connection.rs` 'Q' 臂：改调 `execute_for_pg`，以 `declared_columns.as_deref()` 传入渲染入口；'X'/Extended/未知字节分派零触碰（diff 仅 'Q' 臂与其注释）。
+   - `pg_protocol.rs`：`write_response_with_columns`（pub(crate) 固有方法）承载原 trait `write_response` 全部装配体——diff hunk 分析确认装配体唯一切换点为 QueryResult 列装配，其余臂逐字迁移；trait 方法一行委托 `None`；Some 槽取 `declared[i].column_type`，回退槽经私有助手 `sample_declared_type` 合成（Null → None），整表统一 `row_description_from_meta` 装配。
+   - 单源约束：唯一 (OID, size) 表在 `row_description_from_meta`（本区间 `pg_messages.rs` 零改动），未新增第三处映射副本。
+2. **零变化面独立复核**：`pg_messages.rs`、`protocol.rs`（`Response` 词表）、`result.rs`（`ColumnMeta`/`SqlOutcome`）、`pipeline.rs`、`database.rs`、`pg_extended.rs`、`executor/value.rs`（`ColumnType`）逐文件 `git diff --quiet` 全部干净；`row_description`/`row_description_from_meta`/`data_row` 本区间零改动，逐臂读表核实同值（Int (23,4)、String (25,-1)、Float (701,8)、Bool (16,1)、Null (0,0)、Date (1082,4)、Timestamp (1114,8)、Decimal (1700,-1)、Blob (17,-1)；from_meta String/Decimal 参数槽通配忽略、None → (0,0)、type modifier -1、format 0、table OID/attr 0）。
+3. **(α)/(β) 角落与 Preserve**：回退槽经 `sample_declared_type` 逐值复刻旧样本臂——其内部即调用同一 `json_to_value`，逐 variant 对应上表，字节等价由构造成立；`to_response` 丢弃 `SqlOutcome.columns` 的现状保持（`protocol.rs` 零改动），值推导 Some 不进渲染，声明 only 语义成立；ISS45 Bool 臂与 ISS46 Float 臂（`json_to_value`）未出现在 diff 中；`SELECT 0` 早退、`col{i}` 合成、`SELECT {n}` 标签、ReadyForQuery、Error/AffectedRows/Pong 臂原样；trait `write_response` 调用者面独立核实——仅 JSON 泛型 `ConnectionHandler`（connection.rs:34），Extended 路径无 `write_response` 调用者（`pg_extended.rs` 零改动），JSON 消费者字节不变成立。
+4. **S19 与先行测试真实性**：S19 用例独立读——Case A DataRow 文本字节断言（`1.50`/`48`/`2026-01-02`/`2026-01-02 03:04:05`）+ RowDescription [(1700,-1),(17,-1),(1082,4),(1114,8)]、Case B (16,1) + NULL DataRow、Case C `SELECT 1` (23,4) 回退，真实 TCP 入口（端口 15542）；测试文件本区间 diff 恰为 ISS45 用例 id=3 断言 (0,0) → (16,1) 与注释同步，DataRow NULL 断言不动。RED 基线沿用 Cycle 000 记录 + Act 实施前复核 9/1 一致（测试文件自此未变）。
+5. **范围闭合**：本区间 diff 恰 5 文件（4 代码/测试 + 本 Cycle 文件 Act Response 填写）；`000-initial.md`、`tasks.md`、`design.md`、`proposal.md` 零触碰，Iteration Map 未动；工作树干净。
+
+### Findings（均非阻塞）
+
+1. 验证时序（Plan 遗漏，Minor）：Verification 表未显式规定 fmt 修正与测试批的先后；Act 在 fmt 检查步修正 `pg_protocol.rs` 单处收行（空白级、语义零变化）后未重跑测试批，GREEN/lib/network/clippy 结论的产生代码与最终 `fa41856` 存在空白差异。按公共规则 › 验证 异常定向审计条款，本 Review 于最终态当次定向复核：`pg_extended_test` GREEN 10 passed / 0 failed（2.14s）、clippy all-targets 退出 0 且触及文件 0 告警、`rustfmt --check` 5 文件 0 差异、TODO/FIXME/unimplemented 残留 0——疑点闭合。lib 540/0/1 与 network 批六目标沿用 Act 当次结论（来源：本 Cycle Act Response 验证表，@ `fa41856` 代码状态；覆盖代码与最终态差异仅为上述空白收行，无语义影响机制，最终态全目标编译与真实 TCP 端到端 GREEN 已见证）。后续 Verification 表按执行顺序排列门类，避免同类错位。
+2. Act 偏差定性（2 项，均非实质，与 Act Response 一致）：
+   - 单源表取 Implementation Guidance「等价替代」臂（首行样本合成 `Option<ColumnType>` 整表交 from_meta，未提取共用查表助手）：字节等价已由检查 2 逐臂核实成立；`pg_messages.rs` 零改动（Task Definition 对该文件为许可性表述「仅允许提取」，非义务）；单源约束保持。成立。
+   - describe 侧信道仅 `Response::QueryResult` 时取：非查询臂渲染不消费声明列（装配体仅 QueryResult 臂使用 declared），渲染行为与无条件取列等价，非查询路径少一次 parse+plan；空 rows 早退在渲染层保持。成立。
+
+### Acceptance Gaps
+
+None。
+
+### Acceptance 核对
+
+1. S19 声明列 (1700,-1)/(17,-1)/(1082,4)/(1114,8)/(16,1)（含 NULL 首行）、`SELECT 1` 回退 (23,4)、DataRow 字节不变——GREEN 10/0（最终态当次复核）+ 测试断言独立核实。满足。
+2. 非 Float 值与类型不可得槽 Simple 字节不变——network 批全绿（Act 当次，沿用并注明来源）+ 回退槽逐值等价核实 + S1 62 字节见证例随批。满足。
+3. T1 部分（S18/ISS46）——Cycle 000 已闭合（Act Response 当次验证 + Cycle 000 Plan Review 独立核实）；S18 用例随 `pg_extended_test` 10 passed 最终态复核见证不回退。满足。
+4. 质量门——clippy all-targets 退出 0、触及文件 0 告警；fmt 触及文件 0 差异；残留 0（均最终态当次复核）。满足。
+
+### Issue 候选
+
+None。
+
+### 结论
+
+- Next Cycle: None。
+- **Iteration 000 完成**：T1（Cycle 000，ISS46）+ T2（T2-R1，本 rework Cycle，ISS47）覆盖 Iteration 000 全部 Task Definition，四项 Acceptance 全部满足。
+- Next Iteration: Iteration 001（WAL 基础）按 Iteration Map 待展开——本 Review 不展开（本次职责限于 T2-R1 复审；展开待后续指令）。
+- 不收尾 change、不更新 milestones/tasks/SNAPSHOT（同上边界）。
