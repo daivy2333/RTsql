@@ -149,6 +149,45 @@ None。
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
-（Plan 填写）
+**Findings**
+
+独立检查六项重点（独立阅读完整 diff `36aab42`，4 文件 +186/−33，merge-base `bfc10cb` 为唯一父；不重复运行已沿用的验证，沿用结论注明来源）：
+
+1. **守卫判定与单点——成立**：`has_group_by` = `GroupByExpr::All → true` / `Expressions(exprs) → !exprs.is_empty()`（空 `Expressions` 既有行为零变化）；guard `!has_aggregates && has_group_by` → `PlanError::ParseError("GROUP BY clause is not supported without aggregate functions")`（42601）。插入位置在聚合分支（:2509）之前、004 HAVING 守卫紧前方——同一 `!has_aggregates` 块内 GROUP BY 先于 HAVING（代码顺序核实，形态④ `!contains("HAVING")` 断言与之对应）；`has_aggregates` 注册面（SELECT 项分类 + ORDER BY 预扫描）在 diff 中零触碰。
+2. **孤儿删除完整性——成立**：`validate_group_by_qualifiers` 整函数连同 doc 注释（含「既有静默语义保持」自述）删除；非聚合臂收拢为直接返回 `plan_with_where`。本 Review 独立 grep 复核：`validate_group_by_qualifiers` 与「既有静默语义保持」在 src/ 与 tests/ 均零匹配。行为等价：守卫使 else 臂仅在 group_by 为空/None 时可达，被删调用对空 `Expressions` 本为 no-op（`if let Expressions` 循环空集、`All` 被 `if let` 跳过）——无 GROUP BY 的 where 路径字节不变成立；非聚合非空 GROUP BY 从静默/42P01 限定符通道收敛为 42601 点名，即 ISS56 修复本体（D11 裁定）。
+3. **两处既有断言更新——独立确认成立，非静默放行**：
+   - `aggregate_test` form 3：旧断言要求 `contains("HAVING")`、新断言要求 `!contains("HAVING")`——新旧断言机械不可同真（一者含一者不含同一消息）；Required behavior 明文固定「并存形态报 GROUP BY 文案（块内顺序固定）」、First test 形态④对同一形态断言新文案，本更新是执行依据的机械后果，且新断言严格更强（`!contains` 锁定块内先序）。该用例断言的是具名拒绝（非静默全行），Stop-when 字面条件（「断言未分组全行」）不触发。
+   - `table_alias_resolution_test` ①/③非聚合半臂：旧断言（42P01 携限定符 `x`）依赖的唯一实现即被删孤儿函数（grep 零匹配确认无第二实现通道），新断言设守卫文案（42601 含 GROUP BY + aggregate）——Required behavior 对「非聚合限定键」唯一裁定，无 Plan 决策悬置。聚合形态 ②/③聚合半臂/④ 的 `contains('x')` 断言经当前文件读核**逐字节保留**（限定符通道在聚合查询的见证）。全仓无依赖静默忽略语义（断言未分组全行）的合同测试被放行——本 Review 独立排除组复核：4 个 `group_*` 事务域文件 0 处 GROUP BY、`select_distinct_test` 3 处用法均含聚合，与 Act 声明一致。
+4. **A1 断言面 ①–⑥ 扩为 ①–⑧——成立，属 Requirements Integrity 补齐而非扩面**：A1 枚举含「表达式/视图声明消费」且映射明写 A1→本测试；按 First test ①–⑥ 字面实施会使两枚举形态无直接断言（映射不可满足）。补齐两形态同守卫同面同文案、无行为分叉，范围仍在 S29/A1 枚举内；执行约束 3（不完整覆盖需求不实现）支持补齐方向。
+5. **回归批构成——成立**：GREEN 条目 6 点名目标经 `ls tests/` 实测在位（本 Review 复核 7 个批次成员文件全部存在，无缺名替换）；并入 `table_alias_resolution_test` 是公共规则›验证 默认档「本 change 新增或修改的测试」义务；4 个 `group_*` 事务域文件排除经本 Review 独立 `grep -c` 复核（0 处 GROUP BY）沿 004 同域先例；`select_distinct_test` 排除成立（3 处 GROUP BY 均包裹聚合）。
+6. **CLI 三形态结论与代码一致**：守卫 → ParseError 42601（既有映射未动）与 CLI 文案/sqlstate/EXIT=3/不返回行一致；聚合对照 `[[10,3]]` EXIT=0 与聚合臂分组装配零改动一致。验证结论沿用 Act Response（`36aab42` 验证段：RED 形态①未分组全行 → GREEN 7 目标批全 0 failed（planner 113/0、table_alias 19/0 实测计数，前五目标由 cargo 多目标遇败即中止语义经末两目标完成成立）、CLI 三形态、构建无警告——覆盖未变化）。
+
+**偏差分类（五项，全部非阻塞）**：
+
+1. Starting point 指针陈旧（Plan Context 记 `c47d5ed`、实际执行 `bfc10cb`）——**现状变化**；目标代码全部行号零漂移，RED 形态①与 Plan CLI 实测逐值一致。
+2. First test ①–⑥ → ①–⑧——**Plan 遗漏**（清单窄于 A1 枚举），Act 按 Requirements Integrity 补齐，有利方向、非实质。
+3. 两处既有断言更新——**Plan 遗漏**（Task Definition 未列被删实现的依赖断言）+ **Act 偏离执行方式**（以 Response 记录交 Plan Review 独立确认替代中途返回 Plan；Risks 预案「发现即报告、不静默改写」以非静默方式满足）——经本 Review 第 3 项独立确认后闭合，非阻塞。
+4. 回归批 7 目标（6 点名 + 被改测试）——**Act 偏离（有利方向）**：默认档受影响回归集义务，执行依据 GREEN 条目本身允许实测调整并记录。
+5. RED 单次运行直接观察形态①（其余形态由结构事实承载）——**Act 偏离执行方式、非实质**：改前非聚合臂对 group_by 整体丢弃、无按形态分支（②③⑤⑥⑦⑧同路径成功、④命中 004 守卫同样背离断言）；与 004/005 Review 先例同判。
+
+新增 Minor finding：无。F10/F11/F12/F13 维持既定非阻塞处置（不修复）。范围外 Issue 候选：无（ISS56 本体随本 Cycle 闭合，004 记录的相邻缺陷候选随之关闭）。
+
+**Evidence**
+
+- diff 独立阅读：`git show 36aab42`（代码 3 文件 +129/−31，与 Act Response 自检计数一致；Cycle 文件 +57/−2）。
+- 本 Review 独立运行的定向命令：`grep -rn validate_group_by_qualifiers src/ tests/` → 零匹配；`grep -rn "既有静默语义保持" src/ tests/` → 零匹配；`ls tests/`（批次 7 成员在位）；`grep -c "GROUP BY"`（group_commit_protocol/group_recovery/group_statement_matrix/group_tx_session 四文件全 0；group_by_expr_test 22 处且在批内）；`grep -rn "GROUP BY" tests/select_distinct_test.rs` → 3 处均含聚合；`tests/table_alias_resolution_test.rs` 当前文件读核（②③聚合半臂④ `contains('x')` 逐字节保留）。
+- 沿用（来源注明，未重跑）：RED/GREEN 批与 CLI 三形态——Act Response `36aab42` 验证段，覆盖未变化。
+
+**Follow-up Decision**
+
+A1（R15/S29 全形态 42601 点名拒绝）、A2（聚合 GROUP BY 零回归 + 004 守卫共存先序）、A3（孤儿函数与注释删除 grep 零残余）全部成立：映射测试在 diff 内且 GREEN、grep 独立复核零残余、聚合对照精确行断言 `[[10,3]]` 见证聚合通路。六项重点独立检查全部成立；五项偏差分类齐全且全非阻塞；两处既有断言更新独立确认为执行依据机械后果，无静默依赖合同测试被放行。既有 Acceptance 无 gap、无当前 Cycle 修复需要——按 references/iteration-planning.md Review 分类记 `accepted`，Iteration 006 完成，Map 不变，无 rework/replan。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+iterations/003-final-regression/000-initial.md（本 Review 同时展开：全量档收尾，Gate 2 PASS，Status ready）
