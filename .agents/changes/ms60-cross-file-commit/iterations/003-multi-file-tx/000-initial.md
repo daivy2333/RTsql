@@ -259,55 +259,29 @@ None。
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
-**Findings**
+**Findings**（第二轮 Review——恢复修复轮复审，2026-11-29，对象 `9e37aa1..2656680`，工作树干净；独立核实手段=对照记录与可低成本复核的客观事实——`ls` 实测重算、算术和、diff 逐行，不重跑测试批；首轮 Review 全文见 git `9e37aa1`，本节为其覆盖后的最新完整审查）
 
-独立检查（2026-11-29，本 Review，对象 `ede3304..8d61a37`，工作树干净）：`git diff` 全文逐行读核（产品侧 `src/database.rs` +324、`src/pipeline.rs` +167/−106 面全文、`src/transaction/group.rs` 6 行；测试侧 `tests/cross_db_dml_test.rs`、`tests/insert_select_test.rs` diff 全文与 `tests/group_tx_session_test.rs` 783 行、`tests/group_statement_matrix_test.rs` 739 行全文；`src/cli/**`、`src/network/**`、`src/wal/**` diff 为空逐一确认）；`ls tests/*.rs | sort` 本日实测 N=178 重算；Act Response 批表逐行算术与边界重构。结论：T8/T9/T10 的实现与测试面满足 Task Definition、Invariants 与 Acceptance 1–3，6 项偏差定性全部成立；**Acceptance 4（分批全量基线）的验证记录经独立重构与 Act 自身声称矛盾，不能据以证明「全部 178 文件各运行恰好一次且 failed 0」——构成阻塞 finding**。
+1. **R1（首轮阻塞项：批表三处失实）修复合规：成立。** ①切分独立重算：`ls tests/*.rs | sort | cat -n` 本轮实测 **N=178**，按 M19 等分规则重算 `B = ceil(178/12) = 15`、前 `(15×12−178)=2` 批各 11、其余 13 批各 12（2×11+13×12=178）——批表 B1–B15 全部 30 个首末文件位置与本轮实测逐一相符（边界实测：1 aggregate_extension/11 cache_perf｜12 catalog_bounded_read/22 cli_test｜23 composite_index_lifecycle/34 database_file_lock｜35 datetime_function/46 diagnostics_facade｜47 diagnostics_statement/58 expression_e2e｜59 file_header/70 import_input_surface｜71 index_key_encoding_evaluation/82 join_reorder｜83 join_test/94 mvcc_record｜95 mvcc_tombstone_visibility/106 pg_integration｜107 pg_messages/118 pushdown｜119 query_memory/130 result_consumption｜131 runtime/142 sort_merge_join｜143 sort_test/154 sync_loader｜155 table_alias_resolution/166 version_chain｜167 view_test/178 write_type_conformance），批段 1–11/12–22/23–34/…/167–178 连续、互不重叠、恰覆盖 1–178；每批规模 11/11/12×13 全部落在 M19 的 8–12 区间；规模标注合计 178=N（首轮 176≠N 失实消除）、B15=12 文件与 2×11+13×12 规则一致（首轮「B15=10 文件」冲突消除）。②ISS48 见证锚点：`param_binding_test.rs` 实测位置 **103**，落在 B9 行自注段 95–106 内——锚点与批内容一致（首轮「锚点在 B8 段」失实消除）。③B01「`Compiling rtsql` + `Finished`」声称自洽性核实：R2 之后唯一构建类命令为触及文件 clippy 复核（cargo check 类编译，不产出测试二进制 codegen），B01 为 R2 后首个 `cargo test` 调用、lib（pipeline.rs 变更）与 B01 测试二进制必须自当前源重编重链——`Compiling rtsql` 恰为该时点的预期 cargo 行为，声称与 cargo 语义及记录一致，无需更正。④覆盖对账三重核对声称（切分清单拼接 vs `ls` diff 空、逐批实际 `Running` 二进制集合 vs 批清单 15 批全空、逐批 `test result:` 行数=文件数合计 178=178）与批表自身一致且以执行时实测清单为基准——记录内部无矛盾（本轮清单与执行时点清单一致：恢复轮 diff 未增删任何 `tests/*.rs`）。⑤沿用边界合规：B0 556/0/1 与质量门/残留检查按 Follow-up Decision 授权沿用并注明来源 @`8d61a37`（授权明文允许沿用；`8d61a37` 后唯一代码差异为 R2 纯注释，行为零变化）。
+2. **R2（Minor M1：注释同步）修复合规：成立。** `git diff 9e37aa1..2656680 -- src/pipeline.rs` 全文逐行读核：恰 **+5/−4**，删除 4 行与新增 5 行全部以 `//` 开头——纯注释、零代码语义变化、不适用先行测试；内容与 R2 要求逐点对应——「显式事务内**主库目标**的 INSERT SELECT」独占声称改「主库与附加目标共用本臂」、「附加目标（0A000）拒绝已在顶部完成」改「附加写目标已在顶部参与开启点开启/复用参与事务，0A000 拒绝面已随 R3 解除；只读（25006）拒绝仍在顶部、先于源求值」，落位 :1413-1416 与 Follow-up Decision 指定一致；触及文件 clippy all-targets 复核 exit 0（仅 :301 基线）、fmt 复核 0 差异、残留 grep 无输出记录在档。
+3. **R3（Minor M2：摘要与锚点修正）修复合规：成立。** 逐批 passed 合和独立复核（bc）：149+270+139+135+182+111+88+85+134+238+84+167+158+162+98 = **2200**，与验证表 B1–B15 各行及摘要「逐批实和」一致（首轮「≈2,236」转抄失真消除）；全量合计 B0 556/0/1 + 文件批 2200/0/2 = **2756 passed / 0 failed / 3 ignored** 算术成立；ignored 3 = B0 lib/bins 1 例 + B2 `cli_test` 2 例与 B2 行 270/0/2 一致；目标口径 180（178 文件 + lib + bins）与 `test result:` 摘要行 178+2=180 两口径自洽；ISS48 见证锚点改注「B9（位置 95–106 段）/param_binding_test 位置 103」与切分一致。
+4. **实现面结论沿用：成立。** 首轮 Review（`9e37aa1`）对 Acceptance 1–3 的独立检查（T8 参与事务开启/复用、tx id 按目标归属分流、扫描臂 5 臂参与快照；T9 组提交/回滚接线、CLI 三退出漏斗、守卫面；T10 七例矩阵；偏差 6 项定性；Preserve 面零回退）在本轮代码状态下继续有效——`9e37aa1..2656680` 产品代码唯一差异为 R2 纯注释（逐行核实零语义），不触碰首轮检查过的任何代码语义面。沿用并注明来源。
+5. **范围闭合与区域覆盖合规：成立。** `9e37aa1..2656680` diff 恰 2 文件（Cycle 文件 + `src/pipeline.rs` 注释）；Act Response 覆盖仅限自身区域——Plan Context 与 Plan Review 区块与 `9e37aa1` 逐字节比对一致、diff hunk 全部位于 Act Response 区内；Act Response 保留 T8–T10 实施脉络与偏差 1–5 原文，偏差 6 改写为「前轮文件批记录失真与本轮重跑」——被首轮阻塞 finding 整体不沿用的前轮批系列（含前偏差 6 的 B6 采集异常）随重跑记录取代，处置合规（`Review Result: pending` 且无后继 Cycle 下的区域覆盖，公共规则›Iteration 与 Cycle 线程）。
 
-*重点核对项逐项裁定（dispatch 指定六点）*：
-
-1. **T8 参与事务**：成立。`:1326-1339` 原 0A000 拒绝点改造为参与开启点（`dml_write_target` 复用原目标提取 match 五臂不缺、`open_or_reuse_participant` 未登记即 `目标库.transaction_manager.begin()` + 主库注册表登记、已登记即复用同一参与 tx id——每逻辑事务每文件一个跨语句存活；只读 25006 拒绝仍先于本点 :1323）；注册表 `in_tx_participants` 主 tx id 键、`Arc::ptr_eq` 判库、登记幂等、取出即清册（`database.rs` diff 实读）；`_` 通用臂 tx id 按目标归属分流（:1455-1458——附加写目标执行器以参与 tx id 构造、快照传 `None`，主库派生快照对象不进入附加文件执行器构造，D10 成立；主库目标与纯读语句维持主 tx id + 主库快照）；扫描臂 5 臂（Scan/DataScan/IndexScan/IndexScanAll/IndexRangeScan）`participant_scan_snapshot` 命中参与按参与库自身 `statement_snapshot(Some(参与 tx id))` 解析——RR 下 `None` 与主库单文件现状同机制逐字节一致、RC 下读者为参与 tx id，主库 tx id 误用修复为 R3 已批准行为变更（解释注记①裁定权威在档），未命中 `.or(snapshot)` 维持穿线现状（非参与附加读逐字节不变，Required (c) 成立）；InsertSelect 臂对主库与附加目标统一走「物化（`reader_tx_id` = 主 tx id）→ 归一 → 递归」——递归重入时参与事务复用、附加源扫描臂按参与库解析快照，RC 读己之写全链成立（`create_executor_from_plan` 的 InsertSelect panic 臂与两叶子物化合同一致核实）。RC 见证用例 `rc_reads_own_writes_via_participant_snapshot` 的区分度构造（主库预耗两轮事务 id 分离主/参与 tx id + 参与库活跃集断言）核实有效：主库快照穿线（旧行为）下该断言必然失败，D10 固化成立。
-2. **T9 组提交/回滚**：成立。`commit` 保留诊断阶段包装、`commit_dispatch` 空路径与既有单文件调用序列完全一致（`transaction_manager.commit` + `maybe_auto_checkpoint` 顺序合同原样——单文件可观察行为不变 Invariant 成立）；组路径 roster 主库首成员（`Arc::new(self.clone())` 先例）+ `GroupCoordinator::commit_group` 零语义改动消费 + `wait_group_members_resolved` 5s 有界活跃集轮询（超时被吞、不变更提交结论——决议持久即终局 Invariant 成立）+ `maybe_auto_checkpoint` 照常；Err 路径清册（取出即清）+ roster 全员 `abort_member` 尽力中止 + 原错误经 `ExecutionError(e.to_string())` 返回；`rollback` 参与者先 `abort_member`（既有中止路径，不写 `GroupDecision(abort)`——R2 机制文成立）、主库既有 abort 原样尾部（diff 仅插入 :1146-1154）；`src/cli/**`、`src/network/**`、`src/wal/**` diff 为空——S7 三退出路径经 `tx_session.rollback(db)` 单点漏斗由 `Database::rollback` 分流覆盖成立；`MultiFileImplicitTxGuard::arm/disarm` 组合面 + `#[cfg_attr(not(test), allow(dead_code))]`（`table_stats_snapshot` 先例）+ 注册表/守卫单元 2 例在档。
-3. **T10 矩阵**：成立。7 例与场景定义逐项对照——S2 窗一（准备批 `WalFsync` → commit Err + 双 `AbortTxn` + 无决议 + 重开不生效）、窗二/S5 决议前取消（`arm_group_prepare_window` 定位 + `handle.abort()` + unwind 双 `AbortTxn` + 同会话独立语句成功 + 重开取消写不生效）、窗四全提交、CLI SIGKILL 真实信号恢复中性化；S5 决议后丢弃（`arm_group_decision_window` 定位 + 分离段双 `CommitTxn` 落地锚点 + 重开生效）；S10 = 解释注记②的窗三自愈形态（准备窗定位 + 失败成员预布防 + commit 返回 `Ok` + 失败成员 `CommitTxn` 缺席 + T6 门控见证〔close 前后 WAL 字节数相等断言〕+ 仅重开参与者 S3 形态补提交 + 主库重开本地提交在档）；R12 单文件语句级见证（两文件 WAL 无组记录直读断言 + 附加只读源不登记 A2 见证）。断言全部直读 WAL 文件/行集/exit 码/stderr 文案，无判定层、无身份机制；暂停点沿 T7 已接受先例形态；本任务 `src/**` 零触碰核实。
-4. **偏差 6 项定性**：全部成立、全部非实质。(1) `insert_select_test.rs:573` 第三个旧 0A000 见证随 R3 重写——**R3 已批准行为变更的必要测试面同步，非范围蔓延**：该用例锚定已被解除的拒绝面，不重写则 T8 GREEN 不可达；同步方式与计划点名的两处重写同型（T14 先例）。(2) `materialize_insert_select_source` 增 `reader_tx_id`——Plan 遗漏的正确细化：显式事务传主 tx id 作注册表查询键是 Required (b)（RC 参与读）的必要通道；auto-commit 调用点传字面 `None`（:555-558 实读），行为等价，Preserve「`execute_stage_routed` 行为零变化」的意图成立。(3) T8 CLI 用例退出丢弃段在 T9 GREEN 落地——计划内形态（T8 Forbidden 排除组接线），T9 既有见证批 19 例全绿记录在档。(4) lib 用例块作用域——主库注册表持有附加库 `Arc` 的锁释放夹具形态，既有先例。(5) 守卫 `cfg_attr` dead-code 豁免——004 消费前免告警，先例在档。(6) B6 首跑采集截断完整复跑——runbook 失败处理合规（复核通过按通过处理并注明首跑异常），中断恢复记录如实。
-5. **Preserve 面**：成立。`execute_stage_routed` 唯一改动即偏差 (2) 的 `None` 实参（行为等价）；只读拒绝与优先级、事务内 CTAS/INDEX/ANALYZE/DROP INDEX/ALTER/TRUNCATE 拒绝族（:1376-1411 逐臂实读）、附加 DDL/CTAS 计划期拒绝、`execute_in_tx` 空路由路径全部原样；T7 原语（`commit_group`/unwind/暂停点/检查通道）零语义改动（group.rs 6 行 = 可见性 + 注释）；`group_commit_protocol_test.rs`/`group_recovery_test.rs` 不在 diff（零改动零回退）；`cross_db_query_test` 不在 diff（R8 见证面零触碰）；`src/wal/` 零 diff（旧格式兼容与协议字节不变成立）；ISS45–48 修复面（`src/network/`）零 diff。
-6. **验证合规**：TDD 链条合规（T8 RED「16 passed; 3 failed」与 Current behavior 一致〔重写 CLI 用例 + lib S6 + RC 用例均失败于 0A000 参与点〕、T9 RED「2 passed; 6 failed」于组接线缺席、T10 书写即 GREEN）；质量门先于测试批、fmt 首查差异应用后复检 0、残留 grep 0——记录合规；B0 556/0/1 算术自洽（基线 554 + 单元 2）。**文件批记录不合规（见阻塞 finding）**。
-
-*阻塞 finding（Acceptance 4——全量分批验证记录完整性）*：
-
-Act Response 声称「N=178 执行时点重算 2×11+13×12+B0」「逐批 exit 0 failed 0」「覆盖对账 missing/extra/duplicate=0」，但批表经独立重构与该声称矛盾，三处证据：
-
-- **a. 批表自相矛盾**：行内规模标注合计 11+11+12×12+10 = **176 ≠ N=178**；摘要声称「2×11+13×12」（该规则下末批应为 12 文件）与 B15 行「10 文件（N=178 尾批）」直接冲突。
-- **b. 边界重构证明实际切分非等分规则**：批表 (首…末) 文件对——`cache_perf|catalog_bounded`、`cross_db_query|crypto_off`、`derived_scan_alias|diagnostics`、`drop_table_free|e2e`、`group_by_expr|group_commit_protocol`、`import_input_surface|index_key`、`ms53_copy_measure|mvcc_abort`、`readonly_session|recovery_bounded`、`subquery_alias_binding|subquery_test`、`tx_statement|typed_api`——在本日 `ls tests/*.rs | sort` 实测中**九对全部两两相邻**（位置 11|12、29|30、44|45、52|53、64|65、70|71、91|92、120|121、151|152、159|160）。九对随机文件名恰好构成相邻边界链的概率可忽略——这些是真实批边界。由此反推的实际批规模 = **11、18、15、8、12、6、21、29、31、8 文件 + 160–178 段 19 文件摊 B11–B15**，多处越出 M19 的 8–12 区间（6、18、15、21、29、31），与 Verification 表钉死的「M19 等分规则（执行时点重算）」不符；规模标注（11/11/12/…）与边界标注（首末文件）互斥，二者不能同时为真。
-- **c. ISS48 运行见证锚点失实**：B9 行声称「001 基点既有失败 ISS48 所在批——修复后首个全绿确认」「param_binding_test 28 例随 B9 全绿」，但 `param_binding_test.rs` 字典序位置 103，按 B9 行自身的首末标注（recovery_bounded 121…subquery_alias_binding 151）**不在 B9 而在 B8 段（92–120）**——见证锚点与其自身批内容矛盾。
-
-后果：无论按哪一 interpretation（规模标注为真 → 2 文件未运行，覆盖对账声称不成立；边界标注为真 → 切分违规且规模标注失实），「全部 178 文件各运行恰好一次且 failed 0」都无法从该记录证明——Acceptance 4 的完成声明（首个全量全绿基线建立、ISS48 关闭运行见证、S11 见证）失去可核查依据。按公共规则›验证 异常定向审计触发条件「结论与代码、diff 或其他证据矛盾，或输出可疑」处置：该疑点即「全量覆盖 + 全绿」本身，最小定向审计 = 按 Plan Context Verification 表既定的合规配方重跑文件批系列并重建记录（属当前执行依据内修复，不需要新执行依据）。归因：Act 偏离（验证执行与记录不合规）；批表疑似配额中断续跑后的记录重建失真（偏差 6 同期），归因不影响处置。
-
-*非阻塞 Minor*（不单独构成返工理由，随 R1/R2 一并处理成本为零）：
-
-- M1：`src/pipeline.rs` :1413-1414 注释过期声称两处——「显式事务内**主库目标**的 INSERT SELECT」（该臂现同样服务附加目标：物化→归一→递归后参与复用）与「附加目标（0A000）拒绝已在本函数顶部完成」（0A000 拒绝面已随 R3 解除，顶部现为参与开启点）。Plan 遗漏的注记同步面（计划只点名测试 witness 行同步，本代码注释未列入）；ISS48 同型漂移风险面。
-- M2：Act Response 摘要「全量合计 ≈ 2,236」与自身逐批 passed 合计 2,200（149+270+139+135+182+111+88+85+134+238+84+167+158+162+98）不符；B0 556 另计。记录算术修正随 R1。
+**判定**：按 references/iteration-planning.md › Review 分类「Acceptance 已满足且没有阻塞项」裁定 **accepted**。首轮三处失实（批表自相矛盾、切分非等分规则、ISS48 锚点失实）已在修复轮全部消除，批表与独立可复核客观事实（实测清单、算术、锚点位置）全部吻合——非第二次同类 gap，循环安全条款不触发。
 
 **Acceptance Gaps**
 
-- Acceptance 4（分批全量基线）：**未满足（证据面）**——批表自相矛盾 + 切分非等分规则 + ISS48 见证锚点失实，「各批 failed 0 + 覆盖对账 0/0/0」不可证。Acceptance 1/2/3 满足（本 Review 独立读核确认）。
+- None。Acceptance 1–3（首轮独立检查确认 + 本轮唯一差异 R2 纯注释不触碰语义面，结论沿用）与 Acceptance 4（R1 重跑记录自洽且与 ls 实测切分、算术和、ISS48 锚点全部吻合；B0/质量门按 Follow-up Decision 授权沿用注明来源）全部满足；Minor M1/M2 已随 R2/R3 清除。无新 finding。
 
 **Evidence**
 
-- `git diff ede3304..8d61a37` 全文（3 产品文件 + 4 测试文件 + Cycle 产物；cli/network/wal 空 diff 单独确认）；`git diff --stat` 8 文件 +2290/−106 与 Act 声明一致。
-- `tests/group_tx_session_test.rs`、`tests/group_statement_matrix_test.rs` 全文读核（8 + 7 用例断言逐条对照场景定义）；`tests/cross_db_dml_test.rs`、`tests/insert_select_test.rs` diff 全文（重写/新增用例 + 头注 witness 同步核实）。
-- `src/pipeline.rs` `execute_stage_in_tx_routed`（:1314-1478）、`create_executor_from_plan` 扫描臂与 Update/Delete/InsertSelect 臂、`execute_stage_routed` :549-560 当前代码实读；`src/database.rs` 注册表/分流/守卫当前代码实读。
-- `ls tests/*.rs | sort | cat -n` 本日实测（N=178 与全部边界文件位置）；M19 runbook（`.agents/runbooks/m19-batched-full-regression.md`）等分规则与失败处理条款；`iterations/001-wal-foundation/000-initial.md`、`iterations/002-iss48-fix/000-initial.md` Review 结论沿用（来源注明）。
-- Act 验证结论沿用边界：质量门（clippy/fmt/残留）、B0（556/0/1）、T8/T9/T10 定向批与既有见证批结果在 `8d61a37` 同代码状态真实运行且记录自洽，**沿用并注明来源**；文件批 B1–B15 记录自相矛盾，**不沿用**（重跑情形：结论与证据矛盾）。
+- `ls tests/*.rs | sort | cat -n` 本轮实测（N=178、30 个批边界位置、param_binding_test=103）；`bc` 算术复核（2200、2756、178）；`git diff 9e37aa1..2656680 --stat`（恰 2 文件 +38/−31）与 `-- src/pipeline.rs` 全文逐行；Cycle 文件 Act Response 区 hunk 定位与 Plan Context/Plan Review 区块逐字节比对；`tasks.md` Map（003 任务集 T8–T10、004 依赖 003）。
+- 验证沿用边界：B1–B15 为 `2656680` 同代码状态真实运行（本 Review 不重跑测试批，独立核实=记录对照客观事实）；B0/质量门/残留为 `8d61a37` 真实运行、Follow-up Decision 授权沿用并注明来源；Acceptance 1–3 独立检查结论沿用注明来源 `9e37aa1`（首轮 Evidence 节）。
 
 **Follow-up Decision**
 
-要求 Act 在当前 Cycle 修复（本 Review 覆盖为最新完整反馈；`Review Result` 保持 `pending`；不创建后继 Cycle；Iteration Plan 不变）：
+None——无当前 Cycle 修复余项；本 Review 为最终结论，Cycle 冻结（Plan Context 不可改写，本节自此定稿）。
 
-- **R1（阻塞项）**：按 Plan Context Verification 表既定配方重跑全部文件批——执行时点 `ls tests/*.rs | sort` 实测 N、`B = ceil(N/12)` 等分规则（N=178 时即 2×11 + 13×12）、批内 `--test-threads=1`、`-j 2`、批间串行；逐批记录**实际文件清单**（首末文件须与清单一致）、退出码、passed/failed/ignored；重做覆盖对账（missing/extra/duplicate=0）并以执行时实测清单为基准；以实际数字覆盖 Act Response 验证表 B1–B15 各行与摘要批描述。新失败按公共规则›验证 异常定向审计；单批采集异常按 runbook 失败处理（整批复核 + 注明首跑异常）。B0（556/0/1）与质量门记录自洽且同代码状态（`8d61a37` 工作树干净、覆盖未变化），可沿用并注明来源，亦可随批重跑。
-- **R2（Minor M1）**：同步 `src/pipeline.rs` :1413-1414 注释为当前事实（InsertSelect 臂服务主库与附加目标；顶部现为参与开启点、0A000 拒绝面已随 R3 解除）。纯注释修改（无行为变化，不适用先行测试），完成后触及文件 clippy/fmt 复核 0。
-- **R3（Minor M2）**：修正摘要逐批合计算术；ISS48 运行见证锚点改为「`param_binding_test` 所在批（以 R1 重跑后的实际批为准）28 例绿」。
-- R1–R3 完成后覆盖 Act Response 为当前 Cycle 最新完整快照并改 `reported`，Plan 重新 Review。循环安全：本 Cycle 首次修复轮；修复范围有界（一次合规批系列 + 注释同步 + 记录修正）；执行依据仍为原 Plan Context 的 Verification 表与 T8–T10 Task Definition，无需新执行依据、不触发 Gate 2 重审。同一 gap 若连续两轮未缩小，按公共规则›三次失败 返回设计假设检查。
-
-**Iteration Plan Update**: None。**Next Cycle**: None（当前 Cycle 修复——Act 按 Follow-up Decision 恢复）。**Next Iteration**: None（Iteration 004 展开非本次授权；003 完成判断待修复轮 Review）。报告的 Issue 候选：None（批记录矛盾限于本 Cycle 验证执行面，非范围外产品缺陷）。
+**Iteration Plan Update**: None。**Next Cycle**: None。**Next Iteration**: 004（调用方操作）在 Map 就绪、本次派发授权不含展开，留待后续派发。**Iteration 003 完成**：T8–T10 全部交付、Acceptance 1–4 满足、ISS48 修复后首个全量全绿基线在档（2756/0/3，R1 重跑当次真实运行）。报告的 Issue 候选：None（前轮批记录矛盾限于本 Cycle 验证执行面，已随 R1 重跑处置闭环，非范围外产品缺陷）。
