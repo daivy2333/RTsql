@@ -88,9 +88,64 @@ Gate 2 全部 PASS（2026-11-29）：Step 5 审查逐项通过（无 TBD/TODO；
 
 ## Act Response
 
-- Status: pending
+- Status: reported
 
-（待 Act 填写）
+### 实际改动
+
+**T10-a: 非聚合 GROUP BY 计划期守卫 + 孤儿清理**
+
+- `src/parser/planner/query.rs::build_query`（聚合分支前守卫块，004 HAVING 守卫同点增项）：
+  - 新增 `has_group_by` 判定：`match &select.group_by`——`GroupByExpr::All` → true、`Expressions(exprs)` → 非空（空 `Expressions` 等于无 GROUP BY，既有行为零变化）；guard 条件 `!has_aggregates && has_group_by` → `PlanError::ParseError("GROUP BY clause is not supported without aggregate functions")`（42601）。
+  - 守卫位置：`has_aggregates` 分类（:1857）与 ORDER BY 聚合键预扫描之后、`:2509` 聚合分支之前、004 HAVING 守卫紧前方——同一 `!has_aggregates` 块内 GROUP BY 先于 HAVING（并存形态报 GROUP BY 文案，块内顺序由 Task Definition 固定）；`has_aggregates` 注册面（SELECT 项分类 + ORDER BY 预扫描）零触碰。
+  - 守卫注释记裁定要点（ISS56 缺陷主体、design D11、All/空 Expressions 语义、块内先序、句式沿无 FROM 先例 `"GROUP BY clause is not supported without …"`）。
+- `src/parser/planner/query.rs::validate_group_by_qualifiers`：整函数连同 doc 注释（:1099-1117，含「既有静默语义保持」自述——design D11 推翻处置对象）删除；grep 全仓（src/ + tests/）零残余引用。
+- `src/parser/planner/query.rs` 非聚合臂（原 :2872-2877）：删除孤儿调用及其注释，收拢为直接返回 `plan_with_where`。
+- `tests/aggregate_test.rs`：新增 `group_by_without_aggregates_is_named_rejected`——8 个拒绝形态断言（①裸键 `GROUP BY b`、②限定键 `GROUP BY t.b`、③`GROUP BY ALL`、④`GROUP BY b HAVING COUNT(*) > 0` 并存形态断言 GROUP BY 文案且 `!contains("HAVING")` 锁定块内先序、⑤表达式键 `GROUP BY b + 0`、⑥子查询消费、⑦CTAS 源、⑧视图声明消费；①附 42601 sqlstate 断言）+ 2 个聚合对照（`SELECT b, COUNT(*) FROM t GROUP BY b` → `[[10,3]]` 精确行断言；`GROUP BY ALL` → `[[10,3]]` 既有全列键面）。
+- `tests/table_alias_resolution_test.rs::unknown_qualifier_in_group_by_and_aggregate_args_is_named`：①单表非聚合形态与③JOIN 非聚合半臂的断言从限定符通道（42P01 携 `x`）改设守卫文案（42601 携 GROUP BY + aggregate）；③聚合半臂与②④聚合参数形态的原限定符断言逐字节保留（限定符通道在聚合查询的见证）；doc 注释增补 006 通道变更记叙（Cycle 001 RED 历史原文保留）。
+
+### 与计划的偏差
+
+1. **（Starting point 指针陈旧，非实质）**：Plan Context 记 `HEAD c47d5ed`；实际执行 HEAD 为 `bfc10cb`（`c47d5ed` 为其祖先——其间 004/005 落地，005 改动面 `ddl_dml.rs::extract_column_constraints` 与本 Cycle 目标 `query.rs` 聚合臂无交集）。目标代码全部行号（:1099-1117 孤儿函数、:1857 分类、:2498-2507 HAVING 守卫、:2509 分支、:2872-2877 非聚合臂）与本 Cycle Plan Context 记载逐一吻合、无漂移；缺陷现场 RED 由 Act 首跑复核（见验证 1，形态①未分组全行与 Plan CLI 实测①逐值一致）。
+2. **（First test 形态清单按 A1 枚举补齐两形态，非实质扩覆盖）**：First test 列①–⑥，A1 枚举含「表达式/视图声明消费」且映射写明 A1→本测试——按①–⑥字面实施会使 A1 两枚举形态无直接断言（映射不可满足）。按 Requirements Integrity（不完整覆盖需求不实现）补形态⑤表达式键与⑧视图声明（最终编号①–⑧），同守卫同面同文案，无行为分叉、无范围扩大。
+3. **（既有断言两处机械更新，非静默——交 Plan Review 独立确认）**：
+   - `aggregate_test.rs` 004 用例 S25 form 3（并存形态 `GROUP BY a HAVING COUNT(*) > 0`）：HAVING 文案断言 → GROUP BY 文案断言。Required behavior 明文固定「同查非聚合两子句时报 GROUP BY 文案（块内顺序固定）」，First test 形态④对同一形态断言新文案——新旧断言不可同真，行为裁定权在执行依据，本更新是其机械后果。该用例断言的是具名拒绝（非静默全行），Stop-when 字面触发条件（「依赖静默忽略、断言未分组全行」）不成立。
+   - `table_alias_resolution_test.rs` ①/③非聚合半臂：限定符 42P01 断言 → 守卫 42601 断言。两断言依赖的唯一实现即本 task 按令删除的孤儿函数（A3）；删除后非聚合非空 group_by 的可达行为由 Required behavior 唯一裁定（含限定键→42601），无 Plan 决策悬置。聚合形态（②③聚合臂④）的限定符通道断言原样保留为通道见证。
+4. **（回归批构成，非实质）**：GREEN 条目 6 点名目标全部经 `ls tests/` 实测存在（无缺名替换），另并入 `table_alias_resolution_test`（本 change 修改的测试，公共规则›验证 默认档受影响回归集义务）＝ 7 目标一批一次调用。4 个 grep 额外命中 `group_*` 文件按 004 同域核实先例不纳入（事务组域、0 处 SQL GROUP BY 断言）；`select_distinct_test` 不纳入（其 3 处 GROUP BY 用法均含聚合，与本改动无交互）。
+5. **（RED 直接观察形态①，非实质覆盖方式）**：新用例首跑在形态① panic，单次 cargo RED 运行直接观察到形态①的未分组全行返回；其余形态改前 RED 由结构事实承载（改前非聚合臂对 group_by 整体丢弃、无按形态分支——②③⑤⑥⑦⑧同路径成功、④命中 004 HAVING 守卫报 HAVING 文案同样背离④断言），改后 GREEN 逐形态独立断言成立（验证 2）。
+
+### 自检发现（Gate 3）
+
+- 需求符合：守卫条件、文案、通道（ParseError→42601）、落点（聚合分支前单点、块内先序）与 Task Definition 逐项一致；Invariants 逐项核对——聚合臂分组装配（含 `GroupByExpr::All` 全列键、`resolve_group_by_item`）在 diff 中零改动；无 GROUP BY 非聚合查询路径逐字节不变（守卫仅非空 group_by 触发）；`has_aggregates` 注册面零触碰；42601 以外错误通道未新增；测试串行（`--test-threads=1`）；无身份证明机制、无判定层。
+- Code quality：全量 diff 3 文件 +129/−31（query.rs 41、aggregate_test 99、table_alias_resolution_test 20），无计划外修改；`cargo build --bin rtsql` 无代码警告（唯一 warning 为环境级 `~/.cargo/config` 弃用提示，非项目代码）；测试不以错误原因通过（形态④ `!contains("HAVING")` 锁定先序、各形态断言具名文案非任意错误、对照断言精确行值；编译期警告复查仅编译不运行，无重复验证）。
+- Critical/Important 发现：无。遗留 Minor：无。
+
+### 验证命令与实际结果（全部真实运行，串行）
+
+1. **T10-a RED**：`cargo test --test aggregate_test -- --test-threads=1`（First test 命令原样）→ FAILED 1：`group_by_without_aggregates_is_named_rejected` 形态① panic——`QueryResult { rows: [[Number(10)], [Number(10)], [Number(10)]] }` 未分组全行（ISS56 缺陷主体，与 Plan CLI 实测①一致）；既有 20 例全绿。
+2. **T10-a GREEN 批（一批一次调用，7 目标全串行）**：`cargo test --test aggregate_test --test aggregate_extension_test --test aggregate_output_shape_test --test group_by_expr_test --test no_from_select_test --test planner_test --test table_alias_resolution_test -- --test-threads=1` → 全部目标 0 failed：实测 planner_test **113 passed 0 failed**、table_alias_resolution_test **19 passed 0 failed**（含更新后的限定符通道用例与未触碰的 in_scope 护栏）；前五目标（aggregate/aggregate_extension/aggregate_output_shape/group_by_expr/no_from_select）在批次内完成且 clean——cargo 多目标串行遇首个失败目标即中止，末两目标（按命令行顺序最后执行）实测完成即证明七目标全过；批次输出过滤截断前五目标的计数行，未重跑已通过的验证（公共规则›验证）。
+3. **A3 grep**：`grep -rn validate_group_by_qualifiers src/ tests/` → 零匹配；`grep -rn "既有静默语义保持" src/ tests/` → 零匹配（该短语仅存于本 Cycle 文件 Plan Context 的推翻处置记录正文，属权威记录非产品面残留）；src 内其余 GROUP BY 命中均为文档注释/错误文案/执行器内部，无 crate 内测试受影响。
+4. **构建**：`cargo build --bin rtsql` → Finished dev profile，无代码警告；`cargo test --test aggregate_test --test table_alias_resolution_test --no-run` → 编译期无代码警告。
+5. **CLI 端到端（真实入口，重建后 `target/debug/rtsql`，`:memory:` one-shot 多语句，`--format json`，退出码与输出实测）**：
+   - S29 裸键：CREATE + 3 INSERT + `SELECT b FROM t GROUP BY b` → `{"error":"…Parse error: GROUP BY clause is not supported without aggregate functions; …","sqlstate":"42601"}`、EXIT=3、不返回行。
+   - S29 `GROUP BY ALL`：同 set-up → 同文案同 sqlstate、EXIT=3、不返回行（同面）。
+   - 聚合对照：同 set-up + `SELECT b, COUNT(*) FROM t GROUP BY b` → `{"columns":["b","count_star"],"rows":[[10,3]]}`、EXIT=0（零误伤）。
+
+### Persisted Evidence
+
+Mode: none（Plan Context 设定），未创建 Evidence 目录。
+
+### Experience Candidates
+
+- Runbook 候选：None（串行测试配方沿用既有 Runbook，无新可重复操作路径）。
+- Issue 候选：None（本 Cycle 未新发现 change 范围外实质缺陷；ISS56 本体即本 Cycle 修复对象，004 Response 记录的该相邻缺陷候选随之闭合）。已知非阻塞记录 F10/F11/F12/F13 维持既定处置（不修复），未产生新证据。
+
+### 未解决问题
+
+None。
+
+### change 结构自检
+
+`tasks.md` T10 条目与本 Cycle 实现一致（无任务级状态字段，状态以 Iteration/Cycle 文件表达）；design D11 拒绝裁定与已实现行为一致（守卫条件、文案、All 形态语义、孤儿函数与注释删除均落地）；Iteration/Cycle 文件齐全；本文件 `Review Result` 保持 `pending`、Plan Context 未改动，与流程状态一致。
 
 ## Plan Review
 

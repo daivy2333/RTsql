@@ -392,13 +392,15 @@ async fn having_without_aggregates_is_named_rejected() {
         "OVER form must be named-rejected on the same face, got: {msg}"
     );
 
-    // S25 form 3: GROUP BY does not change has_aggregates — same face.
+    // S25 form 3: GROUP BY + HAVING coexistence on a non-aggregate query —
+    // since Iteration 006 the GROUP BY guard precedes this guard in the
+    // same block, so the GROUP BY wording wins.
     let msg = error_msg(
         exec(&db, "SELECT a FROM t GROUP BY a HAVING COUNT(*) > 0").await,
     );
     assert!(
-        msg.contains("HAVING") && msg.contains("aggregate"),
-        "GROUP BY form must be named-rejected on the same face, got: {msg}"
+        msg.contains("GROUP BY") && msg.contains("aggregate") && !msg.contains("HAVING"),
+        "GROUP BY + HAVING coexistence must report the GROUP BY wording, got: {msg}"
     );
 
     // S25 consumer 1: subquery source.
@@ -449,6 +451,97 @@ async fn having_without_aggregates_is_named_rejected() {
         }
         other => panic!("aggregate HAVING OVER must stay named-rejected, got: {other:?}"),
     }
+}
+
+/// MS61 Iteration 006 T10-a (ISS56): a GROUP BY clause on a query whose
+/// SELECT list and ORDER BY keys contain no aggregate functions must be
+/// named-rejected at plan time (42601, zero rows) instead of being silently
+/// ignored with ungrouped rows returned. Covers the bare key, qualified
+/// key, ALL shorthand, expression key, and the GROUP BY + HAVING
+/// coexistence form (the GROUP BY check precedes the Iteration 004 HAVING
+/// guard in the same block, so the GROUP BY wording wins), plus the
+/// subquery / CTAS / view declaration consumers. Aggregate queries keep
+/// their existing GROUP BY grouping behavior (control assertions at the
+/// end).
+#[tokio::test]
+async fn group_by_without_aggregates_is_named_rejected() {
+    let db = open_db().await;
+    exec(&db, "CREATE TABLE t (a INT, b INT)").await;
+    exec(&db, "INSERT INTO t VALUES (1, 10)").await;
+    exec(&db, "INSERT INTO t VALUES (2, 10)").await;
+    exec(&db, "INSERT INTO t VALUES (3, 10)").await;
+
+    // S29 form 1: bare key.
+    let resp = exec(&db, "SELECT b FROM t GROUP BY b").await;
+    match &resp {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("GROUP BY") && message.contains("aggregate"),
+                "message must name GROUP BY and aggregate, got: {message}"
+            );
+            assert_eq!(sqlstate.as_deref(), Some("42601"), "SQLSTATE 42601");
+        }
+        other => panic!("non-aggregate GROUP BY must be named-rejected, got: {other:?}"),
+    }
+
+    // S29 form 2: qualified key.
+    let msg = error_msg(exec(&db, "SELECT t.b FROM t GROUP BY t.b").await);
+    assert!(
+        msg.contains("GROUP BY") && msg.contains("aggregate"),
+        "qualified key must be named-rejected on the same face, got: {msg}"
+    );
+
+    // S29 form 3: ALL shorthand.
+    let msg = error_msg(exec(&db, "SELECT b FROM t GROUP BY ALL").await);
+    assert!(
+        msg.contains("GROUP BY") && msg.contains("aggregate"),
+        "GROUP BY ALL must be named-rejected on the same face, got: {msg}"
+    );
+
+    // S29 form 4: GROUP BY + HAVING coexistence reports the GROUP BY
+    // wording (the GROUP BY check precedes the Iteration 004 HAVING guard).
+    let msg = error_msg(exec(&db, "SELECT b FROM t GROUP BY b HAVING COUNT(*) > 0").await);
+    assert!(
+        msg.contains("GROUP BY") && msg.contains("aggregate") && !msg.contains("HAVING"),
+        "coexistence form must report the GROUP BY wording, got: {msg}"
+    );
+
+    // S29 form 5: expression key.
+    let msg = error_msg(exec(&db, "SELECT b FROM t GROUP BY b + 0").await);
+    assert!(
+        msg.contains("GROUP BY") && msg.contains("aggregate"),
+        "expression key must be named-rejected on the same face, got: {msg}"
+    );
+
+    // S29 consumer 1: subquery source.
+    let msg = error_msg(exec(&db, "SELECT * FROM (SELECT b FROM t GROUP BY b) d").await);
+    assert!(
+        msg.contains("GROUP BY") && msg.contains("aggregate"),
+        "subquery source must be named-rejected, got: {msg}"
+    );
+
+    // S29 consumer 2: CTAS source (rejected at CREATE plan time).
+    let msg = error_msg(exec(&db, "CREATE TABLE x AS SELECT b FROM t GROUP BY b").await);
+    assert!(
+        msg.contains("GROUP BY") && msg.contains("aggregate"),
+        "CTAS source must be named-rejected, got: {msg}"
+    );
+
+    // S29 consumer 3: view declaration (rejected when the view plan is built).
+    let msg = error_msg(exec(&db, "CREATE VIEW v AS SELECT b FROM t GROUP BY b").await);
+    assert!(
+        msg.contains("GROUP BY") && msg.contains("aggregate"),
+        "view declaration must be named-rejected, got: {msg}"
+    );
+
+    // Control 1: aggregate query GROUP BY keeps its grouping behavior.
+    let r = rows(exec(&db, "SELECT b, COUNT(*) FROM t GROUP BY b").await);
+    assert_eq!(r, vec![vec![serde_json::json!(10), serde_json::json!(3)]]);
+
+    // Control 2: aggregate query GROUP BY ALL keeps the existing
+    // all-column-key face.
+    let r = rows(exec(&db, "SELECT b, COUNT(*) FROM t GROUP BY ALL").await);
+    assert_eq!(r, vec![vec![serde_json::json!(10), serde_json::json!(3)]]);
 }
 
 // =============================================================================

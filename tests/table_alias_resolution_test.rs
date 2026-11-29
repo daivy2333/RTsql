@@ -347,17 +347,23 @@ async fn alias_and_real_name_produce_isomorphic_plans() {
 ///（`Non-aggregated column 'id'` / `Column not found: id`）且错误不携带限定符。
 ///
 /// RED（实施前实测）：①② 单表两形态 exit 0；③④ JOIN 两形态报列缺失类错误。
+/// MS61 Iteration 006 起，非聚合 GROUP BY 形态（①与③的无聚合半臂）改经计划期
+/// 守卫点名拒绝（42601 携 GROUP BY 文案，不再携带限定符原文）；限定符通道
+/// 仅剩聚合查询（②③聚合臂④）。
 #[tokio::test]
 async fn unknown_qualifier_in_group_by_and_aggregate_args_is_named() {
     let dir = tempdir().unwrap();
     let db = Database::open(&db_path(&dir)).await.unwrap();
     seed(&db).await;
 
-    // ① 单表基座 GROUP BY 未知限定符。
+    // ① 单表基座非聚合 GROUP BY——计划期守卫点名拒绝。
     let msg = error_msg(to_response(
         db.execute_sql("SELECT id FROM people GROUP BY x.id").await,
     ));
-    assert!(msg.contains('x'), "expected qualifier in error, got: {msg}");
+    assert!(
+        msg.contains("GROUP BY") && msg.contains("aggregate"),
+        "non-aggregate GROUP BY must be named-rejected, got: {msg}"
+    );
 
     // ② 单表基座聚合参数未知限定符。
     let msg = error_msg(to_response(
@@ -365,8 +371,9 @@ async fn unknown_qualifier_in_group_by_and_aggregate_args_is_named() {
     ));
     assert!(msg.contains('x'), "expected qualifier in error, got: {msg}");
 
-    // ③ JOIN 基座 GROUP BY 未知限定符（含聚合形态——契约 RED 记录：
-    // `Non-aggregated column 'id'`）与无聚合形态（GROUP BY 静默被忽略）。
+    // ③ JOIN 基座 GROUP BY 未知限定符（聚合形态走 resolve_group_by_item
+    // 限定符通道——契约 RED 记录：`Non-aggregated column 'id'`；非聚合形态
+    // 经 MS61 Iteration 006 守卫点名拒绝）。
     let msg = error_msg(to_response(
         db.execute_sql(
             "SELECT p.id, COUNT(*) FROM people p JOIN team t ON p.team_id = t.id \
@@ -380,7 +387,10 @@ async fn unknown_qualifier_in_group_by_and_aggregate_args_is_named() {
         db.execute_sql("SELECT p.id FROM people p JOIN team t ON p.team_id = t.id GROUP BY x.id")
             .await,
     ));
-    assert!(msg.contains('x'), "expected qualifier in error, got: {msg}");
+    assert!(
+        msg.contains("GROUP BY") && msg.contains("aggregate"),
+        "non-aggregate GROUP BY must be named-rejected, got: {msg}"
+    );
 
     // ④ JOIN 基座聚合参数未知限定符。
     let msg = error_msg(to_response(

@@ -1096,26 +1096,6 @@ impl PlanBuilder {
         Ok(())
     }
 
-    /// Cycle 001（replan）design D4：无聚合查询的 GROUP BY 项限定符可达性校验。
-    /// 有聚合路径由 `resolve_group_by_item` 两段臂点名；无聚合时 GROUP BY 不经
-    /// 分组解析（既有静默语义保持），仅对两段限定名做同款作用域检查——归一后
-    /// 不可达即 42P01 携限定符原文，单表与 JOIN 同语义。
-    fn validate_group_by_qualifiers(
-        &self,
-        group_by: &sqlparser::ast::GroupByExpr,
-    ) -> Result<(), PlanError> {
-        if let sqlparser::ast::GroupByExpr::Expressions(exprs) = group_by {
-            for e in exprs {
-                if let Expr::CompoundIdentifier(parts) = e {
-                    if parts.len() == 2 && !self.qualifier_in_scope(&parts[0].value) {
-                        return Err(PlanError::TableNotFound(parts[0].value.clone()));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// MS25 T3（design D4）：复合查询构建——`UNION [ALL]` / `INTERSECT` /
     /// `EXCEPT` 的分派入口。侧臂经合成 `Query` 复用 `build_query`（JOIN /
     /// 外连接 / 聚合 / 表达式项 / WHERE 全量复用），复合节点列名取左侧列名，
@@ -2495,6 +2475,24 @@ impl PlanBuilder {
         // 快照——聚合分支装配前从 `aggregates` 采集（该清单随后移入
         // AggregateNode），ORDER BY 编译点在分支之后仍可消费。
         let mut aggregate_canonical_names: Vec<String> = Vec::new();
+        // MS61 Iteration 006 T10-a（ISS56，design D11）：非聚合查询的 GROUP BY
+        // 计划期点名拒绝。聚合清单仅由 SELECT 项分类与 ORDER BY 预扫描注册，
+        // `select.group_by` 只在下方聚合臂内装配分组键——SELECT 无聚合时
+        // GROUP BY 此前被静默忽略、返回未分组全行（ISS56）。带 GROUP BY 判定
+        // = `All` 或非空 `Expressions`（空 `Expressions` 等于无 GROUP BY，既有
+        // 行为零变化）。与 Iteration 004 的 HAVING 守卫同块共存，块内 GROUP BY
+        // 先于 HAVING——同查非聚合两子句时报 GROUP BY 文案。句式沿无 FROM
+        // 先例（"GROUP BY clause is not supported without …"，ParseError →
+        // 42601）。
+        let has_group_by = match &select.group_by {
+            sqlparser::ast::GroupByExpr::All => true,
+            sqlparser::ast::GroupByExpr::Expressions(exprs) => !exprs.is_empty(),
+        };
+        if !has_aggregates && has_group_by {
+            return Err(PlanError::ParseError(
+                "GROUP BY clause is not supported without aggregate functions".to_string(),
+            ));
+        }
         // MS61 Iteration 004 T8（ISS54）：非聚合查询的 HAVING 计划期点名拒绝。
         // 聚合清单仅由 SELECT 项分类与 ORDER BY 预扫描注册，`select.having`
         // 只在下方聚合臂内被 `build_having` 消费——SELECT 无聚合时 HAVING
@@ -2870,9 +2868,6 @@ impl PlanBuilder {
                 None => with_having,
             }
         } else {
-            // Cycle 001（replan）design D4：无聚合路径的 GROUP BY 限定符点名
-            // （有聚合路径由 resolve_group_by_item 承担）。
-            self.validate_group_by_qualifiers(&select.group_by)?;
             plan_with_where
         };
 
