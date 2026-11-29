@@ -526,6 +526,7 @@ impl PlanBuilder {
                 query,
                 like,
                 clone,
+                temporary,
                 ..
             } => self.build_create_table(
                 name,
@@ -534,6 +535,7 @@ impl PlanBuilder {
                 query.as_deref(),
                 like.as_ref(),
                 clone.as_ref(),
+                *temporary,
             ),
             Statement::Drop {
                 object_type,

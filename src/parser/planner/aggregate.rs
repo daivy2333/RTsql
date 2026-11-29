@@ -143,6 +143,16 @@ impl PlanBuilder {
             }
             Expr::Function(f) => {
                 if is_aggregate_expr(expr) {
+                    // MS61 D1（ISS50，001-rework T1-R1）: HAVING / 聚合输出行上
+                    // 的聚合引用臂与 `extract_aggregate_func` 入口检查同文案同
+                    // 通道——聚合带 OVER 点名拒绝，不静默解析为输出列引用
+                    // （Having 模式）也不落入未注册引用通道（58000 错通道）。
+                    if f.over.is_some() {
+                        return Err(PlanError::ParseError(format!(
+                            "OVER (window function) is not supported for aggregate function '{}'",
+                            f.name.to_string().to_uppercase()
+                        )));
+                    }
                     // 聚合引用 = 聚合输出行上的列引用（MS25 D7 命名臂原样保持）。
                     // T12：按注册项规范名（func 身份）解析——显示名可能被别名
                     // 遮蔽（重名形态下按显示名首匹配静默取错值，S24）；聚合段

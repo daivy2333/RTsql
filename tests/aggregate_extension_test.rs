@@ -996,7 +996,7 @@ async fn aggregate_over_is_named_rejected() {
         "S2 混排项须点名聚合 OVER，实际: {msg}"
     );
 
-    // S3：HAVING 内聚合带 OVER。
+    // S3：HAVING 内聚合带 OVER（规范名已注册形态）。
     let msg = error_msg(to_response(
         db.execute_sql("SELECT COUNT(*) FROM t HAVING COUNT(*) OVER (PARTITION BY v) > 0")
             .await,
@@ -1005,6 +1005,26 @@ async fn aggregate_over_is_named_rejected() {
         msg.contains("OVER") && msg.contains("aggregate"),
         "S3 HAVING 内聚合 OVER 须点名拒绝，实际: {msg}"
     );
+
+    // S3 形态 2：HAVING 内聚合带 OVER（规范名未注册形态，proposal S3 原形）。
+    let resp = to_response(
+        db.execute_sql("SELECT SUM(a) FROM t HAVING COUNT(*) OVER () > 0")
+            .await,
+    );
+    match &resp {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("OVER") && message.contains("aggregate"),
+                "S3 形态 2 文案须含 OVER 与 aggregate，实际: {message}"
+            );
+            assert_eq!(
+                sqlstate.as_deref(),
+                Some("42601"),
+                "S3 形态 2 SQLSTATE 42601"
+            );
+        }
+        other => panic!("S3 形态 2 HAVING 聚合 OVER 必须计划期点名拒绝，实际: {other:?}"),
+    }
 
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }
