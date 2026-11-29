@@ -269,4 +269,53 @@ None（无满足白名单的新候选：未发现 change 范围外实质缺陷�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+复审对象：Cycle diff `c4e3f5d..2295e4e`（9 文件，+1289/−5：`src/network/server.rs` +11/−1、`src/cli/mod.rs` +48/−1、新文件 `src/cli/serve.rs` +118/0、新文件 `tests/serve_test.rs` +977/0、`tests/pg_extended_test.rs` +33/−2、三文档各 +16/0、本 Cycle 文件 Act Response 区块 +54/−1），全部独立阅读，产品代码与测试逐行核对，不以 Act 自检代替独立检查。
+
+- T6 drain（核实通过）：`Server::run` 连接收集由 detached `tokio::spawn` 改 `JoinSet`（`connections.spawn`，任务体逐字节未动——permit 仍在任务内获取、排队时序不变），`shutdown.cancelled()` 分支两行输出与 break 保持，其后 `abort_all()` + `while join_next().await.is_some() {}` 收割后返回 `Ok(())`；bind 失败 `?` 与 accept 错误 `result?` 未变；`Server::new`/`shutdown_token()` 零触碰。`shutdown_aborts_active_connections`（端口 15540，文件头声明行同步修订，001 先例）断言 cancel 后 run 5s 内返回且客户端 2s 内读得 EOF——RED（`Elapsed`）只能由「run 返回时 socket 未关」产生，GREEN 只能由 abort 收割产生，无错误通过路径。`connection_limit_test` 3 例（排队语义见证）未改写且 GREEN。
+- T7 分派（核实通过）：`Command::Serve` 变体不带 cfg；`lifecycle_db_target` 既有条目逐条保留、`Serve { db, .. }` 并入同一臂（`:memory:` 拒绝自动覆盖 serve）；`dispatch_serve` 双形态（cfg(network) 调 `serve::run_serve` / not(network) 返回 `General("network is not available in this build")`，`dispatch_key` 先例文案形态）；`#[cfg(feature = "network")] mod serve;` 声明门控；`execute_command` 顶部校验序列、口令 `_` 臂、`open_with_env`/`open_error_status`/`finish` 零触碰（diff 证实）。S14 矩阵 8 例逐项对应 Required behavior：missing exit 1（文案指引 `rtsql new`）、错钥 5、locked 4（holder `try_lock`）、`:memory:` 2、max-connections 0 → 2、invalid listen 2 回显非法值、readonly 2（既有守卫文案）、bind 失败 1 点名地址（io 原文保留）；每例同时断言退出码与文案子串。
+- T8 信号（核实通过）：`serve.rs` 一对持久信号源先于 open 创建、贯穿两阶段（`execute_session_command` 先例形态）；打开阶段 aborted select `sigterm → Signaled(15)` / `sigint → Signaled(2)`——独立核对 `open_with_env` 对 aborted 直接 `return Err(status)`，`run_serve` 提前返回不经 `finish`（无 close），与守护用例断言（exit 143/130 + WAL > 2048 未截断）一致；运行阶段 spawn(run) → select 三分支（`result = &mut run_handle` 完成 / 两信号分支只 `cancel()`）→ 汇合点 `(&mut run_handle).await` 等 drain 完成 → `finish`（close = checkpoint；Success + close 失败 → `General` 1、Signaled 保留——独立核对 `finish` 映射一致）；二次信号无特判（代码无新增分支）、SIGKILL 无处理器注册。S16 断言 `t2 == 0` + exit 0 + 连接 EOF，GREEN 依赖 T6 abort 语义（无 drain 时进程默认处置死亡 exit `None`，RED 已证）。
+- 协议与不变量（核实通过）：`src/network/` 本轮仅 `server.rs` 停机分支与任务收集变化，`PgConnectionHandler`/`ExtendedSession`/`pg_protocol.rs`/`pg_messages.rs`/`protocol.rs` 不在 diff——Simple/JSON/Extended 行为零变化；ISS45 Bool 修复面（`json_to_value`）不在本轮 diff，`pg_extended_test` 8 例含 S20 继续 GREEN（零回退）；诊断面零触碰，`serve.rs` 无直接 stdout/stderr 输出（grep 核实），进程输出仍为既有两行 + 既有 `render_error` 通道——统一诊断唯一性能出口保持；测试全部读真实进程退出码、真实 TCP 字节、真实库文件重开，无身份证明机制或判定层。
+- T9 文档（核实通过）：三文档各 +16 纯新增（命令表行 + 专节），既有段落零触碰；内容只描述已实现行为（监听缺省/排队语义/退出码矩阵/两阶段信号/无认证无 TLS/单写者），无 SSL、认证、psql 兼容或 psql 验收表述；grep 计数 4/4/4（本 Review 复核）；`serve_help_documents_flags` 断言 `--listen`/`--max-connections`/SIGINT/SIGTERM，与 Serve 变体 clap 文档注释一致。
+
+Act Response 三项偏差逐项核对定性：
+
+1. **打开阶段守护用例改前状态（Plan 分类错误，非实质）**：独立核实参数校验、`os_signal` 构造时点与 `open_with_env` 的 aborted 返回路径——T7 骨架（pending aborted）下 SIGTERM 默认处置为信号死亡、`ExitStatus::code()` 为 `None`，计划预测「改前 GREEN 143」有误（把 shell 显示层映射当成了 spawn 观测物）；Act 按 RED（`None` ≠ 143）→ GREEN（143/130）执行，先测后改满足。Required behavior（打开阶段映射路径 143/130、无 close）不变且已验证；接线被移除时守护用例回到 `None` → RED，守护力保持。
+2. **运行阶段 select 形态（Act 偏离——等价控制流，非实质）**：计划指引的字面形态（信号分支体内 `run_handle.await`）与 select 展开中其他分支的 `&mut run_handle` future 存在借用冲突，无法编译；实际形态满足执行依据全部语义要素——run 先 spawn（select 未直接持有 run future，禁止形态未出现）、信号分支只 cancel、汇合点统一 await 保证 close 在 drain 完成之后。语义逐条一致，属等价控制流。
+3. **`--readonly` 夹具位置（Plan 调查事实错误，非实质）**：独立核实 `CliArgs.readonly`（`cli/mod.rs:135`）为 `#[arg(long)]` 无 `global = true`（format/key/password_file/busy_timeout 均 global）——计划调查事实 6 把 readonly 列入 global flags 有误；`--readonly` 置于子命令之后被 clap 以未知参数拒绝（exit 2、文案不同），置于子命令之前才达 :422 既有守卫。测试按后者修正，断言内容（exit 2 + `--readonly is only supported by the main command`）与 Required behavior 一致，不变。
+
+Minor findings（非阻塞，无需修复）：
+
+- accept 错误路径的任务命运：run 经 `result?` 返回 Err 时 `connections`（JoinSet）随函数返回 drop，其上连接任务被 abort（此前 detached 继续后台运行）。`result?` 错误上抛语义未变；serve 进程该路径随即 exit 1 收尾，进程退出关闭 socket，可观察行为不变。这是计划规定的 JoinSet 重构（tokio JoinSet drop 即 abort）的必然伴随，非 Act 偏离。
+- 打开阶段守护用例锚定：计划指引「轮询锚定打开阻塞窗口（cli_test :827–847 先例形态）」，实际为固定 500ms sleep——先例的轮询方向（轮询直到子进程持锁 → WouldBlock）在测试自身持锁的镜向场景不可迁移，且「已进入打开阶段」无外部可观察物；处理器注册先于 open 尝试、500ms ≫ 启动耗时，映射路径实际确定。用例内注释「信号无论落在处理器安装前还是安装后，退出码同值」表述过强（安装前死亡 spawn 观测为 `None` 非 143），注释性不精确，不影响断言与结论。
+- Serve 变体 help 首句「PostgreSQL 3.0 常量服务」应为「常驻服务」——用户可见文案错别字，无 Acceptance 影响。
+- Act 自检 prose「Verification 表 12 行」计数有误（Response 表实际 15 行、计划表 14 行），全部行均有真实结果，纯笔误。
+
+**Evidence**
+
+- 独立检查：diff `c4e3f5d..2295e4e` 九文件全读（server.rs、cli/mod.rs、serve.rs、serve_test.rs 977 行、pg_extended_test.rs、三文档）；关键事实独立核对——`CliArgs.readonly` 无 global（`cli/mod.rs:135`）、`execute_command` 顶部校验与 `:memory:`/readonly 守卫文案、`lifecycle_db_target` 既有条目、`open_with_env` 对 aborted 直接返回（无 close 路径）、`finish` 的 close 失败映射、`session.rs` 的 `os_signal`/`SignalSource::wait(&mut self)` 形态、`serve.rs` 无直接输出通道、serve_test 17 用例与 Acceptance 1–6 逐条对应（S18 扩展批全链断言 [1,2,t,T,T,D,C,Z] 见 `tests/serve_test.rs:676`）；轻量复核当次运行——`rustfmt --check`（server.rs/serve.rs/serve_test.rs/pg_extended_test.rs 0 差异；cli/mod.rs 3 处与 master 基线逐条同位，均为 `key_cache.rs:314/:339/:426` 基线遗留，D14 不高于基线）、`grep -c 'rtsql serve'` 4/4/4、TODO/FIXME/unimplemented grep 无输出；只读 git 核对 HEAD = `2295e4e`、工作树干净（2026-11-29 复核，中断前后各一次一致）。
+- 沿用 Act 验证（2026-11-28 当次真实运行于本分支最终代码状态 `2295e4e`，fmt 收敛后，覆盖未变化）：T6 RED（`shutdown_aborts_active_connections` FAILED `client read must not hang after shutdown: Elapsed(())`，既有 7 例通过）→ GREEN 8 passed / 0 failed；connection_limit 3/0；T7 RED 12 failed（clap `unexpected argument '--listen'`、监听未达 10s、help 缺条目）；T8 RED 运行阶段 3 例（exit `None` ≠ 0）+ 打开阶段 2 例（`None` ≠ 143/130）；serve_test 最终 17 passed / 0 failed；lib+bins 540 passed / 0 failed / 1 ignored（与基线一致）；network 批 8/14/11/6/3/5 六目标全 0 failed；cli_test 162 passed / 0 failed / 2 ignored（121.67s）；clippy all-targets 退出码 0（所涉文件 grep 0 条，`pipeline.rs:301` 基线 1 条保留）；no-network check（`--no-default-features --features cli,crypto --lib --bins`）退出码 0；文档计数 4/4/4；残留检查无输出。
+- 本 Review 未重跑测试套件：无结论与代码、diff 或其他证据矛盾，被覆盖代码在结论产生后未变化（HEAD = `2295e4e`，只读 git 核对），无公共规则 › 验证 列出的重跑情形。
+
+**Acceptance Gaps**
+
+无。Acceptance 1–7 逐项满足：S14 全矩阵 8 例 + 正路径；S15 运行阶段双信号 + 打开阶段双守护 + lib 面 drain 用例；S16 `t2 == 0`；S17 排队不被拒绝 + 既有限流见证；S18 双连接交错写全可见 + 扩展批全链；S19 三文档 + help；既有回归面（lib 540 / network 六目标 / cli 162）与质量门（clippy 0、no-network 0、fmt 不高于基线、新文件 0）全绿。Iteration Plan 无改动（Iteration Map 不变，无 replan）。
+
+**Follow-up Decision**
+
+无。无需当前 Cycle 修复，无 rework/replan。四项 Minor findings 均不阻塞、不要求修复；无 change 范围外实质缺陷，无 Issue 候选（ISS45 之外的往返缺陷候选维持 Plan 交付时报告状态，本 Cycle 无新证据）。
+
+**Iteration 002 完成判断**
+
+Iteration 002 既有 Acceptance 全部满足，Review Result `accepted`，Iteration 002 完成。至此 change 全部 Iteration 完成：Iteration 000（Review accepted @ `5957001`）、Iteration 001（Review accepted @ `1a201aa`）、Iteration 002（本 Review accepted）——T1–T5、T10、T6–T9 全部落地，MS59 范围（R1–R11）在 change 边界内闭环，具备收尾条件。收尾（merge 回主分支、milestone/tasks/SNAPSHOT 同步）属 maintainer 职责，本次不执行。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None（Iteration Map 无剩余 Iteration）
