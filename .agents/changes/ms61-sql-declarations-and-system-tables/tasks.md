@@ -138,6 +138,7 @@ MS61 建表声明可信与系统表可查询。需求、场景与目标行为见
 - Verification boundary: **全量档**。分级理由：本 change 触及跨模块公共面——catalog 行格式新增尾段（数据格式）与 DDL 计划公共臂（公共规则›验证 预算情形 1），全量套件分批执行按 `.agents/runbooks/m19-batched-full-regression.md`；受影响回归集（新增测试与改动模块共享目标）先行。端到端单独成类：四条拒绝 + 自增重启链 + 系统表查询经 `rtsql` 二进制真实入口，断言退出码与输出文本。
 - Diagnostic boundary: 失败按批定位；批内失败先单独复核再整批复核（Runbook 失败处理）；与改动无关的失败不修，按纪律记录并停止。
 - Non-goals: bench 对比、真机/网络面验证。
+- Cycle 见 `iterations/003-final-regression/000-initial.md`（2026-11-29 展开：全量档配方 + S1–S29 判定台账 + change 结构自检三项 Task Definition，Gate 2 PASS）。
 
 ### 增补 Iteration 处置路径（goal G2）
 
