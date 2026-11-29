@@ -128,3 +128,44 @@ Gate 2 全部 PASS（2026-11-29）：Step 5 审查逐项通过（无 TBD/TODO；
 ### 未解决问题
 
 - 无。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+独立检查四项重点（独立阅读完整 diff `3dae56d`，3 文件 +107/−5：Cycle 文件 +42/−2、`table_manager.rs` +8/−3、`auto_increment_test.rs` +57/−0，唯一父 `9f72b49`；不重复运行已沿用的验证，沿用结论注明来源）：
+
+1. **修复面严格性——成立**：代码侧唯一 hunk 即 `auto_increment_advance` Unseeded 回落分支（现 `:555-562`）。原 `explicit.checked_add(1).map_or(next, |candidate| candidate.max(next))` 展开为 match——`Some(candidate) => candidate.max(next)` 与原 `map_or` 语义逐字节等价；新增 `None` 臂 `*unit = AutoIncrementCounter::Exhausted; return Ok(())` 与 derived-None 臂（`:549-553`）同构（注释同句式「显式值 i64::MAX：耗尽（显式值可插入，分配必点名）」）。本 Review 于当前 HEAD 独立读核 `table_manager.rs :462-588` 确认：Ready 快速路径（`:520-528`）、Exhausted 短路（`:530-532`）、推导后再检 Ready 臂（`:536-546`）、derived-None 臂、成功收束行 `*unit = Ready(next)`（`:563`）、doc 注释（`:513-516`）在 diff 中零触碰；`auto_increment_allocate`（`:478-511`，Exhausted 通道 `:486-490` 与 derived-None 臂 `:501-506` 原样）、`auto_increment_derive`（`:571-588`）、`auto_increment_assign`（`:463-472`）与执行器调用点（`insert.rs:164`、`upsert.rs:140`，独立 grep 复核在位）diff 零触碰（`--numstat` 代码仅两文件，`table_manager.rs` 单 hunk）。新 `None` 臂可达性唯一：Unseeded 且 derive 返回 `Some`（空树或树 max < MAX）且 `explicit = i64::MAX`——修复面与 ISS57 缺陷面精确重合，显式推进成功路径与 derive 安装路径字节不变。
+2. **新用例质量——成立，无放水**：`explicit_max_first_insert_exhausts_counter`（`tests/auto_increment_test.rs:342`）断言链 ①建自增表 → ②显式 `9223372036854775807` 经 `expect_affected` 精确断言 affected 1（显式语句成功语义）→ ③省略列分配 `Response::Error` 且 `message.contains("AUTOINCREMENT counter overflow for table 't'")`（点名文案含表名，非 Error 臂一律 `panic!`，无静默通过通道）→ ④`SELECT COUNT(*)` 精确断言 `json!(1)`（零副作用、溢出行未写入，同时排除任何写行形态含负回绕）→ ⑤close→reopen 后再分配断言同名错误（重启一致）。与 ISS57/S23 判定列（点名溢出、零副作用、重启前后一致）逐项对应；与既有 `autoincrement_counter_overflow_is_named_error`（Ready 通路 MAX-1→恰 MAX→再分配）判定列同族不重叠，新用例独占「Unseeded 首插显式 MAX」形态。既有 6 用例断言 diff 零改动（测试文件仅 +57 行新增：文件头映射行 `:10` 一行注释 + 用例及 doc 56 行）。文件头新增 `R16-S23` 行沿既有 `R8-S23` 行惯例，注释足迹不触行为。
+3. **doc 意图落实——成立**：doc 注释 `:513-514` 明文「`explicit + 1` 溢出即耗尽（语句本身成功——显式 i64::MAX 可插入）」。修复前该意图仅在 Ready 快速路径（`:525-527`）落实，Unseeded 回落分支以 `map_or` 回退派生值置 `Ready(1)` 背离之——ISS57 记录的 doc 与实现不一致随本修复消除：当前全函数各 `checked_add(1)` 消费点（`:521`、`:538`、`:555`）对 `None` 一致收敛 `Exhausted`，与 `derive` 的 MAX→`None`（`:586`）及 `allocate` derived-None 臂（`:501-506`）构成一致语义网。重启分叉消除机制独立核实：原进程显式推进 `None` 臂置 `Exhausted`（错误经 `AutoIncrementOverflow { table }` 点名，`error.rs` 未动）；新进程 derive 对树含 MAX 返回 `None` → `allocate` derived-None 臂同置 `Exhausted`——两进程终态一致，后续分配同点名既有 Display 文案，零新机制。
+4. **验证结论沿用与 Act Response 一致性**：Act Response 声明与 diff 逐项吻合（改动面、断言链、Preserve 清单、批构成）；RED/GREEN 与受影响批结论沿用 Act Response（`3dae56d` 验证段：RED FAILED 0/1、panic `tests/auto_increment_test.rs:367:22`（即 ③ 断言 panic 臂，与声明的失败点一致）、GREEN auto_increment_test 7/0、受影响批 lib 560/0/1（ignored = 基线漂移 `contiguous_dirty_page_write_measure`，003 台账已归因）+ auto_increment 7/0 + executor 39/0 + upsert 33/0、退出码 0——本 Review 后覆盖未变化（`3dae56d` 即当前 HEAD），未重跑）。S23 CLI 判定遵守注记成立：本 Cycle 未运行 CLI 判定，CLI GREEN 归 003 恢复时的 S23 行（台账判定列不变），与 Plan Context Excluded scope 一致。
+
+**偏差分类（一项，非阻塞）**
+
+文件头 scenario 映射表新增一行（Task Definition First test 未点名）——**Plan 遗漏**（有利方向、非实质）：测试文件既有头注释惯例要求新用例登记映射行，Task Definition 清单未含此注释足迹；Act 沿文件惯例补齐，纯注释、不改行为、不触既有行，非实质不阻塞。
+
+新增 Minor finding：无。范围外 Issue 候选：无（ISS57 本体随本 Cycle 闭合，条目关闭归 recorder 按用户指令执行）。
+
+**Acceptance Gaps**
+
+无。A1（②③④⑤ 断言链）与 A2（既有 6 用例 + 受影响回归批 0 failed）成立；收敛判断：缺陷面单分支修复一次闭合，Iteration Plan 不变。
+
+**Evidence**
+
+- diff 独立阅读：`git show 3dae56d --stat --numstat`（3 文件 +107/−5）与 `git diff 9f72b49..3dae56d -- src/ tests/`（代码单 hunk、测试仅新增）；Cycle 文件 diff 自 `:85`（`## Act Response`）起，Plan Context 区域零触碰（不可改写约束遵守）。
+- 本 Review 独立运行的定向读核：`table_manager.rs :462-588`（修复分支四臂同构、allocate Exhausted 通道、derive None 分岔、assign 面）；`grep -n auto_increment_assign src/executor/`（`insert.rs:164`、`upsert.rs:140`）；`tests/auto_increment_test.rs :336-345`（新用例头）；003 `000-initial.md` Follow-up Decision（`:287`）与 Next Cycle/Next Iteration（`:290-296`）；`tasks.md` Map Iteration 007（`:139`）/003（`:149`）条目（003 Depends 含 007，Map 状态字段无 Cycle 级可变项，与本 Review 无需改写一致）。
+- 沿用（来源注明，未重跑）：RED/GREEN/受影响批——Act Response（`3dae56d` 验证段），覆盖未变化。
+
+**Follow-up Decision**
+
+无需当前 Cycle 修复。四项重点独立检查全部成立、偏差一项非阻塞、既有 Acceptance 无 gap——按 references/iteration-planning.md Review 分类记 `accepted`，Iteration 007 完成，Map 不变，无 rework/replan。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None（Iteration 007 为 Map 最后待完成实施 Iteration；后继工作 = Iteration 003 恢复，无需新 Cycle/新 Iteration 产物——003 已展开（`ready`）且其 Review `Follow-up Decision` 后继条件（`:287`：「Iteration 007 的 Cycle Review Result = accepted 后，act 恢复本 Cycle（阻塞恢复，追加阻塞恢复记录、保留原阻塞交接）——重跑 S23 行（CLI 文件库两进程，台账判定列不变）+ 受影响回归批（`--lib` + auto_increment_test + upsert_test + executor_test）；不重跑全量。完成后覆盖 Act Response 为最新完整快照，由 Plan Review 终审 A2」）随本 `accepted` **即刻生效**；act 恢复 003 由调度器按该既有条件派发。）
