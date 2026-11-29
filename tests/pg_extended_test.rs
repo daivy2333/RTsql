@@ -514,7 +514,7 @@ fn single_column_value(payload: &[u8]) -> Option<String> {
 }
 
 /// S20（R11）：BOOL 列经 Simple Query 'Q' 读回 `t`/`f`/NULL，RowDescription
-/// 样本 Bool → OID 16 / size 1、NULL → OID 0（ISS45）。
+/// 声明 Bool → OID 16 / size 1，NULL 首行不退化为 OID 0（ISS45 + MS60 ISS47）。
 #[tokio::test]
 async fn simple_query_bool_column_returns_t_f_over_tcp() {
     let (server, addr, _temp_file) = start_test_server(15539).await;
@@ -563,14 +563,15 @@ async fn simple_query_bool_column_returns_t_f_over_tcp() {
         "id=2 DataRow"
     );
 
-    // id=3：DataRow 长度 -1（NULL）+ RowDescription 样本 OID 0 / size 0
+    // id=3：DataRow 长度 -1（NULL）+ RowDescription 声明 Bool (16,1)
+    //（MS60 ISS47：NULL 首行取声明类型，不再退化样本 (0,0)）
     let responses = simple_query(&mut client, "SELECT flag FROM b WHERE id = 3").await;
     let row_desc = responses.iter().find(|(t, _)| *t == b'T').unwrap();
     let data_row = responses.iter().find(|(t, _)| *t == b'D').unwrap();
     assert_eq!(
         first_field_oid_size(&row_desc.1),
-        (0, 0),
-        "id=3 RowDescription NULL sample"
+        (16, 1),
+        "id=3 RowDescription declared Bool (NULL first row)"
     );
     assert_eq!(single_column_value(&data_row.1), None, "id=3 DataRow NULL");
 

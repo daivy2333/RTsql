@@ -11,6 +11,8 @@ use crate::executor::Value;
 use crate::network::error::NetworkError;
 use crate::network::pg_messages;
 use crate::network::protocol::{Protocol, Request, Response};
+use crate::result::ColumnMeta;
+use crate::storage::ColumnType;
 
 /// Protocol state machine states
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,57 +249,21 @@ impl PgProtocol {
             _ => Value::Null, // Fallback for other types (object, array)
         }
     }
-}
 
-impl Default for PgProtocol {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl Protocol for PgProtocol {
-    async fn parse_request(
-        &mut self,
-        stream: &mut TcpStream,
-    ) -> Result<Option<Request>, NetworkError> {
-        match self.state {
-            ProtocolState::Startup => {
-                // trait 契约不变：startup 不产出请求（Ok(None) = 继续）。
-                match self.handle_startup(stream).await? {
-                    StartupOutcome::Ready | StartupOutcome::Continue | StartupOutcome::Close => {
-                        Ok(None)
-                    }
-                }
-            }
-            ProtocolState::Ready => {
-                // Read message type (1 byte)
-                self.read_exact(stream, 1).await?;
-                let msg_type = self.buffer[0];
-
-                match msg_type {
-                    b'Q' => self.handle_query(stream).await,
-                    b'X' => self.handle_terminate(stream).await,
-                    _ => Err(NetworkError::ProtocolParse(format!(
-                        "Unexpected message type '{}' in Ready state",
-                        msg_type as char
-                    ))),
-                }
-            }
-            ProtocolState::Querying => {
-                // During Querying state, we shouldn't receive new messages
-                // The caller should use write_response to send results first
-                Err(NetworkError::ProtocolParse(
-                    "Cannot parse request during Querying state".to_string(),
-                ))
-            }
-        }
-    }
-
-    async fn write_response(
+    /// MS60 ISS47：Simple Query 'Q' 响应写出——携带声明列类型的渲染入口。
+    ///
+    /// 与 trait [`Protocol::write_response`] 共用装配体；`declared_columns`
+    /// 为 describe 链声明列（声明 only，无值推导）。QueryResult 臂逐列切换：
+    /// 声明类型可得槽（`Some` 且列数与首行一致）的 (OID, size) 取
+    /// `row_description_from_meta` 单源表；整体缺失、列数不齐或 `None` 槽
+    /// 回退首行样本推导（Null 槽 → 无类型 → (0,0)），字节与既有样本臂逐
+    /// 一致。DataRow / CommandComplete / ReadyForQuery / Error 臂不变。
+    /// JSON 消费者走 trait 委托 `None`，字节不受影响。
+    pub(crate) async fn write_response_with_columns(
         &mut self,
         stream: &mut TcpStream,
         response: &Response,
+        declared_columns: Option<&[ColumnMeta]>,
     ) -> Result<(), NetworkError> {
         self.write_buf.clear();
 
@@ -310,14 +276,24 @@ impl Protocol for PgProtocol {
                     let col_names: Vec<String> =
                         (0..rows[0].len()).map(|i| format!("col{}", i)).collect();
 
-                    let columns: Vec<(&str, Value)> = col_names
+                    // ISS47：声明类型可得槽取元数据表；列数不齐 → 整组回退
+                    // 样本臂。回退槽合成样本等价声明类型（Null → None），
+                    // 装配统一走 row_description_from_meta 单源 OID 表。
+                    let declared = declared_columns.filter(|d| d.len() == rows[0].len());
+                    let columns_meta: Vec<ColumnMeta> = col_names
                         .iter()
-                        .zip(rows[0].iter())
-                        .map(|(name, v)| (name.as_str(), Self::json_to_value(v)))
+                        .enumerate()
+                        .map(|(i, name)| ColumnMeta {
+                            name: name.clone(),
+                            column_type: declared
+                                .and_then(|d| d.get(i))
+                                .and_then(|meta| meta.column_type.clone())
+                                .or_else(|| Self::sample_declared_type(&rows[0][i])),
+                        })
                         .collect();
 
                     self.write_buf
-                        .extend_from_slice(&pg_messages::row_description(&columns));
+                        .extend_from_slice(&pg_messages::row_description_from_meta(&columns_meta));
 
                     for row in rows {
                         let values: Vec<Value> = row.iter().map(Self::json_to_value).collect();
@@ -388,5 +364,85 @@ impl Protocol for PgProtocol {
                 Ok(())
             }
         }
+    }
+
+    /// MS60 ISS47：首行样本 JSON 值 → 回退槽的声明类型。
+    ///
+    /// 映射与既有样本臂（`row_description` 的 Value 匹配）等价：
+    /// `Null → None`（渲染 (0,0)，同旧样本 Null）；`String`/`Decimal`
+    /// 参数槽取占位值——OID 查表（`row_description_from_meta` 通配臂）
+    /// 忽略参数，占位值不进入任何渲染字节。
+    fn sample_declared_type(json: &serde_json::Value) -> Option<ColumnType> {
+        match Self::json_to_value(json) {
+            Value::Int(_) => Some(ColumnType::Int),
+            Value::String(_) => Some(ColumnType::String(0)),
+            Value::Float(_) => Some(ColumnType::Float),
+            Value::Bool(_) => Some(ColumnType::Bool),
+            Value::Date(_) => Some(ColumnType::Date),
+            Value::Timestamp(_) => Some(ColumnType::Timestamp),
+            Value::Decimal(_) => Some(ColumnType::Decimal {
+                precision: 0,
+                scale: 0,
+            }),
+            Value::Blob(_) => Some(ColumnType::Blob),
+            Value::Null => None,
+        }
+    }
+}
+
+impl Default for PgProtocol {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl Protocol for PgProtocol {
+    async fn parse_request(
+        &mut self,
+        stream: &mut TcpStream,
+    ) -> Result<Option<Request>, NetworkError> {
+        match self.state {
+            ProtocolState::Startup => {
+                // trait 契约不变：startup 不产出请求（Ok(None) = 继续）。
+                match self.handle_startup(stream).await? {
+                    StartupOutcome::Ready | StartupOutcome::Continue | StartupOutcome::Close => {
+                        Ok(None)
+                    }
+                }
+            }
+            ProtocolState::Ready => {
+                // Read message type (1 byte)
+                self.read_exact(stream, 1).await?;
+                let msg_type = self.buffer[0];
+
+                match msg_type {
+                    b'Q' => self.handle_query(stream).await,
+                    b'X' => self.handle_terminate(stream).await,
+                    _ => Err(NetworkError::ProtocolParse(format!(
+                        "Unexpected message type '{}' in Ready state",
+                        msg_type as char
+                    ))),
+                }
+            }
+            ProtocolState::Querying => {
+                // During Querying state, we shouldn't receive new messages
+                // The caller should use write_response to send results first
+                Err(NetworkError::ProtocolParse(
+                    "Cannot parse request during Querying state".to_string(),
+                ))
+            }
+        }
+    }
+
+    async fn write_response(
+        &mut self,
+        stream: &mut TcpStream,
+        response: &Response,
+    ) -> Result<(), NetworkError> {
+        // trait 契约不带声明列（MS60 ISS47）：PG 连接循环走
+        // `write_response_with_columns`；此委托路径渲染面与既有路径逐一致。
+        self.write_response_with_columns(stream, response, None)
+            .await
     }
 }

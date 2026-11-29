@@ -77,11 +77,19 @@ impl PgConnectionHandler {
             let msg_type = self.protocol.read_message_type(&mut stream).await?;
 
             match msg_type {
-                // 2a. Simple Query——既有路径，响应字节逐字节不变。
+                // 2a. Simple Query——声明列类型经 describe 侧信道供给渲染
+                // （MS60 ISS47）；声明不可得槽回退首行样本，既有字节不变。
                 b'Q' => {
                     if let Some(request) = self.protocol.handle_query(&mut stream).await? {
-                        let response = self.handler.execute(request).await;
-                        self.protocol.write_response(&mut stream, &response).await?;
+                        let (response, declared_columns) =
+                            self.handler.execute_for_pg(request).await;
+                        self.protocol
+                            .write_response_with_columns(
+                                &mut stream,
+                                &response,
+                                declared_columns.as_deref(),
+                            )
+                            .await?;
                     }
                 }
                 // 2b. Terminate——干净 break（不再有随后的 EOF 错误行）。

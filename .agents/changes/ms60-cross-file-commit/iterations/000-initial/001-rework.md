@@ -130,31 +130,47 @@ PASS（2026-11-29）。计划审查逐项通过：无 TBD；无未批准裁剪�
 
 ## Act Response
 
-- Status:（待 Act——本 Cycle 交付后填写）
+- Status: reported
 
 ### 实际改动
 
-（待 Act）
+T2-R1 按 Task Definition 落地，4 文件（+166/-58）：
+
+1. `src/network/handler.rs`（+44）：新增 `SqlHandler::execute_for_pg(&self, Request) -> (Response, Option<Vec<ColumnMeta>>)`——SQL 执行走既有 `self.database.execute_sql(&sql)`（库入口零变化）；声明列独立取 describe 链：`database.prepare(&sql)` → `PreparedStatement::describe()` → `PreparedDescription.columns`；prepare 或 describe 任一 `Err` → `None`（降级即现状渲染）；Ping/无 SQL 请求 → 既有 Response 原样 + `None`。既有 `SqlHandler::execute` 原样保留（泛型 ConnectionHandler/JSON 消费者零变化）。
+2. `src/network/connection.rs::PgConnectionHandler::handle`（'Q' 臂，+13/-2）：改调 `execute_for_pg`，声明列以参数传入新渲染入口 `write_response_with_columns`；'X'、Extended 消息字节与未知字节拒绝面不动。
+3. `src/network/pg_protocol.rs`（+120/-38）：新增固有方法 `PgProtocol::write_response_with_columns(&mut self, stream, &Response, Option<&[ColumnMeta]>)`，承载原 trait `write_response` 全部装配体；QueryResult 臂逐列切换——`declared_columns.filter(|d| d.len() == rows[0].len())` 后逐槽 `column_type = declared[i].column_type`（Some 槽取元数据表），回退槽经新私有助手 `sample_declared_type`（首行 JSON 值 → `Option<ColumnType>`：Null → None；String/Decimal 参数槽占位，被 `row_description_from_meta` 通配臂忽略，不进渲染字节）合成样本等价类型，整表统一交 `pg_messages::row_description_from_meta`（OID/size 单源表）；DataRow、`SELECT {n}` 标签、'SELECT 0' 早退、ReadyForQuery、Error/Pong/AffectedRows 臂逐字节不变。trait `write_response` 签名零变化，改为一行委托 `write_response_with_columns(stream, response, None)`（JSON 消费者字节不变）。
+4. `tests/pg_extended_test.rs`（ISS45 用例 id=3）：RowDescription 断言 (0,0) → (16,1)（DataRow NULL 断言不动），函数 doc 与 id=3 注释同步为声明语义。
+
+先行测试沿用父 Cycle S19 用例（`tests/pg_extended_test.rs::simple_query_row_description_uses_declared_types_over_tcp`，端口 15542），未重建；实施前按 Verification 表复核 RED 一次（见验证表首行）。
 
 ### 与计划的偏差
 
-（待 Act；无则整节省略）
+均为 Implementation Guidance / Risks and Notes 明示留给 Act 的非实质选择，渲染字节与计划完全一致：
+
+1. 单源表实现取「等价替代」臂：以首行样本合成 `Option<ColumnType>`（Null → None）后整表交 `row_description_from_meta` 装配，未从 from_meta 提取共用查表助手——故 Targets 中 `src/network/pg_messages.rs` 零改动（Task Definition 对该文件为许可性表述「仅允许提取」，非义务）。两方案计划明示字节等价，取其一；单源约束仍满足（唯一 OID 查表在 from_meta，未新增第三处副本）。
+2. describe 侧信道按响应形态取：仅在 `to_response` 产出 `Response::QueryResult` 时调用 prepare+describe（Task Description 原文按 SQL 请求统一取列）；非查询臂（DDL/Ping/Error）不消费声明列，渲染行为与无条件取列等价，少一次无效 parse+plan。空 rows（'SELECT 0' 早退）在 handler 层不可见行数，照常取列，早退行为不变。
 
 ### 自检
 
-（待 Act；没有发现则整节省略）
+- Gate 3 逐文件 diff 审阅（独立读 diff，不以编译代替）：改动面 = Targets 4 文件（`pg_messages.rs` 零改动，见偏差 1）；Preserve 面 `protocol.rs`/`pipeline.rs`/`database.rs`/`result.rs`/`pg_extended.rs`/`executor/value.rs` 逐一 `git diff --quiet` 全部干净；`Response`/`SqlOutcome`/`ColumnMeta`/`ColumnType` 词表零变化；`row_description`/`row_description_from_meta`/`data_row` 签名与字节零变化（其既有单元测试随 `pg_messages_test` 14 passed 见证）；ISS46 Float 臂与 ISS45 Bool 臂（`json_to_value`）未触碰，S18 用例随批 GREEN——T1 成果零回退。
+- 自检发现 1 处 fmt 差异（pg_protocol.rs `row_description_from_meta` 调用可收单行），rustfmt 修正后复检触及文件 0 差异。无 Critical/Important 问题，无遗留 Minor。
+- Stop when 逐项核对：describe 列数与结果列数未见不齐实例（S19 Case A 四列命中声明路径）；`SELECT 1`（23,4）回退、S1 62 字节见证例及全部既有 network 断言 GREEN——(α)/(β) 角落与类型不可得槽字节未变化，声明 only 语义未被破坏；无需要改 Preserve 文件的情形；ISS45 用例以 (16,1) 达到 GREEN。
 
 ### 验证
 
-（待 Act）
+全部串行（`--test-threads=1`、构建 `-j 2`，2026-11-29 当次真实运行）：
 
-### Experience Candidates
+| 目的 | 命令 | 实际结果 |
+|---|---|---|
+| RED 基线复核 | `cargo test -j 2 --test pg_extended_test -- --test-threads=1` | 9 passed / 1 failed，S19 失败于 Case A `[(25,-1)×4] ≠ [(1700,-1),(17,-1),(1082,4),(1114,8)]`（与 Cycle 000 Act Response 记录逐一致）——实施前 |
+| GREEN | 同命令 | 10 passed / 0 failed（8 基线 + S18 + S19；ISS45 用例更新后 GREEN） |
+| 库单元批 | `cargo test -j 2 --lib --bins -- --test-threads=1` | 退出码 0；540 passed / 0 failed / 1 ignored（基线计数不回退） |
+| network 批 | `cargo test -j 2 --test pg_extended_test --test pg_messages_test --test pg_protocol_test --test pg_integration_test --test connection_limit_test --test network_protocol_test -- --test-threads=1` | 退出码 0；10/14/11/6/3/5 全 0 failed |
+| clippy 门 | `cargo clippy -j 2 --offline --locked --all-targets --message-format=short` | 退出码 0；触及文件 0 告警（`pipeline.rs` 基线 1 条保留，其余基线告警均在未触及文件） |
+| fmt 门 | `rustfmt --check --edition 2021`（触及 4 文件 + `pg_messages.rs`） | 修正 1 处后 0 差异 |
+| 残留检查 | `grep -rn 'TODO\|FIXME\|unimplemented' src/network tests/pg_extended_test.rs` | 无输出 |
 
-（待 Act；没有候选时整节省略）
-
-### 未解决问题
-
-（待 Act；没有则整节省略）
+T1（S18/ISS46）既有 GREEN 结论沿用（Cycle 000 Act Response 验证表，同代码状态），本 Cycle 由 network 批 `pg_extended_test` 10 passed 随批见证不回退。Acceptance 1–4 逐项满足：S19 声明列 (1700,-1)/(17,-1)/(1082,4)/(1114,8)/(16,1)（含 NULL 首行）、`SELECT 1` 回退 (23,4)、DataRow 字节不变；既有 network 断言全绿；质量门全过。
 
 ## Plan Review
 
