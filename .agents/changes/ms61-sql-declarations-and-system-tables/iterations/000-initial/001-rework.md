@@ -204,6 +204,50 @@ CLI 端到端（`cargo build --bin rtsql` 后 `target/debug/rtsql` 真实入口�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
-（Plan 填写）
+**Findings**
+
+独立检查（`3cce00b` 完整 diff——src/parser/planner/ 三文件 + 三个测试文件 + 本 Cycle 文件，共 7 文件 276+/41-——加 HEAD 读码；不以 Act 自检代替）：
+
+1. Act Response 声明与代码一致，A1–A6 全部成立：
+   - T1-R1：`compile_aggregate_row_expr` 的 `Expr::Function` 臂、`if is_aggregate_expr(expr)` 分支体开头（`aggregate_ref_result_column` 调用之前，现址 aggregate.rs:146-155）插入 `f.over.is_some()` → `ParseError`，文案与入口检查逐字一致（`OVER (window function) is not supported for aggregate function '{}'`，name 大写）、同 42601。父 Cycle 入口检查（:752-766）原样保留。S3 两形态与算术嵌套同面关闭。
+   - T2：`convert_data_type` 新增 `Custom(type_name, _)` 分支（现址 :1110-1127）——`serial` 小写比较 → `ParseError("Unsupported column type: SERIAL")`，其余 Custom 名维持 String 兜底（`FOOBAR` 回归见证在测试内）；`extract_column_constraints` 新增 `Generated` 臂（现址 :1167-1186）——Always/ByDefault → `UnsupportedConstraint("GENERATED … AS IDENTITY")` 两文案、0A000。
+   - T3：`mod.rs:529/:538` 解构补 `temporary` 并以 `*temporary` 传参；`build_create_table` 签名加 `temporary: bool`（`clone` 之后），检查位于附加写/视图重名之后、LIKE/CLONE/CTAS 之前（现址 :1316-1321）→ `UnsupportedStatement("TEMPORARY TABLE")`（0A000）。与 Task Definition Preserve 的位置约束一致。
+   - T4：PK 类型门删除 Decimal/Blob 例外（现址 :1434-1441），恢复无条件 `data_type != ColumnType::Int` → `NON-INTEGER PRIMARY KEY`（0A000）；合同测试改写为 `decimal_primary_key_is_rejected`/`blob_primary_key_is_rejected`（列级+表级、表不存在断言、`to_key()`/`secondary_index_key` 事实保留）。
+   - 测试面与声明一致：aggregate_extension_test S3 形态 2 断言（42601 + OVER/aggregate 文案）追加、形态 1 断言体未动；planner_test 三新用例；decimal_blob_test 两用例改写。
+2. Forbidden 与 Preserve 全部保持：`src/parser/error.rs` 在分支全程（6e7884e→HEAD）零改动；`aggregate_ref_result_column`、父 Cycle 入口检查、S1/S2 断言、AUTOINCREMENT `DialectSpecific` 臂（Iteration 001 才消费）、五类型 PK 矩阵与 INTEGER 可达断言、`to_key`/键编码、`TEMPORARY VIEW` 拒绝、未知 Custom 名 String 兜底全部未动；除计划命名的四处外无新增检查点（diff 全量复读核对）；工作区干净（HEAD = `3cce00b`）。
+3. 四项已记录偏差逐一核对，均属非实质局部差异（分类：Act 偏离——非阻塞）：
+   - `mod.rs` 以 `*temporary` 解引用传参（`&Statement` 匹配产出 `&bool` 绑定）：等价局部调整，Task Definition 的签名要求未变。
+   - `ExpStored` 变体显式维持忽略：Task Definition 只点名 Always/ByDefault；计算列为范围外形态，最小改动原则正确——对应 Issue 候选见第 5 条。
+   - S3 形态 1 断言注释追加「（规范名已注册形态）」后缀：表面注释，断言体逐字节未动。
+   - S3 形态 2 SQL（`SELECT SUM(a) …`）在 `seed_expr_table` 夹具（列 id/v）上原样保留：Task Definition 原文即该 SQL；RED 经 CLI 观察、GREEN 测试内达成，Act 的探针（`SELECT SUM(a) FROM t` 单独仍报 `Column not found: a` 42703）证实 HAVING 编译先于聚合输入列校验——夹具差异无行为影响，断言仍验证目标行为（OVER 点名拒绝优先到达）。GREEN 实测（aggregate_extension_test 40/0）覆盖该断言。
+4. 新增定向检查（本 Review 补跑，Act 未覆盖）：CLI 探针四次（`target/debug/rtsql :memory:`，`3cce00b` 二进制）——非聚合 `SELECT a FROM t HAVING COUNT(*) > 0` 与 `HAVING COUNT(*) OVER () > 0` 均返回全行（ISS54 在 HEAD 仍可复现，超出 A1–A6 范围，见第 6 条）；聚合对照 `SELECT COUNT(*) FROM t HAVING COUNT(*) > 0` 正常返回 `count_star` 行（聚合 HAVING 面健康，S26 语义的当次见证）。
+5. 范围外 Issue 候选处置指针：`GENERATED ALWAYS AS (expr) STORED` 计算列被静默接受为普通列（Act Response Experience Candidates）——已由 experience-recorder 在主仓库登记中（与本 Review 并行的 recorder 执行），本 Review 不重复登记、不为其创建 Iteration（登记完成后的下次 Review 一并按 G2 处置）；ISS54（父 Cycle Review 发现）已登记并经 goal G2 增补 Iteration 004（`iterations/004-iss54-having-named-rejection/000-initial.md`，Status: ready）。
+6. 新观察（范围外，只报告不登记）：非聚合查询的 GROUP BY 同样被静默忽略——第 4 条探针同场实测 `SELECT a FROM t GROUP BY a` 返回全部 3 行未分组、退出 0；结构性成因同面（非聚合臂只做 `validate_group_by_qualifiers`）。超 ISS54 口径，已记录于 design D9 相邻观察与 Iteration 004 Cycle Risks，按 G2 报告路径处置。
+
+**Acceptance Gaps**
+
+（无——A1–A6 全部满足，整节按模板删除规则不保留缺口项）
+
+**Evidence**
+
+- 代码与 diff（本 Review 独立阅读）：`3cce00b` 全量 diff（7 文件）；HEAD 读码 aggregate.rs :143-172/:752-766、ddl_dml.rs :1107-1186/:1291-1441、mod.rs :526-538；`git diff 6e7884e..HEAD --stat` 限 6 代码/测试文件，error.rs 空 diff。
+- 验证（沿用，来源：Act Response 验证段，`3cce00b` 本会话真实运行，被覆盖代码此后未变化）：先行测试 RED 全部观察（T1-R1 S3 形态 1 rows [[3]]、形态 2 CLI 58000、T2 SERIAL/IDENTITY 建表成功、T3 TEMP 建普通表、T4 PK 建表成功）；GREEN 全绿——aggregate_extension_test 40/0、planner_test 110/0、decimal_blob_test 8/0、constraint_enforcement_test 26/0、受影响回归批十目标合计 326/0、cli_session_test 46/0；CLI 端到端 S1/S3 两形态 42601、S4–S6/S9–S10 点名拒绝、S7 双进程 0A000→42P01 无持久化。
+- 新增定向检查（本 Review，见 Findings 4）：非聚合 HAVING 探针两次、聚合对照一次（另一次 GROUP BY 观察见 Findings 6）。
+
+**Follow-up Decision**
+
+`accepted`：既有 Acceptance（A1–A6）经独立核对全部成立；四项偏差均为非实质局部差异（Act 偏离，已记录、不阻塞、不需修复）；无身份证明机制或判定层。Iteration 000 完成。后继产物已按职责创建：Iteration 001 展开（`iterations/001-autoincrement/000-initial.md`，Status: ready，Gate 2 PASS）；ISS54 增补 Iteration 004（goal G2 路径，`iterations/004-iss54-having-named-rejection/000-initial.md`，Status: ready，Gate 2 PASS）；proposal R13/S25–S27、design D6 补记与 D9、tasks.md T8/Map/RTM/平衡审计同步登记。范围外候选与相邻观察按第 5、6 条指针处置。
+
+**Iteration Plan Update**
+
+（省略——`accepted` 不修改 Map；增补 Iteration 004 的登记属 goal G2 授权的并入动作，非本 Cycle 的 replan）
+
+**Next Cycle**
+
+None（本 Cycle 关闭，Iteration 000 完成）
+
+**Next Iteration**
+
+`.agents/changes/ms61-sql-declarations-and-system-tables/iterations/001-autoincrement/000-initial.md`（Iteration 004 按 goal 排序在 002 之后、003 之前执行；act 下一应执行 Cycle = `iterations/001-autoincrement/000-initial.md`）

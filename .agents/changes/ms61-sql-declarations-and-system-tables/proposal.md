@@ -57,6 +57,10 @@
 
 `__tables`/`__columns` 恒解析为系统表。同名用户表/视图被保留名守卫阻断，不可能存在；对系统名的写路径维持既有点名拒绝（保留名 / TableNotFound）。
 
+### R13 非聚合查询 HAVING 点名拒绝（ISS54，2026-11-29 goal G2 增补）
+
+SELECT 项不含聚合的查询带 HAVING 子句时计划期点名拒绝，不静默忽略返回未过滤行（ISS54 处置口径：「点名拒绝或正确执行，不得静默忽略」；裁定为拒绝，理由与被替代方案见 design D9）。裁定记录：目标行为取 (a) 点名拒绝——与 MS61 拒绝面主题一致、修复面最小；(b) 标准单组聚合语义执行——改动面与验收面显著更大且对 ISS54 全部可达形态的可观察结果收敛于拒绝，被否（见 design D9）。
+
 ## Goal 指令（流程性，无 task 行）
 
 - G1（用户 goal 原文）：开始规划实施当前规划的第一个 ms（MS61），遵守各种规范。
@@ -92,6 +96,9 @@ BDD 扫描覆盖 Happy Path / Sad Path / Edge Case / 组合路径 / 错误与兼
 | S22 | R10 | 附加库 att 的会话 | `SELECT * FROM att.__tables` | 42P01（v1 边界：系统名拦截只对主库扁平名；design D8 记录） | 点名 42P01，不静默 |
 | S23 | R8 | 自增表 | 计数器越过 i64 上界的分配 | 点名错误（分配失败、语句零副作用），不回绕为负值 | 溢出为显式错误面 |
 | S24 | R7 | 自增表跨 catalog 多页链 / 旧格式行（无 auto_increment 尾段字节） | 打开、查询、插入 | 旧行 compat 读为非自增（既有 explicit_primary_key 尾段同模式）；新表标记跨重启保持 | MS61 不承担旧库文件兼容，但 compat 读按在库模式免费获得 |
+| S25 | R13（增补） | 库 `t(a INT, b INT)` 含 3 行 | `SELECT a FROM t HAVING COUNT(*) > 0`；`SELECT a FROM t HAVING COUNT(*) OVER () > 0`；同形态经子查询/CTAS 源与 `CREATE VIEW` 声明 | 计划期报错 42601，文案含 `HAVING` 与 `aggregate`；不返回行 | 当前全部返回未过滤全行、退出 0（ISS54 静默忽略）——RED 观察点（2026-11-29 `3cce00b` Plan 实测） |
+| S26 | R13（增补） | 同 S25 | `SELECT COUNT(*) FROM t HAVING COUNT(*) > 0`；`SELECT COUNT(*) FROM t HAVING COUNT(*) OVER () > 0` | 聚合 HAVING 既有面零回归：前者按过滤语义返回 `count_star` 行，后者保持 Iteration 000 的 42601 OVER 点名拒绝 | 守卫不得误伤聚合查询 |
+| S27 | R7 | 文件库含自增表（已插 2 行） | `rtsql dump` → `rtsql restore` 到第二库 → 向第二库再插入 | dump DDL 含 `AUTOINCREMENT`；restore 后标记保持；分配值接续已提交最大值 + 1（3） | restore 重放 dump 文本——DDL 不渲染声明则标记丢失 |
 
 ## 明确不做
 

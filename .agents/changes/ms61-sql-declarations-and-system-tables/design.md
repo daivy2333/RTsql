@@ -48,6 +48,7 @@
 - **决定**：`CatalogRow` 尾部新增可选段 `auto_increment: bool`（1 字节，缺省 false——compat 读，与 `explicit_primary_key` 尾段同模式，`catalog.rs:1344/1556-1602` 先例）。通道：planner 在 `ColumnConstraint` 侧识别 AUTOINCREMENT → `CreateTableNode` 新字段 `auto_increment_column: Option<String>` → CreateTableExecutor 校验等于主键列 → `create_table_with_constraints` 新参数 → CatalogRow 尾段 → `open_or_init` 读回 `TableMeta` 新字段。
 - **理由**：目录行尾段是本仓库既有的演进模式（unique_roots → secondary_indexes → kind/view_sql → explicit_primary_key 逐代追加），旧行缺段读为 false 与「旧库无自增」事实一致；自增是表级属性（仅 PK 列可能为 true），表行一个字节足够，不动列行格式。
 - **备选**：(a) 目录伴生文件——新文件生命周期、checkpoint 交互面大；(b) 列行加标志——列行已有多段，且唯一合法位置是 PK 列，表行表达更诚实。被否。
+- **补记（2026-11-29，Iteration 001 展开）**：尾段字节位置固定为**世代尾段之后（行末）**——explicit_primary_key 字节之后已有变长次级索引世代尾段（`catalog.rs:1366-1417`，按剩余字节推断、无显式长度），插在其间会把旧行世代尾段 count 低位误读为标记；行末 1 字节 + 「世代尾段先消费、剩余恰 1 字节读标记」的读序对全部既有行形状（无任何尾段 / 有世代尾段）无歧义。false 不写出尾段字节（行不膨胀，缺段读 false 同既有 compat 模式）。另：`create_table_sql`（`cli/lifecycle.rs:1034`，`.schema`/`dump`/`.schema` 元命令三消费面的唯一 DDL 渲染源）在 `auto_increment == true` 时于 PK 列渲染 ` AUTOINCREMENT`——restore 重放 dump 文本（`lifecycle.rs:676-692`），标记要保持必须渲染声明；非自增表输出逐字节不变，「禁止改动 `.schema`/`dump` 输出格式」按其意图（既有面无谓变更）执行，自增表是新声明面。
 
 ### D7 计数器：不持久化，打开期惰性推导（R8/R9）
 
@@ -67,10 +68,17 @@
 - **理由**：catalog 扫描函数已存在且被 CLI 消费（`lifecycle.rs`、`session.rs`），执行器只做「行 → Value」转换；计划期虚拟注册让 FROM/JOIN 绑定、投影、Filter/Sort/Join 组合全部走既有通道，零新计划节点。选择 Scan 臂拦截而非新 PhysicalPlan 变体：计划树形状不变、EXPLAIN/plan cache 无新面、拦截点单一（系统表无 PK ⇒ 不会出现 IndexScan/DataScan 计划臂）。
 - **备选**：(a) 新 `SystemScan` 计划变体——类型更严但引入 plan.rs 变体 + 全工厂/渲染/缓存面改动，无对应收益；(b) 物化为真实表——目录自指写循环，否；(c) 视图实现（CREATE VIEW __tables AS …）——视图定义验证要求基表存在，自举不可行。被否。
 
+### D9 非聚合查询 HAVING 计划期点名拒绝（R13/ISS54，增补 Iteration 004）
+
+- **决定**：`build_query` 聚合分支（`query.rs:2468`）之前单点前置守卫——`has_aggregates == false && select.having.is_some()` 时 `ParseError("HAVING clause is not supported without aggregate functions")`（42601，句式沿同文件无 FROM 先例 `:3257`「HAVING clause is not supported without …」同族）。覆盖 ISS54 两复现形态（含/不含 OVER）、GROUP BY 共存形态与子查询/CTAS/视图声明消费面；聚合查询（`has_aggregates == true`）不受守卫影响。
+- **理由**：(1) 与 MS61 拒绝面主题一致——「声明要么生效要么点名拒绝」同样适用于子句语义：HAVING 在本引擎只经聚合臂消费（`query.rs:2725-2733` 唯一消费点，非聚合臂不触及 `select.having`），SELECT 无聚合时该子句无消费通道，静默忽略即「写了过滤但不生效」；(2) 修复即一条守卫，验收面两条 CLI 形态 + 同域回归，最小正确结果；(3) 错误通道沿用 ParseError 42601 与无 FROM 先例句式，错误面不分叉。
+- **备选**：(b) 按 SQL 标准单组聚合语义正确执行（无 GROUP BY 时全表视为单组、SELECT 项按严格模式校验）——实现需单组聚合计划装配、空输入单行语义与严格模式校验接入，改动面与验收面显著更大；且 ISS54 的可复现形态（SELECT 项为裸列，如 `SELECT a FROM t HAVING COUNT(*) > 0`）在标准严格语义下同样报错（裸列既不在 GROUP BY 也不聚合）——(b) 对全部可达形态的可观察结果收敛于拒绝，却多承载一整套新执行语义，属 materially 扩大范围。被否（若后续需要单组语义，另立需求，不在 ISS54 处置内）。
+- **相邻观察（不属本决定，只记录）**：非聚合查询的 GROUP BY 同样被静默忽略（非聚合臂只做 `validate_group_by_qualifiers`，无分组装配；2026-11-29 `3cce00b` CLI 实测 `SELECT a FROM t GROUP BY a` 返回全部 3 行未分组）。超 ISS54 口径，按 G2 报告路径处置，不在 Iteration 004 修复。
+
 ## 责任边界
 
-- 修改：`src/parser/planner/aggregate.rs`（D1）、`src/parser/planner/ddl_dml.rs`（D2/D3/D5）、`src/parser/planner/mod.rs`（D3 传参）、`src/executor/plan.rs`（D6 CreateTableNode 字段）、`src/executor/create_table.rs`（D6 通道）、`src/storage/catalog.rs`（D6 尾段）、`src/storage/data/table_manager.rs`（D6/D7：TableMeta 字段、open 重建、构造点补齐）、`src/executor/insert.rs`/`upsert.rs`（D7 分配）、`src/executor/system_scan.rs`（新建，D8）、`src/pipeline.rs`（D8 两接缝）、`src/storage/page_format/`（D8 类型名渲染单源）、`src/cli/lifecycle.rs`（D8 转发）、`tests/decimal_blob_test.rs`（D4 合同改写）。
-- 保持：既有拒绝面文案与 SQLSTATE（除四种声明从静默/旧文案改为新点名文案）；NON-INTEGER PK 既有五类型矩阵；scan_tables/scan_columns 函数签名；`__tables`/`__columns` 的保留名守卫；plan cache 语义；PG 协议面。
+- 修改：`src/parser/planner/aggregate.rs`（D1）、`src/parser/planner/ddl_dml.rs`（D2/D3/D5）、`src/parser/planner/mod.rs`（D3 传参）、`src/parser/planner/query.rs`（D9 单点守卫，增补 Iteration 004）、`src/executor/plan.rs`（D6 CreateTableNode 字段、ColumnConstraint::AutoIncrement）、`src/executor/create_table.rs`（D6 通道）、`src/storage/catalog.rs`（D6 尾段）、`src/storage/data/table_manager.rs`（D6/D7：TableMeta 字段、open 重建、构造点补齐）、`src/executor/insert.rs`/`upsert.rs`（D7 分配）、`src/executor/system_scan.rs`（新建，D8）、`src/pipeline.rs`（D8 两接缝）、`src/storage/page_format/`（D8 类型名渲染单源）、`src/cli/lifecycle.rs`（D8 转发；D6 补记：`create_table_sql` 自增表渲染 ` AUTOINCREMENT`）、`tests/decimal_blob_test.rs`（D4 合同改写）、`tests/auto_increment_test.rs`（新建，D5–D7）、`tests/aggregate_test.rs`（D9 用例，增补 Iteration 004）。
+- 保持：既有拒绝面文案与 SQLSTATE（除四种声明从静默/旧文案改为新点名文案）；NON-INTEGER PK 既有五类型矩阵；scan_tables/scan_columns 函数签名；`__tables`/`__columns` 的保留名守卫；plan cache 语义；PG 协议面；非自增表的 `.schema`/`dump` 输出逐字节不变；非聚合查询无 HAVING 时的全部行为。
 - 禁止：为验证新增判定层或身份机制；顺带清理无关代码；改动 `.schema`/`dump` 的输出格式。
 
 ## 风险

@@ -53,6 +53,12 @@ MS61 建表声明可信与系统表可查询。需求、场景与目标行为见
 - 内容：受影响回归集 + 全量分批套件 + one-shot CLI 端到端（分级理由见 Iteration 003 验证边界）。
 - Iteration: 003
 
+### T8 非聚合查询 HAVING 点名拒绝（R13/ISS54，goal G2 增补）
+
+- Targets: `src/parser/planner/query.rs::build_query`（`:2468` 聚合分支前的单点前置守卫——`has_aggregates == false && select.having.is_some()` → ParseError 42601）。
+- 行为：S25 非聚合 HAVING（含/不含 OVER、含/不含 GROUP BY、子查询/CTAS/视图声明消费形态）计划期点名拒绝；S26 聚合 HAVING 既有面（含 Iteration 000 OVER 两检查点）零回归。相邻缺陷（非聚合 GROUP BY 静默忽略）不在本 task，按 G2 报告路径处置。
+- Iteration: 004（执行顺序在 002 之后、003 之前）
+
 ## Iteration Plan
 
 ### Iteration 000: 四种静默声明计划期点名拒绝
@@ -82,11 +88,21 @@ MS61 建表声明可信与系统表可查询。需求、场景与目标行为见
 - Diagnostic boundary: 行集异常查 system_scan 行转换；42P01 异常查 register_table 拦截顺序；类型名偏差查渲染单源转发。
 - Non-goals: 系统表写入、`__indexes`、附加库限定系统名、`.schema` 元命令迁移。
 
+### Iteration 004: 非聚合查询 HAVING 点名拒绝（ISS54 增补）
+
+- Tasks: T8
+- Depends on: Iteration 002（分支串行前置，无代码依赖——改动面单点在 query.rs，与 001/002 不相交）
+- Stable result: SELECT 无聚合的查询带 HAVING 时计划期 42601 点名拒绝（含 OVER 形态与 GROUP BY 共存形态），不再静默返回未过滤行；聚合 HAVING 既有面零回归（ISS54 关闭）。
+- Verification boundary: 默认档——`tests/aggregate_test.rs` 新增用例 + aggregate 三目标、planner_test、group_by_expr_test、no_from_select_test 等同域目标串行；one-shot CLI 端到端（ISS54 两形态拒绝 + 聚合对照）纳入完成判据。
+- Diagnostic boundary: 失败排查限于 query.rs 守卫位置与 aggregate_test；涉及 SQLSTATE 映射时查 `src/parser/error.rs`。
+- Non-goals: 单组聚合语义实现（design D9 被替代方案）；非聚合 GROUP BY 静默忽略（相邻缺陷，只报告）。
+- 增补依据：ISS54（主仓库 `.agents/issues/ISS54-non-aggregate-having-silently-ignored.md`，goal G2 授权并入）；Cycle 见 `iterations/004-iss54-having-named-rejection/000-initial.md`。
+
 ### Iteration 003: 收尾回归
 
 - Tasks: T7
-- Depends on: Iteration 001, 002
-- Stable result: 全量分批回归 0 failed（M19 配方：批内 `--test-threads=1`、批间串行、逐批计数、覆盖对账），端到端场景表（proposal S1–S24 的 CLI 判定行）全部通过。
+- Depends on: Iteration 001, 002, 004
+- Stable result: 全量分批回归 0 failed（M19 配方：批内 `--test-threads=1`、批间串行、逐批计数、覆盖对账），端到端场景表（proposal S1–S27 的 CLI 判定行）全部通过。
 - Verification boundary: **全量档**。分级理由：本 change 触及跨模块公共面——catalog 行格式新增尾段（数据格式）与 DDL 计划公共臂（公共规则›验证 预算情形 1），全量套件分批执行按 `.agents/runbooks/m19-batched-full-regression.md`；受影响回归集（新增测试与改动模块共享目标）先行。端到端单独成类：四条拒绝 + 自增重启链 + 系统表查询经 `rtsql` 二进制真实入口，断言退出码与输出文本。
 - Diagnostic boundary: 失败按批定位；批内失败先单独复核再整批复核（Runbook 失败处理）；与改动无关的失败不修，按纪律记录并停止。
 - Non-goals: bench 对比、真机/网络面验证。
@@ -111,6 +127,7 @@ MS61 建表声明可信与系统表可查询。需求、场景与目标行为见
 | R10 `__tables` 可查 | T6 | `tests/system_table_test.rs::select_from_system_tables_lists_catalog_rows`（S18 RED） |
 | R11 `__columns` 可查 | T6 | `tests/system_table_test.rs::select_from_columns_lists_declared_columns`（S19 RED） |
 | R12 解析优先级与写拒绝 | T6 | `tests/system_table_test.rs::system_names_resolve_to_system_tables_and_stay_read_only`（S21/S22） |
+| R13 非聚合 HAVING 拒绝（ISS54 增补） | T8 | `tests/aggregate_test.rs::having_without_aggregates_is_named_rejected`（S25 RED；变更前 RED 已由 Plan 于 `3cce00b` CLI 实测） |
 | G2 增补处置路径 | （流程） | tasks.md 增补路径 + 各 Cycle 停止条件；无代码先行测试 |
 
 First Test 名称在 Act 建立测试时可按文件内既有命名风格微调，映射关系不变即满足 RTM。
@@ -121,4 +138,5 @@ First Test 名称在 Act 建立测试时可按文件内既有命名风格微调�
 - Iteration 001：单一功能（自增）纵穿 planner→catalog→executor 三层，验证面（持久化、恢复、回滚、共存）内聚；与 000 分开的理由是稳定结果不同（拒绝面 vs 生效面）且存在同文件顺序依赖，合并会形成双结果 Iteration。
 - Iteration 002：读面功能，改动面与 001 不相交；单独成 Iteration 保有独立验收（S18–S22）与诊断域。
 - Iteration 003：纯验证轮，稳定结果 = 全量回归通过；与 002 合并会让功能 Iteration 背负全量档验证预算，档位切换语义混乱，不合并。
+- Iteration 004（增补）：单点守卫 + 同域回归断言，改动面一个函数、验证面 aggregate 同域测试 + 一条 CLI 端到端；与 002 不合并（稳定结果不同——系统表读面 vs 缺陷拒绝面）且满足「现有执行依据不能覆盖」（ISS54 在本 change 计划时不存在，无既有 repair item 可承载）。
 - 首个 Iteration 不承载整个 change（Map 四轮）；每 task 只归属一个 Iteration；依赖只指向同或更早 Iteration。
