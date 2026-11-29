@@ -146,8 +146,36 @@ None。
 
 ## Plan Review
 
-## Plan Review
+- Review Result: accepted
 
-- Review Result: pending
+### 独立检查（diff 与代码核对，不重复运行 Act 已通过验证）
 
-（Plan 填写）
+- 核对对象：`7d850c9` 完整 diff（3 文件 +203/−8：`ddl_dml.rs` +25/−6、`planner_test.rs` +117/−0、本 Cycle 文件 Act Response 区域 +61/−2），HEAD 处 `ddl_dml.rs:1182-1219` 实际代码，工作区干净。Act Response 声明与代码逐项一致；其「两文件 +142/−6」与 diff numstat（25+117 / 6）吻合。
+- ① Generated 臂单点重排正确（独立核对 sqlparser 0.44 解析源 `parser/mod.rs:4924-4989`、`parse_optional_column_option_as :4991-5015`、方言门 `:4916-4919`、`ast/ddl.rs:883-887`）：`generation_expr.is_some()` → `UnsupportedConstraint("GENERATED AS (expr) computed column")`（:1195-1199）；`is_none()` 时 `Always`/`ByDefault` 两文案逐字节不变（diff 中两臂仅上下文行，零改动）。六形态判别完备：GENERATED 前缀 STORED → `ExpStored`+expr Some、VIRTUAL → `Always`+expr Some、裸 → `Always`+expr Some（Postgres 分支不含 GenericDialect）；`AS (expr)` 简写三态同构（方言门 `MySql|SQLite|DuckDb|Generic` 含 GenericDialect），两解析函数均汇入 `ColumnOption::Generated`；IDENTITY 两变体 expr None。判别式 `generation_expr.is_some() ⟺ 计算列族` 对全部 GenericDialect 可达形态成立。src 全仓 `ColumnOption::Generated` 消费点仅 `ddl_dml.rs:1188` 一处，无第二检查点。
+- ② ExpStored 防御臂（:1213-1217）取同计算列文案拒绝：Implementation Guidance 明载「防御臂同计算列文案或 unreachable 注记，非实质选择留给 Act」，选择在授权范围内；与 design D10「点名拒绝、绝不静默接受」裁定方向一致。sqlparser 0.44 两个 `ExpStored` 构造点均伴随 expr Some，防御臂实际不可达，取拒绝防漏网合理，非放水。
+- ③ 测试断言质量（diff 逐断言核对）：四形态各断言含计算列文案**且不含** IDENTITY（误标修正双向锁定）；IDENTITY 两变体 Preserve 内联见证；AUTOINCREMENT 组合回归（计算列拒绝命中）；健康对照（`auto_increment_column == Some("id")` + Insert 计划装配）。无放水：`Ok(plan)` 分支一律 panic，既有 IDENTITY 见证 `generated_identity_is_named_rejected`（:2531）原样保留且绿；`#[test]` 计数 113 与「112 既有 + 1 新增」吻合。
+- ④ 四项偏差全部非实质、无隐藏弱化（分类见下）。四形态 RED 有双源证据（Plan 于 `c47d5ed` CLI 实测 Facts ①–④ + Act 于实际 HEAD `eddf506` CLI 复核 ①–④）；零副作用 file-db 变体是强于计划字面的证据（真实落盘路径证明拒绝性 CREATE 未写目录行）。
+- 验证结论沿用（公共规则›验证；来源：Act Response `7d850c9` 验证段，产生后代码覆盖范围未变化）：RED（STORED 静默建表 `CreateTableNode { constraints: [] }` + CLI 四形态）→ GREEN（planner_test 113 passed 0 failed）；受影响回归批 4 目标 80 passed 0 failed（auto_increment 6/0、aggregate_extension 40/0、constraint_enforcement 26/0、decimal_blob 8/0，计数与前序 Iteration 记录一致）；CLI 四形态 one-shot 0A000 EXIT=3 无 IDENTITY 字样、零副作用 42P01 双证、AUTOINCREMENT 对照 rows [[1],[2]] EXIT=0；`cargo build --bin rtsql` 无代码警告。
+
+### 偏差分类
+
+1. Starting point 指针陈旧（Plan Context 记 `c47d5ed`，实际执行 `eddf506`）：**现状变化**。计划书写后 002/004 完成，均不触及 Generated 臂；Act 在实际 HEAD 先以 CLI 复核缺陷现场再实施，处置正确。非阻塞。
+2. 健康对照「插入分配」取计划级断言：**Plan 遗漏**（First test 措辞超出 planner_test 作为 PlanBuilder 级测试文件的能力上限）+ Act 等价路径执行。无 Acceptance 缺口：分配端到端由回归批 `auto_increment_test`（6/0，含 S11/S12/S13）与 CLI 健康对照（建表 + 两 INSERT + SELECT [[1],[2]] EXIT=0）承载，均按计划实际运行。非阻塞。
+3. 零副作用 SELECT 进程内形态不可达（CLI 会话与 one-shot 首错中止）：**现状变化**（真实入口的环境事实）+ Act 等价路径（`:memory:` 42P01 + file-db 重开同库 42P01 双证），等价或更强。非阻塞。
+4. RED 循环首形态停止（单次 cargo 运行只在形态 1 panic）：**Act 偏离（执行方式，非实质）**——Cycle Verification 的 RED 沿用规则本就预设「Act 首跑按计划复核」，其余三形态以 CLI 在实际 HEAD 逐条复核补齐，四形态 RED 均有观察；GREEN 后四形态拒绝由单元断言逐形态锁定。非阻塞。
+
+### Acceptance Gaps
+
+无。A1（R14/S28）成立：四形态计划期 0A000 点名拒绝、文案 `GENERATED AS (expr) computed column`、VIRTUAL/裸不再误标 IDENTITY、建表零副作用（42P01 双证）。A2（R14 Preserve）成立：IDENTITY 两文案 diff 零改动且既有见证用例绿；SERIAL（DialectSpecific 臂）、TEMP、非 INTEGER PK 门、AUTOINCREMENT 消费臂、`extract_default_value` 代码零触碰，回归批与 planner_test 全量绿。
+
+### Findings
+
+- F13（Minor，非阻塞，Act 偏离-表面）：Act 填写 Act Response 时在本文件边界引入一处重复的 `## Plan Review` 标题行；本 Review 写入时已在该区域合并为单标题，无代码影响，不影响 Acceptance。
+- F10/F11/F12 维持既定非阻塞处置（不修复），本 Cycle 未产生新证据。
+- 范围外 Issue 候选：无。
+
+### 结论与后续
+
+- Iteration 005 完成（Review Result: accepted），Iteration Plan / Map 不变，无 rework、无 replan。
+- Next Cycle: None；Next Iteration: `iterations/006-iss56-group-by-named-rejection/000-initial.md`（ready 已在位，无需展开）。
+- act 下一执行 Cycle：006（ISS56，T10 非聚合 GROUP BY 点名拒绝）。
