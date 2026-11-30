@@ -92,3 +92,54 @@ PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（修复读法单值�
 - 若 T12-R1 实际 diff 超出 Targets（例如编译失败显示携锚需触碰产品 API）→ Stop when 返回 Plan（当前证据：5 参 `new` 即锚入口，无需产品改动）。
 - `cli_test.rs` 两个长期 `#[ignore]` 校准/诊断用例为已知基线形态，ignored 非 failed；`encryption_test.rs` 批内计数以当次实际输出为准。
 - 非阻塞 Minor finding（父 Cycle Plan Review 记录，不处置）：`src/storage/file_header.rs:10/:47/:112` 残留 v1「明文库盐全 0」注释表述，与 v2 规则（:23–24/:71–84/:168–179 及 :207–210 测试断言非零）不一致——纯注释过时，行为面由 `decode` 与既有测试权威承载；修复归后续产品文档轻量路径，本 Cycle Preserve 产品代码零改动。
+
+---
+
+## Act Response
+
+- Status: blocked
+
+**实际改动（T12-R1，已完成）**
+
+- `tests/checkpoint_skip_test.rs`（唯一修改文件，+10/−2）：`stamp_sentinel_site` 读 `.db` 头 `buf[20..52]` 32B 盐作 `Some(anchor)` 传 `CheckpointManager::new` 第 5 参（同面先例 `wal_pair_integrity_test.rs::header_salt`，附 64B 头长度断言）；模块头 witness 注释「rewrites the 24B site」同步为 v2 56B 携锚位点面。`src/` 零改动，其余测试文件零改动，断言零触碰，哨兵三元组 `(0,1,0)` 不变，`FileStorage::open`/`BufferPool` 构造与调用时机不变。
+
+**与计划的偏差**
+
+- 无实质偏差。执行时事实两则：①Investigation Fact 4 简写「B04–B16 = 行 34–186 等分 10 批各 12」与 Verification 3 等分公式（全局前 6 批各 11 + 后 10 批各 12）不一致——按 Verification 3 公式执行（执行时清单 N=186 与计划一致：B04–B06 行 34–66 各 11、B07–B16 行 67–186 各 12），非实质，随阻塞一并失效待新 Cycle 重新切分；②RED 按 First test 沿用规则未重跑，依据当次核实：`git diff d7da375..HEAD -- src/ tests/` 为空、工作区洁净。
+
+**自检（Gate 3，T12-R1）**
+
+- diff 严格限于 Targets（单文件单符号 + 模块头注释）；无计划外修改；无新增警告（仅既有 cargo config 弃用提示，与本改动无关）；GREEN 由 6 用例全过证明目标行为（四个哨兵调用点携锚后均通过打开配对校验）。无 Critical/Important；无遗留 Minor。
+
+**验证命令与实际结果**
+
+1. T12-R1 GREEN：`cargo test --test checkpoint_skip_test -- --test-threads=1` → exit 0，`test result: ok. 6 passed; 0 failed; 0 ignored`（GREEN condition 满足）。
+2. B03 首跑（整批 11 目标，cargo 中止语义）：前 4 目标 GREEN——checkpoint_skip_test 6/0/0、checkpoint_test 2/0/0、cli_main_profiling_test 10/0/0、cli_session_test 46/0/0；第 5 目标 cli_test `test result: FAILED. 160 passed; 2 failed; 2 ignored`（exit 101），其后 6 目标（composite_index_lifecycle/runtime、concurrent、connection_limit、constraint_enforcement、cross_db_dml）未执行。
+3. 失败处置（按本文件失败处理纪律）：单目标复核 `cargo test --test cli_test -- --test-threads=1` → 159 passed; 3 failed; 2 ignored（较首跑多现 `key_set_status_remove`）；再一次整批复核 → 160 passed; 2 failed; 2 ignored（exit 101），失败名捕获：`key_tampered_sealed_checkpoint_exit_1`、`test_newer_version_file_exit_1`。`key_set_status_remove`（:4345）两次批跑均通过、仅隔离重跑失败一次（`expires_at 1796044102 not in [1796044103, 1796044102]`，秒边界窗口竞态）——复核通过按通过处理，注明隔离重跑首跑失败。
+
+**阻塞交接（Gate 4 Cycle 级 → Gate 5）**
+
+- 发现位置：Iteration 004 / Cycle 001-rework / Verification step 2（B03 整批）/ Gate 4。
+- Plan 预期 vs 实际：Plan 预期 B03 各目标 0 failed（Risk 仅提示 cli_test 两个长期 `#[ignore]` 用例为已知基线，ignored 非 failed——当次实际 2 ignored 与此吻合）；实际 cli_test 另有两个确定性失败且复核后仍 failed。影响：A25 判据①不可达——B03 后 6 目标未执行，B04–B16 未启动，判据②③（对账）与判据④前提（全量续跑）不能继续。
+- 失败归因（当次只读核实；两用例均为 master 既有，本分支零触碰 `cli_test.rs`——`git diff master..HEAD --stat -- tests/cli_test.rs` 为空、无相关提交）：
+  1. `key_tampered_sealed_checkpoint_exit_1`（tests/cli_test.rs:3715，断言 :3742）：加密库 DDL+DML 后断言密封位点恰 56B（v1 时代密封格式面，`RTs1` magic + 密封 24B 载荷）；现行产品写 88B v2 密封位点，`assert_eq!(site.len(), 56)` 失败（left: 88, right: 56）。属本 change v2 位点格式演进后未同步的既有断言面。
+  2. `test_newer_version_file_exit_1`（tests/cli_test.rs:617，断言 :635）：fixture 手写 64B 头 version=2 充当「更新版本」；本 change 后 v2 即现行版本，打开路径按 v2 头解码（零盐）继续读页面，报 `IO error: failed to fill whole buffer` 而非 `newer version` 文案。属 fixture 版本号过时（version=2 不再是 future；修复候选 = fixture 升至现行版本的下一版本号，或产品侧 newer-version 判定面核查）。
+  3. 观察项（非阻塞）：`key_set_status_remove` 秒边界窗口竞态，3 次运行 2 过 1 败——既有用例边界设计，普通时序失败不构成 Issue。
+- 修复面判定：两失败的修复候选均在 `tests/cli_test.rs`（fixture/断言面）或涉 `src/` 打开路径语义，均超出本 Cycle T12-R1 Targets（Forbidden：不改其他测试文件；`src/` 零修改）。goal 授权边界内扩大修复视为未批准 → 按 Gate 5 阻塞交 Plan 决策。
+- 任务状态：已完成 = T12-R1（Gate 3 PASS、Gate 4 单目标档 PASS）；部分完成 = Verification step 2（B03：4/11 目标 GREEN，cli_test 阻塞，6 目标未执行）；未开始 = step 3–9（B04–B16、三项对账、场景表当轮映射、登记保留核对、结构自检、Response 转 reported）。
+- 已通过且恢复时可沿用的独立核查（代码不变前提）：B00–B02 沿用依据复核成立（修复前 `d7da375..HEAD` src/tests 零改动，修复仅触 checkpoint_skip_test.rs ∈ B03）；R8 README——`git diff 1967454..HEAD -- README.md README.zh-CN.md` 为空（当次运行）；S22 探针面——`eb88da2..HEAD` src 仅 pipeline.rs +46 且 `grep -ril profiling src/` 零命中（当次运行）。SNAPSHOT 交接登记清单保留完整（父 Cycle 000-initial.md Act Response：条目三项 + 事实面四项），修复期间事实面无变化。
+- 修改文件与工作区：`tests/checkpoint_skip_test.rs`（+10/−2），其余洁净。
+- 已通过 Gate：Gate 2（Plan Context ready）；Gate 3（T12-R1）；Gate 4（T12-R1 单目标档）。BLOCK：Gate 4 Cycle 级（B03 cli_test）→ Gate 5。
+- 恢复条件：Plan 对两项 cli_test 确定性失败给出新执行依据（扩展 repair item 或 replan）并获批后恢复；恢复时 B03 整批从头重跑（已 GREEN 的 4 目标按届时执行依据决定沿用或重跑），继以 B04–B16 与 step 3–9；清单切分按届时实际 `ls tests/*.rs | sort` 依 Verification 3 等分公式重新生成。
+
+**Persisted Evidence**
+
+（省略——none：Plan Context 既定不创建 Evidence 目录；阻塞现场全部可由上述命令低成本复现，无 `act-added / BLOCKED` 保存需要。）
+
+**Experience Candidates**
+
+None——两项确定性失败属本 change 全量回归域内，将由 Plan 纳入执行依据处置，不另立 Issue；`key_set_status_remove` 为既有用例时序边界普通失败（公共规则 › 记录边界：不构成 Issue）。
+
+**未解决问题**
+
+如阻塞交接所列：cli_test 两项确定性失败等待 Plan 决策修复路径；B03 其余 6 目标与 B04–B16 冻结待恢复。
