@@ -59,6 +59,10 @@ pub struct FileStorage {
     page_size: usize,
     /// 单页磁盘记录长度：明文库 = page_size，加密库 = 4124
     record_size: usize,
+    /// MS62 T1：打开/初始化时定格的头盐——v2 库兼任 WAL/位点配对锚。
+    header_salt: [u8; 32],
+    /// MS62 T1：打开/初始化时定格的头格式版本（1 = v1 旧库，2 = v2）。
+    header_version: u32,
     /// 加密库持有的页加密器；明文库恒 None（模式在 open 期一次定型）。
     /// no-crypto 构建不存在该字段——加密路径在打开期即被拒绝。
     #[cfg(feature = "crypto")]
@@ -260,9 +264,10 @@ impl FileStorage {
             // before any page is parsed and before WAL or companion files are
             // touched (design D4). No fsync (D7): a torn header on a database
             // that has no pages yet is rejected as NotADatabase on next open.
-            let (record_size, page_count) = if file_len == 0 {
-                let record_size = Self::initialize_header(&file, path, key)?;
-                (record_size, 0)
+            let (record_size, page_count, header_salt, header_version) = if file_len == 0 {
+                let (record_size, header_salt, header_version) =
+                    Self::initialize_header(&file, path, key)?;
+                (record_size, 0, header_salt, header_version)
             } else {
                 Self::validate_header(&file, path, key, file_len)?
             };
@@ -271,6 +276,8 @@ impl FileStorage {
                 file: Arc::new(file),
                 page_size,
                 record_size,
+                header_salt,
+                header_version,
                 file_len: AtomicU64::new(page_count),
                 free_pages: Mutex::new(Vec::new()),
                 pending_frees: Mutex::new(Vec::new()),
@@ -354,7 +361,7 @@ impl FileStorage {
             let file_len = file.metadata()?.len();
             // 0 字节文件尚不是数据库（读写构造此时会写头创建新库，只读构造
             // 无写权限）→ 与截断头同类诚实拒绝。
-            let (record_size, page_count) = if file_len == 0 {
+            let (record_size, page_count, header_salt, header_version) = if file_len == 0 {
                 return Err(StorageError::NotADatabase(path.display().to_string()));
             } else {
                 Self::validate_header(&file, path, key, file_len)?
@@ -364,6 +371,8 @@ impl FileStorage {
                 file: Arc::new(file),
                 page_size: Page::PAGE_SIZE,
                 record_size,
+                header_salt,
+                header_version,
                 file_len: AtomicU64::new(page_count),
                 free_pages: Mutex::new(Vec::new()),
                 pending_frees: Mutex::new(Vec::new()),
@@ -431,7 +440,7 @@ impl FileStorage {
 
         let file_len = file.metadata().map_err(StorageError::from)?.len();
         let page_size = Page::PAGE_SIZE;
-        let (cipher, record_size, page_count) = if file_len == 0 {
+        let (cipher, record_size, page_count, header_salt, header_version) = if file_len == 0 {
             match secret {
                 OpenSecret::Derived { .. } => {
                     return Err(StorageError::InvalidKey(format!(
@@ -444,8 +453,9 @@ impl FileStorage {
                     if readonly {
                         return Err(StorageError::NotADatabase(path.display().to_string()).into());
                     }
-                    let (cipher, record_size) = Self::initialize_header(&file, key)?;
-                    (cipher, record_size, 0)
+                    let (cipher, record_size, header_salt, header_version) =
+                        Self::initialize_header(&file, key)?;
+                    (cipher, record_size, 0, header_salt, header_version)
                 }
             }
         } else {
@@ -456,6 +466,8 @@ impl FileStorage {
             file: Arc::new(file),
             page_size,
             record_size,
+            header_salt,
+            header_version,
             cipher,
             file_len: AtomicU64::new(page_count),
             free_pages: Mutex::new(Vec::new()),
@@ -468,12 +480,13 @@ impl FileStorage {
     }
 
     /// MS10-T03：0 字节新库的格式头初始化（明文/加密两态），返回
-    /// （页加密器, 单页磁盘记录长度）。无 fsync（D7）。仅 crypto 构建。
+    /// （页加密器, 单页磁盘记录长度, 头盐, 头版本）。无 fsync（D7）。仅
+    /// crypto 构建。MS62 T1：头盐/版本随头定格，供配对锚通道使用。
     #[cfg(feature = "crypto")]
     fn initialize_header(
         file: &std::fs::File,
         key: Option<&str>,
-    ) -> Result<(Option<Arc<PageCipher>>, usize)> {
+    ) -> Result<(Option<Arc<PageCipher>>, usize, [u8; 32], u32)> {
         let page_size = Page::PAGE_SIZE;
         let header = match key {
             Some(_) => {
@@ -498,35 +511,42 @@ impl FileStorage {
         } else {
             page_size
         };
-        Ok((cipher, record_size))
+        Ok((cipher, record_size, header.salt, header.version))
     }
 
     /// no-crypto 构建的 0 字节新库初始化：携带密钥的新建在本构建没有
     /// 加密能力——持锁之后、写任何头字节之前拒绝（可能残留 0 字节空文件，
     /// 与既有打开失败路径同类）；明文新建与默认组合逐字节一致。
     #[cfg(not(feature = "crypto"))]
-    fn initialize_header(file: &std::fs::File, path: &Path, key: Option<&str>) -> Result<usize> {
+    fn initialize_header(
+        file: &std::fs::File,
+        path: &Path,
+        key: Option<&str>,
+    ) -> Result<(usize, [u8; 32], u32)> {
         if key.is_some() {
             return Err(StorageError::InvalidKey(format!(
                 "encryption is not available in this build: {}",
                 path.display()
             )));
         }
-        file.write_all_at(&FileHeader::current().encode(), 0)?;
-        Ok(Page::PAGE_SIZE)
+        // MS62 T1：v2 明文新库的头盐为随机配对锚（见 `FileHeader::current`）。
+        let header = FileHeader::current();
+        file.write_all_at(&header.encode(), 0)?;
+        Ok((Page::PAGE_SIZE, header.salt, header.version))
     }
 
     /// MS10-T03：既有库的格式头校验（明文/加密两态分类、KDF 参数读取、
-    /// 密钥一致性、页长度整除），返回（页加密器, 单页磁盘记录长度, 页数）。
-    /// 读写与只读构造共用（MS26 T1）——两条构造的头校验行为逐字节一致。
-    /// 仅 crypto 构建。
+    /// 密钥一致性、页长度整除），返回（页加密器, 单页磁盘记录长度, 页数,
+    /// 头盐, 头版本）。读写与只读构造共用（MS26 T1）——两条构造的头校验
+    /// 行为逐字节一致。仅 crypto 构建。MS62 T1：头盐/版本随头带出。
     #[cfg(feature = "crypto")]
     fn validate_header(
         file: &std::fs::File,
         path: &Path,
         secret: OpenSecret<'_>,
         file_len: u64,
-    ) -> std::result::Result<(Option<Arc<PageCipher>>, usize, u64), DerivedOpenError> {
+    ) -> std::result::Result<(Option<Arc<PageCipher>>, usize, u64, [u8; 32], u32), DerivedOpenError>
+    {
         let page_size = Page::PAGE_SIZE;
         if file_len < HEADER_SIZE as u64 {
             return Err(StorageError::NotADatabase(path.display().to_string()).into());
@@ -584,7 +604,13 @@ impl FileStorage {
             }
             .into());
         }
-        Ok((cipher, record_size, data_len / record_size as u64))
+        Ok((
+            cipher,
+            record_size,
+            data_len / record_size as u64,
+            header.salt,
+            header.version,
+        ))
     }
 
     /// no-crypto 构建的头校验：加密位文件已在 `decode` 按未知 flag 拒绝
@@ -597,14 +623,14 @@ impl FileStorage {
         path: &Path,
         key: Option<&str>,
         file_len: u64,
-    ) -> Result<(usize, u64)> {
+    ) -> Result<(usize, u64, [u8; 32], u32)> {
         let page_size = Page::PAGE_SIZE;
         if file_len < HEADER_SIZE as u64 {
             return Err(StorageError::NotADatabase(path.display().to_string()));
         }
         let mut buf = [0u8; HEADER_SIZE];
         file.read_exact_at(&mut buf, 0)?;
-        FileHeader::decode(&buf).map_err(|e| header_rejection(e, path))?;
+        let header = FileHeader::decode(&buf).map_err(|e| header_rejection(e, path))?;
         if key.is_some() {
             return Err(StorageError::InvalidKey(format!(
                 "encryption is not available in this build: {}",
@@ -619,11 +645,22 @@ impl FileStorage {
                 actual: (data_len % record_size as u64) as usize,
             });
         }
-        Ok((record_size, data_len / record_size as u64))
+        Ok((record_size, data_len / record_size as u64, header.salt, header.version))
     }
 
     pub fn page_count(&self) -> u64 {
         self.file_len.load(Ordering::SeqCst)
+    }
+
+    /// MS62 T1：v2 库的配对锚（头盐）。v1 旧库返回 `None`——不写身份帧、
+    /// 不做打开期配对校验（行为面逐字节不变）。这是 `assemble` 打开期
+    /// 校验与 `WalWriter` 身份帧写入共用的唯一锚读取通道。
+    pub(crate) fn pair_anchor(&self) -> Option<[u8; 32]> {
+        if self.header_version >= 2 {
+            Some(self.header_salt)
+        } else {
+            None
+        }
     }
 
     /// 打开期已经派生的页密钥。调用方必须在把存储收成 trait 对象之前取走。
@@ -1494,7 +1531,10 @@ mod tests {
         page
     }
 
-    /// (7) 明文库 `open` 与 `open_with_key(None)` 行为等价：字节级一致 + 往返
+    /// (7) 明文库 `open` 与 `open_with_key(None)` 行为等价：字节级一致 + 往返。
+    /// MS62 T1：明文新库盐为每库随机配对锚——两个独立新库在头盐区
+    /// （20..52）按设计不同；等价性见证改为「盐区外逐字节相等」，入口
+    /// 等价（open ≡ open_with_key(None)）语义不变。
     #[tokio::test]
     async fn open_none_equivalent_to_open_for_plaintext() {
         let dir = tempdir().unwrap();
@@ -1512,7 +1552,15 @@ mod tests {
             assert_eq!(read_back.data.as_ref(), page.data.as_ref());
             drop(storage);
         }
-        assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+        let (raw_a, raw_b) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+        assert_eq!(raw_a.len(), raw_b.len());
+        assert_eq!(&raw_a[..20], &raw_b[..20], "header pre-salt region must match");
+        assert_ne!(
+            raw_a[20..52],
+            raw_b[20..52],
+            "per-database random salts must differ"
+        );
+        assert_eq!(&raw_a[52..], &raw_b[52..], "post-salt bytes must match");
     }
 
     /// (1) 加密库落盘形态：记录步长 4124、首记录非明文、头 flags 为加密位

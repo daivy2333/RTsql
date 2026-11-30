@@ -120,7 +120,71 @@ PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO；无需求裁剪（RT
 
 ## Act Response
 
-- Status: _（Act 填写：reported | blocked）_
+- Status: reported
+
+### 实际改动
+
+**T1（v2 格式头与配对锚）**
+- `src/storage/file_header.rs`：`FORMAT_VERSION` 1→2；`current()` 明文库盐改为 32B `OsRng` 随机值（盐兼任配对锚，不进任何 KDF 路径）；`decode` 盐规则版本门槛——v1 维持「明文盐必须全零」，v2 取消该约束并把盐解码进头；reserved 全零规则两版本不变。新增单测 `v2_plaintext_header_carries_random_salt`/`v1_plaintext_header_still_requires_zero_salt`/`v2_plaintext_header_decodes_arbitrary_salt`；`encode_layout_matches_d1` 断言按版本化更新（计划内）。
+- `src/storage/file_storage.rs`：`header_salt`/`header_version` 字段在打开/初始化时定格；两个 `initialize_header` 与两个 `validate_header` 变体返回值扩展（盐+版本）；三处构造点（crypto open_with_secret、no-crypto 读写、no-crypto 只读）接线；新增 `pair_anchor() -> Option<[u8;32]>`（v1 → None）——assemble 与 WalWriter 共用的唯一锚读取通道。单测 `open_none_equivalent_to_open_for_plaintext` 等价性见证改为盐区外逐字节相等（见偏差 4）。
+
+**T2（WAL 身份帧与孤立 WAL 打开点名）**
+- `src/wal/record.rs`：`WalRecordType::DbIdentity = 0x0D` + `WalRecord::DbIdentity { pair_id: [u8;32] }` + 序列化/反序列化/`record_type`/`tx_id`（0，Checkpoint 先例）/Display；新增字节级 roundtrip 单测 `db_identity_frame_bytes_roundtrip`；`test_group_record_type_slots` 版本门槛断言 0x0D→0x0E（机械后果）。
+- `src/wal/writer.rs`：`pair_id` 字段；`open_inner` 空 WAL 追加身份帧（偏移 0、LSN=0、不单独 fsync——丢失则下次打开重写，半帧由残缺点名拒绝）；`rewrite_truncate` 头部前置身份帧（后缀字节原样、`set_len(identity+suffix)`、返回值仍为 suffix_len）；`identity_frame_bytes` 构建器（crypto 构建经同一 0xE1 信封密封，AAD 绑定偏移 0）；`open_with_io_failpoint`/`open_with_io_failpoint_and_cipher` 签名加 pair 参数（`open`/`open_with_cipher` 传 None）。
+- `src/database.rs`：`validate_wal_pair` 校验 helper（WAL 面）；`assemble` 两臂在既有校验前调用；`assert_no_pending_wal` 与恢复 `wal_had_tx_records` 把 `DbIdentity` 与 `Checkpoint` 同视为非事务记录（零工作判定不变）。
+- `src/wal/buffer.rs`：三处测试调用点补 `None`（机械，零断言变化）。
+
+**T3（位点配对锚与陈旧位点打开点名）**
+- `src/wal/checkpoint.rs`：`AnchoredSite { site, pair_anchor }`；常量 `SEALED_SITE_LEN_V2 = 88`、`PLAIN_SITE_LEN_V2 = 56`、`SITE_AAD_V2`；`decode_loaded` 长度前缀分派（RTs1+56=v1 密封 AAD v1、RTs1+88=v2 密封 AAD v2、RTs1+其他=None、无魔数+56=v2 明文含盐、其余 v1 16/24B 容忍）；`unseal_site(v2, body)`；`read_site_file_anchored(_with_cipher)` + 兼容 wrapper；`CheckpointManager.pair_anchor`（new/new_with_cipher 加参）；`write_checkpoint_site` v2 明文 56B `[盐32][lsn][ts][wm]` / 密封 88B（AAD v2），v1 字节面不变。九步序与位点先写后截断契约未动。
+- `src/wal/mod.rs`：`pub(crate)` 重导出两个带锚读取（cfg 门控，见自检）；对外导出面不变。
+- `src/database.rs`：helper 位点面（锚 ≠ 头盐或 v1 位点配 v2 库 → 点名位点路径 + `.db` 路径拒绝）；CheckpointManager 两处调用点传锚。
+- 外部测试调用点补 `None`（机械）：`tests/checkpoint_test.rs` ×2、`tests/checkpoint_skip_test.rs`、`tests/recovery_test.rs`。
+
+**T4（残缺 WAL 刻画与路径点名）**
+- `src/wal/recovery.rs`：`annotate_wal_read_error`（pub(crate)；AuthFailed 原样，其余包装为 `WAL '<path>' incomplete or corrupt: <原错误>`）；`full_recover_inner` 加 `annotate_wal_errors` flag（应用于 `read_all_with_lsn` 消费点）；`full_recover_with_cipher` 改名 `full_recover_for_open` 并加 flag（pub(crate)，唯一调用者 database.rs）；公开 `full_recover` 传 false（外部测试 checkpoint_redo_reduction/recovery_test 的基点行为不变）。
+- `src/database.rs`：恢复调用传 `pair_anchor.is_some()`（v1 打开错误文案与基点逐字节一致）。
+
+新增 `tests/wal_pair_integrity_test.rs`（7 测，全部先行建立并观察 RED）。
+
+### 与计划的偏差
+
+1. **身份帧机制二选一**：取 Plan 默认——reader 正常返回 `DbIdentity` 记录，恢复/assert 加 no-op 臂（`matches!` 扩展），校验 helper 经 `WalReader` 读首帧。tasks.md T2 行「reader 跳过」为 Map 摘要短语，以本 Cycle 执行依据默认为准。
+2. **T4 映射单点落位**（Plan 声明的非实质未知项）：`annotate_wal_read_error` 定义于 `recovery.rs`，消费点两处——恢复段 `read_all_with_lsn`（v2 flag 门控）与 `validate_wal_pair` 首帧读取（v2 语境天然限定）；公开 `full_recover` 不注释。副作用：包装后 Display 前缀为 `WAL IO error: WAL '<path>' incomplete or corrupt: <原文>`（含路径与残缺语义，满足 A1）。
+3. **首帧 `AuthFailed` 放行**：helper 对首帧 AuthFailed 返回 Ok 交给后续臂——只读臂 `sealed_wal_auth_failure` 的错钥/篡改定向判别与读写臂既有「authentication failed」文案保持（T4 Preserve）。位点 AuthFailed（密封位点 + 错钥）原样传播（下游无位点判别面）。
+4. **计划内字节面/前提断言更新**（D12 声明类，逐处记录）：
+   - `src/storage/file_storage.rs::open_none_equivalent_to_open_for_plaintext`：两库字节等同 → 盐区（20..52）外逐字节相等 + 两库盐互异（每库随机锚按设计不同）。
+   - `tests/file_header_test.rs`：新库盐断言版本化（盐非零、reserved 恒零）；`test_newer_version_rejected` 探针 version=2 → `FORMAT_VERSION + 1`（v2 已为当前版本）。
+   - `tests/encryption_test.rs`：三处密封位点 56B 断言 → 88B（v2 密封）；`legacy_plaintext_site_filters_wal_and_carries_watermark` 重写为 `legacy_site_on_v2_db_rejected_as_foreign`——原前提「v2 库 + v1 位点 = 过滤 WAL 前缀 + 24B 水位推进」被 A3 的「v1 位点配 v2 库 = 外来拒绝」取代（陈旧位点静默丢段即 R3 危害面本尊）；`append_legacy_site_row` 夹具链与 `LEGACY_SITE_ROW` 常量删除（孤儿清理）。16/24B 解析容忍保留在解码层（checkpoint 单测 `test_legacy_16b_site_reads_without_watermark` 锁定）。
+   - `tests/checkpoint_redo_reduction_test.rs::missing_table_during_redo_fails_explicitly` 夹具先 `Database::open/close` 建立配对库再手写 ghost 事务——未配对 WAL 现按 A2/S12 在打开期先被拒绝，redo 缺表显式失败面需要已配对 WAL。
+   - Risks 预判的 `checkpoint_test`/`checkpoint_command_test` 空初态字节断言更新**未发生**：其夹具经 pair=None 构造器保持 v1 字节面，零断言修改。
+5. **签名 threading**（必要后果，机械）：`WalWriter::open_with_io_failpoint(_and_cipher)` 与 `CheckpointManager::new/new_with_cipher` 加 pair 参数；涉及 buffer.rs 三处、checkpoint.rs 两处内部夹具、tests 四文件五处调用点，全部补 `None`，零行为变化。
+
+### 自检发现（Gate 3）与已修复
+
+- no-crypto 构建两处 dead-code 警告（`read_site_file_anchored` 重导出在 crypto 构建未被消费、`read_site_file` 在 crypto 构建不可达）→ cfg 门控修复；两编译面构建零警告。T1 完成点 `pair_anchor` 曾暂无消费者（中间态警告），T2 接线后消除。
+- 完整 diff 自查：无计划外修改、无调试残留、无身份证明机制/判定层（配对校验属 I101 产品 requirement 的完整性校验，按 Task Definition 定位）。
+- 遗留 Minor：无。
+
+### 验证命令与实际结果（最终态，全部 `--test-threads=1` 串行）
+
+- `cargo test --lib`：**564 passed / 0 failed / 1 ignored**。首跑 563/1（`open_none_equivalent` 盐区断言，按偏差 4 更新后复跑为完成判据运行；两次运行间仅该断言与两处 cfg 门控变化）。
+- 受影响集成批（Iteration 完成判据 + busy_timeout 锚）：wal_pair_integrity 7/7、legacy_compat **16/16（零断言修改，A4）**、checkpoint 2/2、checkpoint_command 6/6、recovery_wal_convergence 5/5、ddl_crash_recovery 6/6、database_file_lock 8/8、busy_timeout 18/18——全 GREEN。
+- 定向审计批（WAL/恢复簇 15 目标，含 group 协议、auto-checkpoint、large WAL、readonly/session）：全 GREEN（唯一失败 `checkpoint_redo_reduction::missing_table` 已按偏差 4 修复，复跑 9/9；失败原因=新 A2 拒绝面先于 redo 到达，非缺陷）。
+- 加密/头面补查：encryption_test 15/15、file_header_test 14/14、wal_record_test、crypto_off_build_test GREEN。
+- no-crypto 编译面：`cargo check --no-default-features` 零警告；`--no-default-features` 下 wal_pair_integrity 6/6（crypto 用例 cfg 跳过）、checkpoint_test 2/2、lib file_header 13/13、lib checkpoint 7/7。
+- CLI 真实入口（`target/debug/rtsql` 子进程，退出码与错误消息实测）：外来 `.wal` 拼入 `.db` 读写打开 **exit=1**，消息含两路径与 `foreign or orphan`（A2/S14）；撕裂尾部（截末 10B）读写打开 **exit=1**，消息含 `.wal` 路径与 `incomplete or corrupt`（A1/S13）；`--readonly` 外来 WAL 同面拒绝 **exit=1**。
+
+### Acceptance 对照
+
+- A1 ✓（T4 刻画测试 GREEN + CLI 实测）；A2 ✓（`foreign_wal_rejected_at_open` 即「新建空 .db + 陈旧 .wal」同形态 + CLI 读写/只读实测）；A3 ✓（外来位点拒绝 + 本库位点 roundtrip 过滤语义 + 加密拒绝变体）；A4 ✓（legacy 16/16 零修改 + v1 头规则单测）；A5 ✓（同谱系 reopen 零误拒 + checkpoint/恢复/组协议批 GREEN）。
+
+### Experience Candidates
+
+None（无 change 范围外实质缺陷；无可重复高风险操作路径满足 Runbook 白名单）。
+
+### 未解决问题
+
+None。
 
 ## Plan Review
 

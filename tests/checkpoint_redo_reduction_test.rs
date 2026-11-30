@@ -169,6 +169,14 @@ async fn missing_table_during_redo_fails_explicitly() {
     let dir = TempDir::new().unwrap();
     let path = db_path(&dir);
 
+    // 先建立配对库（v2 头盐 + WAL 身份帧）再手写幽灵表事务——MS62 A2 起
+    // 未配对 WAL 在打开期先被点名拒绝，redo 缺表的显式失败面要求 WAL 与
+    // `.db` 已配对（身份帧在前，ghost 帧随后追加）。
+    {
+        let db = Database::open(&path).await.unwrap();
+        db.close().await.unwrap();
+    }
+
     // 手写 WAL：BeginTxn + Insert{table:"ghost"} + CommitTxn（catalog 无 ghost 表）
     let wal_writer = WalWriter::open(&path).unwrap();
     wal_writer

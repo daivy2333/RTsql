@@ -39,6 +39,9 @@ pub struct WalWriter {
     /// MS33 Iter001（T2.1）：受控 I/O 失败开关单元——`Database` 打开时分发
     /// 同一单元（`open_with_io_failpoint`），未接线时保持空开关。
     io_failpoint: IoFailPointSlot,
+    /// MS62 T2：WAL/位点配对锚（v2 头盐）。`None` = v1 库——不写身份帧、
+    /// `rewrite_truncate` 不前置（行为面逐字节不变）。
+    pair_id: Option<[u8; 32]>,
     /// 加密库打开时持有的页密钥。`None` 时帧字节与明文库相同。
     #[cfg(feature = "crypto")]
     cipher: Option<Arc<PageCipher>>,
@@ -47,18 +50,21 @@ pub struct WalWriter {
 impl WalWriter {
     /// 打开或创建 WAL 文件
     pub fn open(db_path: &std::path::Path) -> Result<Self, WalError> {
-        Self::open_with_io_failpoint(db_path, Arc::new(Mutex::new(None)))
+        Self::open_with_io_failpoint(db_path, Arc::new(Mutex::new(None)), None)
     }
 
     /// MS33 Iter001（T2.1）：内部构造变体——语义与 [`Self::open`] 逐字节
-    /// 一致，仅注入 `Database` 持有的共享失败开关单元。
+    /// 一致，仅注入 `Database` 持有的共享失败开关单元。MS62 T2：`pair_id`
+    /// 为 v2 库的配对锚（v1 库传 `None`，不写身份帧）。
     pub(crate) fn open_with_io_failpoint(
         db_path: &std::path::Path,
         io_failpoint: IoFailPointSlot,
+        pair_id: Option<[u8; 32]>,
     ) -> Result<Self, WalError> {
         Self::open_inner(
             db_path,
             io_failpoint,
+            pair_id,
             #[cfg(feature = "crypto")]
             None,
         )
@@ -70,22 +76,24 @@ impl WalWriter {
         db_path: &std::path::Path,
         cipher: Option<Arc<PageCipher>>,
     ) -> Result<Self, WalError> {
-        Self::open_with_io_failpoint_and_cipher(db_path, Arc::new(Mutex::new(None)), cipher)
+        Self::open_with_io_failpoint_and_cipher(db_path, Arc::new(Mutex::new(None)), cipher, None)
     }
 
-    /// 生产读写路径使用的入口：失败开关与页密钥一起注入。
+    /// 生产读写路径使用的入口：失败开关、页密钥与配对锚一起注入。
     #[cfg(feature = "crypto")]
     pub(crate) fn open_with_io_failpoint_and_cipher(
         db_path: &std::path::Path,
         io_failpoint: IoFailPointSlot,
         cipher: Option<Arc<PageCipher>>,
+        pair_id: Option<[u8; 32]>,
     ) -> Result<Self, WalError> {
-        Self::open_inner(db_path, io_failpoint, cipher)
+        Self::open_inner(db_path, io_failpoint, pair_id, cipher)
     }
 
     fn open_inner(
         db_path: &std::path::Path,
         io_failpoint: IoFailPointSlot,
+        pair_id: Option<[u8; 32]>,
         #[cfg(feature = "crypto")] cipher: Option<Arc<PageCipher>>,
     ) -> Result<Self, WalError> {
         let wal_path = db_path.with_extension("wal");
@@ -97,6 +105,27 @@ impl WalWriter {
             .open(&wal_path)
             .map_err(|e| WalError::IoError(e.to_string()))?;
 
+        // MS62 T2：v2 库的 WAL 空初态追加身份帧（锚 = 头盐）。写入落在
+        // 文件偏移 0（append 句柄写向末尾）；LSN = 偏移语义下即 0。不单独
+        // fsync——空 WAL 崩溃丢失该帧时下次打开重写；半帧残缺由打开期
+        // 残缺点名拒绝（不静默）。v1 锚为 `None` 不加任何字节。
+        if let Some(pair_id) = pair_id {
+            let wal_len = file
+                .metadata()
+                .map_err(|e| WalError::IoError(e.to_string()))?
+                .len();
+            if wal_len == 0 {
+                let frame = identity_frame_bytes(
+                    pair_id,
+                    #[cfg(feature = "crypto")]
+                    cipher.as_deref(),
+                );
+                (&file)
+                    .write_all(&frame)
+                    .map_err(|e| WalError::IoError(e.to_string()))?;
+            }
+        }
+
         Ok(Self {
             file: Arc::new(Mutex::new(file)),
             wal_path,
@@ -104,6 +133,7 @@ impl WalWriter {
             bytes_appended: AtomicU64::new(0),
             checkpoint_bytes_threshold: AtomicU64::new(DEFAULT_CHECKPOINT_BYTES),
             io_failpoint,
+            pair_id,
             #[cfg(feature = "crypto")]
             cipher,
         })
@@ -200,6 +230,8 @@ impl WalWriter {
     ///
     /// 用于 checkpoint：位点之前的记录已由刷脏页覆盖，可物理丢弃；
     /// 后缀按原字节保留（embedded LSN 语义不变）。
+    /// MS62 T2：v2 库在偏移 0 前置身份帧（后缀原样不动），保证重写产物
+    /// 首字节仍是身份帧——打开期首帧配对校验在 checkpoint 后依旧成立。
     /// 全程持有 writer 文件互斥（单次临界区），防止与并发追加交错。
     /// 覆写头部必须用独立非 append 句柄——持有句柄以 O_APPEND 打开，
     /// write 恒定落在文件末尾，无法覆写头部；也不得 temp+rename（rename 后
@@ -207,6 +239,13 @@ impl WalWriter {
     pub async fn rewrite_truncate(&self, lsn: u64) -> Result<u64, WalError> {
         let file = Arc::clone(&self.file);
         let wal_path = self.wal_path.clone();
+        let identity = self.pair_id.map(|pair_id| {
+            identity_frame_bytes(
+                pair_id,
+                #[cfg(feature = "crypto")]
+                self.cipher.as_deref(),
+            )
+        });
 
         spawn_blocking(move || {
             let mut file = file.lock().unwrap();
@@ -222,6 +261,7 @@ impl WalWriter {
             file.read_exact(&mut suffix)
                 .map_err(|e| WalError::IoError(e.to_string()))?;
 
+            let identity_len = identity.as_ref().map_or(0, |frame| frame.len() as u64);
             let mut rewrite = OpenOptions::new()
                 .write(true)
                 .open(&wal_path)
@@ -229,11 +269,16 @@ impl WalWriter {
             rewrite
                 .seek(SeekFrom::Start(0))
                 .map_err(|e| WalError::IoError(e.to_string()))?;
+            if let Some(frame) = &identity {
+                rewrite
+                    .write_all(frame)
+                    .map_err(|e| WalError::IoError(e.to_string()))?;
+            }
             rewrite
                 .write_all(&suffix)
                 .map_err(|e| WalError::IoError(e.to_string()))?;
             rewrite
-                .set_len(suffix_len)
+                .set_len(identity_len + suffix_len)
                 .map_err(|e| WalError::IoError(e.to_string()))?;
             rewrite
                 .sync_all()
@@ -366,6 +411,22 @@ fn seal_wal_frame(cipher: &PageCipher, lsn: u64, inner: &[u8]) -> Vec<u8> {
         inner.len() as u64 + SEALED_FRAME_OVERHEAD
     );
     frame
+}
+
+/// MS62 T2：身份帧字节（明文或密封）。帧格式 `[lsn=0][0x0D][32][锚][crc]`
+/// 不变；加密库经同一信封密封（内层 LSN = 信封 LSN = 0，AAD 绑定偏移 0——
+/// 身份帧恒居文件首，`rewrite_truncate` 后亦然）。
+#[allow(unused_variables)]
+fn identity_frame_bytes(
+    pair_id: [u8; 32],
+    #[cfg(feature = "crypto")] cipher: Option<&PageCipher>,
+) -> Vec<u8> {
+    let inner = WalRecord::DbIdentity { pair_id }.serialize_with_lsn(0);
+    #[cfg(feature = "crypto")]
+    if let Some(cipher) = cipher {
+        return seal_wal_frame(cipher, 0, &inner);
+    }
+    inner
 }
 
 #[cfg(test)]

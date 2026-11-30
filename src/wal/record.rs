@@ -74,6 +74,11 @@ pub enum WalRecordType {
     GroupPrepare = 0x0B,
     /// 组决议记录——协调者落盘的两阶段终局判定。
     GroupDecision = 0x0C,
+    /// change ms62-quiesced-backup-and-single-writer-guard Iteration 000 /
+    /// Cycle 000（T2）：WAL 身份帧——32B 配对锚（v2 头盐），WAL 空初态与
+    /// `rewrite_truncate` 头部写入。新类型**追加**，既有 `0x01`–`0x0C` 的
+    /// 编码与语义零改动。恢复/assert 把它与 `Checkpoint` 同视为非事务记录。
+    DbIdentity = 0x0D,
 }
 
 impl TryFrom<u8> for WalRecordType {
@@ -93,6 +98,7 @@ impl TryFrom<u8> for WalRecordType {
             0x0A => Ok(WalRecordType::ColumnNarrowing),
             0x0B => Ok(WalRecordType::GroupPrepare),
             0x0C => Ok(WalRecordType::GroupDecision),
+            0x0D => Ok(WalRecordType::DbIdentity),
             _ => Err(WalError::InvalidRecordType(value)),
         }
     }
@@ -172,6 +178,13 @@ pub enum WalRecord {
         /// 决议时间戳（毫秒）。
         timestamp: u64,
     },
+    /// change ms62-quiesced-backup-and-single-writer-guard Iteration 000 /
+    /// Cycle 000（T2）：**WAL 身份帧**——32B 配对锚（v2 明文/加密库的头盐）。
+    ///
+    /// 帧格式沿 `[lsn][type][len][body][crc]` 不变，body = 锚的 32 字节原样。
+    /// 无数据语义：恢复不重放、不计入事务记录判定；打开期校验「首帧身份
+    /// 锚 == 头盐」拒绝外来/孤立 WAL。v1 库不写帧、不校验。
+    DbIdentity { pair_id: [u8; 32] },
 }
 
 impl WalRecord {
@@ -190,6 +203,7 @@ impl WalRecord {
             WalRecord::ColumnNarrowing { .. } => WalRecordType::ColumnNarrowing,
             WalRecord::GroupPrepare { .. } => WalRecordType::GroupPrepare,
             WalRecord::GroupDecision { .. } => WalRecordType::GroupDecision,
+            WalRecord::DbIdentity { .. } => WalRecordType::DbIdentity,
         }
     }
 
@@ -209,6 +223,7 @@ impl WalRecord {
             WalRecord::GroupPrepare { tx_id, .. } => *tx_id,
             // 非事务生命周期记录：`Checkpoint` 先例。
             WalRecord::GroupDecision { .. } => 0,
+            WalRecord::DbIdentity { .. } => 0,
         }
     }
 
@@ -421,6 +436,9 @@ impl WalRecord {
                     data.extend_from_slice(&tx_id.to_le_bytes());
                 }
                 data.extend_from_slice(&timestamp.to_le_bytes());
+            }
+            WalRecord::DbIdentity { pair_id } => {
+                data.extend_from_slice(pair_id);
             }
         }
 
@@ -642,6 +660,15 @@ impl WalRecord {
                     timestamp,
                 })
             }
+            WalRecordType::DbIdentity => {
+                // body: 32B 配对锚原样
+                if buf.len() < 32 {
+                    return Err(WalError::IncompleteRecord);
+                }
+                let mut pair_id = [0u8; 32];
+                pair_id.copy_from_slice(&buf[..32]);
+                Ok(WalRecord::DbIdentity { pair_id })
+            }
         }
     }
 }
@@ -744,6 +771,9 @@ impl fmt::Display for WalRecord {
                     "GroupDecision(group={}, verdict={}, participants={:?}, ts={})",
                     group_id, verdict, participants, timestamp
                 )
+            }
+            WalRecord::DbIdentity { .. } => {
+                write!(f, "DbIdentity(pair_id=<32B>)")
             }
         }
     }
@@ -1031,8 +1061,38 @@ mod tests {
             WalRecordType::try_from(0x0C).unwrap(),
             WalRecordType::GroupDecision
         );
-        // 版本门槛语义：0x0D+ 仍显式拒绝。
-        assert!(WalRecordType::try_from(0x0D).is_err());
+        // 版本门槛语义：0x0E+ 仍显式拒绝（0x0D 自 MS62 T2 起为 DbIdentity）。
+        assert!(WalRecordType::try_from(0x0E).is_err());
+    }
+
+    /// change ms62-quiesced-backup-and-single-writer-guard Iteration 000 /
+    /// Cycle 000（T2）：身份帧字节级 roundtrip——按帧格式手工拼帧（不引用
+    /// 新变体名也可独立见证布局）：`[lsn 0][0x0D][len 32][锚 32B][crc]`。
+    #[test]
+    fn db_identity_frame_bytes_roundtrip() {
+        // body: 32B 配对锚原样
+        let mut body = [0u8; 32];
+        for (i, byte) in body.iter_mut().enumerate() {
+            *byte = (i as u8) ^ 0x5A;
+        }
+
+        let lsn: u64 = 0;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&lsn.to_le_bytes());
+        frame.push(0x0D);
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&body);
+        frame.extend_from_slice(&crc32fast::hash(&frame).to_le_bytes());
+
+        let (got_lsn, record, consumed) = WalRecord::deserialize_with_lsn(&frame).unwrap();
+        assert_eq!(got_lsn, lsn);
+        assert_eq!(consumed, frame.len());
+        assert_eq!(record.record_type() as u8, 0x0D);
+        // 非事务生命周期记录：`Checkpoint` 先例，`tx_id()` 返回 0
+        assert_eq!(record.tx_id(), 0);
+        assert_eq!(record, WalRecord::DbIdentity { pair_id: body });
+        // 重序列化与原帧逐字节相等
+        assert_eq!(record.serialize_with_lsn(lsn), frame);
     }
 
     #[test]

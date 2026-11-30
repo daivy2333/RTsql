@@ -657,6 +657,19 @@ async fn derive_old_row_id(
 /// 恢复管理器
 pub struct RecoveryManager;
 
+/// MS62 T4：WAL 帧读取错误附 WAL 路径与「残缺/损坏」语义（打开失败消息
+/// 点名 `.wal`）。`AuthFailed` 原样返回——错钥与篡改的定向指因不叠加路径
+/// 语境（只读臂 `sealed_wal_auth_failure` 另行判别，既有文案逐字节不变）。
+pub(crate) fn annotate_wal_read_error(wal_path: &Path, err: WalError) -> WalError {
+    match err {
+        WalError::AuthFailed => WalError::AuthFailed,
+        other => WalError::IoError(format!(
+            "WAL '{}' incomplete or corrupt: {other}",
+            wal_path.display()
+        )),
+    }
+}
+
 impl RecoveryManager {
     /// 基础恢复：仅识别已提交/已回滚事务
     pub fn recover(db_path: &Path) -> Result<(HashSet<u64>, HashSet<u64>), WalError> {
@@ -704,19 +717,43 @@ impl RecoveryManager {
             table_manager,
             #[cfg(feature = "crypto")]
             None,
+            // 公开入口保持基点行为（v1 错误文案面）：不附路径注释。
+            false,
         )
         .await
     }
 
-    /// 生产读写打开使用的入口。同一把密钥交给位点读取和 WAL reader。
+    /// 生产读写打开使用的入口（MS62 T4）：同一把密钥交给位点读取和 WAL
+    /// reader；`annotate_wal_errors` 由打开方按 v2 配对锚是否生效传入——
+    /// v2 打开的 WAL 帧读取错误附路径与「残缺/损坏」语义；v1 打开传
+    /// `false`，错误文案与基点逐字节一致。
     #[cfg(feature = "crypto")]
-    pub(crate) async fn full_recover_with_cipher(
+    pub(crate) async fn full_recover_for_open(
         db_path: &Path,
         buffer_pool: Arc<BufferPool>,
         table_manager: Arc<TableManager>,
         cipher: Option<Arc<crate::storage::crypto::PageCipher>>,
+        annotate_wal_errors: bool,
     ) -> Result<RecoveryResult, WalError> {
-        Self::full_recover_inner(db_path, buffer_pool, table_manager, cipher).await
+        Self::full_recover_inner(
+            db_path,
+            buffer_pool,
+            table_manager,
+            cipher,
+            annotate_wal_errors,
+        )
+        .await
+    }
+
+    /// no-crypto 构建的生产读写打开入口（MS62 T4，语义同 crypto 变体）。
+    #[cfg(not(feature = "crypto"))]
+    pub(crate) async fn full_recover_for_open(
+        db_path: &Path,
+        buffer_pool: Arc<BufferPool>,
+        table_manager: Arc<TableManager>,
+        annotate_wal_errors: bool,
+    ) -> Result<RecoveryResult, WalError> {
+        Self::full_recover_inner(db_path, buffer_pool, table_manager, annotate_wal_errors).await
     }
 
     async fn full_recover_inner(
@@ -724,6 +761,7 @@ impl RecoveryManager {
         buffer_pool: Arc<BufferPool>,
         table_manager: Arc<TableManager>,
         #[cfg(feature = "crypto")] cipher: Option<Arc<crate::storage::crypto::PageCipher>>,
+        annotate_wal_errors: bool,
     ) -> Result<RecoveryResult, WalError> {
         let wal_path = db_path.with_extension("wal");
 
@@ -758,14 +796,28 @@ impl RecoveryManager {
         let mut reader = WalReader::open_with_cipher(&wal_path, cipher.clone())?;
         #[cfg(not(feature = "crypto"))]
         let mut reader = WalReader::open(&wal_path)?;
-        let records = reader.read_all_with_lsn()?;
+        // MS62 T4：v2 打开的 WAL 帧读取错误附 WAL 路径与「残缺/损坏」语义
+        // （撕裂尾部显式失败且点名）。v1 打开不注释——打开失败文案与基点
+        // 逐字节一致。
+        let records = if annotate_wal_errors {
+            reader
+                .read_all_with_lsn()
+                .map_err(|e| annotate_wal_read_error(&wal_path, e))?
+        } else {
+            reader.read_all_with_lsn()?
+        };
 
         // T2（change 2026-10-04-external-review-gaps D2）：按记录类别判定
         // WAL 是否曾含事务记录——marker-only 空事务（Begin/Commit 无数据
         // 记录）同样为真；redo 是否实际发生与本判定解耦。
-        let wal_had_tx_records = records
-            .iter()
-            .any(|(_, record)| !matches!(record, WalRecord::Checkpoint { .. }));
+        // MS62 T2：身份帧与 `Checkpoint` 同视为非事务记录——空初态身份帧
+        // 不得把干净库推入「恢复会话收敛」形态（零工作判定不变）。
+        let wal_had_tx_records = records.iter().any(|(_, record)| {
+            !matches!(
+                record,
+                WalRecord::Checkpoint { .. } | WalRecord::DbIdentity { .. }
+            )
+        });
 
         if records.is_empty() {
             return Ok(RecoveryResult {

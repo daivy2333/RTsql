@@ -198,7 +198,7 @@ async fn lock_conflict_takes_precedence_over_key_errors() {
     );
 }
 
-/// (6) 加密库 close 后的 `.checkpoint` 是 56 字节密封位点，以 `RTs1` 开头。
+/// (6) 加密库 close 后的 `.checkpoint` 是 88 字节密封 v2 位点，以 `RTs1` 开头（MS62 T3）。
 #[tokio::test]
 async fn companion_files_stay_in_existing_plaintext_format() {
     let dir = tempdir().unwrap();
@@ -223,7 +223,7 @@ async fn companion_files_stay_in_existing_plaintext_format() {
         "checkpoint companion must exist after close()"
     );
     let site = std::fs::read(&checkpoint_path).unwrap();
-    assert_eq!(site.len(), 56, "sealed checkpoint site is 56 bytes");
+    assert_eq!(site.len(), 88, "sealed v2 checkpoint site is 88 bytes"); // MS62 T3: v2 sealed site
     assert_eq!(&site[..4], b"RTs1", "sealed checkpoint starts with RTs1");
 }
 
@@ -291,7 +291,7 @@ fn wal_contains_secret(path: &std::path::Path) -> bool {
     wal.windows(secret.len()).any(|window| window == secret)
 }
 
-/// 加密库提交后的 `.wal` 不含行文本；close 再重开仍能查到该行，位点是 56 字节且以 `RTs1` 开头。
+/// 加密库提交后的 `.wal` 不含行文本；close 再重开仍能查到该行，位点（MS62 T3 起 88 字节密封 v2）以 `RTs1` 开头。
 #[tokio::test]
 async fn encrypted_wal_hides_row_and_replays() {
     let dir = tempdir().unwrap();
@@ -323,7 +323,7 @@ async fn encrypted_wal_hides_row_and_replays() {
         db.close().await.unwrap();
     }
     let site = std::fs::read(path.with_extension("checkpoint")).unwrap();
-    assert_eq!(site.len(), 56, "sealed checkpoint site is 56 bytes");
+    assert_eq!(site.len(), 88, "sealed v2 checkpoint site is 88 bytes"); // MS62 T3: v2 sealed site
     assert_eq!(&site[..4], b"RTs1", "sealed checkpoint starts with RTs1");
     let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY))
         .await
@@ -533,88 +533,16 @@ async fn plaintext_frames_appended_to_sealed_wal_replay() {
 }
 
 const KEPT_ROW: &str = "kept-row";
-const LEGACY_SITE_ROW: &str = "legacy-site-row";
 
-/// 按 `plaintext_frames_appended_to_sealed_wal_replay` 的方式，把一行
-/// `legacy-site-row` 的明文 Begin/Insert/Commit 追加到加密库 WAL 末尾。
-/// 返回追加后的 WAL 长度，作为位点 LSN。
-async fn append_legacy_site_row(enc: &std::path::Path) -> u64 {
-    let plain_dir = tempdir().unwrap();
-    let plain = plain_dir.path().join("plain.db");
-    let copied = {
-        let db = Database::open(&plain).await.unwrap();
-        let created = to_response(
-            db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, note STRING)")
-                .await,
-        );
-        assert!(
-            !matches!(created, Response::Error { .. }),
-            "create plaintext table failed: {created:?}"
-        );
-        assert_affected(
-            to_response(
-                db.execute_sql(&format!(
-                    "INSERT INTO t VALUES (1, '{LEGACY_SITE_ROW}')"
-                ))
-                .await,
-            ),
-            "plaintext insert",
-            1,
-        );
-        let mut reader = WalReader::open(&plain.with_extension("wal")).unwrap();
-        let records = reader.read_all().unwrap();
-        let secret = LEGACY_SITE_ROW.as_bytes();
-        let tx_id = records
-            .iter()
-            .find_map(|record| match record {
-                WalRecord::Insert {
-                    tx_id, tuple_data, ..
-                } if tuple_data.windows(secret.len()).any(|window| window == secret) => {
-                    Some(*tx_id)
-                }
-                _ => None,
-            })
-            .expect("plaintext wal contains the legacy row");
-        let copied: Vec<WalRecord> = records
-            .into_iter()
-            .filter(|record| {
-                record.tx_id() == tx_id
-                    && matches!(
-                        record,
-                        WalRecord::BeginTxn { .. }
-                            | WalRecord::Insert { .. }
-                            | WalRecord::CommitTxn { .. }
-                    )
-            })
-            .collect();
-        assert!(
-            copied
-                .iter()
-                .any(|record| matches!(record, WalRecord::BeginTxn { .. }))
-                && copied
-                    .iter()
-                    .any(|record| matches!(record, WalRecord::CommitTxn { .. })),
-            "copied records: {copied:?}"
-        );
-        db.close().await.unwrap();
-        copied
-    };
-
-    let wal_path = enc.with_extension("wal");
-    let mut offset = std::fs::metadata(&wal_path).unwrap().len();
-    let writer = WalWriter::open(enc).unwrap();
-    for record in copied {
-        let frame_len = record.serialize_with_lsn(offset).len() as u64;
-        writer.write_batch(vec![(offset, record)]).await.unwrap();
-        offset += frame_len;
-    }
-    drop(writer);
-    let wal_len = std::fs::metadata(&wal_path).unwrap().len();
-    assert_eq!(wal_len, offset, "appended wal length");
-    wal_len
-}
-
-async fn reopen_with_legacy_site(site_len: usize) {
+/// MS62 T3（A3 加密变体）：v1 位点（16/24B 旧明文格式）配 v2 加密库 =
+/// 外来/陈旧位点 → 打开点名拒绝（位点路径 + `.db` 路径 + 「外来/陈旧」
+/// 语义）。原「旧位点仍过滤 WAL 前缀 / 24B 水位推进分配器」语义在 v2 库
+/// 上被本拒绝面取代（陈旧位点若被恢复按位点过滤消费会静默丢段，R3）；
+/// 16/24B 解析容忍面保留在位点解码层（checkpoint 单测锁定），v1 库不校验。
+/// v2 位点的水位推进由 88B 锚定位点承载（roundtrip 见
+/// `encrypted_pair_site_roundtrip` 与 checkpoint 单测）。
+#[tokio::test]
+async fn legacy_site_on_v2_db_rejected_as_foreign() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("enc.db");
     {
@@ -629,57 +557,34 @@ async fn reopen_with_legacy_site(site_len: usize) {
             !matches!(created, Response::Error { .. }),
             "create encrypted table failed: {created:?}"
         );
-        assert_affected(
-            to_response(
-                db.execute_sql(&format!("INSERT INTO t VALUES (1, '{KEPT_ROW}')"))
-                    .await,
-            ),
-            "insert kept row",
-            1,
-        );
         db.close().await.unwrap();
     }
 
-    let wal_len = append_legacy_site_row(&path).await;
-    let mut site = vec![0u8; site_len];
-    site[..8].copy_from_slice(&wal_len.to_le_bytes());
+    // 手工 24B v1 位点（lsn/ts/watermark 三 u64）拼到 v2 加密库。
+    let mut site = vec![0u8; 24];
+    site[..8].copy_from_slice(&1u64.to_le_bytes());
     site[8..16].copy_from_slice(&1u64.to_le_bytes());
-    if site_len == 24 {
-        site[16..24].copy_from_slice(&424242u64.to_le_bytes());
-    }
+    site[16..24].copy_from_slice(&424242u64.to_le_bytes());
     std::fs::write(path.with_extension("checkpoint"), &site).unwrap();
 
-    let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY))
-        .await
-        .unwrap();
-    let scan = rows(
-        to_response(db.execute_sql("SELECT note FROM t").await),
-        "legacy site scan",
+    let err = match Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY)).await
+    {
+        Ok(_) => panic!("a v1 site glued onto a v2 database must be rejected"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("enc.checkpoint"),
+        "message must name the site path: {msg}"
     );
-    assert_eq!(
-        scan,
-        vec![vec![serde_json::json!(KEPT_ROW)]],
-        "kept-row stays and legacy-site-row is not replayed"
+    assert!(
+        msg.contains("enc.db"),
+        "message must name the database path: {msg}"
     );
-    let tx_id = db.transaction_manager.current_tx_id();
-    if site_len == 24 {
-        assert!(
-            tx_id >= 424242,
-            "24-byte site watermark must advance the allocator, got {tx_id}"
-        );
-    } else {
-        assert!(
-            tx_id < 424242,
-            "16-byte site must not carry the watermark, got {tx_id}"
-        );
-    }
-}
-
-/// 加密库上的 16 字节和 24 字节旧明文位点仍过滤 WAL 前缀；只有 24 字节位点推进事务号。
-#[tokio::test]
-async fn legacy_plaintext_site_filters_wal_and_carries_watermark() {
-    reopen_with_legacy_site(24).await;
-    reopen_with_legacy_site(16).await;
+    assert!(
+        msg.contains("foreign or stale"),
+        "message must carry foreign/stale semantics: {msg}"
+    );
 }
 
 /// 24 字节且以 `RTs1` 开头的位点不是密封位点：打开成功，已提交行仍在，水位不推进。
@@ -748,7 +653,7 @@ async fn tampered_sealed_checkpoint_open_is_not_invalid_key() {
     }
     let checkpoint_path = path.with_extension("checkpoint");
     let mut site = std::fs::read(&checkpoint_path).unwrap();
-    assert_eq!(site.len(), 56, "sealed checkpoint site is 56 bytes");
+    assert_eq!(site.len(), 88, "sealed v2 checkpoint site is 88 bytes"); // MS62 T3: v2 sealed site
     assert_eq!(&site[..4], b"RTs1", "sealed checkpoint starts with RTs1");
     let last = site.len() - 1;
     site[last] ^= 0x01;

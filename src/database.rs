@@ -66,7 +66,12 @@ async fn assert_no_pending_wal(
     };
     if records
         .iter()
-        .all(|record| matches!(record, WalRecord::Checkpoint { .. }))
+        .all(|record| {
+            matches!(
+                record,
+                WalRecord::Checkpoint { .. } | WalRecord::DbIdentity { .. }
+            )
+        })
     {
         return Ok(());
     }
@@ -85,6 +90,86 @@ async fn sealed_wal_auth_failure(storage: &FileStorage) -> Result<()> {
         Err(StorageError::InvalidKey(detail)) => Err(StorageError::InvalidKey(detail)),
         Err(other) => Err(other),
     }
+}
+
+/// MS62 T2/T3：v2 库打开期配对校验（读写与只读两臂在各自既有校验之前共用；
+/// `:memory:` 无文件存储天然不进入；v1 库 `pair_anchor() == None` 直接放行
+/// ——不写帧、不校验，行为面逐字节不变）。
+///
+/// WAL 面（T2）：`.wal` 非空时首帧必须是身份帧（`DbIdentity`）且锚等于
+/// 头盐，否则以「外来/孤立 WAL」语义点名两路径拒绝。身份帧缺失同样拒绝
+/// ——v2 库的 WAL 生命周期（空初态写入与 `rewrite_truncate` 前置）保证
+/// 非空 WAL 必有身份帧，首帧不是身份帧即外来谱系或残缺。
+///
+/// 位点面（T3）：位点存在且（锚 ≠ 头盐，或 v1 位点配 v2 库）→ 以「外来/
+/// 陈旧位点」语义点名位点路径与 `.db` 路径拒绝——陈旧位点若被恢复按
+/// 位点过滤消费会静默丢段（R3 危害面）。无位点放行。
+///
+/// 首帧读取的 `AuthFailed` 原样放行给后续臂：只读臂的
+/// `assert_no_pending_wal` 另有错钥/篡改的定向判别，读写臂恢复路径保持
+/// 既有「authentication failed」文案（校验不叠加新的指因语境）。其余首帧
+/// 读取错误按残缺/损坏语义附 WAL 路径拒绝（T4 判定面的一部分）。位点
+/// 读取的 `AuthFailed`（密封位点 + 错钥）原样传播——下游无位点判别面。
+fn validate_wal_pair(
+    path: &Path,
+    storage: &FileStorage,
+    #[cfg(feature = "crypto")] cipher: Option<Arc<PageCipher>>,
+) -> Result<()> {
+    let Some(anchor) = storage.pair_anchor() else {
+        return Ok(());
+    };
+    let wal_path = path.with_extension("wal");
+    if wal_path.exists() {
+        let wal_len = std::fs::metadata(&wal_path)
+            .map_err(StorageError::from)?
+            .len();
+        if wal_len > 0 {
+            let to_storage = |e: crate::wal::WalError| StorageError::WalError(e.to_string());
+            #[cfg(feature = "crypto")]
+            let mut reader =
+                WalReader::open_with_cipher(&wal_path, cipher.clone()).map_err(to_storage)?;
+            #[cfg(not(feature = "crypto"))]
+            let mut reader = WalReader::open(&wal_path).map_err(to_storage)?;
+            let first = match reader.read_next_with_lsn() {
+                Ok(first) => first,
+                Err(crate::wal::WalError::AuthFailed) => return Ok(()),
+                Err(err) => {
+                    return Err(StorageError::WalError(
+                        crate::wal::recovery::annotate_wal_read_error(&wal_path, err).to_string(),
+                    ));
+                }
+            };
+            let paired = matches!(
+                first,
+                Some((_, WalRecord::DbIdentity { pair_id })) if pair_id == anchor
+            );
+            if !paired {
+                return Err(StorageError::WalError(format!(
+                    "foreign or orphan WAL '{}': first frame is not a matching identity frame for database '{}'",
+                    wal_path.display(),
+                    path.display()
+                )));
+            }
+        }
+    }
+    // 位点配对锚（T3）。v1 位点（锚 `None`）配 v2 库 = 外来拒绝。
+    let site_path = path.with_extension("checkpoint");
+    #[cfg(feature = "crypto")]
+    let site = crate::wal::read_site_file_anchored_with_cipher(&site_path, cipher)
+        .map_err(|e| StorageError::WalError(e.to_string()))?;
+    #[cfg(not(feature = "crypto"))]
+    let site = crate::wal::read_site_file_anchored(&site_path)
+        .map_err(|e| StorageError::WalError(e.to_string()))?;
+    if let Some(loaded) = site {
+        if loaded.pair_anchor != Some(anchor) {
+            return Err(StorageError::WalError(format!(
+                "foreign or stale checkpoint site '{}': its pairing anchor does not match database '{}'",
+                site_path.display(),
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// MS28 T2（design D5）：FileStorage 的同步构造（锁等待 + 头校验 + KDF 均为
@@ -640,6 +725,18 @@ impl Database {
         // 不重新派生。只读打开不构造管理器。
         #[cfg(feature = "crypto")]
         let checkpoint_cipher = wal_cipher.clone();
+        // MS62 T2/T3：打开期配对校验——只读臂在 `assert_no_pending_wal` 之前、
+        // 读写臂在 `WalWriter::open` 之前执行；两臂共享同一校验。`:memory:`
+        // 无文件存储天然不进入；v1 库锚为 `None` 直接放行。
+        if let Some(storage) = file_storage.as_ref() {
+            #[cfg(feature = "crypto")]
+            validate_wal_pair(path, storage, wal_cipher.clone())?;
+            #[cfg(not(feature = "crypto"))]
+            validate_wal_pair(path, storage)?;
+        }
+        // MS62 T1/T2：v2 配对锚（头盐）。`None` = v1 库——不写身份帧、
+        // 不做配对校验。
+        let pair_anchor = file_storage.as_ref().and_then(FileStorage::pair_anchor);
         if mode == OpenMode::ReadOnly {
             let storage = file_storage
                 .as_ref()
@@ -692,9 +789,10 @@ impl Database {
                 path,
                 io_failpoint.clone(),
                 wal_cipher.clone(),
+                pair_anchor,
             );
             #[cfg(not(feature = "crypto"))]
-            let opened = WalWriter::open_with_io_failpoint(path, io_failpoint.clone());
+            let opened = WalWriter::open_with_io_failpoint(path, io_failpoint.clone(), pair_anchor);
             let wal_writer = Arc::new(
                 opened.map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?,
             );
@@ -716,20 +814,27 @@ impl Database {
         // 的 close()/checkpoint() SHALL 执行完整 checkpoint 截断 WAL。
         let mut pending_wal_at_open = false;
         if mode == OpenMode::ReadWrite {
+            // MS62 T4：v2 打开（配对锚生效）时恢复段 WAL 帧读取错误附路径与
+            // 「残缺/损坏」语义；v1 打开传 false 保持基点文案。
             #[cfg(feature = "crypto")]
-            let recovery_result = RecoveryManager::full_recover_with_cipher(
+            let recovery_result = RecoveryManager::full_recover_for_open(
                 path,
                 buffer_pool.clone(),
                 table_manager.clone(),
                 wal_cipher,
+                pair_anchor.is_some(),
             )
             .await
             .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
             #[cfg(not(feature = "crypto"))]
-            let recovery_result =
-                RecoveryManager::full_recover(path, buffer_pool.clone(), table_manager.clone())
-                    .await
-                    .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
+            let recovery_result = RecoveryManager::full_recover_for_open(
+                path,
+                buffer_pool.clone(),
+                table_manager.clone(),
+                pair_anchor.is_some(),
+            )
+            .await
+            .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
             pending_wal_at_open = recovery_result.wal_had_tx_records;
 
             // MS09 Iter000 001-replan (D10/T6-R3): advance the tx id allocator
@@ -788,10 +893,16 @@ impl Database {
                 buffer_pool.clone(),
                 pending_wal_at_open,
                 checkpoint_cipher,
+                pair_anchor,
             );
             #[cfg(not(feature = "crypto"))]
-            let manager =
-                CheckpointManager::new(path, wal_writer, buffer_pool.clone(), pending_wal_at_open);
+            let manager = CheckpointManager::new(
+                path,
+                wal_writer,
+                buffer_pool.clone(),
+                pending_wal_at_open,
+                pair_anchor,
+            );
             Some(Arc::new(manager))
         } else {
             None
