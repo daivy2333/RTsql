@@ -166,3 +166,49 @@ let _target_write_gate = if !std::ptr::eq(target_db, database) {
 ### Experience Candidates
 
 无——本 Cycle 未发现 change 范围外实质缺陷；Stop 条件全部未触发（AttachRoute 结构零改动、InsertSelect 单进结构实测成立、database.rs 零改动、零预算确定性构造可达）。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+独立检查（非 Act 自检代替）：完整阅读 `6f45e20` 全 diff（3 文件 +405：`src/pipeline.rs` +24、`tests/single_writer_guard_test.rs` +313 纯新增、Cycle 文件 +68），逐项核对 Act Response 声明与代码一致；后继产物（Iteration 004 首个 Cycle，Status: ready）已写入并核验后本 Review 定稿。
+
+1. **+24 单点与次序核对 ✓（无偏差）**：获取段落位 DML 臂内——`routed_db`（:746）→ readonly 拒绝（:747-749）→ 回收（:754-759，`Reclaim failed:` 漏斗）→ **闸门（:779-783，注释 :761-778）** → `begin`（:787）→ 记账守卫（:793）。「回收 → 闸门 → begin → 记账守卫」次序与 Plan 强制要求逐项一致，无倒置。
+
+2. **生存期与零残闸论证闭合 ✓（D14 不进注册表裁定成立）**：`let _target_write_gate` 绑定（`Option<WriteGateGuard>`）于臂顶，drop 于臂块末——臂内全部终结路径逐一核对：readonly 拒绝与回收失败在闸门获取前返回（无闸无事务）；`acquire_write_gate` `?` 失败在 begin 前返回（`DatabaseLocked` 族、零事务残留、无 guard 可残）；executor 构造失败 abort 直连返回（:808-822）、执行错误 abort 失败返回（:843-846）、commit 失败返回（:856-860）——三处 `return` 时 guard 随臂作用域析构释放；abort 成功 disarm 后落出（:848）与成功提交 disarm 后返回 `response`（:862-865）——guard 均于臂块终结释放。绑定名带下划线前缀但仍为具名 `let`，生存期到作用域末（非 `let _ =` 立即丢弃形态——本点为防残闸的关键结构，已专门核对）。语句 future 于 await 点被丢弃时 guard 随 future 析构。两条 abort 直连路径不经 `Database::rollback` 释放单点、故无释放点需求——grep 实测 `register_tx_write_gate` 维持三处既有（:1544/:1572/:2973）、获取点恰五处（:505/:780/:1543/:1571/:2972）、`database.rs` 零改动（diff 仅 3 文件），D14 零残闸论证闭合。
+
+3. **主库回落零获取与 `std::ptr::eq` 等价性 ✓**：`routed_db`（pipeline.rs:2806-2815）返回 `(&Database, &str)`——命中路由取 `entry.db.as_ref()`（Arc 解引用，同一堆分配同址）、未命中原样返回 `database` 引用；`std::ptr::eq(target_db, database)` 真 ⇔ 主库回落分支 → `None` 零获取，与叶 :504-505 已持主库闸门（tokio Mutex 非重入）不构成自锁。与 `Arc::ptr_eq` 逐点等价核实：主库 Arc 克隆进路由 → 两判定均真；各自独立分配 → 两判定均假——全场景行为一致，T14-d ① 用例（CALL 持附加闸门行中 + 空场，主库目标路由写两态成功）实证防自锁面。
+
+4. **InsertSelect 归一递归无双取 ✓**：递归点（:632-638）以 `WriteGatePolicy::Held` 进入——`Held` 只抑制叶主库闸门重取（:504 条件），新目标闸门（:779）不 gate 于 policy；`write_plan_kind(InsertSelect)` = `Some("INSERT")`（:931 起），外层持主库闸门、递归恰一次进 DML 臂取目标闸门一次；外层 InsertSelect 臂自身不进 DML 臂。双取若存在即零预算显形 `DatabaseLocked`——T14-d ② GREEN 面用例（AffectedRows(2) + 终值三行）守门成立，Stop 条件未触发。
+
+5. **测试质量核对 ✓**：5 新用例纯新增（diff 单一尾接 hunk `@@ -840,3 +840,316 @@`，前 840 行与父提交逐字节一致经 `diff` 核实；`#[tokio::test]` 计数 13 → 18）；零预算即时判定成立（`shared_target_fixture` 三库全部 `Some(Duration::ZERO)`，`open_zero_budget_named` 实读）；持闸门侧确定性停留形态（显式事务登记闸门语句返回仍在 / CALL Notify 控点）无 sleep 无时序窗；终值断言无放水——两方向 `[(1,10),(2,20)]` 零丢失更新、释放用例锁定回滚行 (4,40) 不落地终值 `[(1,10),(2,20),(3,30)]`、递归用例 `[(1,10),(7,70),(8,80)]` 且 `AffectedRows(2)` 精确断言（其余结果一律 panic）；既有 002 `auto_commit_write_times_out_while_tx_holds_gate` 等既有用例零断言变化。
+
+6. **偏差分类（三项，均非实质、不阻塞）**：①`Arc::ptr_eq` → `std::ptr::eq`——**Act 偏离**（兼 Plan 遗漏成分：Guidance 建议形态与 `routed_db` 返回 `&Database` 不匹配、未核编译性；但 Guidance 明示获取点形态属「非实质细节留给 Act」预授权，Act 修正并记录）——语义等价经本 Review 独立核实（第 3 条），备选「`routed_db` 改返回 `&Arc<Database>`」属共享 helper 签名改动、超出单点修改范围，弃选正确。②RTM R16 行名落位——**Act 偏离**，授权明示「名以 Act 实际落点为准」，方向 A 用例精确采用 RTM 名、方向 B 加 `call` 限定。③rustfmt 4 处（全落新增块）——**Act 偏离**，机械格式化，005 同手法先例。三项均不阻塞既有 Acceptance。
+
+7. **验证结论沿用声明**：HEAD = `6f45e20`、工作区洁净、其后零提交零改动（本 Review 只读 git 核实）——act 报告的全部验证结论（T14-a RED 16 passed/2 FAILED 两用例点名 `AffectedRows(1)` 互斥缺失实证 → GREEN 18/0；T14-b/c 改动前后均 GREEN；受影响批 5 目标 49/0〔18+11+7+8+5 算术自洽〕；lib 566/0/1 与 002/005 基线逐项一致；零新增警告；rustfmt 洁净）覆盖未变化，按公共规则 › 验证 沿用，不重跑。
+
+8. **Minor（不阻塞，记录在案）**：①pipeline.rs 注释「附带目标经 `Arc` 解引用」措辞——应为「附加目标」，纯注释笔误不触碰行为（Surgical Changes 下不为注释笔误单独返工）；②Act Response「语句级作用域与不进注册表裁定」段「回收（:777 区）」行号指称松散（回收代码实为 :754-759，:777 为注释区尾）——次序结论本身经本 Review 独立核实无误，属叙述指称精度问题。既有 `caller_operation_test` 两条 unused import 警告为既有现场，维持不清理。
+
+**Acceptance Gaps**
+
+无——A22/A23/A24 经代码、diff 与沿用结论逐项核对全部成立（Act Response Acceptance 对照与第 1–5、7 条独立核实一致）。
+
+**Evidence**
+
+- `git show 6f45e20` 全 diff 独立阅读（本 Review 当次执行）；`src/pipeline.rs` :504-508（叶主库闸门）、:604-638（InsertSelect 递归）、:729-866（DML 臂全路径）、:931 起（write_plan_kind）、:2806-2815（routed_db）、:1543-1544/:1571-1572/:2972-2973（既有获取/登记点）当次读取核对；`tests/single_writer_guard_test.rs` :448-519（零预算夹具与断言辅助）、:840-1155（5 新用例）当次读取核对。
+- 验证结论来源：Iteration 006 Act Response 验证段（`6f45e20` 提交内）；沿用依据 = 上述第 7 条只读 git 核实。
+
+**Follow-up Decision**
+
+A22、A23、A24 全部成立（Act Response Acceptance 对照与 diff、代码、沿用结论逐项一致，本 Review 独立核对）；偏差三项全部非实质且不阻塞既有 Acceptance；无 Acceptance Gaps。`accepted`——Iteration 006 完成；ISS59 修复交付，条目关闭归 experience-recorder（用户指令）。Iteration Map 实施轮（000/001/002/003/005/006）全部 accepted，按 Map 展开最后 Iteration 004（收尾全量，全量档），首个 Cycle 已创建并通过 Gate 2（Status: ready）。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/004-final-regression/000-initial.md`（收尾全量回归与状态交接——Map 最后一个 Iteration，全量档验证，Gate 2 PASS 后 Status: ready）
+
