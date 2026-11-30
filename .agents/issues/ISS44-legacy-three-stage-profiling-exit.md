@@ -1,6 +1,6 @@
 # 旧三段计时出口仍与统一诊断并存
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-25
 - Source: 2026-11-25 用户决定留作后续解决。依据当时已验收的规格与 `src/profiling.rs`，本次没有新跑测试。
 - Environment: Linux x86_64，master，revision `9b94cbf`
@@ -24,6 +24,8 @@ None。没有新的故障现场。当前行为是上述规格仍要求保留的�
 ## 处置
 
 2026-11-25 用户决定留作后续解决。尚未纳入里程碑。关闭时须改规格里这两条出口，不能把现在的 stderr 当成实现偏离。
+
+fixed → ms58-cli-long-session 交付（2026-11-28，提交 `0887ee3` ms58 T1 / Cycle 000：整删 `src/profiling.rs` 与 lib/pipeline/执行器/database/cli/diagnostics 全部调用点，`cli_main_profiling_test` 6 用例与 `diagnostics_statement_test` 三个 legacy_* 翻转改名；条目原「关闭须改规格」所指 `openspec/` 两份规格已随 init 升级退出工作区，全文在 git 历史）。2026-11-30 MS62 change `ms62-quiesced-backup-and-single-writer-guard` Iteration 003 T10 验证收口（用户 goal 指令「遗留的几个问题全部在这轮工作进行解决」）：受影响批 `cli_main_profiling_test` + `diagnostics_statement_test` 当轮重跑 0 failed（10+14），真实 CLI 两态探针（`RTSQL_PROFILING` 未设置 vs `=1`，覆盖主命令 SQL 会话与 import 子命令两条条目指名的旧出口消费面，错误与成功路径各一轮）9 通道（stdout/stderr/退出码）逐字节一致，闭环三要素（修复提交祖先关系、批结果、探针两轮结果）入该轮 Act Response；后续由同 change Iteration 004 收尾全量 17 批 2844/0/3 覆盖。Status: open → closed（2026-11-30，用户 goal 指令授权关闭）。
 
 ## 证据
 

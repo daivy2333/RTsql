@@ -1,6 +1,6 @@
 # auto-commit 路由 DML 写附加目标不取目标库写闸门——语句叶闸门点只取主库闸门，单写者不变量在附加库 auto-commit 路由路径缺失（仅 lib 跨主句柄共享附加 Arc 构造可达）
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-30
 - Source: plan 于 MS62 change Iteration 005 增补展开时发现（2026-11-30，提交 `33efff9`：design D13「报告不并入（D13 边界）」段 + `iterations/005-iss58-call-participant-write-gate/000-initial.md` Risks 段；plan 按规则只报告不登记，本条登记按用户 goal 指令授权，M23 常设规则）；缺陷形态归属本 change Iteration 001 引入形态（附加库参与事务面）、002 守卫未覆盖该路径（参与库闸门点只落显式事务叶）
 - Environment: Linux x86_64（WSL2）。证据代码 revision：MS62 change 分支 `changes/ms62-quiesced-backup-and-single-writer-guard` 提交 `33efff9`（本文登记时读码复核所在 worktree HEAD；单写者合同自 Iteration 002 落地，002 的参与库闸门获取点只在显式事务叶）
@@ -29,10 +29,12 @@ None。缺陷未爆发到运行故障——由 plan 于 Iteration 005 增补展�
 
 scheduled → 活跃 change ms62-quiesced-backup-and-single-writer-guard 增补 Iteration 解决（用户 goal 指令「遗留的几个问题全部在这轮工作进行解决」+ M23 常设规则；2026-11-30）。与 ISS58（同 change Iteration 005 修复中）同族不同入口，修复口径由增补 Iteration 的 plan 调查裁定（同型参照：参与库闸门获取点延伸覆盖 auto-commit 路由附加目标路径）。关闭由 recorder 按用户指令执行。
 
+fixed → ms62-quiesced-backup-and-single-writer-guard 增补 Iteration 006 交付（2026-11-30，提交 `6f45e20` T14：auto-commit 路由 DML 附加目标写闸门——design D14 语句级共享持有类别，附加目标臂持目标库闸门；006 轮 Review Result accepted `21024fa`，change 终审 Review Result accepted `b5ccbec`；单写者守卫测试族扩展 `auto_commit_routed_dml_excluded_while_participant_gate_held`、`auto_commit_routed_dml_excluded_while_call_participant_gate_held`、`auto_commit_routed_dml_release_leaves_no_residual_gate`，交付 diff 3 文件 +405）。change 已收尾归档，全文在 git 历史（merge `c728302` 谱系）。Status: open → closed（2026-11-30，用户 goal 指令授权关闭，登记与修复授权同源——中途 ISS 规则 goal 指令 + M23）。关联条目 ISS58 同日关闭。
+
 ## 证据
 
 - design D13「报告不并入（D13 边界）」段：MS62 change worktree `.agents/changes/ms62-quiesced-backup-and-single-writer-guard/design.md`（提交 `33efff9`，2026-11-30）。
 - Iteration 005 Cycle Risks 段：同 worktree `iterations/005-iss58-call-participant-write-gate/000-initial.md`「Risks and Notes」首条（「同族第三面，只报告不并入」）。
 - 读码复核：本条登记时于 worktree `33efff9` 独立核对 `src/pipeline.rs`——`git grep` 全仓 `acquire_write_gate`/`register_tx_write_gate` 调用点（src/，除 `database.rs` 原语定义）仅 `:505`/`:1519-1520`/`:1546-1548` 三处；语句叶闸门点在 `write_plan_kind(&plan).is_some()` 条件下只取主库闸门；DML 臂 `:746` `routed_db` → `:754` `reclaim_abandoned_implicit_transactions` → `:763` `begin` → `:769` `implicit_tx_guard`，无闸门；`AttachRoute`（`:64`）公开结构与 `dbs_snapshot()` 构成跨句柄共享面——与 design D13 / 005 Risks 定位逐点一致。
 - 复现未执行：构造需 lib 跨句柄共享附加 Arc；依据为代码路径论证（穷举 + 走读），无运行复现输出。
-- 关联条目：ISS58（`.agents/issues/ISS58-call-write-row-missing-participant-write-gate.md`，Status: open）——同族同机制、入口不同，互相关联。
+- 关联条目：ISS58（`.agents/issues/ISS58-call-write-row-missing-participant-write-gate.md`，Status: closed）——同族同机制、入口不同，互相关联。

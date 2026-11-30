@@ -1,6 +1,6 @@
 # CALL 处理器经 `OperationContext::write_row` 写附加库不取参与库写闸门——CALL 写入与路由语句写入在附加文件上无互斥，单写者不变量在附加库参与事务路径缺失
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-30
 - Source: act 于 MS62 change 002 Cycle 执行中发现（2026-11-30，提交 `1967454` 的 Act Response「Experience Candidates › Issue 候选」段；act 按规则只报告不登记，本条登记按用户 goal 指令授权，M23 常设规则）；缺陷形态归属本 change Iteration 001 的 backup 窗口面引入（002 单写者守卫只覆盖路由语句写路径、未触碰 `write_row`）
 - Environment: Linux x86_64（WSL2）。证据代码 revision：MS62 change 分支 `changes/ms62-quiesced-backup-and-single-writer-guard` 提交 `1967454`（本文登记时读码复核所在 worktree HEAD；缺陷形态自 Iteration 001 已存在）
@@ -26,6 +26,8 @@ None。缺陷未爆发到运行故障——由 002 Cycle 执行中（2026-11-30�
 ## 处置
 
 scheduled → 活跃 change ms62-quiesced-backup-and-single-writer-guard 增补 Iteration 解决（用户 goal 指令「遗留的几个问题全部在这轮工作进行解决」+ M23 常设规则；2026-11-30）。修复口径（act 判定）：在 `write_row` 为附加库参与事务增加参与库写闸门机制点，与路由路径同型——预算等待取得、登记持至事务终结、组路径释放遍历覆盖；路由语句写路径既有闸门行为不变。关闭由 recorder 按用户指令执行。
+
+fixed → ms62-quiesced-backup-and-single-writer-guard 增补 Iteration 005 交付（2026-11-30，提交 `306c70f` T13：`OperationContext::write_row` 参与库写闸门——预算等待取得、登记持至事务终结，CALL 放弃自愈触发点补全；005 轮 Review Result accepted `07afd10`；单写者守卫测试族扩展 `call_attached_write_excludes_routed_in_tx_writer`、`abandoned_call_participant_gate_self_heals_on_next_call` 等，受影响批 5 目标 44/0 + lib 566/0/1）。change 已收尾归档，全文在 git 历史（merge `c728302` 谱系）。Status: open → closed（2026-11-30，用户 goal 指令授权关闭，登记与修复授权同源——中途 ISS 规则 goal 指令 + M23）。
 
 ## 证据
 
