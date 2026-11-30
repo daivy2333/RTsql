@@ -168,3 +168,51 @@ None——失败属本 change 范围内测试适配遗漏（非范围外实质�
 2. 修复落地后续跑：B03 整批 → B04–B16 → 覆盖对账 / 总数对账 / 差额归因 → 场景表全量当轮映射 → Act Response 覆盖为包含原实施与修复的完整当前状态后改 `reported`。
 3. B00–B02 结论沿用依据：修复仅触及 `tests/checkpoint_skip_test.rs`，不属 B00（lib+bins）、B01、B02 任何目标；若 rework 触碰其他文件，重跑面由 Plan/Review 裁定。
 4. 阻塞解除前不进行：change 收尾、SNAPSHOT 正文刷新、ISS 条目翻转/关闭。
+
+## Plan Review
+
+- Review Result: rework-required
+
+**Findings**
+
+独立检查（代码、diff、产物当次核实，检查时 HEAD=`d7da375`；不以上方 Act Response 自检代替）：
+
+1. **提交一致性 ✓**：`git show --stat d7da375` 唯一写入 = 本 Cycle 文件（+83 行）；`git status --short` 洁净；`git diff --stat fd6bb7b..HEAD -- src tests` 与「实际改动」声明（src/tests 零改动）一致。
+2. **B03 失败与归因链核实成立（阻塞 Acceptance）**：四个失败用例失败点（:102/:178/:245/:327）= 恰好四个 `stamp_sentinel_site` 调用点（:97/:174/:242/:323）之后首次 `Database::open`；`stamp_sentinel_site`（tests/checkpoint_skip_test.rs:39–46）第 5 参 `None`；`src/wal/checkpoint.rs:50–52` `pair_anchor` 注释「`None` = v1 库——位点保持 24B 明文」；打开路径 `validate_wal_pair`（src/database.rs:113）于 :164 判 `loaded.pair_anchor != Some(anchor)`、:166 点名报错，锚来源 = `FileStorage::pair_anchor()`（src/storage/file_storage.rs:660–667，v2 = 头盐）。机制链（v1 位点对 v2 库被 D4 拒绝）与 Act 归因逐环一致；产品行为即 design D3/D4 设计面（`wal_pair_integrity_test::foreign_checkpoint_site_rejected_at_open` 同面锁定），缺陷在测试哨兵未随 v2 携锚。
+3. **偏差分类复核：Plan 遗漏成立**——六个实施轮 Cycle 产物 grep `checkpoint_skip` 仅命中 000 轮「外部测试调用点补 `None`（机械）」登记行（000-initial.md:141），该目标不在任何已接受轮受影响回归集；000 轮对该文件 diff = 单行补参（`git diff fd6bb7b..HEAD -- tests/checkpoint_skip_test.rs` 实测 `2 +-`）。Plan 在 Investigation Facts 3 已将该文件列为修改面，却未纳入任何轮次验证、未在收尾批前预跑——遗漏在 Plan，非 Act 偏离（Act 无代码任务、按 Preserve/Stop-when 冻结下游并停止，处置合规）、非现状变化、非新证据。
+4. **B00–B02 沿用论证核实成立**：`ls tests/*.rs | sort | cat -n` 当次复核 = 186 文件、行 23 = `checkpoint_skip_test.rs` ∈ B03；B01 = 行 1–11、B02 = 行 12–22、B00 = `--lib --bins`——修复若仅触及该文件则不触及任何已跑批次目标。恢复条件 3「若 rework 触碰其他文件，重跑面由 Plan/Review 裁定」由后继 Cycle 的 Preserve/Forbidden 落实（仅此文件可改，越界即 Stop）。
+5. **同面隐患排查（本次 Review 新增检查）**：`checkpoint_test.rs`（:15/:50）与 `recovery_test.rs`（:78）同样传 `None`，但两文件均无 `Database::open` 调用，`None` 位点不被任何打开校验消费（`checkpoint_test` 于 000 轮已跑 GREEN）——非缺陷，不扩修复面（后继 Cycle Forbidden 已载明）。
+6. **非阻塞 Minor finding 一项**：`src/storage/file_header.rs:10/:47/:112` 残留 v1「明文库盐全 0」注释表述，与 v2 规则（:23–24/:71–84/:168–179 及 :207–210 测试断言非零）不一致——纯注释过时，行为面由 `decode` 与既有测试权威承载；不阻塞、不在本 change 处置（Preserve 产品代码零改动），已登记于后继 Cycle Risks and Notes 供后续轻量文档路径参考。
+7. **Act Response 其余声明核对一致**：批次表计数与规划参考数一致（N=186、17 批、B00 lib 566/0/1 与 002/005/006 基线一致）；失败处置三轮纪律合规（单用例复核 + 整批一次复核并注明首跑失败，临时目录各异排除环境残留）；沿用项两项只读核查、SNAPSHOT 交接登记、结构自检四项在案且与材料相符；Experience Candidates `None` 合理（失败属 change 范围内测试适配遗漏，处置归 Plan rework）；Gate 4 BLOCK 记载属实（Gate 1/2 通过、Gate 3 不适用、Stop-when 命中）。
+8. **恢复条件合理性核实**：act 建议路径（rework Cycle + 单文件携锚修复 + B03 从头整批重跑 + B04–B16 依序 + B00–B02 沿用 + 三项对账 + 场景表 + 自检 → `reported`）与规则裁定一致，采纳并落实为本 Review 的后继产物；修复后 GREEN 即可续跑，无需重跑任何已 GREEN 批次。
+
+**Acceptance Gaps**
+
+- A25 判据①：B03 4 failed（`checkpoint_skip_test` 四用例确定性失败，三轮同点同数）+ B04–B16 未启动——「每一批各自 0 failed」不满足。
+- A25 判据②：覆盖对账（missing/extra/duplicate）未开始。
+- A25 判据③：总数对账与差额逐文件归因未开始。
+- A25 判据④：收尾场景表当轮面仅 `backup_cli_test`（6/0，B01）与 `backup_test`（5/0，B01）可主张，其余映射目标未执行到。
+- 判据⑤（SNAPSHOT 交接登记）与判据⑥（结构自检四项）已在案成立，不构成 gap。
+
+**Evidence**
+
+- `git show --stat d7da375`（唯一文件 = 本 Cycle 文件）；`git status --short`（洁净）。
+- `tests/checkpoint_skip_test.rs` :39–46/:97/:174/:242/:323/:102/:178/:245/:327 当次读取；`src/wal/checkpoint.rs` :50–52/:308–335；`src/database.rs` :113–170（:166 报错行）；`src/storage/file_storage.rs` :660–667；`src/storage/file_header.rs` 全文（v2 盐规则 + 残留注释核实）。
+- `git diff fd6bb7b..HEAD -- tests/checkpoint_skip_test.rs`（单行补参）；六轮 Cycle 产物 grep `checkpoint_skip`（仅 000 登记行 141）；`ls tests/*.rs | sort | cat -n`（186、行 23、批次切分复核）。
+- 三轮失败计数与命令：沿用本 Cycle Act Response（覆盖未变化，检查时 HEAD 未变）。
+
+**Follow-up Decision**
+
+创建 rework Cycle 而非当前 Cycle 修复：修复必须修改 `tests/checkpoint_skip_test.rs`——命中本 Cycle Preserve（src/tests 零修改）与 Stop-when（「发现需要修改 `src/` 或 `tests/` 才能通过的失败 → 停止，返回 Plan」）；T12 Task Definition 无测试代码修复的执行依据，Act 需要新的 repair item（T12-R1）、新的 Current-State Evidence（携锚 API 与 v2 头盐布局事实）与重新通过的 Gate 2——符合 iteration-planning › Review 分类「Plan 遗漏需要新的 Current-State Evidence、repair item 或 Gate 2 → rework-required」。目标、范围、依赖、验证方式与验收边界相对 Iteration 004 均不变（修复服务于既有 A25），Iteration Map 不修改、不产生新 Iteration。「保持 `pending` 续跑当前 Cycle」不适用（Act Response 已 `blocked`，且修复超出当前执行依据的变更范围）；`replan-required` 不适用（无验收边界或验证方式变化）。已创建 `iterations/004-final-regression/001-rework.md`（Plan Context `Status: ready`，Gate 2 PASS；T12-R1 + 全量续跑 + 三项对账 + 场景表全量映射 + 结构自检四项，完成形态 = 其 Act Response `Status: reported`）。
+
+**Iteration Plan Update**
+
+（省略——rework 不修改 Iteration Plan。）
+
+**Next Cycle**
+
+`iterations/004-final-regression/001-rework.md`（同 Iteration 目录 rework 本地编号；Gate 2 已通过，`Status: ready`，可交 act 执行 T12-R1 与全量续跑）。
+
+**Next Iteration**
+
+None——Iteration 004 未完成（后继 Cycle 待执行），且 004 为 Map 最后一个 Iteration；本 Iteration 的完成判定随其 Cycle `Review Result: accepted` 作出。
