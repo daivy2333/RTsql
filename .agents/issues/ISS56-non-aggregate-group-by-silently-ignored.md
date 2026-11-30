@@ -1,6 +1,6 @@
 # 非聚合查询的 GROUP BY 子句被静默忽略
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-29
 - Source: plan Review 于 MS61 change 执行中发现（2026-11-29，design D9 相邻观察 / Iteration 004 Risks and Notes，实测代码 revision `3cce00b`，只报告未登记）；本条按用户 goal 指令授权登记（M23）
 - Environment: Linux x86_64（WSL2）。证据两处：① MS61 change 分支 `changes/ms61-sql-declarations-and-system-tables` 提交 `3cce00b` 的代码——plan Review 定向 CLI 实测，记录于该分支提交 `2c6b892`；② master 复核用 release 二进制 `target/release/rtsql`（构建于 2026-11-29 14:52，早于 16:27 的 `e1663c0`——该提交为 ms60 CALL 面，GROUP BY 面所在分支条件 `query.rs:2468` 与非聚合臂 `:2834` 在 master HEAD `8a5d0fd` 读码复核未变）
@@ -35,9 +35,13 @@
 
 None。没有故障现场，缺陷由 MS61 Plan Review 调查 ISS54 增补 Iteration 时的相邻面定向探测发现。
 
+2026-11-30 修复收尾：缺陷经 change `ms61-sql-declarations-and-system-tables` 增补 Iteration 006 T10 修复（经用户中途 ISS 规则：goal 指令 + M23）——非聚合查询带 `GROUP BY` 计划期点名拒绝（42601，聚合 GROUP BY 既有面零回归，守卫与 Iteration 004 同点共存）；交付提交 `36aab42`，Review Result accepted（`9735bd6`）。
+
 ## 处置
 
 scheduled → 活跃 change ms61-sql-declarations-and-system-tables 增补 Iteration 解决（用户 goal 指令授权「中途发现的 iss 登记后在当前 change 增补 iter 解决」，M23 常设规则；2026-11-29）。预期行为口径：正确分组执行或点名拒绝，不得静默忽略；与 ISS54（Iteration 004）同成因面，是否并轮实施由 change 计划裁量。
+
+2026-11-30 关闭（用户 goal 指令，autopilot 派发 experience-recorder 执行）：修复由 change `ms61-sql-declarations-and-system-tables` 经用户中途 ISS 规则（goal 指令 + M23）以增补 Iteration 006 交付并收尾——Review Result accepted（`9735bd6`），First Test `tests/aggregate_test.rs::group_by_without_aggregates_is_named_rejected` 在收尾全量回归（Iteration 003：17 批 2800/0/3 + one-shot CLI 端到端 S1–S29）GREEN，MS61 Status: completed（2026-11-30），change 已归档，全文在合并提交 `5713803` 第二父血统（`5713803^2^` = `27bf8df`）。处置指针：fixed → ms61-sql-declarations-and-system-tables（Iteration 006）。
 
 ## 证据
 

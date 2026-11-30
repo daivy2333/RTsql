@@ -1,6 +1,6 @@
 # 非聚合查询的 HAVING 子句被静默忽略
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-29
 - Source: Plan Review：MS61 change Iteration 000 Cycle-1 Review Findings 4（范围外实质缺陷 Issue 候选，只报告不登记）；plan Review 于 MS61 change 执行中发现（2026-11-29，`b3de310` 定向 CLI 实测），本条按用户 goal 指令授权登记（M23）
 - Environment: Linux x86_64（WSL2）。证据两处：① MS61 change 分支 `changes/ms61-sql-declarations-and-system-tables` 提交 `b3de310` 的代码，`target/debug/rtsql`（change worktree 内，库 `:memory:`，多语句一次调用）；② master 复核用 release 二进制 `target/release/rtsql`（构建于 2026-11-29 14:52，早于当日 16:27 的 `e1663c0`——该提交只触及 CALL 面，HAVING 面所在分支条件 `query.rs:2468` 与消费点 `:2725-2733` 在 master HEAD `175072c` 读码复核未变）
@@ -33,9 +33,13 @@
 
 None。没有故障现场，缺陷由 MS61 Plan Review 的定向 CLI 探测发现。
 
+2026-11-30 修复收尾：缺陷经 change `ms61-sql-declarations-and-system-tables` 增补 Iteration 004 T8 修复（经用户中途 ISS 规则：goal 指令 + M23）——非聚合查询带 `HAVING` 计划期点名拒绝（42601，聚合 HAVING 既有面零回归）；交付提交 `3d4f49d`，Review Result accepted（`eddf506`）。
+
 ## 处置
 
 scheduled → 活跃 change ms61-sql-declarations-and-system-tables 增补 Iteration 解决（用户 goal 指令授权「中途发现的 iss 登记后在当前 change 增补 iter 解决」，M23 常设规则；2026-11-29）。预期行为口径：点名拒绝或正确执行，不得静默忽略。
+
+2026-11-30 关闭（用户 goal 指令，autopilot 派发 experience-recorder 执行）：修复由 change `ms61-sql-declarations-and-system-tables` 经用户中途 ISS 规则（goal 指令 + M23）以增补 Iteration 004 交付并收尾——Review Result accepted（`eddf506`），First Test `tests/aggregate_test.rs::having_without_aggregates_is_named_rejected` 在收尾全量回归（Iteration 003：17 批 2800/0/3 + one-shot CLI 端到端 S1–S29）GREEN，MS61 Status: completed（2026-11-30），change 已归档，全文在合并提交 `5713803` 第二父血统（`5713803^2^` = `27bf8df`）。处置指针：fixed → ms61-sql-declarations-and-system-tables（Iteration 004）。
 
 ## 证据
 

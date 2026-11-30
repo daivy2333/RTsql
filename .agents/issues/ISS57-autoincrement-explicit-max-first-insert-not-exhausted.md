@@ -1,6 +1,6 @@
 # AUTOINCREMENT 计数器在「显式 i64::MAX 为首个显式插入」时未置耗尽，后续分配错误复用派生值写行
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-29
 - Source: MS61 change Iteration 003 收尾全量回归的 S23 端到端场景行发现（2026-11-29，提交 `bb025ab` Act Response 阻塞交接「S23 失败（阻塞）」段 + Experience Candidates）；缺陷归属该 change Iteration 001 交付面（design D7 计数器，交付提交 `c47d5ed`），非历史遗留；登记按用户 goal 指令授权（M23 常设规则）
 - Environment: Linux x86_64（WSL2）。证据代码 revision：MS61 change 分支 `changes/ms61-sql-declarations-and-system-tables` 提交 `bb025ab`（本文登记时读码复核所在 HEAD；缺陷自 Iteration 001 交付 `c47d5ed` 起存在）；CLI 实测入口 `target/debug/rtsql`（文件库会话与 `:memory:` one-shot 双形态）
@@ -33,9 +33,13 @@
 
 None。缺陷未爆发到在用库现场（AUTOINCREMENT 为 MS61 新增功能面，无在用库）；由 Iteration 003 收尾全量验证的端到端场景表（S23 行）确定性抓获，两次复现结果一致。检测：Iteration 003 Cycle 000 T7-b（2026-11-29，提交 `bb025ab`）；处置按 goal G2 路径（登记 → 活跃 change 增补 Iteration）。
 
+2026-11-30 修复收尾：缺陷经 change `ms61-sql-declarations-and-system-tables` 增补 Iteration 007 T11 修复（经用户中途 ISS 规则：goal 指令 + M23）——`auto_increment_advance` Unseeded 回落分支 `explicit + 1` 溢出置 `Exhausted`，其后分配点名 `AUTOINCREMENT counter overflow`、语句零副作用、reopen 同点名（重启分叉消除）；交付提交 `3dae56d`，Review Result accepted（`998fb20`），S23 行修复后重跑通过（阻塞恢复 `f547ca7`，终审 `cf65bc7`）。
+
 ## 处置
 
 scheduled → 活跃 change ms61-sql-declarations-and-system-tables 增补 Iteration 解决（用户 goal 指令「对中途发现的 iss 登记后在当前 change 增补 iter 解决」+ M23 常设规则；2026-11-29）。修复口径：`auto_increment_advance` Unseeded 回落分支落实 doc 意图——`explicit + 1` 溢出置 `Exhausted`；分配成功路径、Ready 既有通路（MAX-1→MAX→再分配报错）与推导函数不变。计划 Iteration：007（ISS57 增补，change `tasks.md` Iteration Map 载明；修复后重跑 S23 行与受影响回归批）。关闭由 recorder 按用户指令执行。
+
+2026-11-30 关闭（用户 goal 指令，autopilot 派发 experience-recorder 执行）：修复由 change `ms61-sql-declarations-and-system-tables` 经用户中途 ISS 规则（goal 指令 + M23）以增补 Iteration 007 交付并收尾——Review Result accepted（`998fb20`），First Test `tests/auto_increment_test.rs::explicit_max_first_insert_exhausts_counter` GREEN（单元批 7/0），CLI 面由 S23 行修复后重跑通过（`f547ca7`，终审 `cf65bc7`），受影响回归批 lib 560/0/1 + auto_increment 7/0 + executor 39/0 + upsert 33/0；MS61 Status: completed（2026-11-30），change 已归档，全文在合并提交 `5713803` 第二父血统（`5713803^2^` = `27bf8df`）。处置指针：fixed → ms61-sql-declarations-and-system-tables（Iteration 007）。
 
 ## 证据
 

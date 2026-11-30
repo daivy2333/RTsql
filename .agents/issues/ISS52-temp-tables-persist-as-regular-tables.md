@@ -1,6 +1,6 @@
 # TEMP 与 TEMPORARY 被忽略，临时表按普通表持久化
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-29
 - Source: 外部证据：2026-11-29 用户指令（「iss也可以建立」）。证据来自同日登记 I101–I113 时核对依据的命令行实测
 - Environment: Linux x86_64（WSL2），master，revision `7678ad8`；one-shot CLI 的 release 二进制 `target/release/rtsql`（构建于 2026-11-29 14:52，源码介于 `ede3304` 与 `7678ad8` 之间；`src/parser/planner/ddl_dml.rs` 此后未变）；`/tmp` 下的一次性文件库，实验后已删除
@@ -29,9 +29,13 @@
 
 None。没有故障现场，缺陷由命令行探测发现。
 
+2026-11-30 修复收尾：缺陷经 change `ms61-sql-declarations-and-system-tables` Iteration 000 T3 修复——`TEMP`/`TEMPORARY` 建表计划期点名拒绝且零持久化（`TEMP VIEW` 既有拒绝不变）；交付提交 `3cce00b`（含 rework 轮），Review Result 终态 accepted（`2c6b892`）。
+
 ## 处置
 
 未处置。在临时表实现（I111）之前，`TEMP` 与 `TEMPORARY` 应点名拒绝，与 `TEMPORARY VIEW` 的现行处理一致。
+
+2026-11-30 关闭（用户 goal 指令，autopilot 派发 experience-recorder 执行）：修复由 change `ms61-sql-declarations-and-system-tables` 交付并收尾——Iteration 000（含 001-rework 返工轮）Review Result 终态 accepted（`2c6b892`），First Test 在收尾全量回归（Iteration 003：17 批 2800/0/3 + one-shot CLI 端到端 S1–S29）GREEN，MS61 Status: completed（2026-11-30），change 已归档，全文在合并提交 `5713803` 第二父血统（`5713803^2^` = `27bf8df`）。处置指针：fixed → ms61-sql-declarations-and-system-tables（Iteration 000）。
 
 ## 证据
 

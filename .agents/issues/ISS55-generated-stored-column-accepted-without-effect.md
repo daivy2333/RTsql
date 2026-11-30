@@ -1,6 +1,6 @@
 # GENERATED ALWAYS AS (expr) STORED 计算列被静默接受为普通列
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-29
 - Source: act 于 MS61 change 001-rework Cycle 执行中发现（2026-11-29，提交 `3cce00b` 的 Act Response「Experience Candidates」范围外缺陷候选）；本条按用户 goal 指令授权登记（M23）
 - Environment: Linux x86_64（WSL2）。证据两处：① MS61 change 分支 `changes/ms61-sql-declarations-and-system-tables` 提交 `3cce00b` 的代码，act 当会话 `target/debug/rtsql`（change worktree 内，库 `:memory:`）CLI 实测；② master 复核用 release 二进制 `target/release/rtsql`（构建于 2026-11-29 14:52，源码介于 `ede3304` 与 `7678ad8` 之间；master HEAD `b1dfe1e` 此后仅 docs 提交，`src/parser/planner/ddl_dml.rs` 未变），库为 `:memory:`
@@ -33,9 +33,13 @@
 
 None。没有故障现场，缺陷由 MS61 change 001-rework Cycle 的 act CLI 实测发现。
 
+2026-11-30 修复收尾：缺陷经 change `ms61-sql-declarations-and-system-tables` 增补 Iteration 005 T9 修复（经用户中途 ISS 规则：goal 指令 + M23）——GENERATED 计算列族计划期点名拒绝（覆盖 `GENERATED ALWAYS AS (expr) STORED` 等形态）；交付提交 `7d850c9`，Review Result accepted（`bfc10cb`）。
+
 ## 处置
 
 scheduled → 活跃 change ms61-sql-declarations-and-system-tables 增补 Iteration 解决（用户 goal 指令授权「中途发现的 iss 登记后在当前 change 增补 iter 解决」，M23 常设规则；2026-11-29）。预期行为口径：计算列生效或点名拒绝，不得静默接受不生效。
+
+2026-11-30 关闭（用户 goal 指令，autopilot 派发 experience-recorder 执行）：修复由 change `ms61-sql-declarations-and-system-tables` 经用户中途 ISS 规则（goal 指令 + M23）以增补 Iteration 005 交付并收尾——Review Result accepted（`bfc10cb`），First Test `tests/planner_test.rs::generated_computed_column_is_named_rejected` 在收尾全量回归（Iteration 003：17 批 2800/0/3 + one-shot CLI 端到端 S1–S29）GREEN，MS61 Status: completed（2026-11-30），change 已归档，全文在合并提交 `5713803` 第二父血统（`5713803^2^` = `27bf8df`）。处置指针：fixed → ms61-sql-declarations-and-system-tables（Iteration 005）。
 
 ## 证据
 

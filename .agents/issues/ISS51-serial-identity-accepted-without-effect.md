@@ -1,6 +1,6 @@
 # SERIAL 与 IDENTITY 声明被接受但不生效
 
-- Status: open
+- Status: closed
 - Filed: 2026-11-29
 - Source: 外部证据：2026-11-29 用户指令（「iss也可以建立」）。证据来自同日登记 I101–I113 时核对依据的命令行实测
 - Environment: Linux x86_64（WSL2），master，revision `7678ad8`；one-shot CLI 的 release 二进制 `target/release/rtsql`（构建于 2026-11-29 14:52，源码介于 `ede3304` 与 `7678ad8` 之间；`src/parser/planner/ddl_dml.rs` 此后未变）；库为 `:memory:`
@@ -34,9 +34,13 @@
 
 None。没有故障现场，缺陷由命令行探测发现。
 
+2026-11-30 修复收尾：缺陷经 change `ms61-sql-declarations-and-system-tables` Iteration 000 T2 修复——`SERIAL` 与 `GENERATED ALWAYS/BY DEFAULT AS IDENTITY` 计划期点名拒绝（0A000）；交付提交 `3cce00b`（含 rework 轮），Review Result 终态 accepted（`2c6b892`）。
+
 ## 处置
 
 未处置，需要用户决定。在自增实现（I105）之前，两种声明应点名拒绝，与 `AUTOINCREMENT` 的现行处理一致。把 `SERIAL` 改为映射成 INT 只能修正列类型，仍然没有自增。
+
+2026-11-30 关闭（用户 goal 指令，autopilot 派发 experience-recorder 执行）：修复由 change `ms61-sql-declarations-and-system-tables` 交付并收尾——Iteration 000（含 001-rework 返工轮）Review Result 终态 accepted（`2c6b892`），First Test 在收尾全量回归（Iteration 003：17 批 2800/0/3 + one-shot CLI 端到端 S1–S29）GREEN，MS61 Status: completed（2026-11-30），change 已归档，全文在合并提交 `5713803` 第二父血统（`5713803^2^` = `27bf8df`）。处置指针：fixed → ms61-sql-declarations-and-system-tables（Iteration 000）。
 
 ## 证据
 
