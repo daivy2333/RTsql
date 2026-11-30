@@ -228,3 +228,52 @@ None（本 Cycle 无 change 范围外实质缺陷发现；Issue 候选无）。
 **未解决问题**
 
 None（A25 判据①②③④全部满足：判据①四流按现状文本 GREEN；②危害面回归 GREEN 零改动；③全量 17 批 0 failed + 三项对账齐全；④场景表全部当轮映射含 S22 探针 PASS、R8 沿用成立、登记在案、结构自检四项通过）。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+独立检查（不以 Act 自检代替；本节证据全部为 HEAD=`b87e137` 当次只读实测或对该提交 diff 的核对；工作区洁净复核成立）：
+
+1. **diff 逐行核对一致**：`b87e137` 恰 4 文件（database.rs +69/pipeline.rs +23/group.rs +7 + 本 Cycle 文件），与 Act Response 逐行吻合；`git diff cb77b58 --stat -- tests/` 输出为空（零文件）——预期台账 E1–E14「文本零改动」独立确认；`tests/`、`Cargo.toml` 零 diff。
+2. **RwLock 精化语义逐点核对（读现行代码）**：
+   - 独占类：`backup_to` :1675 `.write()`；登记三点 `pipeline.rs` :1548/:1576/:2977 均经 `acquire_write_gate`（`write_owned`）——与 D15 类别分派六点清单逐点一致；独占/共享两原语（:1831-1855 vs :1857-1880）的 `DatabaseLocked` 文案、`sqlstate: None`、`Some(0)` timeout 通道逐字节一致（当场对照）。`write_gate` 字段全仓恰好三处触点（write/write_owned/read_owned），无 Mutex 时代残留调用面（`OwnedMutexGuard`/`lock_owned` 零命中；其余 Mutex 属 row_lock/WAL 门/索引等无关结构）。
+   - 共享类：叶 :509 与 DML 臂 :785 均经 `acquire_write_gate_shared`（`read_owned`）；`ptr_eq` 主库回落分支结构零改动，注释精确化（写优先 RwLock 下无条件再取读将自锁——待决写者卡死后续读者、写者等本语句读持有）与 D14 契约一致；InsertSelect `WriteGatePolicy::Held` 递归零改动（pipeline.rs diff 仅 :501-513/:768-785 两块）。
+   - 危害防护论证闭合：T8 显式事务对 = 登记独占 × 登记独占（写写互斥保留）；A12 auto-commit × 登记独占 = 共享×独占，等待/点名/rollback 释放关系不变（`auto_commit_write_times_out_while_tx_holds_gate` 测试体抽验 + GREEN）；A19–A24/S25 参与登记独占 vs 语句共享的互斥两向、放弃自愈、零残留、读不受阻与改前逐点等价；S5/S6 备份窗口独占与排序由写优先公平支撑、固定 20 轮即时 policing。注册表迁移（`OwnedRwLockWriteGuard`）后 `tx_write_gate_held`（防重入判定）/`register_tx_write_gate`（`or_insert` 幂等）/`release_tx_write_gate`（remove 即释放）对外语义零变化（:1888-1901 当场核对）。
+3. **T12-R5 幂等与编排零改动**：`abort_member` 内 `member.db.release_tx_write_gate(member.tx_id)` 位于 `abort_by_id` 之前（group.rs :162 一带），注册表 remove 不存在键为 no-op；`Database::rollback` 组分流 :1395 先行 `release_tx_write_guards_for` → 双释放幂等无害（reclaim_implicit_tx :1266 既有第三终结路径不受影响）。`git diff cb77b58..HEAD -- src/` 中 commit_dispatch/rollback/reclaim/`PreparePhaseGuard`/`unwind_members`/`unregister_pending_group`/`abort_by_id` 全部零命中——unwind 编排零改动独立确认，spawn/时序/清册未触碰。
+4. **四流转绿机制链核验（测试体抽验 + 代码双证）**：flow1/2 = 停锚 DDL 语句级共享持有 × 后发 DDL 共享获取 = 读读并发，MS40 窄化等待锚与 ISS29 拒绝面可达；flow3 = 登记独占泄漏 → `abort_member` 释放 → 参与者后续语句共享叶即时获取（`s5_cancel_before_decision` :540-575 抽验吻合）；flow4 = 共享×共享不串行 → B 完成时 A 仍活跃（`concurrent_statement_does_not_abort_other_statement_tx` :283-325 抽验吻合）。共享类恢复进程内既有多写者形状（MS33/34 前提），非新并发面。
+5. **全量重跑合规与对账质量**：修复触及并发与生命周期原语（database.rs 闸门原语 + pipeline.rs 全部写语句共享叶路径 + group.rs 组协议）→ 父 Cycle 全部批级 GREEN 的被覆盖代码在其后变化（公共规则 › 验证 异常定向审计第 2 条）→ 17 批无沿用重跑合规；D11 全量档预算在案（两级情形论证延续）。批次算术复核：B01–B16 passed 合计 2278、+B00 566 = 2844，ignored 3 = lib 1（基线）+ cli_test 2（既有 ignore 校准/诊断基线），归因在案；覆盖对账 186 = 66（B01–B06 各 11）+ 120（B07–B16 各 12）文件行，missing/extra/duplicate 0；总数双口径 188 目标 = 188 摘要行一致。
+6. **受影响前序裁定落档核对**：design D8/D13/D14 修订注记在案（2026-11-30，D15 裁定——登记独占/语句共享归属、释放面四族扩五族、A22/A23 面保持）；proposal R9 注记与场景缺口声明第 3 条形态改判记录在案（授权依据 = 原条「复现结果可推翻」）；D15 判据两侧论证与五备选方案否决理由完整。SNAPSHOT 交接登记经 D15 核对表述仍准确（写事务 = 登记独占，排队互斥表述不变）——核对成立。
+
+**偏差分类**：无新增实质偏差。Plan 错误一处（**Minor，不阻塞**）：Plan Context Verification 5 括注「`test result:` 摘要行口径（17 批中 B00 产 2 行、余 16 批各 1 行 = 18 行）」算式有误——cargo 每测试二进制各产 1 行摘要，正确口径 = B00 2 行 + 66 + 120 = 188 行；Act Response 实际对账按正确口径执行且与目标数口径一致（188 = 188），验收要求「两个口径都写明」已满足。Plan Context 不可改写，本条记录勘误，不影响任何结论。Act 无偏离：diff 严格限于 Targets（API 双方法 = D15 预声明非实质选择，两处注释同步位于「相关注释」声明面且内容为 stale 原语名与自锁机理精确化）；RED 沿用依据当次复核成立（`cb77b58..51181f3` src/tests 为空）；Forbidden 零触碰。
+
+**Acceptance Gaps**
+
+无——A25 四判据当轮全部满足并经独立核对：①17 批 0 failed + 批次表 + 覆盖对账 0/0/0 + 总数双口径 + 差额归因（Act Response 验证 4/5，算术复核成立）；②收尾场景表全部当轮映射 + S22 当轮人工两态探针 PASS（一句话记录在案）+ R8 README 沿用核查成立（`git diff 1967454..HEAD -- README.md README.zh-CN.md` 当次复测为空）；③SNAPSHOT 刷新交接登记在案且经 D15 核对准确；④change 结构自检四项通过（与本次全仓 grep 核对一致：六实施轮 accepted + 004 链四 Cycle 文件齐全、状态一致）。父 Cycle 已核可内容（000/001/002-rework 的 T12-R1/R2/R3、演进面适配、判类）按前序 accepted 链不重复展开。
+
+**Evidence**
+
+- 沿用（来源 = 本 Cycle Act Response `Status: reported`，覆盖未失效——HEAD 即其工作现场且工作区洁净）：单目标 GREEN（ddl 11/0、cancel 9/0、group 10/0，RED 沿用依据成立）；危害面回归（guard 18/0、backup 5/0、lib 566/0/1）；全量 17 批 2844/0/3（188 目标对账一致）；S22 两态探针 PASS；R8 沿用核查。
+- 本 Review 当次独立实测（只读）：`b87e137` 完整 diff（4 文件）；`git diff cb77b58 --stat -- tests/`（空）；`git diff cb77b58..HEAD -- src/` 释放/编排结构零命中清单；src/database.rs :1675/:1831-1880/:1888-1901/:1255-1270/:1389-1395 与全仓 `write_gate.`/`OwnedMutexGuard` 触点清单；src/pipeline.rs :509/:785/:1548/:1576/:2977；src/transaction/group.rs :145-173；tests/statement_cancellation_test.rs :283-325、tests/group_commit_protocol_test.rs :540-575、tests/single_writer_guard_test.rs :255-300；design D8/D13/D14/D15 及注记、proposal R9 与场景缺口注记、tasks.md 任务表/Iteration Map/RTM、十 Cycle 文件 Review Result/Status 全量 grep；`git diff 1967454..HEAD -- README*` 为空。
+
+**Follow-up Decision**
+
+无遗留修复——A25 闭合，D15 两侧判据（守卫危害防护合同 + 既有协议合同）经代码级核对与当轮 GREEN 双重成立，不需要当前 Cycle 修复，不需要 rework/replan Cycle。三次失败核对：A25 判据①三轮失败面性质各异（演进面 4 用例 → 演进面 2 用例 → 协议冲突 4 处），反思义务已由 002-rework 阻塞裁定的设计层重裁定（D15）履行；本 Cycle 修复转绿，不触发第四次同类 Cycle，亦无终止情形。Minor finding（Plan Context 摘要行算式勘误）不阻塞、无需修复动作。无 change 范围外实质缺陷——Issue 候选 None。
+
+**Iteration Plan Update**
+
+无——Iteration Map（七 Iteration）与 A25 验收边界自始不变；rework 链只完成既有 Acceptance。
+
+**Next Cycle**
+
+None。
+
+**Next Iteration**
+
+None——Iteration 004 于本 Review `accepted` 后完成。change 全部 Iteration 完成：000-wal-pair-integrity / 001-quiesced-backup / 002-single-writer-guard / 003-legacy-closure / 004-final-regression（含 000-initial、001-rework、002-rework、003-rework 链）/ 005-iss58-call-participant-write-gate / 006-iss59-autocommit-routed-dml-target-gate。全部任务 T1–T14 完成（R13 收尾验证与交接由本 Cycle Act Response 批次表与三项对账承载，RTM 全行有 task 或注记映射，无 Missing）。满足 docs-maintainer 收尾条件：最终 Review Result = accepted + SNAPSHOT 刷新交接登记清单完整在案（条目三项：ISS44 翻转 closed / ISS58 关闭 / ISS59 关闭；事实面四项：v2 文件族配对身份与打开拒绝面、`rtsql backup` 入口与自带验证、单写者守卫合同、附加库写闸门两形态）。
+
+**未确认问题和用户需决定的内容**
+
+None——收尾（SNAPSHOT 刷新、ISS 条目翻转、change 目录归档 merge）由 docs-maintainer 按职责执行。
