@@ -104,10 +104,12 @@ impl UpsertExecutor {
         }
     }
 
-    /// 前置门：日期族强制解析 → FLOAT 列整数值无损升格 → NOT NULL → PK 键位
-    /// 类型门。顺序与文本与 `InsertExecutor` 逐项一致（既有错误面优先级由此
-    /// 结构性保持）。
-    fn prepare_row(&self, row_values: &[Value]) -> Result<Vec<Value>> {
+    /// 前置门：日期族强制解析 → FLOAT 列整数值无损升格 → AUTOINCREMENT 分配
+    /// 臂 → NOT NULL → PK 键位类型门。顺序与文本与 `InsertExecutor` 逐项一致
+    /// （既有错误面优先级由此结构性保持）。分配臂（MS61 Iteration 001 T5-c）
+    /// 在 DECIMAL/BLOB coerce 之后、NOT NULL 门之前——分配先于仲裁与任何
+    /// 写入，NULL 主键位按分配值替换，显式 Int 推进计数器。
+    async fn prepare_row(&self, row_values: &[Value]) -> Result<Vec<Value>> {
         let mut coerced: Vec<Value> = row_values
             .iter()
             .zip(self.schema.iter())
@@ -127,6 +129,19 @@ impl UpsertExecutor {
                 &self.schema[i],
                 &self.table_meta.columns[i].0,
             )?;
+        }
+
+        // MS61 Iteration 001（T5-c/S17）：AUTOINCREMENT 分配臂（与
+        // InsertExecutor 同位）——NULL 主键位分配后走既有仲裁；溢出先于
+        // 该行任何写入与仲裁访问。
+        if self.table_meta.auto_increment {
+            if let Some(assigned) = self
+                .table_meta
+                .auto_increment_assign(&coerced[self.pk_index])
+                .await?
+            {
+                coerced[self.pk_index] = Value::Int(assigned);
+            }
         }
 
         for (i, v) in coerced.iter().enumerate() {
@@ -762,7 +777,7 @@ impl Executor for UpsertExecutor {
 
         let mut count = 0u64;
         for row_values in &self.values {
-            let prepared = self.prepare_row(row_values)?;
+            let prepared = self.prepare_row(row_values).await?;
             let conflicts = self.arbitrate(&prepared).await?;
 
             if !conflicts.is_empty() {

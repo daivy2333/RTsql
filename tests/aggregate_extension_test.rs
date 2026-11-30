@@ -956,3 +956,75 @@ async fn shared_output_column_for_same_call() {
     );
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }
+
+// ===========================================================================
+// MS61 Iteration 000 T1：聚合函数带 OVER 计划期点名拒绝（S1–S3，ISS50）。
+// 病灶：聚合带 OVER 被静默降级为普通聚合。修复前 RED：S1 返回行、
+// S2 经 Non-aggregated column 通道、S3 HAVING 正常消费。
+// ===========================================================================
+
+/// S1/S2/S3：聚合带 OVER 计划期点名拒绝（42601，零行返回）。
+#[tokio::test]
+async fn aggregate_over_is_named_rejected() {
+    let dir = tempdir().unwrap();
+    let db = seed_expr_table(&dir).await;
+
+    // S1：纯聚合带 OVER。
+    let resp = to_response(
+        db.execute_sql("SELECT COUNT(*) OVER (PARTITION BY v) FROM t")
+            .await,
+    );
+    match &resp {
+        Response::Error { message, sqlstate } => {
+            assert!(message.contains("OVER"), "S1 文案须含 OVER，实际: {message}");
+            assert!(
+                message.contains("aggregate"),
+                "S1 文案须含 aggregate，实际: {message}"
+            );
+            assert_eq!(sqlstate.as_deref(), Some("42601"), "S1 SQLSTATE 42601");
+        }
+        other => panic!("S1 聚合带 OVER 必须计划期点名拒绝，实际: {other:?}"),
+    }
+
+    // S2：SELECT 混排项（聚合 OVER + 裸列）。
+    let msg = error_msg(to_response(
+        db.execute_sql("SELECT id, COUNT(*) OVER (PARTITION BY v) FROM t")
+            .await,
+    ));
+    assert!(
+        msg.contains("OVER") && msg.contains("aggregate"),
+        "S2 混排项须点名聚合 OVER，实际: {msg}"
+    );
+
+    // S3：HAVING 内聚合带 OVER（规范名已注册形态）。
+    let msg = error_msg(to_response(
+        db.execute_sql("SELECT COUNT(*) FROM t HAVING COUNT(*) OVER (PARTITION BY v) > 0")
+            .await,
+    ));
+    assert!(
+        msg.contains("OVER") && msg.contains("aggregate"),
+        "S3 HAVING 内聚合 OVER 须点名拒绝，实际: {msg}"
+    );
+
+    // S3 形态 2：HAVING 内聚合带 OVER（规范名未注册形态，proposal S3 原形）。
+    let resp = to_response(
+        db.execute_sql("SELECT SUM(a) FROM t HAVING COUNT(*) OVER () > 0")
+            .await,
+    );
+    match &resp {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("OVER") && message.contains("aggregate"),
+                "S3 形态 2 文案须含 OVER 与 aggregate，实际: {message}"
+            );
+            assert_eq!(
+                sqlstate.as_deref(),
+                Some("42601"),
+                "S3 形态 2 SQLSTATE 42601"
+            );
+        }
+        other => panic!("S3 形态 2 HAVING 聚合 OVER 必须计划期点名拒绝，实际: {other:?}"),
+    }
+
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}

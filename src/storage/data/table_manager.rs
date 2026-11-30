@@ -378,7 +378,31 @@ fn narrowed_meta(old: &Arc<TableMeta>, removed: usize) -> Arc<TableMeta> {
         data_page_tail: Mutex::new(*old.data_page_tail.lock().unwrap()),
         // Iteration 003（D7）：同一张表的活布局版本共享同一状态单元。
         narrowing: old.narrowing.clone(),
+        // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
+        auto_increment: old.auto_increment,
+        auto_increment_counter: old.auto_increment_counter.clone(),
     })
+}
+
+/// MS61 Iteration 001（T5-c/D7）：AUTOINCREMENT 计数器状态。计数器不写入
+/// 任何持久结构（D7）——重启后从已提交表内容惰性推导（首次分配/推进时）。
+#[derive(Debug, Clone, Copy)]
+pub enum AutoIncrementCounter {
+    /// 未推导：本会话尚未对该表做过任何分配或推进；首次需要时从 PK 索引
+    /// 已提交键值推导。
+    Unseeded,
+    /// 就绪：下一次自动分配值。
+    Ready(i64),
+    /// 耗尽：越过 i64::MAX；后续分配尝试点名 `AutoIncrementOverflow`。
+    Exhausted,
+}
+
+/// 就绪值 `value` 的后继：`value + 1`（checked；溢出即耗尽）。
+fn auto_increment_advance_from(value: i64) -> AutoIncrementCounter {
+    match value.checked_add(1) {
+        Some(n) => AutoIncrementCounter::Ready(n),
+        None => AutoIncrementCounter::Exhausted,
+    }
 }
 
 /// Table metadata: schema, primary key, per-table index, data page chain.
@@ -421,6 +445,147 @@ pub struct TableMeta {
     /// COLUMN` 产出的窄化副本（`new_meta`）与目录窄化生效后接管活布局的新
     /// 版本 ⇒ 计划期快照（旧 `TableMeta`）也能观察到窗口内状态。
     pub narrowing: Arc<NarrowingState>,
+    /// MS61 Iteration 001（T5-b）：AUTOINCREMENT 主键标记（catalog 尾段
+    /// 持久，compat 读缺段 false）。false 时分配臂整体不可达。
+    pub auto_increment: bool,
+    /// MS61 Iteration 001（T5-c/D7）：AUTOINCREMENT 计数器共享单元。同一张
+    /// 表的所有活布局版本共享同一单元（narrowing 先例同型）；新建路径
+    /// （create / open_or_init）给全新未推导单元。
+    pub auto_increment_counter: Arc<Mutex<AutoIncrementCounter>>,
+}
+
+impl TableMeta {
+    /// MS61 Iteration 001（T5-c）：AUTOINCREMENT 主键位分派（InsertExecutor /
+    /// UpsertExecutor 同位分配臂调用，仅 `auto_increment == true` 的表）。
+    /// 返回 `Some(v)` 时调用方把主键位值替换为 `Value::Int(v)`（NULL 分配）；
+    /// 返回 `None` 时主键位值不变——显式 Int 已推进计数器；其他变体不触碰，
+    /// 后续 INT 键位门照旧拒绝。
+    pub(crate) async fn auto_increment_assign(&self, pk_value: &Value) -> Result<Option<i64>> {
+        match pk_value {
+            Value::Null => Ok(Some(self.auto_increment_allocate().await?)),
+            Value::Int(v) => {
+                self.auto_increment_advance(*v).await?;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// 分配下一自增值。单元未推导时先从 PK 索引推导（本会话已插入的键也在
+    /// 索引内——推导同时覆盖已提交值与会话内未提交值）；分配值越过
+    /// i64::MAX（含耗尽态分配尝试）点名 `AutoIncrementOverflow`。分配先于
+    /// 该行任何写入，错误即语句零副作用。
+    async fn auto_increment_allocate(&self) -> Result<i64> {
+        {
+            let mut unit = self.auto_increment_counter.lock().unwrap();
+            match *unit {
+                AutoIncrementCounter::Ready(next) => {
+                    *unit = auto_increment_advance_from(next);
+                    return Ok(next);
+                }
+                AutoIncrementCounter::Exhausted => {
+                    return Err(StorageError::AutoIncrementOverflow {
+                        table: self.name.clone(),
+                    });
+                }
+                AutoIncrementCounter::Unseeded => {}
+            }
+        }
+        let derived = self.auto_increment_derive().await?;
+        let mut unit = self.auto_increment_counter.lock().unwrap();
+        // 二次检查：推导期间另一路径可能已安装就绪值——按就绪值分配。
+        let next = match *unit {
+            AutoIncrementCounter::Ready(installed) => installed,
+            _ => match derived {
+                Some(n) => n,
+                None => {
+                    *unit = AutoIncrementCounter::Exhausted;
+                    return Err(StorageError::AutoIncrementOverflow {
+                        table: self.name.clone(),
+                    });
+                }
+            },
+        };
+        *unit = auto_increment_advance_from(next);
+        Ok(next)
+    }
+
+    /// 显式 Int 主键值推进计数器：`next = max(next, explicit + 1)`；
+    /// `explicit + 1` 溢出即耗尽（语句本身成功——显式 i64::MAX 可插入）。
+    /// 未推导时先推导——不推导的会话内小显式值会把计数器锁在已提交大值
+    /// 之下，后续分配撞已提交值（违反「已提交值不再分配」硬约束）。
+    async fn auto_increment_advance(&self, explicit: i64) -> Result<()> {
+        {
+            let mut unit = self.auto_increment_counter.lock().unwrap();
+            if let AutoIncrementCounter::Ready(next) = *unit {
+                if let Some(candidate) = explicit.checked_add(1) {
+                    if candidate > next {
+                        *unit = AutoIncrementCounter::Ready(candidate);
+                    }
+                } else {
+                    *unit = AutoIncrementCounter::Exhausted;
+                }
+                return Ok(());
+            }
+            if matches!(*unit, AutoIncrementCounter::Exhausted) {
+                return Ok(());
+            }
+        }
+        let derived = self.auto_increment_derive().await?;
+        let mut unit = self.auto_increment_counter.lock().unwrap();
+        if let AutoIncrementCounter::Ready(next) = *unit {
+            // 推导期间已被另一路径安装：按就绪值推进。
+            if let Some(candidate) = explicit.checked_add(1) {
+                if candidate > next {
+                    *unit = AutoIncrementCounter::Ready(candidate);
+                }
+            } else {
+                *unit = AutoIncrementCounter::Exhausted;
+            }
+            return Ok(());
+        }
+        let next = match derived {
+            Some(n) => n,
+            None => {
+                // 树内最大值已是 i64::MAX：耗尽（显式值可插入，分配必点名）。
+                *unit = AutoIncrementCounter::Exhausted;
+                return Ok(());
+            }
+        };
+        let next = match explicit.checked_add(1) {
+            Some(candidate) => candidate.max(next),
+            None => {
+                // 显式值 i64::MAX：耗尽（显式值可插入，分配必点名）。
+                *unit = AutoIncrementCounter::Exhausted;
+                return Ok(());
+            }
+        };
+        *unit = AutoIncrementCounter::Ready(next);
+        Ok(())
+    }
+
+    /// 推导下一分配基值：PK 索引逐键解码前 8 字节大端 i64 取数值最大，
+    /// `next = max + 1`（空树 = 1）；max 为 i64::MAX 时返回 `None`（耗尽）。
+    /// 负值键的字节序与数值序不一致，必须逐键解码取数值最大，不能依赖
+    /// `scan_all` 的键升序取末位（D7）。
+    async fn auto_increment_derive(&self) -> Result<Option<i64>> {
+        let mut max: Option<i64> = None;
+        for (key, _) in self.index_manager.scan_all().await? {
+            if key.len() < 8 {
+                continue;
+            }
+            let value = i64::from_be_bytes(key[..8].try_into().expect("8-byte key prefix"));
+            if max.map_or(true, |m| value > m) {
+                max = Some(value);
+            }
+        }
+        // 空树（无已提交键）⇒ next = 1；max = i64::MAX ⇒ checked_add 为
+        // None（耗尽）。两种 None 语义在此分岔，不得合并。
+        Ok(match max {
+            None => Some(1),
+            Some(m) => m.checked_add(1),
+        })
+    }
 }
 
 /// change 2026-10-24-ms34-issue-fix-index-atomicity-and-ddl-catalog /
@@ -875,6 +1040,10 @@ impl TableManager {
                 data_page_tail: Mutex::new(data_page_tail),
                 // Iteration 003（D7）：新建表 ⇒ 全新状态单元。
                 narrowing: Arc::new(NarrowingState::new(row.table_name.clone())),
+                // MS61 Iteration 001（T5-b）：catalog 尾段读回标记；全新未推导
+                // 单元——首次分配时惰性推导。
+                auto_increment: row.auto_increment,
+                auto_increment_counter: Arc::new(Mutex::new(AutoIncrementCounter::Unseeded)),
             });
             tables.insert(row.table_name, table_meta);
         }
@@ -899,8 +1068,7 @@ impl TableManager {
             .into_iter()
             .map(|(col_name, col_type)| (col_name, col_type, false, false, None))
             .collect();
-        self.create_table_with_constraints(name, columns, pk, false)
-            .await
+        self.create_table_with_constraints(name, columns, pk, false, false).await
     }
 
     /// Register a new table, persisting per-column NOT NULL / UNIQUE flags to
@@ -926,6 +1094,9 @@ impl TableManager {
         columns: Vec<(String, ColumnType, bool, bool, Option<Value>)>,
         pk: &str,
         explicit_primary_key: bool,
+        // MS61 Iteration 001（T5-b）：AUTOINCREMENT 主键标记（参数序在
+        // `explicit_primary_key` 之后）。
+        auto_increment: bool,
     ) -> Result<()> {
         // --- reserved name guard (BEFORE duplicate check) ---
         if name == TABLES_SYSTEM_NAME || name == COLUMNS_SYSTEM_NAME {
@@ -1042,6 +1213,10 @@ impl TableManager {
             data_page_tail: Mutex::new(page_id),
             // Iteration 003（D7）：新建表 ⇒ 全新状态单元。
             narrowing: Arc::new(NarrowingState::new(name.to_string())),
+            // MS61 Iteration 001（T5-b）：create 路径从新参数写入标记；全新
+            // 未推导单元。
+            auto_increment,
+            auto_increment_counter: Arc::new(Mutex::new(AutoIncrementCounter::Unseeded)),
         });
 
         // --- atomically insert under write lock (TOCTOU-safe double-check) ---
@@ -1073,6 +1248,9 @@ impl TableManager {
             kind: CatalogKind::Table,
             view_sql: None,
             explicit_primary_key,
+            // MS61 Iteration 001（T5-b）：自增标记随 catalog 尾段持久（仅
+            // true 写行末字节）。
+            auto_increment,
         };
         let catalog_cols: Vec<CatalogColumnRow> = columns
             .iter()
@@ -1261,6 +1439,10 @@ impl TableManager {
                 data_page_tail: Mutex::new(*old.data_page_tail.lock().unwrap()),
                 // Iteration 003（D7）：同一张表的活布局版本共享同一状态单元。
                 narrowing: old.narrowing.clone(),
+                // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
+                auto_increment: old.auto_increment,
+                auto_increment_counter: old.auto_increment_counter.clone(),
+
             });
             tables.insert(table.to_string(), meta);
             // 发送失败说明接收端刚关闭。活布局已经换入，不再回退。
@@ -2000,6 +2182,10 @@ impl TableManager {
             data_page_tail: Mutex::new(data_page_tail),
             // Iteration 003（D7）：同一张表的活布局版本共享同一状态单元。
             narrowing: old.narrowing.clone(),
+            // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
+            auto_increment: old.auto_increment,
+            auto_increment_counter: old.auto_increment_counter.clone(),
+
         });
         tables.insert(name.to_string(), meta);
         Ok(old_index)
@@ -2048,6 +2234,10 @@ impl TableManager {
             data_page_tail: Mutex::new(data_page_tail),
             // Iteration 003（D7）：同一张表的活布局版本共享同一状态单元。
             narrowing: old.narrowing.clone(),
+            // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
+            auto_increment: old.auto_increment,
+            auto_increment_counter: old.auto_increment_counter.clone(),
+
         });
         tables.insert(name.to_string(), meta);
         Ok((old_index, old_uniques, old_secondaries))
@@ -2122,6 +2312,10 @@ impl TableManager {
             data_page_tail: Mutex::new(*old.data_page_tail.lock().unwrap()),
             // Iteration 003（D7）：同一张表的活布局版本共享同一状态单元。
             narrowing: old.narrowing.clone(),
+            // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
+            auto_increment: old.auto_increment,
+            auto_increment_counter: old.auto_increment_counter.clone(),
+
         });
         tables.insert(table.to_string(), meta);
         Ok(())
@@ -2185,6 +2379,10 @@ impl TableManager {
             secondary_indexes,
             // Iteration 003（D7）：同一张表的活布局版本共享同一状态单元。
             narrowing: old.narrowing.clone(),
+            // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
+            auto_increment: old.auto_increment,
+            auto_increment_counter: old.auto_increment_counter.clone(),
+
         });
         tables.insert(table.clone(), meta.clone());
 
@@ -2972,6 +3170,7 @@ mod tests {
             ],
             "id",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -3021,6 +3220,7 @@ mod tests {
                 ),
             ],
             "id",
+            false,
             false,
         )
         .await
@@ -3072,6 +3272,7 @@ mod tests {
             ],
             "id",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -3098,6 +3299,7 @@ mod tests {
                 ("v".to_string(), ColumnType::Int, false, false, None),
             ],
             "id",
+            false,
             false,
         )
         .await
@@ -3127,6 +3329,7 @@ mod tests {
                 ("code".to_string(), ColumnType::Int, false, true, None),
             ],
             "id",
+            false,
             false,
         )
         .await
@@ -3175,6 +3378,7 @@ mod tests {
             ],
             "id",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -3221,6 +3425,7 @@ mod tests {
             kind: CatalogKind::Table,
             view_sql: None,
             explicit_primary_key: false,
+            auto_increment: false,
         };
         let cols = vec![
             CatalogColumnRow {
@@ -3293,6 +3498,7 @@ mod tests {
                 ),
             ],
             "id",
+            false,
             false,
         )
         .await

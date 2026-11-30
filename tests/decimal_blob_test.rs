@@ -272,22 +272,43 @@ async fn exact_write_compare_reopen_and_overflow() {
     assert_eq!(dump1, dump2);
 }
 
+// ===========================================================================
+// MS61 Iteration 000 T4（R5-S9，ISS53）：DECIMAL 主键计划期点名拒绝。病灶：
+// PK 类型门为 DECIMAL/BLOB 开了例外，主键声明不生效（to_key() 为 None、
+// 重复可插）。修复前 RED：两类主键建表成功。「BLOB/DECIMAL 值无键」的
+// to_key() 事实仍真，只是不可达于显式主键——单元断言保留。
+// ===========================================================================
 #[tokio::test]
-async fn decimal_primary_key_is_reachable_without_index_key() {
+async fn decimal_primary_key_is_rejected() {
     assert_eq!(Value::decimal(150, 2).to_key(), None);
     let (db, _dir) = open_db("pk.db").await;
-    db.execute_sql("CREATE TABLE t (d DECIMAL(10,2) PRIMARY KEY)")
+
+    // 列级形态。
+    let err = db
+        .execute_sql("CREATE TABLE t (d DECIMAL(10,2) PRIMARY KEY)")
         .await
-        .unwrap();
-    db.execute_sql("INSERT INTO t VALUES (1.50)").await.unwrap();
-    assert_eq!(
-        rows(
-            db.execute_sql("SELECT d FROM t WHERE d = 1.50")
-                .await
-                .unwrap()
-        ),
-        vec![vec![serde_json::json!("1.50")]]
+        .expect_err("DECIMAL primary key must be rejected");
+    assert!(
+        err.message.contains("NON-INTEGER PRIMARY KEY"),
+        "{}",
+        err.message
     );
+    // 建表零副作用：表不存在。
+    assert!(db.execute_sql("SELECT * FROM t").await.is_err());
+
+    // 表级形态。
+    let err = db
+        .execute_sql("CREATE TABLE t (d DECIMAL(10,2), PRIMARY KEY(d))")
+        .await
+        .expect_err("DECIMAL table-level primary key must be rejected");
+    assert!(
+        err.message.contains("NON-INTEGER PRIMARY KEY"),
+        "{}",
+        err.message
+    );
+    assert!(db.execute_sql("SELECT * FROM t").await.is_err());
+
+    db.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -450,29 +471,46 @@ async fn byte_aliases_declare_blob() {
     assert!(db.execute_sql("SELECT * FROM bad").await.is_err());
 }
 
+// MS61 Iteration 000 T4（R6-S10，ISS53）：BLOB 主键计划期点名拒绝——
+// 改写自旧「可达」合同测试（病灶见上方 DECIMAL 用例注释）。
 #[tokio::test]
-async fn blob_primary_key_is_reachable() {
+async fn blob_primary_key_is_rejected() {
     let (db, _dir) = open_db("blob-pk.db").await;
-    db.execute_sql("CREATE TABLE t (b BLOB PRIMARY KEY)")
+
+    // 列级形态。
+    let err = db
+        .execute_sql("CREATE TABLE t (b BLOB PRIMARY KEY)")
         .await
-        .unwrap();
-    db.execute_sql("INSERT INTO t VALUES (X'6869')")
-        .await
-        .unwrap();
-    assert_eq!(
-        rows(
-            db.execute_sql("SELECT b FROM t WHERE b = X'6869'")
-                .await
-                .unwrap()
-        ),
-        vec![vec![serde_json::json!("6869")]]
+        .expect_err("BLOB primary key must be rejected");
+    assert!(
+        err.message.contains("NON-INTEGER PRIMARY KEY"),
+        "{}",
+        err.message
     );
+    // 建表零副作用：表不存在。
+    assert!(db.execute_sql("SELECT * FROM t").await.is_err());
+
+    // 表级形态。
+    let err = db
+        .execute_sql("CREATE TABLE t (b BLOB, PRIMARY KEY(b))")
+        .await
+        .expect_err("BLOB table-level primary key must be rejected");
+    assert!(
+        err.message.contains("NON-INTEGER PRIMARY KEY"),
+        "{}",
+        err.message
+    );
+    assert!(db.execute_sql("SELECT * FROM t").await.is_err());
+
+    // 「BLOB 值无键」事实保留：值层 to_key 仍为 None，只是不可达于显式主键。
     let blob = Value::Blob(vec![0x68, 0x69]);
     assert_eq!(blob.to_key(), None);
     assert_eq!(
         blob.secondary_index_key(&rtsql::storage::ColumnType::Blob),
         None
     );
+
+    db.close().await.unwrap();
 }
 
 fn hex_of(bytes: &[u8]) -> String {

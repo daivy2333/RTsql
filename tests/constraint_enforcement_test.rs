@@ -819,6 +819,7 @@ async fn legacy_non_integer_pk_table_still_usable() {
                 ],
                 "name",
                 false,
+                false
             )
             .await
             .unwrap();

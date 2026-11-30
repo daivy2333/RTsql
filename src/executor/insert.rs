@@ -153,6 +153,21 @@ impl Executor for InsertExecutor {
                 )?;
             }
 
+            // MS61 Iteration 001（T5-c/S11–S17、S23）：AUTOINCREMENT 分配臂
+            // （与 UpsertExecutor 同位）——DECIMAL/BLOB coerce 之后、NOT NULL
+            // 门之前。NULL 主键位分配下一值（主键位不再落无键行）；显式 Int
+            // 推进计数器（next = max(next, v+1)）；其他变体不触碰（后续 INT
+            // 键位门照旧拒绝）。分配先于该行任何写入，溢出即语句零副作用。
+            if self.table_meta.auto_increment {
+                if let Some(assigned) = self
+                    .table_meta
+                    .auto_increment_assign(&coerced[self.pk_index])
+                    .await?
+                {
+                    coerced[self.pk_index] = Value::Int(assigned);
+                }
+            }
+
             // MS23-T02: NOT NULL 强制——coerce 之后、键位预检/索引访问/任何
             // 写入之前逐列校验，违反零副作用拒绝。
             for (i, v) in coerced.iter().enumerate() {

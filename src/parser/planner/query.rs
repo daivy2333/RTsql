@@ -1096,26 +1096,6 @@ impl PlanBuilder {
         Ok(())
     }
 
-    /// Cycle 001（replan）design D4：无聚合查询的 GROUP BY 项限定符可达性校验。
-    /// 有聚合路径由 `resolve_group_by_item` 两段臂点名；无聚合时 GROUP BY 不经
-    /// 分组解析（既有静默语义保持），仅对两段限定名做同款作用域检查——归一后
-    /// 不可达即 42P01 携限定符原文，单表与 JOIN 同语义。
-    fn validate_group_by_qualifiers(
-        &self,
-        group_by: &sqlparser::ast::GroupByExpr,
-    ) -> Result<(), PlanError> {
-        if let sqlparser::ast::GroupByExpr::Expressions(exprs) = group_by {
-            for e in exprs {
-                if let Expr::CompoundIdentifier(parts) = e {
-                    if parts.len() == 2 && !self.qualifier_in_scope(&parts[0].value) {
-                        return Err(PlanError::TableNotFound(parts[0].value.clone()));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// MS25 T3（design D4）：复合查询构建——`UNION [ALL]` / `INTERSECT` /
     /// `EXCEPT` 的分派入口。侧臂经合成 `Query` 复用 `build_query`（JOIN /
     /// 外连接 / 聚合 / 表达式项 / WHERE 全量复用），复合节点列名取左侧列名，
@@ -2393,15 +2373,24 @@ impl PlanBuilder {
                     })
                 } else if contains_or(where_expr) {
                     let input = match base_plan {
-                        PhysicalPlan::Scan(scan_node) => PhysicalPlan::DataScan(DataScanNode {
-                            table_name: scan_node.table_name,
-                            columns: scan_node.columns,
-                            predicate: None,
-                            scan_cap: None,
-                            // The Filter wrapper above owns the projection trim
-                            // (or the Sort node when ORDER BY is present).
-                            projection: Vec::new(),
-                        }),
+                        // MS61 Iteration 002 (T6-b/D8 修正注)：系统目录名不换
+                        // DataScan 臂——`other => other` 保持 Scan 基座，外层
+                        // Filter 原样包裹（谓词留在 FilterExecutor 对全列行
+                        // 求值），形状与「has_pk_eq 非简单形态」既有保形臂
+                        // 同族。
+                        PhysicalPlan::Scan(scan_node)
+                            if !is_system_catalog_name(&scan_node.table_name) =>
+                        {
+                            PhysicalPlan::DataScan(DataScanNode {
+                                table_name: scan_node.table_name,
+                                columns: scan_node.columns,
+                                predicate: None,
+                                scan_cap: None,
+                                // The Filter wrapper above owns the projection trim
+                                // (or the Sort node when ORDER BY is present).
+                                projection: Vec::new(),
+                            })
+                        }
                         other => other,
                     };
                     PhysicalPlan::Filter(FilterNode {
@@ -2416,13 +2405,19 @@ impl PlanBuilder {
                     // Filter wrapper (they are not the single-table scan the
                     // predicate was built against).
                     match base_plan {
-                        PhysicalPlan::Scan(scan_node) => PhysicalPlan::DataScan(DataScanNode {
-                            table_name: scan_node.table_name,
-                            columns: scan_node.columns,
-                            predicate: Some(predicate),
-                            scan_cap: None,
-                            projection: proj_or_empty.clone(),
-                        }),
+                        // MS61 Iteration 002 (T6-b/D8 修正注)：系统目录名落入
+                        // `other` 臂 → Filter(Scan)，谓词留在 Filter。
+                        PhysicalPlan::Scan(scan_node)
+                            if !is_system_catalog_name(&scan_node.table_name) =>
+                        {
+                            PhysicalPlan::DataScan(DataScanNode {
+                                table_name: scan_node.table_name,
+                                columns: scan_node.columns,
+                                predicate: Some(predicate),
+                                scan_cap: None,
+                                projection: proj_or_empty.clone(),
+                            })
+                        }
                         other => PhysicalPlan::Filter(FilterNode {
                             input: Box::new(other),
                             predicate,
@@ -2436,13 +2431,29 @@ impl PlanBuilder {
             // No WHERE clause — M19: route to DataScan (skip index layer).
             // Subqueries / derived scans keep their original plan.
             match base_plan {
-                PhysicalPlan::Scan(scan_node) => PhysicalPlan::DataScan(DataScanNode {
-                    table_name: scan_node.table_name,
-                    columns: scan_node.columns,
-                    predicate: None,
-                    scan_cap: None,
-                    projection: proj_or_empty.clone(),
-                }),
+                // MS61 Iteration 002 (T6-b/D8 修正注)：系统目录名不换臂——
+                // Scan 基座是执行期单点拦截（SystemScanExecutor）的臂。
+                PhysicalPlan::Scan(scan_node)
+                    if !is_system_catalog_name(&scan_node.table_name) =>
+                {
+                    PhysicalPlan::DataScan(DataScanNode {
+                        table_name: scan_node.table_name,
+                        columns: scan_node.columns,
+                        predicate: None,
+                        scan_cap: None,
+                        projection: proj_or_empty.clone(),
+                    })
+                }
+                // MS61 Iteration 002 (T6-c)：系统目录名守卫臂——保持 Scan
+                // 基座，并接管 DataScan 换臂本会携带的投影裁剪（否则
+                // SELECT 列表裁剪丢失、全列行逃逸）。ORDER BY 存在时
+                // `proj_or_empty` 为空、Sort 照旧持有裁剪，与换臂路径同语义。
+                PhysicalPlan::Scan(mut scan_node)
+                    if is_system_catalog_name(&scan_node.table_name) =>
+                {
+                    scan_node.projection = proj_or_empty.clone();
+                    PhysicalPlan::Scan(scan_node)
+                }
                 // MS26 T8: the derived base has no WHERE wrapper to own the
                 // trim, so the node itself carries the projection (mirrors the
                 // DataScan swap above; empty when Sort owns it).
@@ -2464,6 +2475,34 @@ impl PlanBuilder {
         // 快照——聚合分支装配前从 `aggregates` 采集（该清单随后移入
         // AggregateNode），ORDER BY 编译点在分支之后仍可消费。
         let mut aggregate_canonical_names: Vec<String> = Vec::new();
+        // MS61 Iteration 006 T10-a（ISS56，design D11）：非聚合查询的 GROUP BY
+        // 计划期点名拒绝。聚合清单仅由 SELECT 项分类与 ORDER BY 预扫描注册，
+        // `select.group_by` 只在下方聚合臂内装配分组键——SELECT 无聚合时
+        // GROUP BY 此前被静默忽略、返回未分组全行（ISS56）。带 GROUP BY 判定
+        // = `All` 或非空 `Expressions`（空 `Expressions` 等于无 GROUP BY，既有
+        // 行为零变化）。与 Iteration 004 的 HAVING 守卫同块共存，块内 GROUP BY
+        // 先于 HAVING——同查非聚合两子句时报 GROUP BY 文案。句式沿无 FROM
+        // 先例（"GROUP BY clause is not supported without …"，ParseError →
+        // 42601）。
+        let has_group_by = match &select.group_by {
+            sqlparser::ast::GroupByExpr::All => true,
+            sqlparser::ast::GroupByExpr::Expressions(exprs) => !exprs.is_empty(),
+        };
+        if !has_aggregates && has_group_by {
+            return Err(PlanError::ParseError(
+                "GROUP BY clause is not supported without aggregate functions".to_string(),
+            ));
+        }
+        // MS61 Iteration 004 T8（ISS54）：非聚合查询的 HAVING 计划期点名拒绝。
+        // 聚合清单仅由 SELECT 项分类与 ORDER BY 预扫描注册，`select.having`
+        // 只在下方聚合臂内被 `build_having` 消费——SELECT 无聚合时 HAVING
+        // 此前被静默忽略（ISS54）。单点前置守卫，句式沿无 FROM 先例
+        // （"HAVING clause is not supported without …"，ParseError → 42601）。
+        if !has_aggregates && select.having.is_some() {
+            return Err(PlanError::ParseError(
+                "HAVING clause is not supported without aggregate functions".to_string(),
+            ));
+        }
         // Build aggregate plan if needed
         let plan_with_aggregate = if has_aggregates {
             // Build column index mapping from input plan.
@@ -2829,9 +2868,6 @@ impl PlanBuilder {
                 None => with_having,
             }
         } else {
-            // Cycle 001（replan）design D4：无聚合路径的 GROUP BY 限定符点名
-            // （有聚合路径由 resolve_group_by_item 承担）。
-            self.validate_group_by_qualifiers(&select.group_by)?;
             plan_with_where
         };
 
@@ -4837,6 +4873,16 @@ fn resolve_projection_indices(
         }
     }
     Ok(Some(indices))
+}
+
+/// MS61 Iteration 002 (T6-b/D8 修正注)：系统目录名判定——三处 Scan→DataScan
+/// 换臂的守卫条件。系统名不换臂：Scan 基座是执行期单点拦截
+/// （`SystemScanExecutor`）的臂，谓词留在 Filter（FilterExecutor 对全列行
+/// 求值通用），LIMIT 留在 Limit。常量复用 `crate::storage` 的系统名单一
+/// 字面量，不引入第二处。
+fn is_system_catalog_name(table_name: &str) -> bool {
+    table_name == crate::storage::TABLES_SYSTEM_NAME
+        || table_name == crate::storage::COLUMNS_SYSTEM_NAME
 }
 
 /// Check whether a WHERE expression contains a logical `OR` at any depth.

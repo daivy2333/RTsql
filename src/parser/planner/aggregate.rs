@@ -143,6 +143,16 @@ impl PlanBuilder {
             }
             Expr::Function(f) => {
                 if is_aggregate_expr(expr) {
+                    // MS61 D1（ISS50，001-rework T1-R1）: HAVING / 聚合输出行上
+                    // 的聚合引用臂与 `extract_aggregate_func` 入口检查同文案同
+                    // 通道——聚合带 OVER 点名拒绝，不静默解析为输出列引用
+                    // （Having 模式）也不落入未注册引用通道（58000 错通道）。
+                    if f.over.is_some() {
+                        return Err(PlanError::ParseError(format!(
+                            "OVER (window function) is not supported for aggregate function '{}'",
+                            f.name.to_string().to_uppercase()
+                        )));
+                    }
                     // 聚合引用 = 聚合输出行上的列引用（MS25 D7 命名臂原样保持）。
                     // T12：按注册项规范名（func 身份）解析——显示名可能被别名
                     // 遮蔽（重名形态下按显示名首匹配静默取错值，S24）；聚合段
@@ -746,6 +756,14 @@ pub(crate) fn extract_aggregate_func(expr: &Expr) -> Result<Option<AggregateFunc
     match expr {
         Expr::Function(f) => {
             let name = f.name.to_string().to_uppercase();
+            // MS61 D1（ISS50）: 聚合带 OVER 计划期点名拒绝，不静默降级为普通
+            // 聚合。全部调用点经 `is_aggregate_expr` 门控，此处只命中聚合名。
+            if f.over.is_some() {
+                return Err(PlanError::ParseError(format!(
+                    "OVER (window function) is not supported for aggregate function '{}'",
+                    name
+                )));
+            }
             // MS25 D7: `GROUP_CONCAT(DISTINCT …)` 不在支持面（重复值不做去重
             // 折叠），落入既有的「未知名聚合」点名拒绝通道。
             if name == "GROUP_CONCAT" && has_distinct_quantifier(f) {

@@ -121,6 +121,12 @@ pub struct CatalogRow {
     /// True only when the creating statement wrote `PRIMARY KEY`.
     /// A missing trailing byte, including every legacy row, reads as false.
     pub explicit_primary_key: bool,
+    /// MS61 Iteration 001（T5-b/D7）：AUTOINCREMENT 主键标记。行末 1 字节
+    /// 尾段（世代尾段**之后**）写出，仅 true 写字节（false 不写，旧行字节
+    /// 面不变）。缺失尾段——包括每一行旧行——读 false。字节不能插在
+    /// explicit_primary_key 与世代尾段之间：旧行该位置是世代尾段 count 的
+    /// 低位，插入会误读。
+    pub auto_increment: bool,
 }
 
 /// One row in the `__columns` SlottedPage.
@@ -409,6 +415,8 @@ impl Catalog {
             kind: CatalogKind::View,
             view_sql: Some(sql.to_string()),
             explicit_primary_key: false,
+            // 视图行不是基表——无自增面。
+            auto_increment: false,
         };
         self.insert_table(&meta, columns).await
     }
@@ -1309,7 +1317,8 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
         + 1
         + view_bytes
         + 1
-        + secondary_generation_tail_len(&row.secondary_indexes);
+        + secondary_generation_tail_len(&row.secondary_indexes)
+        + usize::from(row.auto_increment);
     let mut buf = Vec::with_capacity(total);
     buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
     buf.extend_from_slice(name_bytes);
@@ -1343,6 +1352,13 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
     }
     buf.push(if row.explicit_primary_key { 1 } else { 0 });
     write_secondary_generation_tail(&mut buf, &row.secondary_indexes);
+    // MS61 Iteration 001（T5-b）：自增标记在世代尾段之后行末写出——仅 true
+    // 写字节（false 不写，非自增表字节面与旧版完全一致）。位置不能插在
+    // explicit_primary_key 与世代尾段之间：旧行该位置是世代尾段 count 的
+    // 低位，插入会误读。
+    if row.auto_increment {
+        buf.push(1);
+    }
     debug_assert_eq!(buf.len(), total);
     buf
 }
@@ -1377,26 +1393,28 @@ fn write_secondary_generation_tail(buf: &mut Vec<u8>, indexes: &[CatalogSecondar
     }
 }
 
-/// 尾段缺失、`count` 与索引个数不符或条目被截断时保持调用方已填的世代 0。
-fn read_secondary_generation_tail(indexes: &mut [CatalogSecondaryIndex], tail: &[u8]) {
+/// 尾段缺失、`count` 与索引个数不符或条目被截断时保持调用方已填的世代 0，
+/// 返回消费字节数 0。成功时返回完整消费的偏移——MS61 Iteration 001（T5-b）
+/// 起调用方据此定位尾段之后剩余的字节（自增标记段）。
+fn read_secondary_generation_tail(indexes: &mut [CatalogSecondaryIndex], tail: &[u8]) -> usize {
     if tail.len() < 4 {
-        return;
+        return 0;
     }
     let count = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as usize;
     if count != indexes.len() {
-        return;
+        return 0;
     }
     let mut off = 4usize;
     let mut parsed = Vec::with_capacity(count);
     for _ in 0..count {
         if tail.len() < off + 3 {
-            return;
+            return 0;
         }
         let generation = tail[off];
         let extra_count = u16::from_le_bytes([tail[off + 1], tail[off + 2]]) as usize;
         off += 3;
         if tail.len() < off + extra_count * 4 {
-            return;
+            return 0;
         }
         let mut extras = Vec::with_capacity(extra_count);
         for _ in 0..extra_count {
@@ -1414,6 +1432,7 @@ fn read_secondary_generation_tail(indexes: &mut [CatalogSecondaryIndex], tail: &
         entry.generation = generation;
         entry.extra_column_indexes = extras;
     }
+    off
 }
 
 pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
@@ -1581,10 +1600,21 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
     } else {
         false
     };
+    // MS61 Iteration 001（T5-b）：读取顺序 = kind → explicit_primary_key（既有）
+    // → 世代尾段（既有推断逻辑，返回消费偏移）→ 剩余恰 1 字节读为自增标记
+    // （缺失或剩余 0 读 false；字节值非 1 同样读 false）。旧行在
+    // explicit_primary_key 之后只有 0 字节或完整世代尾段两种形态，不存在
+    // 1 字节形态，推断无歧义。
+    let mut auto_increment = false;
     if kind_consumed > 0 {
         let tail_start = kind_consumed + 1;
         if kind_rest.len() > tail_start {
-            read_secondary_generation_tail(&mut secondary_indexes, &kind_rest[tail_start..]);
+            let tail_rest = &kind_rest[tail_start..];
+            let consumed = read_secondary_generation_tail(&mut secondary_indexes, tail_rest);
+            let after_tail = &tail_rest[consumed..];
+            if after_tail.len() == 1 {
+                auto_increment = after_tail[0] == 1;
+            }
         }
     }
     Ok(CatalogRow {
@@ -1600,6 +1630,7 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
         kind,
         view_sql,
         explicit_primary_key,
+        auto_increment,
     })
 }
 
@@ -2163,6 +2194,7 @@ mod tests {
             kind: CatalogKind::Table,
             view_sql: None,
             explicit_primary_key: false,
+            auto_increment: false,
         }
     }
 
@@ -2644,6 +2676,76 @@ mod tests {
         let back = deserialize_catalog_row(&bytes).unwrap();
         assert!(!back.explicit_primary_key);
         assert_eq!(back.kind, CatalogKind::Table);
+    }
+
+    // ===========================================================================
+    // MS61 Iteration 001 (T5-b/D7): catalog 自增尾段（世代尾段之后行末 1 字节）
+    // ===========================================================================
+
+    /// 自增标记写出与读回：`auto_increment = true` 在行末追加 1 字节，往返后
+    /// 仍为真。世代尾段 + 自增字节混合形（有二级索引且世代 ≠ 0 的自增表）
+    /// 两者互不串扰——世代尾段先按推断消费，剩余恰 1 字节读为标记。
+    #[test]
+    fn catalog_row_auto_increment_roundtrip() {
+        let mut row = sample_row();
+        row.auto_increment = true;
+        let bytes = serialize_catalog_row(&row);
+        let back = deserialize_catalog_row(&bytes).unwrap();
+        assert_eq!(row, back);
+        assert!(back.auto_increment);
+
+        let mut with_gen = sample_row();
+        with_gen.auto_increment = true;
+        with_gen.secondary_indexes = vec![CatalogSecondaryIndex {
+            name: "by_name".to_string(),
+            column_index: 1,
+            root: 12,
+            generation: 1,
+            extra_column_indexes: vec![2],
+        }];
+        let bytes = serialize_catalog_row(&with_gen);
+        let back = deserialize_catalog_row(&bytes).unwrap();
+        assert_eq!(with_gen, back);
+        assert!(back.auto_increment);
+        assert_eq!(back.secondary_indexes[0].generation, 1);
+        assert_eq!(back.secondary_indexes[0].extra_column_indexes, vec![2]);
+    }
+
+    /// 旧行兼容读：`auto_increment = false` 的行不写自增字节（字节面与旧版
+    /// 完全一致），读 false；截断旧行（去掉 kind 与 explicit_primary_key
+    /// 字节的旧布局）读 false；「世代尾段 + 无自增字节」混合形（旧行形态）
+    /// 世代数据照常读回、标记读 false。
+    #[test]
+    fn legacy_row_without_auto_increment_reads_false() {
+        // false 不写尾段：读回 false。
+        let row = sample_row();
+        let bytes = serialize_catalog_row(&row);
+        let back = deserialize_catalog_row(&bytes).unwrap();
+        assert!(!back.auto_increment);
+
+        // 截断旧行：kind + explicit_primary_key 两字节都不存在，读 false。
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        truncated.pop();
+        let back = deserialize_catalog_row(&truncated).unwrap();
+        assert!(!back.auto_increment);
+        assert!(!back.explicit_primary_key);
+
+        // 混合形：世代尾段存在且无自增字节——旧行形态。世代尾段先被完整
+        // 消费，剩余 0 字节读 false；世代数据不受影响。
+        let mut with_gen = sample_row();
+        with_gen.secondary_indexes = vec![CatalogSecondaryIndex {
+            name: "by_name".to_string(),
+            column_index: 1,
+            root: 12,
+            generation: 1,
+            extra_column_indexes: vec![2],
+        }];
+        let gen_bytes = serialize_catalog_row(&with_gen);
+        let back = deserialize_catalog_row(&gen_bytes).unwrap();
+        assert!(!back.auto_increment);
+        assert_eq!(back.secondary_indexes[0].generation, 1);
+        assert_eq!(back.secondary_indexes[0].extra_column_indexes, vec![2]);
     }
 
     /// kind=View 但 SQL 文本段截断：截进 SQL 正文后仍读为 Table。

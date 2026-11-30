@@ -494,6 +494,7 @@ async fn date_pk_equality_routing_fallback() {
                 ],
                 "d",
                 false,
+                false
             )
             .await
             .unwrap();
