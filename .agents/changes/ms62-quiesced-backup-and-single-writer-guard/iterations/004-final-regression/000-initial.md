@@ -85,3 +85,86 @@ PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（批次配方、等�
 - `encryption_test.rs` 在本 change 中重构（净删行），批内计数以当次实际输出为准，不按任何历史计数预判；`cli_test.rs` 两个长期 `#[ignore]` 校准/诊断用例为已知基线形态（runbook 在案），ignored 非 failed。
 - 并发类用例判定方式已内置（固定重复 20 次形态 / 零预算即时判定），属计划声明允许形态；若全量中出现疑似偶发失败，按 runbook 失败处理执行一次复核，不重复整轮。
 - 差额归因若与 MS61 基线不可直接对齐（基线早已失效），以 Investigation Facts 3 的改动面逐文件计数为准——通过判据只有「每批 0 failed」，基线仅作参考叙述。
+
+## Act Response
+
+- Status: blocked
+
+### 实际改动
+
+无产品代码、无测试代码改动（Preserve 全程成立：`src/`、`tests/`、ISS 条目、SNAPSHOT 零触碰；写本 Response 前工作区 git 洁净实测）。本 Cycle 交付物 = 本节批次表（截至阻塞点）、失败处置与归因、部分登记项与阻塞交接。
+
+### 批次表（截至阻塞点；全部串行 `--test-threads=1`；计数 = 单步管道 `2>&1 | grep -E "^test result: "`；退出码 = 管道首段 `PIPESTATUS[0]`）
+
+执行时重新生成清单：`ls tests/*.rs | wc -l` = **186** ⇒ B = ceil(186/12) = 16，前 6 批各 11 + 后 10 批各 12，+B00 共 **17 批**，与规划参考数一致；成员按字典序行号等分切分。
+
+| 批 | 目标列表 | 退出码 | passed | failed | ignored | 结论 |
+|---|---|---|---|---|---|---|
+| B00 | `--lib --bins`（2 条摘要行：lib `566 passed; 0 failed; 1 ignored`、bins `0 passed; 0 failed; 0 ignored`） | 0 | 566 | 0 | 1 | PASS（与 002/005/006 基线 lib 566/0/1 一致） |
+| B01 | aggregate_extension_test(40)、aggregate_output_shape_test(8)、aggregate_test(21)、alter_table_test(16)、attach_session_test(11)、auto_increment_test(7)、backup_cli_test(6)、backup_test(5)、btree_merge_test(10)、btree_scale_test(5)、btree_split_test(12)——行 1–11 | 0 | 141 | 0 | 0 | PASS（`backup_cli_test` 6、`backup_test` 5 与在案事实一致） |
+| B02 | btree_test(10)、busy_timeout_test(18)、cache_perf_test(1)、caller_operation_test(11)、caller_operation_tx_test(7)、catalog_bounded_read_test(5)、catalog_durability_test(4)、chain_join_test(9)、check_command_test(11)、checkpoint_command_test(6)、checkpoint_redo_reduction_test(9)——行 12–22 | 0 | 91 | 0 | 0 | PASS |
+| B03 | checkpoint_skip_test、checkpoint_test、cli_main_profiling_test、cli_session_test、cli_test、composite_index_lifecycle_test、composite_index_runtime_test、concurrent_test、connection_limit_test、constraint_enforcement_test、cross_db_dml_test——行 23–33 | **101** | 2 | **4** | 0 | **FAILED——cargo 于首个目标中止，后续 10 目标未执行（不计通过）** |
+| B04–B16 | 行 34–186 等分切分 | — | — | — | — | 未启动（失败后下游冻结，公共规则 › 任务批次与续跑边界） |
+
+已跑 GREEN 部分合计：**798 passed / 0 failed / 1 ignored**（B00+B01+B02）；B03 已执行部分 2 passed / 4 failed。
+
+### B03 失败处置（runbook 纪律：单用例复核 + 一次整批复核；非偶发已定性）
+
+- **首跑**：`cargo test --test checkpoint_skip_test --test checkpoint_test --test cli_main_profiling_test --test cli_session_test --test cli_test --test composite_index_lifecycle_test --test composite_index_runtime_test --test concurrent_test --test connection_limit_test --test constraint_enforcement_test --test cross_db_dml_test -- --test-threads=1` → `checkpoint_skip_test` **2 passed / 4 failed**，exit 101，cargo 在首个失败目标后中止，其余 10 目标未执行。
+- **单目标复核**：`cargo test --test checkpoint_skip_test -- --test-threads=1` → 同 4 用例同错误失败（确定性复现）。
+- **整批一次复核**（失败后判定偶发的唯一一次复核，**注明首跑失败**）→ 同点同数失败（2/4，exit 101）。三轮临时目录各异，排除环境残留——**确定性失败，非偶发**。
+- 失败测试名（`tests/checkpoint_skip_test.rs`）：`zero_work_close_skips_site_and_wal`（失败点 :102）、`dml_session_close_keeps_full_checkpoint`（:178）、`ddl_only_close_is_zero_work_and_schema_survives`（:245）、`explicit_checkpoint_zero_work_is_noop`（:327）——恰好是调用 `stamp_sentinel_site`（:97/:174/:242/:323）的四个用例；未调用哨兵的两个用例 GREEN。
+
+### 失败归因（定向审计，归因闭合）
+
+- 报错（4 用例同一）：`unwrap()` on `Err`：`WalError("foreign or stale checkpoint site '<tmp>/test.checkpoint': its pairing anchor does not match database '<tmp>/test.db'")`——全部发生在哨兵写入后的第一次 `Database::open`。
+- 机制链：`stamp_sentinel_site`（tests/checkpoint_skip_test.rs:39–55）→ `CheckpointManager::new(db_path, wal_writer, buffer_pool, false, None)`，第 5 参 `pair_anchor: Option<[u8; 32]>` 传 `None`（src/wal/checkpoint.rs:50–52 字段注释：「`None` = v1 库——位点保持 24B 明文」）→ `write_checkpoint_site(0, 1, 0)` 在 **v2 库**上写出 **24B v1 明文位点**（anchor None）→ `Database::open` 打开路径校验（src/database.rs:166）按 D4 规则「v1 位点对 v2 库 = 外来」点名拒绝。
+- 定性：**产品行为即本 change D3/D4 设计面**（v1 位点对 v2 库拒绝由 `wal_pair_integrity_test::foreign_checkpoint_site_rejected_at_open` 同面锁定）；缺陷在测试哨兵未随 v2 适配——本 change 对该文件唯一改动为 000 轮机械补参（`CheckpointManager::new(..., false)` → `(..., false, None)`，登记于 000 Cycle「外部测试调用点补 `None`（机械）：… `tests/checkpoint_skip_test.rs`」）。
+- 验证空档（Plan 遗漏成因）：`checkpoint_skip_test` 从未进入本 change 任何已接受轮的受影响回归集（000 批 = wal_pair_integrity/legacy_compat/checkpoint_test/checkpoint_command/recovery_wal_convergence/ddl_crash_recovery/database_file_lock + lib；001–003/005/006 亦未含）——机械适配交付后零运行验证，收尾全量为其首个执行现场。
+- 修复面：`stamp_sentinel_site` 需携带库锚（读 `.db` 头盐后传 `Some(anchor)`，哨兵语义 lsn=0/ts=1/watermark=0 不变）——**修改 `tests/checkpoint_skip_test.rs`**，命中本 Cycle Stop-when「发现需要修改 `src/` 或 `tests/` 才能通过的失败 → 停止（超出本 Iteration 范围，返回 Plan）」；Preserve（src/tests 零修改）禁止本 Cycle 处置。
+
+### Plan 预期 vs 实际（阻塞交接 · Gate 4 BLOCK）
+
+- Plan 预期：全量 17 批各自 0 failed（A25 判据①）。Investigation Facts 3 已将 `checkpoint_skip_test.rs` 列为修改文件，但 Plan 未把该目标纳入任何中间轮验证，也未在收尾批前预跑。
+- 实际：B03 于首个目标确定性失败，「每批 0 failed」不可达，A25 判据①不满足。
+- 影响：A25 整体不成立 → Iteration 004 不能完成 → change 收尾（docs-maintainer 正文刷新、recorder 翻转 ISS44/58/59）不应在阻塞解除前进行；已运行批次（B00–B02）结论不受影响。
+- 偏差分类（供 Plan Review 沿用）：**Plan 遗漏**——机械适配落点未进任何受影响回归集；非 Act 偏离、非现状变化、非新证据。
+- Gate 状态：Gate 1/2 通过（ready 执行授权）；Gate 3 不适用（无代码任务）；Gate 4 **BLOCK**（B03 验证失败 + Stop-when 命中，原因如上）。
+
+### 任务完成状态
+
+- **已完成**：执行时批次表生成（N=186 复核一致）；B00/B01/B02 三批 GREEN；沿用项当次只读 git 核查两项成立（见下）；SNAPSHOT 交接登记清单（纯登记，见下）；change 结构自检四项材料核对（见下）。
+- **部分完成**：B03（1/11 目标执行，2/4 failed，10 目标未执行）；收尾场景表（当轮执行映射仅可主张两目标：`backup_cli_test` 6/0（B01）覆盖 S1/S2/S3/S7/S8/S10/S12 真实子进程面、`backup_test` 5/0（B01）覆盖 S5/S6 固定重复形态 + S9 拒绝面；其余当轮面所在目标未执行到）。
+- **未开始**：B04–B16；覆盖对账（missing/extra/duplicate）与总数对账/差额归因（等全量批完成后判定才有意义）；场景表全量当轮映射。
+
+### 沿用项当次只读核查（两项均成立，不受阻塞影响）
+
+1. **R8 README**：`git diff 1967454..HEAD -- README.md README.zh-CN.md` 为空且工作区零改动——001/002 Act Response 人工核对记录的覆盖未变化依据成立。
+2. **S22 探针面**：`grep -rn "RTSQL_PROFILING|profiling" src/` 零残留、`src/profiling.rs` 不存在；`git diff --stat eb88da2..HEAD -- src/` 仅 `src/pipeline.rs` +46（005 CALL 参与闸门 + 006 DML 臂目标闸门，均不在单句柄 CLI 探针执行路径）——003 Act Response 两轮 9 通道 IDENTICAL 的覆盖未变化依据成立。
+
+### SNAPSHOT 刷新交接登记清单（纯登记；执行归 docs-maintainer，条目操作归 experience-recorder；阻塞解除后随收尾执行）
+
+- **条目三项**：①ISS44 翻转 closed——闭环依据 = 003 Act Response（MS58 修复提交 `0887ee3` 删除 profiling 面、两份翻转测试 GREEN、S22 两态探针两轮 9 通道 IDENTICAL）；②ISS58 关闭——修复交付 = 005 Act Response（CALL `write_row` 参与库写闸门 + 放弃自愈触发点 + 守卫测试族扩展）；③ISS59 关闭——修复交付 = 006 Act Response（auto-commit 路由 DML 附加目标写闸门 + 守卫测试族扩展）。
+- **事实面四项**（SNAPSHOT 正文刷新材料）：①`.db` 格式头 v2 与文件族配对身份、打开拒绝面（外来 WAL / 外来位点 / 残缺 WAL 尾部点名）；②`rtsql backup` 子命令入口与自带验证（integrity + 行数比对、退出码面）；③单写者守卫合同（排队 + busy-timeout 预算 + `DatabaseLocked` 族点名）；④附加库写闸门参与两形态（CALL `write_row` 参与闸门持至事务终结 + auto-commit 路由 DML 目标语句级闸门）。
+
+### change 结构自检四项（材料核对结论）
+
+1. **tasks 状态与实际完成一致 ✓**：T1–T11、T13、T14 由 accepted 轮交付；T12 进行中（本 Cycle blocked 如实登记于本 Response）。
+2. **design 与已实现行为一致 ✓**：D1–D4 / D5–D7 / D8 / D9–D10 / D13 / D14 与 000/001/002/003/005/006 稳定结果逐项对应，各轮 accepted Review 独立核对在案。
+3. **Iteration/Cycle 文件齐全 ✓**：七目录（000/001/002/003/005/006 实施轮 + 004 收尾轮）各含 `000-initial.md`；004 尚无后继 Cycle。
+4. **`Review Result` 与流程状态一致 ✓**：六个实施轮均为 `Review Result: accepted` + Act Response `Status: reported`；004 为 `pending` + 本 Response `blocked`——流程状态一致（收尾轮未完成）。
+
+### Persisted Evidence
+
+（省略——Plan 设 none；失败现场由单命令低成本复现，本 Response 已含失败名、计数与完整命令。）
+
+### Experience Candidates
+
+None——失败属本 change 范围内测试适配遗漏（非范围外实质缺陷），处置归 Plan rework；无已验证成功的可重复操作路径可登记。
+
+### 恢复条件（交用户/Plan）
+
+1. Plan 创建 rework Cycle（Iteration 004 本地编号 `001-rework.md`，不修改 Map）：修复 `stamp_sentinel_site` 携带 v2 锚（单文件单符号；先行测试 = 修复后 `cargo test --test checkpoint_skip_test -- --test-threads=1` GREEN，RED 现场即本 Response 三轮失败记录）。
+2. 修复落地后续跑：B03 整批 → B04–B16 → 覆盖对账 / 总数对账 / 差额归因 → 场景表全量当轮映射 → Act Response 覆盖为包含原实施与修复的完整当前状态后改 `reported`。
+3. B00–B02 结论沿用依据：修复仅触及 `tests/checkpoint_skip_test.rs`，不属 B00（lib+bins）、B01、B02 任何目标；若 rework 触碰其他文件，重跑面由 Plan/Review 裁定。
+4. 阻塞解除前不进行：change 收尾、SNAPSHOT 正文刷新、ISS 条目翻转/关闭。
