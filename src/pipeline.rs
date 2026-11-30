@@ -2920,12 +2920,34 @@ impl OperationContext {
         let effective_tx_id = if Arc::ptr_eq(&db, &self.database) {
             self.main_tx_id
         } else {
+            // MS62 Iter005（T13-b/D13/ISS58 S24c）：参与路径回收触发点——回收
+            // 先于本写（镜像 DML 臂 target_db reclaim 先于执行）：CALL 放弃在
+            // 该文件残留的登记参与事务（守卫析构登记）与其闸门 guard 在
+            // CALL-only 路径无既有触发点可达，先回收再开启参与/取闸门（F1
+            // 释放点随回收释放残闸，避免新获取等自己的泄漏；空登记 drain 空
+            // 即零成本直通）。
+            if let Err(reclaim_err) = db.reclaim_abandoned_implicit_transactions().await {
+                return Err(SqlError {
+                    message: format!("Reclaim failed: {}", reclaim_err),
+                    sqlstate: None,
+                });
+            }
             let entry = RoutedTable {
                 db: db.clone(),
                 local_name: local_name.clone(),
             };
             let participant_tx_id =
                 open_or_reuse_participant(&self.database, self.main_tx_id, &entry).await;
+            // MS62 Iter005（T13/D13/ISS58）：参与库写闸门——与路由参与写目标点
+            // （`execute_stage_in_tx_routed` 附加写目标臂）同型：预算等待取得、
+            // 按参与事务 id 登记进参与库注册表（防重入命中即直进，同事务后续
+            // 写与路由语句互认）、持至事务终结（组提交/组回滚 roster 释放遍历
+            // 覆盖本登记点）。锁序「自身主库闸门 → 参与库闸门」不变（CALL 经
+            // 语句叶已持主库闸门）。
+            if !db.tx_write_gate_held(participant_tx_id) {
+                let guard = db.acquire_write_gate().await?;
+                db.register_tx_write_gate(participant_tx_id, guard);
+            }
             if self.arm_participants {
                 self.arm_participant_guard(db.clone(), participant_tx_id);
             }
