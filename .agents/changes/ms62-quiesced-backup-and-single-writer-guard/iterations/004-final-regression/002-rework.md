@@ -136,3 +136,73 @@ PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（R2/R3 修复读法�
 - `cli_test.rs` 两个长期 `#[ignore]` 校准/诊断用例为已知基线形态，ignored 非 failed；`encryption_test.rs` 批内计数以当次实际输出为准。
 - 非阻塞 Minor finding（父 Cycle Plan Review 记录，不处置）：`src/storage/file_header.rs:10/:47/:112` 残留 v1「明文库盐全 0」注释表述，与 v2 规则不一致——纯注释过时，修复归后续产品文档轻量路径，本 Cycle Preserve 产品代码零改动。
 - 收敛判断在案：A25 gap 连续两轮缩小（checkpoint_skip 4 失败 → cli_test 2 失败 → 预期清零）；本 Cycle 清查台账已对六类演进面做全量静态收口，若仍出现同类第三次阻塞，按公共规则›三次失败 停止并返回设计/需求阶段反思，不得创建第四次同类 Cycle。
+
+## Act Response
+
+- Status: blocked
+
+**实际改动（T12-R2 + T12-R3，已完成）**
+
+- `tests/cli_test.rs`（唯一修改文件，2 行）：①:3742 `key_tampered_sealed_checkpoint_exit_1` 断言 `site.len()` 56→88、消息同步 "sealed checkpoint site is 88 bytes"（v2 密封位点字节面：`RTs1`(4) + nonce(12) + 密文(56) + tag(16)；台账 A1）；②:623 `test_newer_version_file_exit_1` fixture 头 `bytes[8..12]` 由 `2u32` 改 `3u32.to_le_bytes()`（**选用主选字面量方案**——与 :624 页大小字面量风格一致、单行最小 diff；未选 `FORMAT_VERSION + 1` 常量替代，:13 导入行零改动；台账 A2）。`git diff` 核实恰 2 处各 1 行；两用例其余断言（`RTs1` magic、末字节翻转、exit 1、`authentication failed`/`newer version` 文案）与同文件其他用例零触碰；`src/` 零改动；无共享 helper/判定层。
+
+**与计划的偏差**
+
+- 无实质偏差。执行事实四则如实记录：①R3 方案选择如上（计划要求记录所选项）；②B04 失败定性后，按失败处理纪律本应立即停止，因 B05–B16 与中止批余目标属首跑未执行面、且行为冲突面无静态台账可预判数量，改为**只读清点续跑**（未做任何修复、未触碰台账 B 与任何 Forbidden 文件），使本 Response 一次给出完整失败清单供 Plan 决策；③B07 批中止后余目标补跑分两段完成——首段行 74–78，第二段补漏行 71–73（group_recovery/group_statement_matrix/group_tx_session），12 目标最终全部恰一次完整执行；④RED 按沿用规则未重跑（父 Cycle 两轮失败记录，`9a182fd` 后代码零变化、工作区洁净，当次复核成立）。
+
+**自检（Gate 3，T12-R2/R3）**
+
+- diff 严格限于两处 Targets；断言零弱化（R2 仅数字与消息同步到 v2 面、R3 保留 future-version 探针意图与全部文案断言）；无新增警告（仅既有 cargo config 弃用提示，与本改动无关）；GREEN 由 162 passed（含两修复用例）证明。无 Critical/Important；无遗留 Minor。
+
+**验证命令与实际结果**
+
+1. T12-R2/R3 联合单目标 GREEN：`cargo test --test cli_test -- --test-threads=1` → exit 0，`test result: ok. 162 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 131.26s`（与 First test 预期形态一致：160 基线 + 2 转绿 = 162，2 ignored 已知形态）。RED 未重跑（沿用）。
+2. B03 整批从头重跑（11 目标，`--test-threads=1`）→ exit 0：checkpoint_skip_test 6/0/0、checkpoint_test 2/0/0、cli_main_profiling_test 10/0/0、cli_session_test 46/0/0、cli_test 162/0/2、composite_index_lifecycle_test 7/0/0、composite_index_runtime_test 6/0/0、concurrent_test 10/0/0、connection_limit_test 3/0/0、constraint_enforcement_test 26/0/0、cross_db_dml_test 19/0/0——合计 297 passed / 0 failed / 2 ignored。父 Cycle GREEN 的首四目标当轮重新覆盖。
+3. B04–B16 当轮首跑（执行时 `ls tests/*.rs | sort | wc -l` = 186 与计划一致，切分按全局等分公式：B04–B06 行 34–66 各 11、B07–B16 行 67–186 各 12）：
+
+   | 批 | 目标数 | exit | passed | failed | ignored | 备注 |
+   |---|---|---|---|---|---|---|
+   | B04 | 11 | 101 | 121 | **2** | 0 | ddl_layout_publication_test 9/2/0（首跑 + 整批复核两轮同数，另单用例复核一轮） |
+   | B05 | 11 | 0 | 109 | 0 | 0 | |
+   | B06 | 11 | 0 | 183 | 0 | 0 | encryption_test 15/0、explicit_tx_test 21/0、explain_test 10/0 |
+   | B07 | 12 | 101（批中止） | 91 | **1** | 0 | group_commit_protocol_test 9/1/0；复核同败；余 8 目标分两段补跑全 GREEN（含行 71–73 补漏段） |
+   | B08 | 12 | 0 | 108 | 0 | 0 | |
+   | B09 | 12 | 0 | 79 | 0 | 0 | legacy_compat_test 16/0 |
+   | B10 | 12 | 0 | 131 | 0 | 0 | network_server_test 0/0/0（cfg 门控零用例基线形态） |
+   | B11 | 12 | 0 | 235 | 0 | 0 | |
+   | B12 | 12 | 0 | 102 | 0 | 0 | |
+   | B13 | 12 | 0 | 152 | 0 | 0 | single_writer_guard_test 18/0（002/005/006 三族 GREEN） |
+   | B14 | 12 | 101（批中止） | 165 | **1** | 0 | statement_cancellation_test 8/1/0；复核同败；余 11 目标补跑全 GREEN |
+   | B15 | 12 | 0 | 163 | 0 | 0 | |
+   | B16 | 12 | 0 | 86 | 0 | 0 | wal_pair_integrity_test 7/0 |
+
+   当轮合计（B03–B16，164 目标）：2022 passed / 4 failed / 2 ignored。
+4. B00–B02 沿用（依据见 Plan Context Starting point，来源 = 父 Cycle Act Response 批次表）：`--lib --bins` lib 566/0/1 + bins 0/0/0（2 摘要行）、B01 行 1–11 共 141/0/0、B02 行 12–22 共 91/0/0——合计 798 passed / 0 failed / 1 ignored。沿用依据当次复核仍成立：本 Cycle 修复仅触 `tests/cli_test.rs`（行 27 ∈ B03），不涉 B00（lib+bins）、B01、B02 任何目标。
+5. 三项对账：①覆盖对账——186 目标全部恰一次完整执行（164 当轮 + 22 沿用）+ lib/bins 沿用 2 内部目标；B07/B14 中止批余目标经补跑恰好补齐无重漏（group_commit_protocol_test 与 statement_cancellation_test 各执行两次属失败复核纪律既定形态，覆盖按目标计）→ missing 0 / extra 0 / duplicate 0。②总数对账——目标数口径 = 186 文件目标 + 2 内部目标；`test result:` 摘要行口径 = 当轮 164 行 + 沿用 24 行 = 188 行。passed 2820 / failed 4 / ignored 3 → 判据①「每批 0 failed」不满足（B04/B07/B14 三批）。③差额归因——相对 MS61 基线：新增 4 文件（backup_cli_test +404、backup_test +343、single_writer_guard_test +1155、wal_pair_integrity_test +308）+ 7 既有文件增量（checkpoint_redo_reduction_test +8、checkpoint_skip_test 001-rework 携锚修复、checkpoint_test、encryption_test 重构净删、file_header_test、recovery_test、system_table_test +43）；本 Cycle cli_test 两行适配不改用例数；当轮 4 failed 为新增行为冲突面（见阻塞交接），非计数口径差错。基线数字仅作参考，判据仍为每批 0 failed。
+6. 收尾场景表当轮映射（全部 GREEN，无场景缺口）：S1/S2/S3/S7/S8/S10/S12 → `backup_cli_test`（B01 沿用 6/0）+ `encryption_test`（B06 当轮 15/0）；S5/S6 → `backup_test` 固定重复形态（B01 沿用 5/0）；S9 → `backup_test` 拒绝面（B01 沿用）；S13–S16 → `wal_pair_integrity_test`（B16 当轮 7/0）；S17 → `legacy_compat_test`（B09 当轮 16/0）；S18–S21 → `single_writer_guard_test` 002 族（B13 当轮 18/0）+ `explicit_tx_test`（B06 当轮 21/0）+ `concurrent_test`（B03 当轮 10/0）；S22 → `cli_main_profiling_test`（B03 当轮 10/0）+ `diagnostics_statement_test`（B05 当轮 14/0），翻转面探针沿用；S23 → `system_table_test` F10 同面（B14 余目标当轮 7/0）+ `explain_test` 0A000 锁定（B06 当轮 10/0）；S24a–e → `single_writer_guard_test` 005 族（B13 当轮）；S25a–e → `single_writer_guard_test` 006 族（B13 当轮）。两项沿用当次只读复核成立：R8 README——`git diff 1967454..HEAD -- README.md README.zh-CN.md` 为空（当次运行）；S22 探针面——`git diff eb88da2..HEAD --stat -- src/` 仅 `src/pipeline.rs` +46（当次运行，与父 Cycle 核查一致，profiling 面零变化）。
+7. flaky 判定：`key_set_status_remove` 条款未触发——单目标 GREEN 与 B03 重跑两轮均通过（无一次失败），无需 3 次执行政策，未修改该用例。
+8. SNAPSHOT 交接登记：父 Cycle 000-initial.md Act Response 清单（条目三项 + 事实面四项）保留完整；本 Cycle 修复只触 cli_test.rs 两行断言/fixture，事实面无变化，无需更新。
+9. change 结构自检四项：①tasks 状态与实际完成一致——T12 仍在进行（本 Cycle blocked），全局 tasks.md 未被 rework Cycle 触碰（公共规则：rework 只记录本地 repair item）；②design 与已实现行为一致——design 未变，已实现行为与 design 一致，4 failed 为新写闸门面与既有进程内并发协议的适配缺口（设计层决策待 Plan），非 design-实现不符；③Iteration 与 Cycle 文件齐全——七 Iteration 目录（000-wal-pair-integrity、001-quiesced-backup、002-single-writer-guard、003-legacy-closure、004-final-regression、005-iss58-call-participant-write-gate、006-iss59-autocommit-routed-dml-target-gate）在案，004 目录 000-initial.md / 001-rework.md / 002-rework.md 三文件齐全；④`Review Result` 与流程状态一致——本 Cycle Plan Context ready、Review 未写（Plan 职责）、Act Response blocked，一致。
+
+**阻塞交接（Gate 4 Cycle 级 → Gate 5）**
+
+- 发现位置：Iteration 004 / Cycle 002-rework / Verification step 3（B04 首批）/ Gate 4。
+- Plan 预期 vs 实际：Plan 预期 B04–B16 首跑要么 GREEN、要么落入台账 B 已核面或 RED 即适配条款（六类 000 轮演进面的断言/fixture 机制形态更新）；实际出现 4 处确定性失败（3 文件），全部为**本 change 新增写闸门/写路径行为与 master 既有进程内并发协议的冲突**，条款 (b)(c) 均不满足。影响：A25 判据①「每批各自 0 failed」不可达（B04/B07/B14 三批），判据②③总数口径含 4 failed；判据④⑤⑥当轮已成立（场景映射全 GREEN、登记完整、自检四项通过）。
+- 失败清单（各 3 次执行——首跑 + 单用例复核 + 整批复核——全部失败，确定性成立；涉及文件均为 master 既有且本分支零触碰，`git diff fd6bb7b..HEAD --stat -- <文件>` 当次核实为空）：
+  1. `tests/ddl_layout_publication_test.rs::add_column_waits_out_inflight_narrowing_and_reopen_matches`（panic :687）：fixture 语句（ALTER TABLE t ADD COLUMN）在到达加列窄化等待锚点前以 `Err(SqlError { message: "database is locked: write gate held by another writer: <tmp>/ddl_layout_publication.db" })` 结束——先行停于 DDL 提交窗口的 DROP 语句持有写闸门，ADD COLUMN 预算等待超时，MS40 窄化等待协议不可达。
+  2. `tests/ddl_layout_publication_test.rs::concurrent_same_table_ddl_is_refused`（:522）：同表第二条窄化 DDL 期望 ISS29 显式拒绝（错误点名 `'t'` + 含 `refused`/`in-flight`），实际得 `database is locked: write gate held by another writer`——写闸门先行于 ISS29 拒绝面。
+  3. `tests/group_commit_protocol_test.rs::s5_cancel_before_decision_rolls_back_and_session_usable`（:568 unwrap）：participant.db 语句得同一 `DatabaseLocked` 签名，cancel-before-decision 参与者流程被闸门拒绝终结。
+  4. `tests/statement_cancellation_test.rs::concurrent_statement_does_not_abort_other_statement_tx`（:320）：同一 `Arc<Database>` 句柄上并发语句 A（2000 行 INSERT 经受控锚点）执行中，语句 B 完成后断言 A 事务仍活跃失败（`active transactions are []`）——并发语句事务生命周期面，与前三处同域（同句柄/同库并发写语句 × 写闸门串行化）。
+- 根因类归纳（供 Plan 决策，非修复）：写闸门实现于 `src/database.rs:1809–1830`（`acquire_write_gate`——tokio Mutex 预算等待，超预算报 `DatabaseLocked` 族；显式事务有 `tx_write_gate_held` 注册表防重入，**同句柄并发非显式事务语句无豁免路径**）。`src/database.rs:1829` 即错误文案源。前三处携带同一闸门文案为同根因；第 4 处为相邻并发事务生命周期面。修复候选两方向——产品语义（同句柄豁免/重入设计，动 `src/`）或测试面适配（改写 3 个 master 既有文件的并发行为断言，弱化或改写既有协议合同）——均超出本 Cycle 授权（Forbidden：`src/` 零修改；`tests/` 仅 `tests/cli_test.rs`），goal 授权范围内扩大修复视为未批准。
+- RED 即适配条款判类（逐项，条款不成立、未触发任何就地适配）：4 处均 (a) 满足；(b) 全部不满足——`write gate held by another writer` / `active transactions are []` 均非 Investigation Facts 2 六类 000 轮演进面（位点字节长度字面量 / 手写头版本 / 盐区期待 / `CheckpointManager::new` None 伴随打开消费 / WAL 身份帧配对 / 头偏移算术）；(c) 全部不满足——适配即放弃 ISS29 合同、窄化等待可达性、cancel-before-decision 流程或并发事务隔离的测试本体行为，属行为含义变更非机制形态更新。
+- 任务状态：已完成 = T12-R2、T12-R3（Gate 3 各自 PASS、Gate 4 联合单目标档 PASS）、B03 整批重跑（批级 PASS）、B05/B06/B08–B13/B15/B16 首跑 GREEN、场景表映射与两项沿用复核、结构自检；部分完成 = B04（11/11 目标执行、9 passed + 2 failed）、B07（12/12 目标执行、91 passed + 1 failed）、B14（12/12 目标执行、165 passed + 1 failed）——目标执行覆盖完整但三批未达 0 failed；未完成 = A25 判据①（三批 0 failed）与判据②③的通过态收口。
+- 已通过 Gate：Gate 2（Plan Context ready，goal 授权覆盖批准检查点）；Gate 3（T12-R2、T12-R3）；Gate 4（联合单目标档、B03 批级）。BLOCK：Gate 4 Cycle 级（B04/B07/B14）→ Gate 5。
+- 修改文件与工作区：`tests/cli_test.rs`（2 行，Targets 内），其余洁净（`git status --short` 当次核实仅此一项）。
+- 恢复条件：Plan 对写闸门 × 既有进程内并发协议的 4 处确定性失败给出新执行依据（产品语义决策或测试适配策略——两者均需新执行依据与范围授权）并获批后恢复。恢复时：T12-R2/R3、B03、B05/B06/B08–B13/B15/B16 及场景表 GREEN 结论在代码不变前提下可按届时执行依据沿用或重跑；B04/B07/B14 三批待修复后重跑；三项对账与总数口径按届时结果收口。若 Plan 选择产品语义修复，4 处失败现即转 GREEN 候选、无需触碰任何 master 既有测试文件。
+
+**Experience Candidates**
+
+- None（4 处失败属本 change 写闸门特性与既有测试的适配缺口，非 change 范围外实质缺陷，不构成 Issue 候选；处置归 Plan 新执行依据）。
+
+**Persisted Evidence**
+
+（省略——none：Plan Context 既定不创建 Evidence 目录；批次表、失败清单与全部命令可由本 Response 记录低成本重跑，无 `act-added / BLOCKED` 保存需要。）
