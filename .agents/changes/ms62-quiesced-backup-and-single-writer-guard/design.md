@@ -1,0 +1,90 @@
+# Design — ms62-quiesced-backup-and-single-writer-guard
+
+## 背景
+
+两项独立能力 + 三项遗留收口：停写备份（I101 前半）与单写者守卫（MS62 Outcome 后半）验证面都在 SQL 层之下（真实文件、真实进程、并发）；打开时残缺/孤立 WAL 检测是备份可信的前提（runbook file-pair-backup-boundary 实测：孤立 98KB `.wal` 被静默忽略、未 checkpoint 态只拷 `.db` 静默不完整）。ISS44 已由 MS58 修复（验证收口）、F10 是 MS61 遗留文案族（代码对齐）。基点 master `fd6bb7b`，无旧库兼容负担（用户 2026-11-29）。
+
+## 目标与非目标
+
+目标：R1–R13（proposal）。非目标：proposal「明确不做」节；`serve` 运行期备份、在线备份（I102）、进程内多写者（I103）、行锁接线、v1 兼容面变化。
+
+## 决定
+
+### D1 配对身份锚 = v2 格式头的 32 字节盐
+
+`src/storage/file_header.rs`：`FORMAT_VERSION` 1 → 2。v2 新库（明文与加密）创建时盐均写 32 字节随机值（`rand::rngs::OsRng`；加密库本就随机，明文库从恒零改为随机）；盐兼任文件族配对锚（pair id）。decode 规则版本化：v1 头维持「明文盐必须全零」（`ReservedNonZero` 既有面），v2 头取消该约束；`current()`/`current_encrypted()` 写 version 2。加密判定仍以 `FLAG_ENCRYPTED` 位为准，KDF 只对加密库消费盐——明文 v2 的随机盐不进入任何派生路径；`OpenSecret::Derived` 的盐比对只发生在加密分支（`file_storage.rs:567`），不受影响。
+
+- 备选 1：header 扩展新字段（加长 header 或改 reserved 区语义）——改 `HEADER_SIZE` 动摇「页偏移 = HEADER_SIZE + N×page_size」全局面，改 reserved 区与加密 KDF 参数冲突；否。
+- 备选 2：身份锚放 catalog meta 行——bootstrap 落盘时序与首次打开崩溃窗口会产生「身份帧已写、锚未持久」的假阳性孤立拒绝（调查记录见 Iteration 000 Cycle 文件 Investigation Facts）；否。
+- 备选 3：不做配对锚、仅文档化孤立风险——I101 明确要求「打开时发现同基名孤立 WAL 报错，不静默忽略」，文档化不满足 requirement；否。
+
+### D2 WAL 身份帧（新记录类型，非文件头）
+
+`src/wal/`：新增 `WalRecordType::DbIdentity 0x0D`（载荷 = 32B 配对锚）。写入时机两处：`WalWriter::open` 发现 WAL 文件为空（len 0）时立即追加身份帧（v2 锚；v1 锚为 `None` 时写无载荷的兼容帧？——否：v1 不写帧，保持字节面不变）；`rewrite_truncate` 重写时在文件头部前置身份帧（现有实现把后缀移到偏移 0，头部前置不改变「内嵌 LSN 语义不变」契约，后缀帧字节原样保留）。读取侧：`WalReader` 遇身份帧跳过（不进 records 序列）；恢复与 `assert_no_pending_wal` 之前由打开路径统一校验（D4）。类型白名单与帧嗅探沿 GroupPrepare 0x0B/GroupDecision 0x0C 先例登记；加密库身份帧与普通帧同样密封（`SEALED_FRAME_MAGIC` 分派在类型嗅探之前，天然兼容）。
+
+- 备选：WAL 文件固定头——动摇「LSN = 写入时文件偏移」与 `rewrite_truncate` 后缀搬移语义，读写两侧全部偏移推导要加基址；否。
+
+### D3 位点记录携带配对锚
+
+`src/wal/checkpoint.rs`：v2 明文位点 24B → 56B（前置 32B 锚）；v2 加密位点 sealed body 同步扩展（AAD 版本串升级，如 `rtsql.checkpoint.site.v2`）。读取沿用长度前缀容错（「16/24 字节旧位点仍可读」先例）：56/88B 按含锚解析，16/24B 按 v1 解析。位点写入点唯一（`write_checkpoint_site`），九步序不变。
+
+### D4 打开路径配对校验与错误面
+
+`src/database.rs::assemble`：构造 FileStorage 后、WAL 打开/恢复前统一校验（读写与只读同面）：
+
+1. WAL 非空 → 首帧为身份帧且锚 ≠ 头盐 → 点名拒绝（错误含两个路径）；首帧非身份帧且库为 v2 → 视同孤立拒绝（v2 库的合法 WAL 恒以身份帧开头；v1 库跳过全部检查）。
+2. 位点存在且含锚 ≠ 头盐 → 点名拒绝（v1 位点对 v1 库跳过；v1 位点对 v2 库 = 外来，拒绝）。
+3. 残缺 WAL（R1）：现有 `read_all` 撕裂尾部显式失败面保留，错误消息补 WAL 路径点名；以刻画测试锁定。
+
+错误映射为 `StorageError::WalError`（携路径文案）沿既有开库失败面（CLI 渲染 SQLSTATE 与退出码 3/5 既有矩阵），不新增 SQLSTATE 类别。WAL 空文件 + 无位点 = 合法新态。`:memory:` 与 ATTACH 附加库路径：内存库无文件无 WAL，天然跳过；附加库打开走同一 assemble，检查自动生效。
+
+### D5 备份窗口与 `Database::backup_to`
+
+`src/database.rs`：`pub async fn backup_to(&self, dest: &Path) -> Result<BackupSummary>`。序：
+
+1. 守卫：`is_readonly()` / 内存模式 → 点名拒绝；`has_pending_groups()` → 点名拒绝（此时 checkpoint 会整体跳过截断，单拷 `.db` 不完整——proposal S9）；dest 已存在 → 点名拒绝（S10）。
+2. 取 `write_gate`（D6）→ 取 `session_gate`（既有 `checkpoint_under_session_gate` 同一把）→ `quiesce_for_checkpoint`。
+3. 既有九步（回收、窄化发布、`CheckpointManager::checkpoint`——含零工作守卫：干净库无截断也无脏页，副本同样完整）。
+4. `tokio::fs::copy(self.path, dest)`（字节级拷贝，物理文件 = 头 + 页，无逻辑外字节）。
+5. 停写窗口内取样逐表行数（`table_manager.catalog().scan_tables()` 枚举基表（kind=Table，视图不参与计数与比对）+ `SELECT COUNT(*)`，经既有执行通道——窗口内读语句不取任何闸门，天然可执行）填 `BackupSummary`。
+6. `resume_after_checkpoint` + 释放两把闸门（`ResumeOnDrop` 先例：future 被丢弃时恢复刷盘循环，S4）。
+
+并发语义：写语句在 `execute_stage_routed`/`execute_stage_in_tx_routed` 入口（计划分类后）取 `write_gate` → 备份持锁期间写语句在入口等待（S5，不产生脏页，副本无撕裂风险）；提交路径在 session_gate 等待（既有行为）；锁序 write_gate → session_gate 与语句路径（write_gate → commit 内 session_gate）一致，无死锁（S6）。读语句与只读打开不取写闸门，不受阻（S21）。
+
+- 备选：仅持 session_gate + paused（不引入写闸门）——调查确认执行中语句的页写不受 session_gate 约束（`transaction/manager.rs:122` 只盖提交等待），窗口内 auto-commit DML 可先脏页后阻塞提交，缓冲池驱逐可把脏页写向 `.db`，与拷贝竞态产生撕裂副本，且该竞态不可确定性测试；否。
+
+### D6 写闸门与分类谓词
+
+`Database` 新字段 `write_gate: Arc<tokio::sync::Mutex<()>>`（克隆共享）。计划分类谓词从 `readonly_rejection`（`src/pipeline.rs:851`）的 14 写变体单源抽出（`Insert/Upsert/InsertSelect/Update/Delete/CreateTable/CreateTableAsSelect/CreateIndex/AlterTable/DropIndex/Truncate/CreateView/DropView/Call/DropTable`），`readonly_rejection` 改为消费同一谓词（25006 拒绝面逐字节不变）。获取点：`execute_stage_routed`（:472 主臂与 :707 CTAS routed 臂所在函数）与 `execute_stage_in_tx_routed`（:1443）在计划构造后、执行器创建前；预编译语句经 `execute_with_params`/`execute_in_tx_with_params` 汇入同两函数，自动覆盖。读游标 `prepare_cursor_plan`（:2096）只产读计划，不取闸门。
+
+### D7 CLI `rtsql backup` 装配
+
+`src/cli/mod.rs` `Command::Backup { db, dest }` + 分派臂 + `lifecycle::backup_db`：`resolve_existing_db` 源 → `execute_command_inner`（读写打开 = advisory 独占锁；占用即 `DatabaseLocked` → exit 4，S8）→ `db.backup_to(dest)`（dest 裸名沿 `resolve_db_path` 落 `$RTSQL_HOME/db/`，含 `/` 直开；已存在拒绝）→ 验证段：`execute_command_inner_mode` 只读打开副本（`check_db` 同形态，缺 `.wal` 时 `assert_no_pending_wal` 直通）→ `check_integrity`（复用 `src/cli/lifecycle.rs:332` 渲染）+ 逐表 `SELECT COUNT(*)` 与 `BackupSummary` 比对 → 成功输出一行汇总（表数/行数/完整性），不一致退出非 0 并点名差异表。加密库钥穿线沿既有 `--key`/`--password-file`/`RTSQL_KEY` 通道（S7）。
+
+### D8 单写者守卫：复现优先，形态预裁定为排队 + 预算
+
+Iteration 002 复现先行（T8）：观测测试锁定同句柄并发 `begin()` + 同行写的当前行为（代码调查预期：`TransactionManager::begin` 无闸门、commit 无首提交者胜出检测——双方成功、后提交者胜、先提交者更新静默丢失；以实际运行为准）。守卫落地（T9）形态预裁定：**排队**——第二个写事务的第一个写语句在写闸门排队（复用 D6 闸门，显式事务首个写语句持有闸门至 commit/rollback；auto-commit DML 每语句即完整事务，语义同型），等待沿用既有锁等待预算（`--busy-timeout`/`RTSQL_BUSY_TIMEOUT`/lib 通道，默认 5000ms），超时 `DatabaseLocked` 族点名错误（与跨进程占用同一合同）。理由：拒绝形态会把「两个会话同一句柄」的既有嵌入用法变成硬错误，且排队与产品既有 busy-timeout 语义同源；行级锁（`RowLockTable`）接线属 I103 非目标。复现推翻预裁定时（S20 分支）：守卫不落地，合同记录于 Act Response 与 README，Acceptance 以「确定结论」为判据。`RowLockTable` 处置（R10）：保持不接线、归 I103，design 记录即处置，不改代码。若复现表明需要超出「排队 vs 拒绝」的独立语义裁定（Split signals），在 Iteration 002 的 Act Response/Review 中写明拆出建议，回报调度器。
+
+### D9 F10：write_target_refs 透过顶层 EXPLAIN
+
+`src/pipeline.rs::register_table`（:4569）：`write_target_refs` 匹配顶层 `Statement::Explain { statement, .. }` 时改判内层语句（INSERT → 1；UPDATE/DELETE/CreateIndex/AlterTable/Truncate → MAX；其余 → 0）。效果：`EXPLAIN <写语句>` 抽取出的写目标 ref 不再被读源虚拟注册拦截 → 系统名写目标落既有 `get_table` 42P01 面，与未包裹逐字节同面（S23）；写目标为真实表时注册成功 → `build_plan` Explain 臂 0A000 守卫不变。`EXPLAIN CREATE TABLE __tables`：`extract_all_table_names` 对非 CTAS CreateTable 产空 refs → 守卫先于 MS61 保留名守卫，维持 0A000；与未包裹（保留名守卫文案）分属两层，记录差异不扩展对齐——对齐它需要把内层语句完整计划提前到 EXPLAIN 守卫之前，波及全部非 SELECT 包裹形态的错误优先序，与一个 Minor finding 的体量不成比例（MS61 Review F10 处置同判）。
+
+### D10 ISS44：零代码修复，验证收口
+
+代码事实：MS58 T1（`0887ee3`）已删除 `src/profiling.rs` 与全部调用点，`RTSQL_PROFILING` 在 src 无任何读取点（grep 证据见 Iteration 003 Cycle 文件）；两份翻转测试在位。本轮执行：受影响批（两测试文件）+ 一次真实 CLI 探针（S22 两态对比），闭环依据（修复提交、测试、探针结果）写入 Act Response；ISS44 条目状态翻转由调度器按「登记 → 处置」流程交 experience-recorder，不由本 change 改写条目。两份 openspec 规格已随 init 升级退出工作区，闭环不涉及规格改写。
+
+### D11 验证分级
+
+- 各 Iteration：受影响回归集（新增/修改测试 + 改动模块共享单测目标 + 经改动模块真实入口的 e2e）。
+- 收尾（Iteration 004）按全量档执行 M19 分批：改动触及跨模块公共面（`.db` 格式头 v2、WAL 帧序列、位点格式、打开路径——数据格式与生命周期原语）+ 到达里程碑门槛，两类预算情形同时成立（公共规则 › 验证）；配方沿 `.agents/runbooks/m19-batched-full-regression.md`（等分批次规则、`--test-threads=1`、`--lib --bins` 单独批、单步管道读计数、覆盖对账）。并发类验证（S5/S6/S19）属时序敏感：测试内置固定重复次数取结果的判定方式写在通过条件中，属计划声明的允许重复形态。
+
+### D12 风险与回滚
+
+- 格式 v2 使 MS62 后创建的库不能被 MS62 前二进制打开（NewerVersion 拒绝）——单向前滚，无在用库（用户 2026-11-29），接受并写入 README 兼容注记。
+- WAL 身份帧扩大 WAL 字节面：恢复、组协议、密封帧、位点过滤四处消费面在受影响回归集中逐面锁定；`rewrite_truncate` 头部前置改变空 WAL 初态字节——checkpoint 测试断言按新字节面更新（Plan 预先声明，属计划内测试更新非实现偏离）。
+- 写闸门引入新的等待点：CALL 操作、显式事务、预编译语句全部汇入两入口，受影响批覆盖；锁序单一（write_gate → session_gate），无反向获取点（backup_to 是唯一同时持两把的路径且顺序一致）。
+- 回滚：整个 change 在独立分支，主分支基点不动；格式 v2 无存量数据（无在用库），revert 即完全回滚。
+
+## 实现顺序
+
+Iteration 000（配对身份 + 打开检测）→ 001（备份：D5–D7，验证打开副本依赖 000 的打开语义）→ 002（单写者：D8，复用 D6 写闸门）→ 003（遗留收口：D9/D10，独立）→ 004（收尾全量）。000/001 有依赖（打开路径字节面）；002 依赖 001 的写闸门基建；003 独立可并行但按序执行；004 最后。
