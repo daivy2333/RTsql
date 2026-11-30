@@ -63,6 +63,8 @@
 
 ### D8 单写者守卫：复现优先，形态预裁定为排队 + 预算
 
+> **修订注记（2026-11-30，Iteration 004 / Cycle 002-rework 阻塞裁定）**：本决定确定的守卫形态「排队 + 既有锁等待预算 → 点名错误」不变；持有结构经 D15 精化为持有类别语义——显式事务首写**登记持有 = 独占类**（本决定原意的持至终结互斥不变），auto-commit 叶**语句级持有 = 共享类**（语句之间不互斥、对独占持有与备份窗口排队/超时，本决定未排查到的进程内协议交互面修正）。裁定理由与被替代方案见 D15。
+
 Iteration 002 复现先行（T8）：观测测试锁定同句柄并发 `begin()` + 同行写的当前行为（代码调查预期：`TransactionManager::begin` 无闸门、commit 无首提交者胜出检测——双方成功、后提交者胜、先提交者更新静默丢失；以实际运行为准）。守卫落地（T9）形态预裁定：**排队**——第二个写事务的第一个写语句在写闸门排队（复用 D6 闸门，显式事务首个写语句持有闸门至 commit/rollback；auto-commit DML 每语句即完整事务，语义同型），等待沿用既有锁等待预算（`--busy-timeout`/`RTSQL_BUSY_TIMEOUT`/lib 通道，默认 5000ms），超时 `DatabaseLocked` 族点名错误（与跨进程占用同一合同）。理由：拒绝形态会把「两个会话同一句柄」的既有嵌入用法变成硬错误，且排队与产品既有 busy-timeout 语义同源；行级锁（`RowLockTable`）接线属 I103 非目标。复现推翻预裁定时（S20 分支）：守卫不落地，合同记录于 Act Response 与 README，Acceptance 以「确定结论」为判据。`RowLockTable` 处置（R10）：保持不接线、归 I103，design 记录即处置，不改代码。若复现表明需要超出「排队 vs 拒绝」的独立语义裁定（Split signals），在 Iteration 002 的 Act Response/Review 中写明拆出建议，回报调度器。
 
 ### D9 F10：write_target_refs 透过顶层 EXPLAIN
@@ -87,6 +89,8 @@ Iteration 002 复现先行（T8）：观测测试锁定同句柄并发 `begin()`
 
 ### D13 ISS58：`write_row` 参与库写闸门（与路由参与闸门同型）+ CALL 放弃自愈触发点
 
+> **修订注记（2026-11-30，D15 裁定）**：参与闸门登记持有为**独占类**（持至终结的互斥本意不变，D15 类别分派）；释放面由四族终结路径扩为五族——组取消 unwind（`PreparePhaseGuard::drop → unwind_members → abort_member`）为 002 漏列的终结路径，其释放补全归 D15/R5。
+
 `OperationContext::write_row`（`src/pipeline.rs:2885` 起）附加目标分支（现 :2925-2938：`open_or_reuse_participant` 开参与事务 + auto-commit 语境 `arm_participant_guard` 记账守卫）补参与库写闸门机制点，形态与 `execute_stage_in_tx_routed_gated` 附加写目标点（:1546-1548）逐项同型：`participant_db.acquire_write_gate()` 预算等待（`lock_wait_budget`；超预算 `DatabaseLocked` 族点名）→ `participant_db.register_tx_write_gate(participant_tx_id, guard)` 按参与事务 id 登记 → `tx_write_gate_held` 防重入（同事务后续 write_row 或路由写语句命中即直进——显式事务内 CALL 与路由语句共享参与事务 id，键 = 主事务 id，天然互认）→ 持至事务终结。主库分支（`Arc::ptr_eq` 命中）零改动——CALL 语句已在叶入口（:504-505）持主库闸门，主库 write_row 写路径被其覆盖。锁序沿「自身主库闸门 → 参与库闸门」既有全局单向序，无反向获取点。
 
 释放面复用 002 四族终结路径，零新增释放机制：①组提交（`commit_dispatch` :1139 `release_tx_write_guards_for` roster 遍历——CALL 参与事务经 `open_or_reuse_participant` 已登记 roster）；②组回滚（:1388 同构）；③放弃回收（auto-commit CALL 守卫析构登记参与事务 id → 参与库 `reclaim_implicit_tx` 的 F1 释放点覆盖）；④注册表随 Database 实例析构。**第二缺口（本轮调查发现，随本决定补齐）**：③的回收触发点在 CALL-only 重复路径不可达——回收触发点清单（CALL 臂 :651 只及主库、DML 臂 :754 及目标库、checkpoint/backup/auto-checkpoint 及自身实例）中无「CALL 参与路径触发参与库回收」点；闸门落地后若 CALL 于行中放弃，参与库闸门残留且后续同文件 CALL 全部预算超时，直至某个路由 DML/checkpoint/backup 触及该附加文件才自愈。补齐：write_row 参与路径在参与闸门获取前对参与库执行既有 `reclaim_abandoned_implicit_transactions`（镜像 DML 臂 :754「回收先于本语句写」纪律；空登记零成本直通）——闸门获取点纪律的一部分，不改 CALL begin/commit/守卫武装生命周期语义。
@@ -99,6 +103,8 @@ Iteration 002 复现先行（T8）：观测测试锁定同句柄并发 `begin()`
 
 ### D14 ISS59：auto-commit 路由 DML 附加目标写闸门（语句级作用域，与叶纪律同源）
 
+> **修订注记（2026-11-30，D15 裁定）**：语句级作用域不变；作用域持有为**共享类**（D15）——对登记独占持有（显式事务参与闸门、CALL 参与闸门）仍排队/超时（A22/A23 面逐点成立），auto-commit 语句之间共享（恢复该面进程内既有多写者形状，同 D15 主库叶裁定）。
+
 D13 报告面已登记为 ISS59（2026-11-30，处置 scheduled → 本 change 增补 Iteration 006）。修复点：auto-commit 叶 `execute_stage_routed_gated`（`src/pipeline.rs:480`）的 DML 臂（Insert/Upsert/Update/Delete 匹配头，现 :730 起；InsertSelect :604 归一后以 `WriteGatePolicy::Held` 递归恰一次进入本臂）在 `routed_db`（:746）取 `target_db`、只读拒绝（:749）与既有回收触发点（:754）之后、`begin`（:763）之前补目标库写闸门获取点：`Arc::ptr_eq(target_db, database)` 命中（主库目标）零改动；附加目标 `target_db.acquire_write_gate().await?` 预算等待（目标库自身 `lock_wait_budget`；超预算 `DatabaseLocked` 族点名经既有语句错误漏斗），guard 为 DML 臂局部绑定持至本语句事务终结——臂内全部终结路径（成功 `target_db.commit` :831 → `commit_dispatch`；执行错误 abort :819；执行器构造失败 abort :788）完成后随臂作用域释放；abort 失败残留事务由既有登记→回收路径处理，闸门无残留。主库目标零改动是行为契约的一部分：主库闸门已由叶 :504-505 持有，无条件获取将与非重入 Mutex 自锁（主库 auto-commit DML 既有回归集锁定该契约）。
 
 **形态裁定与 002/005 的差异（goal 派发全局最优条款记录）**：不进持有注册表、不做 `tx_write_gate_held` 防重入。理由：注册表服务「跨语句存续的事务」（显式事务 :1519-1520、CALL 参与事务 :2947-2949——事务跨语句才需要按 tx id 登记并在终结路径遍历释放）；本路径 auto-commit 事务生灭于单语句内，「持至终结」由语句级作用域直接达成——互斥窗口 = 事务全程、终结即释放、放弃零残留，可观察行为与登记形态逐点等价。登记形态反而要求在两条 `transaction_manager.abort` 直连路径（:788/:819，不经 `Database::rollback` 的释放单点 :1381）新增显式释放调用，漏一即残闸至实例析构。防重入不需要：单语句至多一次进入 DML 臂（InsertSelect 归一递归唯一），附加目标闸门为本语句首次获取。回收次序核验（任务裁定要求）：DML 臂 :754 回收先于新闸门获取——被放弃的上一条隐式语句残留（含 005 CALL 放弃经 F1 `reclaim_implicit_tx` 释放的参与闸门残闸）在本语句排队前自愈，不自锁不可达；空登记 drain 空零成本直通。锁序「自身主库闸门 → 参与库闸门」全局单向不变（叶先取主库、臂后取附加）。
@@ -106,6 +112,40 @@ D13 报告面已登记为 ISS59（2026-11-30，处置 scheduled → 本 change �
 - 备选 1：照搬 002/005 持有注册表登记形态（按臂内 tx id 登记 + 终结释放）——见上：abort 直连路径需新增释放点、漏一即永久残闸，可观察行为无增益；否。
 - 备选 2：叶入口 :504 处按 `dml_write_target` 解析附加目标取闸门——回收点 :754 在臂内，叶取闸门将先于回收排队（自愈序倒置，「残闸后排队不自锁」缺口复现）；且 Held 递归需同步防重入、搅动 CTAS/DDL 附加目标拒绝面；否。
 - 备选 3：不做（ISS59 保持 open）——用户 goal「遗留的几个问题全部在这轮工作进行解决」+ 条目处置 scheduled 指向本 change；否。
+
+### D15 写闸门持有类别精化（Iteration 004 / Cycle 002-rework 阻塞裁定）：Mutex → RwLock 双类持有 + 组取消 unwind 释放补全
+
+**裁定来源**：002-rework 全量续跑 4 处确定性失败（B04/B07/B14，各三轮同签名，父 Cycle Act Response 在案）——002 落地的写闸门语句级互斥 × master 既有进程内并发协议冲突。Plan 逐流独立核验（四流机制见后继 Cycle Investigation Facts）后按 goal 全局最优条款裁定；Split signals 预警的本情形经判据两侧论证**非用户级分叉**（两侧可兼得，论证见下）。
+
+**逐流机制（当前代码实测）**：
+
+1. `ddl_layout_publication_test` flow1（:687 夹具 panic）/flow2（:522）：语句类别 = auto-commit DDL（叶 :504-505 语句级持闸至语句结束）。停锚夹具令先发 DROP 停于提交窗口（闸门随语句滞留）→ 后发 DDL 在叶获取点预算超时 `DatabaseLocked` → MS40 窄化等待锚与 ISS29 在途令牌拒绝面不可达。MS40 协议（窄化等待 + ISS29 拒绝）本身就是 DDL 面的协调机制，写闸门不得在此面先行拦截。
+2. `group_commit_protocol_test::s5_cancel_before_decision`（:568）：成员显式事务经 in-tx 叶（:1543-1544）登记闸门；决议前取消走 `PreparePhaseGuard::drop → unwind_members → abort_member → transaction_manager.abort_by_id` 直连——释放点全集（commit_dispatch :1139、rollback :1388、reclaim_implicit_tx :1260〔仅隐式登记簿〕、注册表随实例析构）未覆盖该终结路径 → 参与库登记 guard 泄漏、写闸门滞锁 → 后续参与者 auto-commit INSERT 预算超时。机制为**终结释放纪律缺口**（非语句并发冲突）。
+3. `statement_cancellation_test::concurrent_statement_does_not_abort_other_statement_tx`（:320）：语句类别 = 两条 auto-commit DML 同句柄并发（克隆 `Arc<Database>`，「多连接共享一个 `Arc<Database>`」服务器同形）。A 持语句级闸门执行中 → B 叶获取点排队至 A 提交释放 → B 完成时 A 已出活跃集 → 断言失败。`ImplicitTxGuard` 仅放弃时登记（drop-armed，database.rs:405-413）→ B 的回收不触及执行中 A——失败纯由串行化改变交错，非回收误伤。
+
+**决定（双件套，缺一不成立）**：
+
+- **R4 闸门持有类别精化**：`write_gate` 原语 `tokio::sync::Mutex<()>` → `tokio::sync::RwLock<()>`（同 tokio "sync" feature 在位，零新增依赖），按持有类别分派：
+  - **独占类（write）**：备份窗口（`backup_to` 全程持锁——S5 排他与 S6 排序语义不变）；一切**登记持有**（显式事务首写 :1543、显式事务路由参与 :1571、CALL `write_row` 参与 :2972——持至终结的互斥不变，T8/A12/A19-A21 面）。
+  - **共享类（read）**：**语句级持有**（auto-commit 叶 :505 写形状语句、auto-commit 路由 DML 目标 :780——持至语句结束的作用域不变）。语句之间不互斥（恢复 MS33/34 并发语句形状与 MS40 DDL 协议可达性），对独占持有与备份窗口仍排队/超时（A12/A22 面、S5/S6 面逐点不变）。
+  - 公平性依赖：tokio `RwLock` 写优先（待决 write 阻塞新 read）——S5/S6 的固定 20 轮循环即时 policing，语义不符即失败暴露（失败处理纪律兜底）。`Some(0)` 即时判定语义对两类同等成立。
+- **R5 组取消 unwind 释放补全**：`abort_member`（`src/transaction/group.rs:145-165`）在 `abort_by_id` 前补 `member.db.release_tx_write_gate(member.tx_id)`——镜像 reclaim 纪律（database.rs:1255-1260「释放先于中止、幂等」）；`Database::rollback` 组分流已先释放（:1388），幂等无害。零新增释放机制，属 002 终结释放纪律对漏列终结路径的补全；unwind 编排（spawn/时序/清册）与 `abort_by_id` 语义零改动。
+
+**判据两侧论证（裁定有效性）**：
+
+- 守卫危害侧（必须保持）：T8 显式事务对 = 独占×独占，排队互斥零丢失更新不变（`second_write_tx_times_out_to_database_locked` / `second_write_tx_queues_until_first_commits` / `concurrent_begin_write_observation` 期望 GREEN 文本零改）；A12 auto-commit×显式事务 = 共享×独占，排队/点名不变（`auto_commit_write_times_out_while_tx_holds_gate`）；A19–A24 附加库两族不变（参与登记独占 vs 语句共享的互斥关系与改前逐点等价）；S5/S6 备份窗口独占与排序不变。零丢失更新危害面全部保持。
+- 既有协议侧（必须恢复）：四协议测试**文本零改动**转 GREEN——flow1/2/4 由共享类恢复可达性，flow3 由 R5 恢复会话可用性；合同本体零放弃，机制更新全部在 `src/` 侧。
+- 两侧同时满足 → 本裁定属 goal 范围内方案选择（MS62 条目 Outcome「守卫形态由复现结果决定」+ Split signals 预警授权），不构成用户级分叉。
+
+**被替代方案（全局最优记录）**：
+
+- 备选 1（闸门范围收窄至显式写事务首写、auto-commit 不取闸门，dispatch 候选 (a)）：直接推翻 A12 接受面（`auto_commit_write_times_out_while_tx_holds_gate` 契约 auto-commit 对显式事务登记持有排队/点名）与 S5/S6（备份窗口排他、在途 DML 排序——执行期脏页逃逸窗口）；否。
+- 备选 2（auto-commit/DDL 臂豁免，dispatch 候选 (b)）：仅修复 DDL×DDL 面，flow4（DML×DML）不触及；DDL 豁免使备份窗口内 DDL 可脏页（S5 合同覆盖面收窄）且 DDL 对显式事务登记持有不再互斥（新语义变更）；否。
+- 备选 3（获取点后移/条件化，dispatch 候选 (c)）：后移至提交段使执行期脏页逃逸备份窗口（D5 备选分析已否同型）；条件化需持有者可见性，Mutex 无此能力且引入第二协调机制违背单一原语；否。
+- 备选 4（接受全局串行 + 适配四协议测试）：把 MS40/MS60/MS33 里程碑合同语义改写回写进既有测试面，超出 goal「别的要求不变」范围；act 已按 RED 即适配条款 (c) 正确拒绝该方向；否。
+- 备选 5（拆出至 002/005/006 已 accepted 轮归属）：三轮重开代价最大，且与用户「遗留的几个问题全部在这轮工作进行解决」直接相悖；否。
+
+**风险**：共享类语句并发写共享缓冲池/WAL——master 既已支持的进程内形状（MS33/34 前提在案），非新并发面；RwLock 双 guard 类型迁移的 API 形态非实质（双方法或类别参数由 act 择一记录）；`tx_write_gate_held` 防重入、InsertSelect `Held` 递归策略、`ptr_eq` 主库回落分支（S25e 契约）零改动。
 
 ## 实现顺序
 

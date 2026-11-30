@@ -206,3 +206,48 @@ PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（R2/R3 修复读法�
 **Persisted Evidence**
 
 （省略——none：Plan Context 既定不创建 Evidence 目录；批次表、失败清单与全部命令可由本 Response 记录低成本重跑，无 `act-added / BLOCKED` 保存需要。）
+
+## Plan Review
+
+- Review Result: rework-required
+
+**Findings**
+
+独立检查（不以 Act 自检代替；本节证据全部为 HEAD=`cb77b58` 当次只读实测或对该提交 diff 的核对）：
+
+1. **diff 核对一致**：`cb77b58` 与本 Cycle Act Response 逐行一致——`tests/cli_test.rs` 恰 2 行（:3742 断言 56→88 + 消息同步；:623 fixture `2u32`→`3u32.to_le_bytes()`，选用主选字面量方案与记录吻合），另 Cycle 文件本身；工作区洁净。T12-R2/R3 的 RED 沿用、断言零弱化、Forbidden 零触碰均经 diff 独立确认。
+2. **四流归因独立抽验**（读现行 `src/database.rs` 闸门原语与获取点全集、四个测试编排流）：
+   - flow1 `add_column_waits_out_inflight_narrowing_and_reopen_matches`（:687 经夹具 `park_until_add_column_narrowing_wait`）与 flow2 `concurrent_same_table_ddl_is_refused`（:522）：**归因成立**。两条 auto-commit DDL 经叶 :504-505 语句级持闸至语句结束；停锚夹具令先发 DROP 停于提交窗口（闸门滞留）→ 后发 DDL 在 :504 预算超时 `DatabaseLocked`（默认 5000ms）→ MS40 窄化等待锚（flow1）与 ISS29 在途令牌拒绝面（flow2，位于 ALTER 执行路径深处、晚于闸门获取）不可达。守卫签名先行机制确认。
+   - flow3 `s5_cancel_before_decision_rolls_back_and_session_usable`（:568）：**归因成立，机制精化**——失败签名（participant 语句 `DatabaseLocked` 同文案）确认，但根因比阻塞交接的「同一闸门签名」归纳更精确：组取消 unwind 路径（`src/transaction/group.rs:93-128` `PreparePhaseGuard::drop` spawn `unwind_members` :168-173 → `abort_member` :145-165 → `abort_by_id` 直连）不在 002 释放面（commit_dispatch :1139 / rollback :1388 / reclaim_implicit_tx :1260〔仅隐式登记簿〕/注册表随实例析构）之内——成员显式事务经 in-tx 叶 :1571-1572 登记的 guard 泄漏，参与库写闸门滞锁至实例析构；`wait_active_empty` 先行通过（`abort_by_id` 出活跃集）与失败时序吻合。属终结释放纪律缺口，非语句并发冲突。
+   - flow4 `concurrent_statement_does_not_abort_other_statement_tx`（:320）：**归因成立**。A（auto-commit 2000 行 INSERT SELECT）持语句级闸门执行中 → B（auto-commit INSERT）叶排队 → A 提交释放后 B 才完成 → `active.contains(a_tx)` 断言失败。`ImplicitTxGuard` 仅放弃时登记（drop-armed，`src/database.rs:405-413`）→ B 的回收不触及执行中 A——失败纯由串行化改变交错，非回收误伤；若 A 超出 B 预算则 B 在 `expect_affected` 失败，同根因。
+   - 阻塞交接的失败清单、三轮复核计数、涉及文件零触碰核实（`git diff fd6bb7b..HEAD --stat` 为空面）与本 Review 独立读码一致；RED 即适配条款 (b)(c) 判类正确。
+3. **R2/R3 与 GREEN 沿用论证核实**：沿用面结构成立——`cli_test.rs` 行 27、`checkpoint_skip_test.rs` 行 23 均 ∈ B03（行 23–33），不属 B00（lib+bins）/B01（行 1–11）/B02（行 12–22）；B03 首四目标与其余批 GREEN 结论的代码不变前提在 `cb77b58` 成立（工作区洁净）。
+
+**偏差分类**：**Plan 遗漏**（实质，阻塞 A25 判据①）——D8/D6 裁定时未排查写闸门与既有进程内协议的交互面：①语句级持有 × MS40 停锚协议（flow1/2）、②终结释放面漏列组取消 unwind 路径（flow3）、③语句级持有 × MS33/34 并发语句形状（flow4）。flow3 的机制精化属同一遗漏的子类修正（释放缺失，而非「同句柄并发非显式语句无豁免」）。**Act 无偏离**：修复、续跑、判类、停止位置、只读清点续跑（未做修复未触 Forbidden，如实记录）全部在执行依据内。
+
+Minor finding（不阻塞）：阻塞交接「根因类归纳」将 flow3 归入无豁免根因类，机制描述欠精确（实为释放缺失）——本 Review 已修正；不影响其「待 Plan 新执行依据」交接结论的有效性。
+
+**Acceptance Gaps**
+
+- A25 判据①：B04/B07/B14 三批共 4 处确定性失败（守卫语句级互斥 × 既有协议），「每一批各自 0 failed」不可达；判据②③的通过态收口随之未达。证据 = 本 Cycle Act Response 验证 3 批次表（4 failed，各三轮同签名）+ 本 Review 四流机制核验。判据④⑤⑥当轮已成立（场景映射全 GREEN、登记完整、自检四项通过），后继 Cycle 修复 src 后全部当轮重验。
+
+**Evidence**
+
+- 沿用（来源 = 本 Cycle Act Response，`cb77b58` 后代码零变化）：T12-R2/R3 联合 GREEN 162/0/2、B03 整批 297/0/2、B05/B06/B08–B13/B15/B16 首跑 GREEN、场景表映射、两项只读核查、4 处失败三轮同签名 RED。
+- 本 Review 当次独立实测：`cb77b58` diff；`src/database.rs` :355/:405-413/:1137-1139/:1255-1260/:1381-1388/:1666/:1814-1878；`src/pipeline.rs` :467-508/:931-966/:1539-1544/:1570-1572/:2971-2973；`src/transaction/group.rs` :89-128/:141-173；四测试编排流全文；`tests/single_writer_guard_test.rs` :82-293/:349-447 守卫危害合同面；`tests/backup_test.rs` S5/S6。
+
+**Follow-up Decision**
+
+四流均为守卫机制面 × 既有协议面的适配缺口，守卫危害合同与协议合同两侧**可兼得**（裁定见 design D15：闸门持有类别精化 Mutex → RwLock 双类 + 组取消 unwind 释放补全），不构成用户级分叉。修复需改动 `src/database.rs`、`src/pipeline.rs`、`src/transaction/group.rs` 并全量重跑收口——超出本 Cycle 执行依据（Forbidden：`src/` 零修改），属「需要新执行依据」的 rework 边界 → 创建后继 Cycle `003-rework.md`（T12-R4/R5）。goal 派发授权覆盖本 Review 与后继 Cycle 的用户批准检查点（调度器授权声明：Review/裁定完成后的等待用户审计视为已获批准），检查标准未降低。
+
+**Iteration Plan Update**
+
+无——Iteration Map（七 Iteration）与 A25 验收边界不变；rework 只完成既有 Acceptance。design.md 增 D15 与 D8/D13/D14 修订注记、proposal R9 与场景缺口声明第 3 条增修订注记，属 change 设计产物更新（D13/D14 增补先例同型），不改动 Iteration Plan。
+
+**Next Cycle**
+
+`iterations/004-final-regression/003-rework.md`（T12-R4 闸门持有类别精化 + T12-R5 组取消 unwind 释放补全 + 全量回归重跑）
+
+**Next Iteration**
+
+None（Iteration 004 未完成，无后继 Iteration 展开）
