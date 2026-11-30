@@ -203,4 +203,39 @@ Experience Candidates：无（本 Cycle 无 change 范围外实质缺陷发现�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查：完整阅读 `86b4a52` diff（9 文件：database.rs、pipeline.rs、cli/mod.rs、cli/lifecycle.rs、两份 README、backup_test.rs、backup_cli_test.rs、本 Cycle 文件），逐项核对 Act Response 声明与代码一致；Act 已报告且覆盖未失效的验证结论直接沿用（来源：本 Cycle Act Response › 验证命令与实际结果——lib 565/0/1、受影响批 9 目标 78/0、readonly_session 15/15、check_command 11/11、CLI 真实子进程 6/6、no-crypto 零警告；被覆盖代码在本结论产生后未变化）。按九个重点的检查结果：
+
+1. **窗口序（重点①）**：`backup_to`（database.rs:1595 起）守卫四类 → `write_gate.lock()` → `ResumeOnDrop::arm` → `session_gate().lock()` → 回收 → 窄化发布 → 未决组复判 → `quiesce_for_checkpoint` → `manager.checkpoint(|| current_tx_id)`（与 `checkpoint_under_session_gate` :1567 同一闭包形态，九步原样消费）→ `tokio::fs::copy` → `sample_table_rows` → `resume_after_checkpoint` → `disarm`——与 design D5/D6 声明逐项一致。错误路径 resume 先于返回；`resume_after_checkpoint` 幂等（buffer.rs:382 仅清 paused 标志），quiesce 之前失败路径调用无害。窗口阻塞面核实：新写语句在两叶入口等 `write_gate`（pipeline.rs 两叶），提交在 session_gate 等（transaction/manager.rs:122），`close`/显式 checkpoint/自动水位经 `checkpoint_under_session_gate` 等 session_gate（database.rs:1533）——全部与窗口同序或仅单闸门，无反向获取点；读语句与只读打开不取闸门不受阻。与 SNAPSHOT 记载的九步持有面交互成立。
+2. **WriteGatePolicy::Held（重点②）**：两公开壳默认 `Acquire`；InsertSelect 归一递归两处以 `Held` 进入（pipeline.rs 递归点），外层 guard 持至整条语句完成，tokio Mutex 非重入下无自死锁；CALL 编排臂经 `OperationContext::write_row` 直达执行器不回两叶（无重入面），且 CALL 计划本身在叶入口取闸门覆盖其内部写。既有写路径零影响：公开签名不变、读计划与 `prepare_cursor_plan` 不取闸门、readonly_session_test 15/15 零断言变化（25006 面逐字节不变的见证）。
+3. **占用判定与 busy-timeout（重点③）**：`backup_db`（lifecycle.rs）传 `lock_wait` 进 `execute_command_inner` → 读写打开 advisory 独占锁 → 预算耗尽 `StorageError::DatabaseLocked`（file_storage.rs:191）→ `open_error_status` → `ExitStatus::Locked` → exit 4。`--busy-timeout`/`RTSQL_BUSY_TIMEOUT` → `lock_wait` 既有通道（cli/mod.rs:124/:392）自动覆盖。`backup_locked_source_exits_4` 以 `RTSQL_BUSY_TIMEOUT=0` 真实子进程实测 exit 4 点名源路径。
+4. **副本验证链（重点④）**：阶段 2 `execute_command_inner_mode(&dest, key, true, false, …)`——readonly=true/in_memory=false（签名核实 mod.rs:1081），副本打开走 000 检测面 → `check_integrity` 经 `integrity_finding_lines` 渲染单源（`check_db` 改消费同一函数，check_command_test 11/11 零断言变化见证输出逐字节不变）→ 副本表集合比对（多出的表点名）→ 逐表行数比对（点名差异表与两侧计数）→ 非零退出。dest 解析沿 `resolve_db_path`；sentinel 零覆盖测试 + 真实产物重跑被拒（S3 同面）。S12 外来伴生：外来谱系 `.wal` 拼副本名 → exit 1 `foreign or orphan` 点名副本路径（R2/R3 打开期拒绝面实测）。
+5. **加密面（重点⑤）**：`key` 参数穿线两阶段（备份开库 + 副本验证开库）；同钥 exit 0 / 错钥 exit 5 矩阵实测（`InvalidKey` 既有面）；副本为字节级拷贝同密文。56B/88B 位点与 v2 头由 Iteration 000 交付、本 Cycle 未触其编解码（lib 批 + wal_pair_integrity 7/7 受影响集重盖）。
+6. **未决组拒绝臂（重点⑥）**：初始守卫 + 窗口内复判（窄化发布后、quiesce 前）双层；箱内单测 `register_pending_group(7)` → 点名拒绝零副作用，注销后备份成功（`register_pending_group` pub(crate) 故落箱内——合理）。组协议窗口语义核实：auto-commit DML 触发的组提交全程持 `write_gate`（语句叶入口覆盖至 commit），窗口期间无法插入；显式事务 COMMIT 的 `commit_group` 准备段不经 write_gate，理论可与窗口交错——但该暴露面与既有 `checkpoint()`/`close()` 路径逐字节同构（`checkpoint_under_session_gate` 同样的「复判 → quiesce → 九步」序，未决组登记先于准备记录追加的截断窗口在 ms60 已按先落册后落记录处置），属既有路径继承而非本 Cycle 引入；且暂停期准备记录由恢复后刷盘同批承载（buffer.rs:240 注记），无新增截断风险。非阻塞、非本 change 范围，作为观察记录（见下）。
+7. **取样面（重点⑦）**：`sample_table_rows` 在窗口内拷贝后执行——`scan_tables()` 枚举 `kind == Table` 基表，视图（ViewMeta 不进 catalog）与系统表（读源虚拟注册）天然不参与；Summary = 窗口态由 First test 断言（summary=5、窗口内并发行落库后源=6、副本=5）见证。并发 20 次固定重复 × 3 场景判定充分：断言全部落在可观察结果（副本行数、Summary、备份返回后写落地、无死锁超时护栏），不断言内部时序，符合计划声明的判定形态。
+8. **遗留 Minor 分类（重点⑧）**：`verify_backup_copy` 的 integrity-error / 行数不一致两防御臂无可注入面——副本与验证同命令紧邻，字节级拷贝后不一致需磁盘级损坏注入。分类为「防御实现 + 非 Acceptance gap」正确：A10 的可自动化面（S12 外来伴生、S10/S3、错钥）已全部锁定，两臂文案与 A10 表述一致。记录质量合格（自检节写明原因与覆盖边界）。接受为遗留 Minor，不要求返工。
+9. **README（重点⑨）**：双语四块文案与实现逐条核对一致——汇总行格式（`backup ok: <N> tables, <M> rows, integrity verified`）与 `verify_backup_copy` 格式串一致；exit 1/4/5 矩阵、dest 解析语义、默认自带验证无跳过开关、配对规则 enforcement、手工恢复路径（窗口强制 checkpoint 保证副本即位点态）、v2 兼容注记均与代码及 design D12 一致；CLI surface 表补行与退出码矩阵一致；样例可执行性由 Act 当轮真实执行见证（T7 人工核对记录）。
+
+**偏差分类**：Act Response 记录的六项偏差全部核实为非实质——①内联展开同序原语（Plan Risks 预授权「复用 vs 内联」两择，序逐项一致）；②`BackupSummary` 形态（Plan 声明非实质留给 Act，实质约束满足）；③守卫错误变体 `ExecutionError`（Gate 2 注明非实质局部路由，点名实质要求满足）；④`write_plan_kind -> Option<&'static str>` 等价单源 + doc 计数陈旧随改（Plan Investigation Facts 对同一面已先勘误，15 臂以清单为准）；⑤摘要槽位 `Arc<Mutex<Option<_>>>`（装配细节，Task Definition 未指定）；⑥`Held` 防重入（语义与执行依据一致）。**无 Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据构成的实质偏差；无阻塞 finding。**
+
+**非阻塞观察（非本 change 范围）**：发现 6 所述显式事务 COMMIT 准备段与停写窗口的理论交错面，与既有 checkpoint 路径同构、先于本 change 存在，不构成本 Cycle 的 Issue 候选登记条件（无新缺陷引入）；如后续需要硬化（如组准备段纳入写闸门），属 ms60 组协议域的独立工作，此处仅记录。
+
+**Evidence**
+
+- diff 检查：`git diff 9acaaf1..86b4a52`（9 文件全文阅读）；`src/database.rs:1595-1700`（backup_to/sample_table_rows/table_row_count/箱内单测）、`src/pipeline.rs`（WriteGatePolicy/两叶 gated 壳/递归 Held/write_plan_kind）、`src/cli/lifecycle.rs`（integrity_finding_lines/backup_db/verify_backup_copy/copy_row_count）、`src/cli/mod.rs`（Backup 变体/分派/lifecycle_db_target/open_error_status :942/execute_command_inner_mode :1081）、`src/wal/buffer.rs:369-399`（quiesce/resume 幂等）、`src/wal/checkpoint.rs:402-460`（九步/零工作早退）、`src/transaction/manager.rs:88-140`（begin 无闸门/commit session_gate）、`src/transaction/group.rs:242-280`（先落册后落记录）、`src/storage/error.rs:13`（DatabaseLocked Display）。
+- 验证结论沿用：本 Cycle Act Response › 验证命令与实际结果（当轮真实运行，被覆盖代码产生后未变化）——backup_test 5/5（含 20 次固定重复 ×4 场景）、backup_cli_test 6/6（真实子进程）、readonly_session 15/15、check_command 11/11、lib 565/0/1、受影响批 9 目标 78/0、no-crypto 零警告、README 样例人工执行输出记录。
+
+**Follow-up Decision**
+
+接受（accepted）：A6–A11 全部满足且有当次运行证据；九项重点检查无实质偏差；六项偏差均非实质且符合 Plan 预授权或等价实现边界；一项遗留 Minor（两防御臂无可注入面）分类正确、不构成 Acceptance gap、不要求返工。Iteration 001 完成，展开 Iteration 002（单写者守卫复现与形态裁定）。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+.agents/changes/ms62-quiesced-backup-and-single-writer-guard/iterations/002-single-writer-guard/000-initial.md

@@ -1,0 +1,128 @@
+# Iteration 002 / Cycle 000: 单写者守卫复现与形态裁定
+
+## Plan Context
+
+- Status: ready
+- Cycle Type: initial
+
+**Cycle Scope**
+
+- Change tasks: T8, T9
+- Inherited scope: MS62 R9/R10（proposal › 单写者节）与 design D8、D11 相关面。Iteration 001 已交付并可直接复用的基建：进程内写闸门 `Database::write_gate: Arc<tokio::sync::Mutex<()>>`（database.rs:352 起字段，assemble 唯一构造点）、`WriteGatePolicy::{Acquire, Held}` 两叶获取纪律（写形状在 `readonly_rejection` 消费点之后取闸门，InsertSelect 递归 `Held` 防重入，读计划不取）、`StorageError::DatabaseLocked` 错误族（storage/error.rs:13，Display `database is locked: {0}`）、busy-timeout 预算通道（`--busy-timeout`/`RTSQL_BUSY_TIMEOUT`/`Database::open_with_lock_wait`，`None` → 5000ms 默认）。Iteration 000 打开语义（配对校验、身份帧）与本 Iteration 无交集但受影响批一并回归。
+- Excluded scope: 行级锁接线（`RowLockTable` 归 I103，design D8 已记录即处置，不改代码）；进程内多写者的其他形态（I103）；跨进程多写；`serve` 行为变化；「排队 vs 拒绝」之外的独立语义形态（条目 Split signals——出现时 Act 写拆出建议交调度器，不自行实施）；ISS44/F10（Iteration 003）；收尾全量（Iteration 004）。
+
+**Objective**
+
+同一库句柄上并发写事务得到确定合同，二选一并经测试锁定：
+
+- **Branch A（守卫落地，D8 预裁定形态）**：T8 复现锁定当前「无守卫」行为（并发 begin 无闸门、commit 无首提交者胜出检测——双方成功、后提交者胜、先提交者更新静默丢失，以实际运行为准）；T9 落地守卫——显式写事务首个写语句持写闸门至事务终结（commit/rollback），第二个写事务的第一个写语句在写闸门排队，等待沿用既有锁等待预算，预算内前者提交后它继续（排队，S19 正面），超时点名 `DatabaseLocked` 族错误；RED→GREEN 测试锁定。
+- **Branch B（复现推翻预裁定，S20 分支）**：复现实测表明并发写事务已有确定且安全的结论（守卫不必要），守卫不落地；T8 观测测试本身即交付物，合同（实测行为及其边界）写入 Act Response 与 README 双语。
+
+无论 Branch A/B，`RowLockTable` 处置以 design D8 记录为准（R10——本 Review 核对，无行为测试）；README 双语随最终形态更新（两分支都需要落一段单写者/并发写合同文案）。
+
+**Investigation Facts**
+
+- Starting point: 分支 HEAD = `86b4a52`（Iteration 001 accepted——本提交内 Plan Review 结论；最终 Act Response 的改动与验证结论见该 Cycle › Act Response，覆盖 lib 565/0/1、受影响批 9 目标 78/0、CLI 真实子进程 6/6、no-crypto 零警告，产生后工作区未变化，直接沿用）。001 交付的写闸门语义：写形状语句（15 变体单源 `write_plan_kind`）在两叶入口取 `write_gate` 持至该语句完成；本 Iteration 在其上把「显式事务的写语句」改为持至事务终结，并把取闸门等待改为预算内等待。
+- Current-State Evidence（本 Iteration 新涉及代码，HEAD=`86b4a52` 当次读取实测）：
+
+  1. **begin/commit 路径（T8 复现对象）**：
+     - `Database::begin`（database.rs:1072）→ `TransactionManager::begin`（src/transaction/manager.rs:88）：分配 tx_id → 追加 `BeginTxn` → 快照 → 入活跃集。**无任何闸门**、无并发写事务互斥。
+     - 显式事务写语句：`Database::execute_in_tx`（database.rs:1390）→ `pipeline::execute_in_tx` → `execute_stage_in_tx` → `execute_stage_in_tx_routed`（pipeline.rs）——写形状计划在叶入口取 `write_gate`（001 交付，**语句作用域**，语句返回即释放）。
+     - `Database::commit`（database.rs:1086）→ `commit_dispatch`（:1110）：参与注册表空 → `TransactionManager::commit`（manager.rs:113；session_gate 仅盖提交等待 :122；随后 `commit_mark_versions` 标 committed、出活跃集）——**无首提交者胜出/写写冲突检测**；非空 → `commit_with_participants`（:1128）组提交。
+     - `Database::rollback`（database.rs:1347）：参与者先 `abort_member`、主库 `transaction_manager.abort` 收尾。
+     - `Database` 是 `Clone`（子系统全 `Arc` 共享，`transaction_manager: Arc<TransactionManager>` :283、`write_gate` 克隆共享同一 `Arc`）——「同一库句柄并发」= 同一次 open 的多个克隆。
+  2. **T8 复现的确定性序（无时序断言）**：tx1 begin → tx2 begin → tx1 `UPDATE t SET n = n + 10`（await 完成）→ tx2 同语句（await——语句经 001 语句闸门串行执行，但读走各自 begin 快照，读到 n=0）→ commit tx1 → commit tx2。预期当前行为：两个 begin 立即成功、两条 UPDATE 都成功、两个 commit 都成功、终值为单次增量（10）——tx1 的更新被 tx2 的同值版本覆盖而静默丢失。以实际运行为准；若实测与此不符（如已有冲突检测），即 Branch B 触发条件。
+  3. **预算通道（T9 等待预算）**：`lock_wait: Option<Duration>` 当前只在打开时消费（`open_internal` → `construct_file_storage`，database.rs:659/:669），**`Database` 未保存该参数**——T9 需在打开时把预算存入新字段（打开家族全部构造臂同链装配，`write_gate` 字段同点先例）。语义沿既有通道：`None` → `DEFAULT_LOCK_WAIT` 5000ms（file_storage.rs:108）；`Some(0)` = 不额外等待（in-process 闸门即 `try_lock` 一次失败即超时；8ms 可见性下限是文件锁轮询细节，不适用进程内通知型 Mutex）；CLI `--busy-timeout`（毫秒，默认 5000，cli/mod.rs:124）/ `RTSQL_BUSY_TIMEOUT`（:392-397）→ `lock_wait` 既有穿线自动覆盖。
+  4. **错误面（T9 超时合同）**：`StorageError::DatabaseLocked(String)`（storage/error.rs:13）。执行中 StorageError → SqlError 经 `executor_creation_error`（pipeline.rs:2087：裸文案、sqlstate None，53200 除外）→ CLI 语句错误面 `ExitStatus::Sql` → **exit 3**；打开期 DatabaseLocked → `open_error_status`（cli/mod.rs:942）→ `ExitStatus::Locked` → exit 4。**裁定（错误语义，非 TBD）**：T9 超时经既有语句错误漏斗以 `DatabaseLocked` 族文案点名（lib 面 `execute_in_tx`/写语句返回含 `database is locked: <点名义>` 的 SqlError；CLI 语句面 exit 3——退出码矩阵零新增类别，exit 4 保持打开期/会话获取语义）。理由：D8「与跨进程占用同一合同」指错误族与预算语义同源，而 exit 4 的现行权威面是打开期独占锁；在语句面另开 exit 4 需要新的分类通道，违反 001 已锁定的「退出码矩阵不新增类别」不变量。
+  5. **守卫持有与释放点（T9 Branch A 机制落点，持有/释放纪律为实质合同，具体结构为非实质实现）**：
+     - 持有：显式事务首个写形状语句（`execute_stage_in_tx_routed_gated` 叶，`Acquire` 路径）取得闸门 guard 后登记进按 tx_id 索引的会话注册表（结构先例：`in_tx_participants: Arc<Mutex<HashMap<u64, Vec<InTxParticipant>>>>`，database.rs 字段区）——后续同事务写语句命中注册表即直接进入（`Held` 同型防重入）；InsertSelect 递归已 `Held` 不重取，天然兼容。auto-commit 叶（`execute_stage_routed_gated`）每语句即完整事务：取闸门（预算等待）持至语句完成——语义同型，不登记。
+     - 等待：两叶取闸门改预算内等待（`tokio::time::timeout(budget, write_gate.lock())`）；超时 → `DatabaseLocked` 族点名（Investigation Facts 4 的裁定面）。无竞争路径行为不变（timeout 包裹无竞争锁即时返回，25006 拒绝面在取闸门之前不变）。
+     - 释放：`commit_dispatch` 单文件臂与 `commit_with_participants`（roster 全员——主库与各参与库各自持自己的闸门注册表，按各自 tx id 释放）、`rollback`（含参与者中止路径）——成功与失败路径都必须释放（guard drop 语义）。组提交的参与者写语句在参与库叶入口取参与库闸门并登记进参与库注册表——组路径释放覆盖全员。
+  6. **`RowLockTable`（R10）**：src/transaction/row_lock.rs:10，仅 transaction/mod.rs:36 导出，src/ 内无生产调用点（当次 grep 实测）。处置 = design D8 记录（保持不接线、归 I103），不改代码，无行为测试。
+  7. **受影响既有目标（当次在档）**：`tests/explicit_tx_test.rs`、`tests/tx_statement_test.rs`、`tests/concurrent_test.rs`、`tests/caller_operation_tx_test.rs`、`tests/prepared_statement_test.rs`、`tests/group_tx_session_test.rs`、`tests/dml_tx_id_test.rs`——显式事务/预编译/CALL/组提交写面全部汇入两叶；001 的 `tests/backup_test.rs`（S5/S6 闸门竞争场景）与 `tests/readonly_session_test.rs`（25006 面在取闸门点之前）同批回归。CALL 显式事务臂（pipeline.rs execute_stage_in_tx CALL 编排臂）经叶入口自动参与守卫纪律（CALL 为写形状、内部 `write_row` 直达执行器不回两叶——001 已核实的无重入面）。
+  8. **001 场景与预算的交互**：001 的 S5/S6 测试在默认 5s 预算下运行（整文件 9.34s 含 4×20 重复，单窗口远小于预算），守卫引入预算等待后不受影响；backup 持闸门期间显式写事务将按预算排队或超时——与「与跨进程占用同一合同」一致（design D11 并发判定形态已声明）。
+
+- Code and Critical Path:
+  - `src/database.rs`：新字段（打开预算，构造臂同链装配）+ Branch A 新字段（写闸门持有注册表，Arc 克隆共享）+ `commit`/`commit_dispatch`/`commit_with_participants`/`rollback` 释放点。
+  - `src/pipeline.rs`：两叶取闸门改预算等待；显式事务叶首写登记持有（Branch A）。
+  - `tests/single_writer_guard_test.rs`（新，RTM R9 先行测试落点）：T8 观测测试 + Branch A 守卫 RED→GREEN 测试或 Branch B 合同锁定。
+  - `README.md`/`README.zh-CN.md`：单写者合同段（形态随 Branch A/B 定）。
+
+**Task Definitions**
+
+### T8: 单写者复现（观测先行）——同句柄并发 begin + 同行写当前行为锁定
+
+- Requirement/Scenario: R9 复现半；S20 判据输入。
+- Depends on: None（001 写闸门已稳定，观测在 HEAD=`86b4a52` 现状上运行）。
+- Targets: `tests/single_writer_guard_test.rs::concurrent_begin_write_observation`（新）。
+- Current behavior: 同句柄并发显式写事务无任何互斥与冲突检测（Investigation Facts 1/2：begin 无闸门、语句闸门仅语句作用域、commit 无首提交者胜出）——后提交者胜、先提交者更新静默丢失，该行为无测试锁定。
+- Required behavior: 观测测试按 Investigation Facts 2 的确定性序锁定当前行为：两个 begin 立即成功、两条同行 UPDATE 都成功、两个 commit 都成功、终值 = 后提交者写入（先提交者更新丢失）。断言以实际运行为准——若实测与 D8 预期不符（已有冲突检测/报错/串行化），测试改为锁定实测行为并在 Act Response 记录 Branch B 触发依据。
+- Preserve: 测试只用公共 lib 入口（`Database::begin`/`execute_in_tx`/`commit`）；不修改任何 src/ 文件（本 task 纯观测）；夹具纪律沿 `backup_test.rs`（`close_and_release`、临时目录）。
+- Forbidden: 不在本 task 预写守卫行为断言；不引入时序敏感断言（序为确定性 await 链）；不触碰 `RowLockTable`。
+- First test: `cargo test --test single_writer_guard_test -- --test-threads=1` → `concurrent_begin_write_observation` 建立后首跑即锁定实测行为（观测测试的「先行」= 以首跑实际结果为锁定对象，属公共规则›验证 的变更前合法观察，非 RED/GREEN 形态）。
+- GREEN condition: 测试稳定锁定实测行为（确定性序，首跑即过；若首跑与预期不符，以实测为准修正断言并记录——修正后稳定通过）。
+- Verification: 同命令串行；结果与 D8 预期的符合/偏离结论写入 Act Response（Branch 判定依据）。
+- Stop when: 实测行为既不符合 D8 预期也不构成「确定且安全的结论」（如出现非确定结果：同一序多次运行终值不同、commit 一成一败无解释、或观测到排队/拒绝语义）→ 按条目 Split signals 在 Act Response 写拆出建议交调度器，不自行裁定语义。
+
+### T9: 守卫形态落地（Branch A）或合同确立（Branch B）
+
+- Requirement/Scenario: R9 形态半 + R10 处置核对；S19（Branch A）/S20（Branch B）。
+- Depends on: T8（Branch 判定与守卫必要性由 T8 复现结果决定）。
+- Targets（Branch A）: `src/database.rs::Database`（打开预算新字段 + 写闸门持有注册表新字段 + `commit_dispatch`/`commit_with_participants`/`rollback` 释放点）、`src/pipeline.rs` 两叶闸门获取（预算等待 + 显式事务叶首写登记持有）、`README.md`/`README.zh-CN.md` 单写者合同段、`tests/single_writer_guard_test.rs` 守卫测试组。
+- Targets（Branch B）: 仅 `tests/single_writer_guard_test.rs`（观测合同组补全）+ `README.md`/`README.zh-CN.md` 合同段；src/ 零修改。
+- Current behavior: T8 锁定的实测现状（Branch A 预期 = 无守卫丢失更新形态；Branch B = 实测已确定安全）。
+- Required behavior（Branch A，D8 预裁定形态）:
+  1. 显式事务首个写形状语句取得 `write_gate` 并持至事务终结（commit/rollback 完成时释放，成功与失败路径同施）；同事务后续写语句复用持有不重取（防重入，`Held` 同型）；auto-commit 写语句每语句即完整事务，取闸门持至语句完成（语义同型）。
+  2. 第二个写事务的第一个写语句在写闸门排队：预算内等待者在前者 commit/rollback 后继续执行（排队形态，S19 正面——先提交者的更新不再被覆盖，两事务效果按序全量落地）；超预算 → `DatabaseLocked` 族点名错误（Investigation Facts 4 裁定的错误面：lib SqlError 文案 `database is locked: <点名义>`、CLI 语句面 exit 3、退出码矩阵零新增）。
+  3. 等待预算 = 打开时 `lock_wait` 存入新字段（`None` → 5000ms、`Some(0)` → 即时判定），沿既有 `--busy-timeout`/`RTSQL_BUSY_TIMEOUT` 通道自动覆盖 CLI。
+  4. 无竞争与只读路径行为不变：25006 拒绝面（取闸门前）、读语句、`prepare_cursor_plan`、backup 窗口语义（S5/S6）、组提交面（成员各自闸门各自释放）逐字节不变。
+  5. T8 观测测试按新合同更新（计划内测试更新，非实现偏离——守卫使确定性序中 tx2 的 UPDATE 阻塞，观测测试改为守卫语义序或由守卫测试组承接；原「无守卫丢失更新」见证保留在 git 历史与守卫测试的注释中）；更新点在本 Task Definition 声明，Act 不另行自由裁定断言面。
+  6. README 双语新增单写者段：守卫语义（显式写事务持闸门至终结、排队、预算、超时错误面、auto-commit 同型）、与跨进程占用同一 busy-timeout 通道的关系；CLI surface 说明如有必要随文案对齐。
+- Required behavior（Branch B，S20）: 守卫不落地、src/ 零修改；`single_writer_guard_test` 以观测测试组锁定实测合同（含边界：何种并发序安全、何种结论）；README 双语写入实测合同段；Act Response 记录复现推翻 D8 预裁定的依据与合同全文。R10 处置核对（`RowLockTable` 不接线）两分支同施：Review 核对 design D8 记录与代码现状一致即可，无行为改动。
+- Preserve: 001 全部不变量（锁序 write_gate → session_gate 唯一、25006 面、backup 窗口语义、`ResumeOnDrop`、退出码矩阵）；显式事务只读语句与读游标不受守卫影响；组提交协议语义不变（守卫只在各库本地的闸门获取/释放纪律，不改 GroupPrepare/GroupDecision 序）。
+- Forbidden: 不接线 `RowLockTable`；不新增 SQLSTATE 类别或退出码类别；不改 checkpoint 生命周期与九步；不为守卫引入打开家族之外的新预算接口（如新 env、新 CLI flag）；不实施「排队 vs 拒绝」之外的形态。
+- First test（Branch A）: `tests/single_writer_guard_test.rs::second_write_tx_times_out_to_database_locked`（RED：预算 `Some(0)`/`RTSQL_BUSY_TIMEOUT=0` 下第二写事务首写语句预期 `DatabaseLocked` 族点名——当前实现返回 Ok，测试失败）+ `second_write_tx_queues_until_first_commits`（RED→GREEN：预算内第二写事务的写语句在第一个事务提交前不返回、提交后继续且两事务效果按序全量落地）。命令 `cargo test --test single_writer_guard_test -- --test-threads=1`。
+- First test（Branch B）: 观测合同组按实测行为建立（同 T8 形态，src/ 未变故首跑即锁定）。
+- GREEN condition（Branch A）: 上两测 + auto-commit 同型守卫测试 + 预算默认值/`Some(0)` 语义测试 GREEN；受影响回归集（本 Cycle Verification 列）全绿——001 的 S5/S6 与组提交、预编译、CALL、显式事务既有目标零断言变化（守卫不改变无竞争路径）。
+- GREEN condition（Branch B）: 合同组稳定锁定；受影响回归集全绿（纯观测，src/ 未变）。
+- Verification: `cargo test --test single_writer_guard_test --test explicit_tx_test --test tx_statement_test --test concurrent_test --test caller_operation_tx_test --test prepared_statement_test --test group_tx_session_test --test dml_tx_id_test --test backup_test --test backup_cli_test --test readonly_session_test -- --test-threads=1` + `cargo test --lib -- --test-threads=1`。时序敏感判定（排队/超时）声明固定重复 20 次取结果（公共规则›验证 允许形态；首跑失败一次复核判定偶发）；T8 观测序为确定性 await 链无时序断言，不设重复。README 双语段核对为最短人工步骤（构建 → 对照文案与 `--help` → 所见即文案）。
+- Stop when: T8 复现表明需要「排队 vs 拒绝」之外的独立语义裁定（条目 Split signals）→ Act 在 Act Response 写明复现结果与拆出建议交调度器，T9 仅在预裁定形态内不执行实施部分；守卫落地需要修改组协议语义、checkpoint 生命周期或新增预算接口 → 返回 Plan；预算等待引入反向锁序或死锁（返回 Plan）。
+
+**Invariants**
+
+- 锁序全局唯一 `write_gate → session_gate`；守卫不引入任何反向获取点（commit 侧释放 guard 后才进既有 session_gate 等待，或释放顺序与获取顺序逆序局部完成——不得持 guard 取 session_gate 后再回取 guard）。
+- 既有入口零回归：25006 只读拒绝面（文案逐字节）、预编译语句、CALL、组提交、busy-timeout 打开期行为、backup 窗口语义不变。
+- 无竞争路径守卫零开销可观察差异（行为面）。
+- `RowLockTable` 保持不接线。
+
+**Acceptance**
+
+- A12（R9/S19，Branch A）：守卫落地——第二写事务首写语句排队（预算内前者终结后继续、效果按序全量落地）或超预算 `DatabaseLocked` 族点名；RED→GREEN 测试锁定；丢失更新形态消除（守卫测试断言）。
+- A13（R9/S20，Branch B）：复现实测确立确定合同，守卫不落地；合同入 Act Response 与 README 双语；观测测试组锁定。
+- A14（R9/T8）：同句柄并发 begin + 同行写的复现观测测试在案（Branch A 时作为守卫前见证随后按新合同更新——更新点已声明）。
+- A15（R10）：`RowLockTable` 处置与 design D8 记录及代码现状一致（Review 核对，无行为测试）。
+- A16（README，两分支）：README 双语单写者/并发写合同段与落地形态一致、文案与行为一致。
+- 映射：R9→T8+T9（A12/A13 二选一为交付形态）；R10→T9 处置核对（A15）；场景 S19/S20 → T9 Verification 列。
+
+**Verification**
+
+- 受影响回归集（Iteration 002 完成判据）：`cargo test --test single_writer_guard_test --test explicit_tx_test --test tx_statement_test --test concurrent_test --test caller_operation_tx_test --test prepared_statement_test --test group_tx_session_test --test dml_tx_id_test --test backup_test --test backup_cli_test --test readonly_session_test -- --test-threads=1` + `cargo test --lib -- --test-threads=1`；全部分批串行 `--test-threads=1`，计数单步管道读取。
+- 时序敏感判定声明：排队/超时类测试内置固定重复 20 次取结果（计划声明允许形态）；首跑失败一次复核判定偶发，复核通过按通过处理并注记。
+- 错误面真实入口：`DatabaseLocked` 族点名的 lib 面经测试断言；CLI 语句面 exit 3 经真实子进程观察（沿 `backup_cli_test` 夹具纪律，Branch A 需要）。
+- 收尾验证分级沿 change Map（全量档在 Iteration 004），本 Iteration 不预算全量。
+
+**Gate 2 Readiness**
+
+PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（守卫持有注册表结构、超时点名义措辞为非实质实现选择且已给实质合同——持有/释放纪律、预算语义、错误族与退出码裁定均已写明；Branch A/B 双分支处置路径完整）；无需求裁剪（R9 双分支即 requirement 原文语义、R10 处置映射在案，RTM 无新增 Missing/Simplified）；tasks/design/Cycle 一致（D8 ↔ T8/T9；Split signals 落点按 tasks.md 备注重申）；Current-State Evidence 全部来自当次代码读取（HEAD=`86b4a52` 实测行号）与 001 沿用结论（已注明来源、覆盖未变化）；每 Task 含完整执行依据、双分支 GREEN 条件与停止条件；调用者/影响面/测试入口已定位（两叶、commit/rollback 释放点、组提交 roster 释放、CALL 直达执行器无重入面均当次核实）；无关范围零触碰（`RowLockTable` 不改代码）；Iteration Map 覆盖全部任务且收尾分级明确（004 全量档）；新 Act 只读公共规则 + 本 Cycle 即可建立第一个先行测试（T8 夹具、确定性序、真值断言面均已写明）；非实质未知项仅注册表结构与文案细节，不会迫使 Act 决定接口或错误语义；验证直接观察目标行为——守卫行为经 lib 测试与真实 CLI 子进程观察，时序类按声明固定重复，无身份证明机制、判定层或自引用验证。goal 派发授权覆盖本 Gate 的用户批准检查点（Gate 2 对新 Cycle 放行），检查标准未降低。
+
+**Persisted Evidence**
+
+（省略——none：命令、实际结果、修改文件和符号写入 Act Response 即可，无需论证。）
+
+**Risks and Notes**
+
+- T8 观测与 D8 预判的偏离即 Branch 信号：复现以首跑实际为准，预裁定可被推翻（tasks.md 条目与 design D8 均声明）；Branch B 不是失败路径，是 requirement 预设的二选一交付形态。
+- 泄漏的显式事务（caller 弃 future 不 commit/rollback）在 Branch A 下持闸门至句柄离场——写者按预算得到 `DatabaseLocked` 而非永久阻塞（既有通道：显式事务本无自动回收，`reclaim_abandoned_implicit_transactions` 只盖隐式事务；不为本 Iteration 新增回收机制，预算上限即退化边界）。
+- 预算等待包裹两叶取闸门：backup 窗口持闸门期间，写语句按预算排队或超时——与 001 的 S5/S6 测试兼容（窗口耗时远小于默认 5s），但 Act 修改 001 并发测试时不得改变其断言语义（守卫不应需要 001 断言变化；如确需变化即返回 Plan）。
+- 组提交释放面：主库与参与库各自持各自闸门注册表——释放遍历 roster 全员（成员各自 tx id）；漏释放任一成员 = 实质缺陷（守卫测试须含跨文件显式事务用例覆盖）。
+- `Some(0)` 预算的进程内语义（即时判定）与文件锁 8ms 可见性下限不同源，属通道语义的进程内表达，已在 Investigation Facts 3 裁定，不留给 Act。
