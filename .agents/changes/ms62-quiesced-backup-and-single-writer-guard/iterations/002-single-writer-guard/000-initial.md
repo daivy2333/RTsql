@@ -197,3 +197,44 @@ Experience Candidates：
 - **Issue 候选（当前 change 范围外、有证据，只报告不登记）**：`OperationContext::write_row`（src/pipeline.rs:2885 起）开启附加库参与事务（`open_or_reuse_participant`）但全程无参与库 `write_gate` 获取点——CALL 操作处理器对附加文件的写入与显式事务路由语句对同一文件的写入之间无互斥，单写者合同在参与库文件上有缺口。属 001 已有形态（002 未触碰 `write_row`；001 Review「无重入面」仅指不重入主库闸门），修复需在 `write_row` 增加参与库闸门机制点、超出本 Cycle 目标面。证据：代码位置 + 本 Cycle README 收窄处置（F2）。由用户指令 `experience-recorder` 登记处置。
 
 未解决问题：无阻塞；遗留 Minor 见自检节。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+独立检查：`1967454` 完整 diff（8 文件，+743/−10）逐一读毕，Act Response 声明与代码逐项一致；Act 已报告且覆盖未失效的验证结论直接沿用（来源：本提交 Act Response 验证节，产生后工作区未变化——`git status` 洁净核对），不重跑。偏差分类与判定如下（全部非阻塞）：
+
+1. **新证据（非阻塞）——T8 实测推翻 D8 机制预判**：实测（`7c19f46` 临时克隆，前驱观测与接手复测逐项一致）为 tx2 同行 UPDATE 读到 tx1 未提交版本（链头字节读无提交态过滤）→ 终值 20 = 双增量脏读累积，非 D8 预判「后提交者胜、先提交者更新静默丢失（终值 10）」。「无互斥、需守卫」结论不受机制细节影响 → Branch A 判定成立；守卫合同（排队/超时/预算）与复现机制解耦。计划已预授权「断言以实际运行为准」（T8 Task Definition）。证据质量核实：`7c19f46` 为已提交 revision，观测可复现；README 只描述守卫合同、不描述前守卫机制（无过时机制文案）；测试注释的机制描述（链头读、脏读累积 20）与实测一致；F3 勘误后见证位置声明准确（指向 Act Response + 复测，grep 无「git 历史」残留）。
+
+2. **Plan 遗漏（非阻塞，接手授权范围内补齐）——第三条事务终结路径**：计划枚举释放点为 `commit_dispatch`/`commit_with_participants`/`rollback`，遗漏放弃回收路径（`reclaim_implicit_tx` → `abort_by_id`，不经 commit/rollback）。**F1 修复完备性判定：完备**——登记入口恰两处（pipeline.rs:1517-1520 主库 tx id、:1546-1548 参与库参与 tx id，均在 in_tx 叶，当次 grep 全仓核实无第三登记点）；终结路径全覆盖：①`commit_dispatch` 释放先于提交路径与 session_gate 等待（锁序不变量成立）；②`rollback` 释放先于中止与 `abort_member`；③`reclaim_implicit_tx` 释放先于 `abort_by_id`（F1 补齐；`abort_by_id` 唯一其他调用点 `group.rs:163` 发生在 commit_dispatch/rollback 释放之后，无泄漏窗口）；④Database 实例全克隆 drop（`OwnedMutexGuard` 随注册表 Arc drop，结构性释放）。其余 `transaction_manager.abort` 直调点（pipeline.rs:667/789/815/1231/1272、alter_table.rs:176）当次逐一核 context——全部服务于 auto-commit 内部事务（CALL 兜底、附加 DML 失败、CTAS 落行、ALTER 内部），不经 in_tx 叶登记，无 guard 可泄漏。CALL auto-commit 内部事务 id 经 in_tx 叶登记的放弃场景由回收路径覆盖（F1 箱内回归即此场景）；显式事务泄漏持闸门至句柄离场 = 计划 Risks 已接受退化边界（预算上限保护）。箱内回归 `reclaim_releases_write_gate_of_abandoned_in_tx_leaf_tx` 断言质量：注册表状态断言（held → not held）+ 零预算行为证明（被弃 +10 不落地、新写者 Some(0) 即时成功、终值 20）双重锁定。
+
+3. **Plan 遗漏（非阻塞）——计划验证面「CLI 语句面 exit 3 经真实子进程观察」结构性不可达**：CLI 进程为单串行写者，单进程无法产生两个并发写者；serve wire 层逐条 auto-commit 且 PG 客户端无退出码语义，不可确定性脚本化。Act 的等价调整成立：裁定实质（`DatabaseLocked` 族文案、既有语句错误漏斗复用、退出码矩阵零新增）由 lib 面断言（守卫测试 `contains("database is locked")`）+ diff 结构核对（本次独立核实：触及文件无 `src/cli/`，diff 无 `ExitStatus`/`process::exit` 代码改动）+ 既有真实子进程 exit-3 断言（`group_tx_session_test`，受影响批内绿）三面覆盖；exit 4 打开期语义零触碰（无 `cli/` 改动即证）。
+
+4. **Act 偏离（计划内更新点，非阻塞）——README 跨文件条款收窄（F2）**：原「写附加库的语句另取该文件闸门」超 claim（`OperationContext::write_row` 开启参与事务但不取参与库写闸门——001 既有形态，非 T9 目标面），收窄为「路由写语句」+ 操作处理器边界句，双语逐条一致——A16「文案与行为一致」的正确执行，非文案缺陷残留。
+
+5. **遗留 Minor ×2 分类正确（非阻塞，不处理）**：①`in_tx_write_guards` 字段与 `register_tx_write_gate` doc 仍写「显式事务」——F1 后注册表实际承载一切经 in_tx 叶进入的事务（含 CALL handler 进入型），doc 滞后为纯注释问题；②泄漏显式事务持闸门至句柄离场——计划 Risks 已接受边界，Act Response 如实记录。均不阻塞 Acceptance。
+
+6. **Issue 候选分类正确**：`write_row`（pipeline.rs:2885 起）附加库参与事务不取参与库写闸门——范围外实质缺陷（单写者合同在参与库文件有缺口），只报告不登记符合公共规则 › Iteration 与 Cycle 线程。ISS58 由并行 recorder 在主仓库**登记中**（本 Review 保持指针，不重复登记）；其 Iteration 处置由调度器在登记完成后的下次 Review 一并安排，不并入本 change Map（tasks.md 增补路径注记同构：登记 → 追增轮）。
+
+7. **rustfmt 增量口径与零新增警告**：沿用 Act 当轮验证（新增行 7 处修正；警告基线 6 = 当前 6，均在未触碰的前存测试文件），产生后工作区未变化，直接沿用。T8 观测/RED 见证为一次性现场已完整录入 Act Response，Persisted Evidence none 判定合规（未建 evidence 目录）。
+
+**Evidence**
+
+- `git show 1967454` 全 diff 独立读毕（database.rs/pipeline.rs/file_storage.rs/storage/mod.rs/tests/README×2/Cycle 文件）；关键结构核实：`assemble` 三构造臂 `lock_wait` 穿线（diff hunk 逐一核对）、`acquire_write_gate` 超时臂（`tokio::time::timeout` + `Some(0)` 即时判定语义）、两叶获取改造、`InTxParticipant { db, tx_id }` 与 roster 释放遍历匹配、释放先于提交等待/中止路径的 hunk 位置。
+- A12 ✓（RED 于 `7c19f46` 克隆 4 败 → GREEN 7/7 当轮；排队测固定重复 20 次首跑全绿；四类释放面测试锁定）；A13 不适用（Branch A）；A14 ✓；A15 ✓（`RowLockTable` 零生产调用点——本次独立 grep 核实：仅 `row_lock.rs` 自身与 `transaction/mod.rs:36` 导出）；A16 ✓（双语段逐条与实现一致 + `--help` 预算通道对照沿用）。
+- 受影响批 11 目标 120/0、lib 566/0/1 沿用（来源：Act Response 验证节；批内目标文件本 Cycle 零触碰的 git 结构核对与本次 diff 阅读一致）。
+
+**Follow-up Decision**
+
+`accepted`——全部偏差非阻塞：①④为计划预授权/一致性要求的正确执行；②③为 Plan 遗漏的补齐与等价调整，实质合同（终结释放纪律、错误族/漏斗/退出码）均按计划不变量完成并经独立核实；⑤⑥⑦不触及 Acceptance。Iteration 002 完成（T8、T9 全部交付，Branch A 形态），无 Acceptance Gaps。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`.agents/changes/ms62-quiesced-backup-and-single-writer-guard/iterations/003-legacy-closure/000-initial.md`（Status: ready——本 Review 同批展开；Starting point 引用本 Iteration 最终 Act Response 与本 accepted Review，T10/T11 与 000–002 无代码交集）
+
