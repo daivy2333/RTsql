@@ -140,7 +140,66 @@ PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（`BackupSummary` 具�
 
 ## Act Response
 
-- Status: _（Act 填写：reported | blocked）_
+- Status: reported
+
+### 实际改动
+
+**T5（`Database::backup_to` 停写窗口与写闸门）**
+- `src/database.rs`：`Database` 新增 `pub(crate) write_gate: Arc<tokio::sync::Mutex<()>>` 字段（`session_stats` 之后、`encryption_key` 之前），`assemble` 唯一构造点装配（读写/只读/内存三臂同构造链，克隆共享同一 `Arc`）。新增 `pub struct BackupSummary { pub table_rows: BTreeMap<String, u64> }` + `total_rows()`（ViewMeta 之后）。新增 `pub async fn backup_to(&self, dest: &Path) -> Result<BackupSummary>`（`checkpoint_under_session_gate` 之后）：四守卫（readonly / `:memory:` / 未决组 / dest 已存在——`StorageError::ExecutionError` 点名，任何一步零文件副作用）→ 取 `write_gate` → `ResumeOnDrop::arm` → 取 `WALBuffer::session_gate` → `reclaim_abandoned_implicit_transactions` → `publish_committed_narrowings` → 未决组复判（复判命中同文案拒绝，零文件副作用）→ `quiesce_for_checkpoint` → `manager.checkpoint` 九步原样消费（零工作早退路径不动，两态副本均完整）→ `tokio::fs::copy(self.path(), dest)` 字节级拷贝 → `sample_table_rows()`（私有 helper：`catalog().scan_tables()` 基表枚举 + `table_row_count` 经既有执行通道 `SELECT COUNT(*) FROM "<表>"`）→ `resume_after_checkpoint` → `disarm`（quiesce 之后任何错误路径先 resume 再返回；session 闸门在 resume 前随内层作用域释放）。箱内单测 `backup_to_rejects_pending_groups_without_side_effects`（S9 未决组臂——`register_pending_group` 为 `pub(crate)`，外部测试不可达）。
+- `src/pipeline.rs`：写形状分类单源 `write_plan_kind(plan) -> Option<&'static str>`（15 臂自 `readonly_rejection` 逐字迁移，防御臂与注释原样保留）；`readonly_rejection` 改为消费该单源——25006 文案、SQLSTATE、触发集合逐字节不变。两叶 `execute_stage_routed` / `execute_stage_in_tx_routed` 改为公开委托壳 + 私有 `_gated` 实现体（公开签名不变）；`WriteGatePolicy::{Acquire, Held}`——写形状计划在 `readonly_rejection` 消费点之后同点取 `database.write_gate`、guard 随函数作用域持至语句执行完成；InsertSelect 归一递归两处（两叶各一）以 `Held` 进入（外层已持闸门，tokio Mutex 非重入不得重取）；读计划与 `open_rows`（`prepare_cursor_plan`）不取闸门。锁序全局唯一 `write_gate → session_gate`（语句路径 commit 侧同序；CALL handler 经 `OperationContext::write_row` → `create_executor_from_plan` 直达执行器不回两叶——执行前核读确认无重入面）。
+- 新增 `tests/backup_test.rs`（5 测，全部先行建立并观察 RED）：`backup_to_produces_complete_copy_under_concurrent_write`（First test，S5/A6，内置固定重复 20 次）、`backup_after_crash_tail_matches_reopened_truth`（S2，真值=重开源库观测行数）、`backup_to_rejects_readonly_memory_and_existing_dest_without_side_effects`（S9 三类 + S10）、`backup_to_future_drop_recovers_flush_loop`（S4/A8，20 次，dest 出现后 abort → 超时护栏内写落地）、`backup_yields_to_inflight_autocommit_dml_without_deadlock`（S6/A8，20 次，summary=基线+1 双侧一致）。
+
+**T6（CLI `rtsql backup` 子命令与备份验证）**
+- `src/cli/mod.rs`：`Command::Backup { db, dest }` 变体（doc 即「停写窗口 + 默认自带验证 + 非零退出点名」语义）+ `execute_command` 分派臂 + `lifecycle_db_target` 归组（`:memory:` 全局守卫自动覆盖 exit 2）；口令通道落既有 `_` 臂（`--key`/`--password-file`/`RTSQL_KEY` 自动穿线）。退出码矩阵零新增类别。
+- `src/cli/lifecycle.rs`：`integrity_finding_lines(&IntegrityReport)` 渲染单源抽出（`check_db` 改消费，输出逐字节不变）；新增 `backup_db(db, dest, key, lock_wait)`：`resolve_existing_db` 源（缺失既有面 exit 1）→ dest 沿 `resolve::resolve_db_path`（裸名集中存储、含 `/` 直开）→ 阶段 1 `execute_command_inner` 读写打开（占用经 `open_error_status` 既有 `DatabaseLocked` 面 **exit 4**），work 闭包 `db.backup_to(dest)`，失败 `General("backup failed: {e}")` exit 1、成功经 `Arc<Mutex<Option<_>>>` 槽位带出 `BackupSummary` → 阶段 2 `execute_command_inner_mode` 副本只读打开（走 000 打开检测面——外来/残缺伴生按既有面点名拒绝）→ `verify_backup_copy`：`check_integrity`（error 级 finding 行 stdout 渲染 + General 点名计数）→ 副本表集合比对（副本多出的表点名）→ 逐表 `SELECT COUNT(*)` 比对（`backup verification failed: table '<t>' row count mismatch: backup N, copy M`）→ 成功恰一行 `backup ok: <N> tables, <M> rows, integrity verified` exit 0。验证失败源库与副本零改动（副本残留磁盘，重跑因目标存在拒绝）。
+- 新增 `tests/backup_cli_test.rs`（6 测，全部先行建立并观察 RED，真实子进程沿 `check_command_test` 夹具纪律）：`backup_locked_source_exits_4`（First test，S8/A9：in-process 持锁 + `RTSQL_BUSY_TIMEOUT=0` → exit 4 点名源路径，副本零产生）、`backup_verifies_integrity_and_row_counts`（First test，S1/A10 全链路：双表 8 行 → exit 0 一行汇总含 `2 tables`/`8 rows`/`integrity`，副本独立 `rtsql check` 干净）、`backup_dest_exists_exits_1_and_rerun_is_refused`（S10 + S3：预置 sentinel 零覆盖点名 + 真实产物重跑被拒）、`backup_verification_rejects_foreign_companion_next_to_copy`（S12：外来谱系 `.wal` 拼副本名 → exit 1 `foreign or orphan` 点名副本路径，副本残留、重跑同面）、`backup_encrypted_source_and_wrong_key_matrix`（S7，cfg crypto：同钥 exit 0 + 汇总行、错钥 exit 5 且副本零产生）、`help_lists_backup_usage`（Preserve：`--help` 含 backup）。
+
+**T7（README 双语备份段修订）**
+- `README.md` / `README.zh-CN.md` 对应段同步修订四块：① `rtsql backup` 用法（源独占锁 + 停写窗口语义、dest 裸名/路径解析、已存在拒绝不覆盖、默认自带验证无跳过开关、两条样例命令）；② 验证语义（副本只读打开走 000 检测面 + integrity 扫描 + 逐表行数比对、成功恰一行汇总 exit 0、失败 exit 1 点名 finding 或差异表与两侧行数、失败副本残留重跑被拒、锁 4 / 钥 5 / 同钥穿线、视图不参与计数）；③ 文件族配对规则 enforcement（配对锚 = 头盐、外来谱系 WAL / 外来陈旧位点 / 残缺尾部打开点名、孤立或拼错名不静默信任、备份副本单一 `.db` 无伴生依赖）；④ 手工恢复路径（副本 `.db` 放回原名随源 `.wal` 重放自洽——备份窗口强制 checkpoint 保证副本即位点态；文件族规则继续适用）+ v2 兼容注记（旧二进制按 newer file version 拒绝；加密副本同密文同钥）。CLI surface 表双语各增 `backup` 行（退出码矩阵与解析语义）；既有风险测量表与 schema 持久段零改写（schema 段尾句 backup 建议随新入口对齐——双语同改）。
+
+### 与计划的偏差（均非实质，无阻塞）
+
+1. **窗口组合方式选「内联展开同序原语」**：`checkpoint_under_session_gate` 的 session 闸门持至函数尾，拷贝/取样须在窗口内完成；Plan Risks 预授权「复用 vs 内联」两择。回收 → 窄化发布 → 未决组复判 → quiesce → 九步序与该函数逐项一致；九步经 `manager.checkpoint` 原样消费，未触其内部与位点契约。
+2. **`BackupSummary` 具体形态**：struct + `BTreeMap<String, u64>` + `total_rows()`（Plan 声明非实质留给 Act；T6 验证段按同名基表比对 + 汇总行消费，实质约束满足）。
+3. **守卫错误变体选 `StorageError::ExecutionError`**（Display 无前缀载体，点名文案完整直达；Gate 2 已注明变体选择属非实质局部路由，消息点名为实质要求）。
+4. **写形状单源以 `write_plan_kind -> Option<&'static str>` 落位**（返回 kind 名，`readonly_rejection` 与闸门各自消费同一判定）；`readonly_rejection` doc 原文「13 个写变体」计数陈旧，随抽出改为不计数的「写变体」表述——实测 15 臂以清单为准（Plan Investigation Facts 对 design D6 同一面已勘误）。
+5. **CLI 两阶段摘要传递**：work 闭包返回面为 `ExitStatus`，验证段需要窗口内逐表行数——摘要经 `Arc<Mutex<Option<Result<BackupSummary, String>>>>` 槽位带出（`execute_command_inner` await 到 work 结束后读取；Task Definition 未指定传递方式，非实质装配选择）。
+6. **InsertSelect 归一递归的闸门处理**：两叶递归点若复取闸门即自死锁（tokio Mutex 非重入）——Task Definition 的「两叶入口取闸门持至语句完成」以 `WriteGatePolicy::Held` 落地：外层 InsertSelect 调用取闸门并持至整条语句（含归一后的写）完成，递归不重取。语义与执行依据一致（写形状在入口等待、无脏页、无死锁），实现形态为等价局部选择。
+
+### 自检发现（Gate 3）与已修复
+
+- 首次 T6 实现编译失败（`src/cli/lifecycle.rs` `Arc` 未导入，2 错）——实施期编译错误，改 `std::sync::Arc` 全路径后消除，未进入验证。
+- 完整 diff 自查：8 文件全部落在 T5/T6/T7 目标面（database.rs、pipeline.rs、cli/mod.rs、cli/lifecycle.rs、两份 README、两个新测试文件），无计划外修改、无调试残留、无身份证明机制或判定层。
+- 既有面零触碰核对：`check_db` 输出经渲染单源抽取后逐字节不变（check_command_test 11/11 零断言变化见证）；`checkpoint_under_session_gate` 及其三个既有消费点零触碰；25006 面逐字节不变（readonly_session_test 15/15 零断言变化见证）。
+- 遗留 Minor：`verify_backup_copy` 的 integrity error / 行数不一致两臂为防御实现，无可自动化直达场景——副本与验证在同一条命令内紧邻，字节级拷贝后不一致需磁盘级损坏注入；GREEN condition 声明的可自动化面（S12 外来伴生）已锁定，两臂文案经实现核对与 Acceptance A10 表述一致。不构成 Acceptance gap。
+
+### 验证命令与实际结果（全部 `--test-threads=1` 串行）
+
+- T5 RED：`cargo test --test backup_test -- --test-threads=1` → 编译失败 **7 错**（`no method named 'backup_to' found for struct 'Database'`，tests 3 处 + lib 单测同因）。
+- T5 GREEN：同命令 → **5/5 ok**（9.34s；S5/S2/S4/S6 四个并发/时序类均为内置固定重复 20 次形态，首跑全绿，无复核）。
+- S9 未决组臂：`cargo test --lib backup_to_rejects_pending_groups -- --test-threads=1` → **1/1 ok**。
+- 25006 面见证：`cargo test --test readonly_session_test -- --test-threads=1` → **15/15 ok**（零断言变化）。
+- T6 RED：`cargo test --test backup_cli_test -- --test-threads=1` → **0 passed / 6 failed**（`backup` 子命令缺失：clap `unexpected argument` / `unrecognized subcommand`，exit 2）。
+- T6 GREEN：同命令 → **6/6 ok**（1.70s；占用 exit 4 点名源路径、S1 一行汇总、S10/S3、S12 `foreign or orphan` 点名、S7 加密/错钥 exit 5、`--help` 含 backup，全部真实子进程观察）。
+- T7 人工核对（Task Definition 最短步骤：构建 → 逐条执行 README 备份段样例 → 比对输出）：`rtsql new demo` + 建表插 2 行后，`rtsql backup demo demo-backup` → stdout `backup ok: 1 tables, 2 rows, integrity verified`、EXIT=0，副本落位 `$RTSQL_HOME/db/demo-backup.db`（裸名解析所见即文案）；路径版样例 → 同一行汇总 EXIT=0；重跑同命令 → stderr `backup failed: backup destination already exists: /tmp/.../demo.db`、EXIT=1（JSON 渲染面）；副本独立 `rtsql check` → `check ok: 4 pages scanned, no corruption found` EXIT=0；副本 `SELECT COUNT(*) FROM t` → 2。所见与双语四块文案一致；`--help` 面由 `help_lists_backup_usage` 自动见证。
+- 受影响回归集（Iteration 001 完成判据批）：`cargo test --lib -- --test-threads=1` → **565 passed / 0 failed / 1 ignored**（Iteration 000 基线 564 + 本 Cycle 新增 pending-group 单测）；`cargo test --test backup_test --test backup_cli_test --test wal_pair_integrity_test --test readonly_session_test --test checkpoint_test --test checkpoint_command_test --test database_file_lock_test --test busy_timeout_test --test check_command_test -- --test-threads=1` → **9 目标 78/0**（backup_cli 6、backup 5、busy_timeout 18、check_command 11、checkpoint_command 6、checkpoint 2、database_file_lock 8、readonly_session 15、wal_pair_integrity 7）。
+- no-crypto 编译面：`cargo check --no-default-features` → 零警告（仅环境级 cargo `config` 弃用提示，非代码）。
+- 沿用结论：Starting point 引用 Iteration 000 最终 Act Response（fc16099）与 accepted Review（9acaaf1）——其覆盖代码被本 Cycle 改动触及的面（database.rs 打开语义、WAL 配对面）已由本批受影响集（lib + wal_pair_integrity + readonly_session）当轮重新覆盖，无未失效沿用项被跳过。
+
+### Acceptance 对照
+
+- A6 ✓（First test 20 次固定重复：副本含窗口态基线、无窗口内并发行、Summary=窗口态、备份返回后写落地；S2 尾部态副本行数 = 重开源库真值 15）。
+- A7 ✓（readonly / `:memory:` / 未决组 / dest 已存在四类点名拒绝，零覆盖、零部分产物、零文件副作用——外部测试三类 + 箱内单测未决组臂 + CLI dest sentinel 零覆盖）。
+- A8 ✓（S4：dest 出现后 abort → 20 次重复刷盘循环恢复、超时护栏内写落地可见；S6：20 次重复在途 auto-commit DML 先提交、backup 排其后、summary=4 双侧一致、无死锁）。
+- A9 ✓（CLI 真实子进程：源被占用 exit 4、stderr 点名源路径与 `database is locked`；dest 裸名解析经 README 人工样例落位 `$RTSQL_HOME/db/` 实证、路径直开经测试实证）。
+- A10 ✓（干净库 exit 0 + 汇总行 + 副本独立 check 干净；副本外来伴生 `foreign or orphan` 点名 exit 1、残留重跑被拒；dest 已存在/重跑点名 exit 1 零覆盖；错钥 exit 5；副本打开全程走 000 检测面；`serve` 运行期占用与普通会话占用同走 advisory 独占锁通道——同一 `DatabaseLocked` 面）。
+- A11 ✓（双语四块齐全、样例命令当轮真实执行输出与文案一致、`--help` 含 backup、v2 兼容注记与配对规则在档）。
+
+Persisted Evidence：none（Plan 声明省略；未创建 evidence 目录）。
+
+Experience Candidates：无（本 Cycle 无 change 范围外实质缺陷发现，无可登记 Runbook 路径）。
+
+未解决问题：无阻塞；遗留 Minor 见自检节。
 
 ## Plan Review
 

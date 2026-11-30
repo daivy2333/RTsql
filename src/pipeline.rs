@@ -464,6 +464,25 @@ pub async fn execute_stage_routed(
     plan: PhysicalPlan,
     routed: &RoutedTables,
 ) -> std::result::Result<SqlOutcome, SqlError> {
+    execute_stage_routed_gated(database, plan, routed, WriteGatePolicy::Acquire).await
+}
+
+/// MS62 T5：写闸门获取策略——`Acquire` 为入口默认（写形状计划取闸门，
+/// 持至语句完成）；`Held` 为 InsertSelect 归一递归专用（外层调用已持闸门，
+/// tokio Mutex 非重入，递归不得重取）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteGatePolicy {
+    Acquire,
+    Held,
+}
+
+/// `execute_stage_routed` 的闸门感知实现体（公开签名不变）。
+async fn execute_stage_routed_gated(
+    database: &Database,
+    plan: PhysicalPlan,
+    routed: &RoutedTables,
+    policy: WriteGatePolicy,
+) -> std::result::Result<SqlOutcome, SqlError> {
     // MS26 T2：只读拒绝面——6 个执行入口（`execute` / `execute_stage` /
     // `execute_stage_routed` / `execute_in_tx` / `execute_stage_in_tx` /
     // `execute_stage_in_tx_routed`）的委托链都收敛到本函数与
@@ -472,6 +491,16 @@ pub async fn execute_stage_routed(
     if let Some(rejection) = readonly_rejection(database, &plan) {
         return Err(rejection);
     }
+    // MS62 T5：写闸门——写形状计划在两叶入口（`readonly_rejection` 消费点
+    // 之后同点）取得，持至本语句执行完成（guard 随函数作用域释放）。备份
+    // 持锁期间写语句在入口等待、不产生脏页（S5）；锁序 write_gate →
+    // session_gate 与 `backup_to` 一致（窗口内在途语句先提交，S6 无死锁）。
+    // 读计划与 `open_rows`（`prepare_cursor_plan`）不取闸门。
+    let _write_gate = if policy == WriteGatePolicy::Acquire && write_plan_kind(&plan).is_some() {
+        Some(database.write_gate.lock().await)
+    } else {
+        None
+    };
     // MS32 Iter003（design D4）：语句级预算——语句入口取上限快照构造，语句
     // 结束随执行器树丢弃（计数不跨语句）。limit 0（默认）时 charge/release
     // 全部短路。InsertSelect 归一臂的递归会为新计划重建预算：归一后的
@@ -595,7 +624,13 @@ pub async fn execute_stage_routed(
                     })
                 }
             };
-            Box::pin(execute_stage_routed(database, normalized, routed)).await
+            Box::pin(execute_stage_routed_gated(
+                database,
+                normalized,
+                routed,
+                WriteGatePolicy::Held,
+            ))
+            .await
         }
         // MS60 Iter004（T12/D12）：auto-commit CALL 编排臂——回收 → begin 主库
         // → 主库守卫（DML 臂同型）→ 操作注册表取出 handler → 构造上下文运行
@@ -845,13 +880,26 @@ pub async fn execute_stage_routed(
 
 /// MS26 T2：只读会话的写计划拒绝（`readonly-open-mode` R4，design D3）——
 ///
-/// 计划形状是语句语义的权威判据：13 个写变体在只读会话中于执行入口顶部
+/// 计划形状是语句语义的权威判据：写变体在只读会话中于执行入口顶部
 /// （解析后、任何写入生效前）点名拒绝，SQLSTATE `25006`
 /// （read_only_sql_transaction）。`is_readonly()` 为假时零成本直通。
+/// 变体清单单源为 [`write_plan_kind`]（MS62 T5：写闸门消费同一判定）。
 pub(crate) fn readonly_rejection(db: &Database, plan: &PhysicalPlan) -> Option<SqlError> {
     if !db.is_readonly() {
         return None;
     }
+    let kind = write_plan_kind(plan)?;
+    Some(SqlError {
+        message: format!("cannot execute {kind} in a read-only session"),
+        sqlstate: Some(READ_ONLY_SQLSTATE.to_string()),
+    })
+}
+
+/// MS62 T5：写形状分类单源——15 写变体清单（实测以 `readonly_rejection`
+/// 现持臂为准）。`readonly_rejection`（25006 面）与两叶写闸门消费同一判定；
+/// 新增写变体必须加臂，读形状落 `None` 不误伤（契约测试在 Plan Review 侧
+/// 核对枚举完备性）。
+fn write_plan_kind(plan: &PhysicalPlan) -> Option<&'static str> {
     let kind = match plan {
         PhysicalPlan::Insert(_) => "INSERT",
         PhysicalPlan::Upsert(_) => "UPSERT",
@@ -877,10 +925,7 @@ pub(crate) fn readonly_rejection(db: &Database, plan: &PhysicalPlan) -> Option<S
         // Plan Review 侧核对枚举完备性）。
         _ => return None,
     };
-    Some(SqlError {
-        message: format!("cannot execute {kind} in a read-only session"),
-        sqlstate: Some(READ_ONLY_SQLSTATE.to_string()),
-    })
+    Some(kind)
 }
 
 /// 只读写拒绝的 SQLSTATE 分类（PG `read_only_sql_transaction`，MS19 R2 通道）。
@@ -1437,12 +1482,30 @@ pub async fn execute_stage_in_tx_routed(
     tx_id: u64,
     routed: &RoutedTables,
 ) -> std::result::Result<SqlOutcome, SqlError> {
+    execute_stage_in_tx_routed_gated(database, plan, tx_id, routed, WriteGatePolicy::Acquire).await
+}
+
+/// `execute_stage_in_tx_routed` 的闸门感知实现体（公开签名不变）。
+async fn execute_stage_in_tx_routed_gated(
+    database: &Database,
+    plan: PhysicalPlan,
+    tx_id: u64,
+    routed: &RoutedTables,
+    policy: WriteGatePolicy,
+) -> std::result::Result<SqlOutcome, SqlError> {
     // MS26 T2：只读拒绝面（与 `execute_stage_routed` 同点，理由见该处）。
     // 优先级高于既有的「显式事务内不支持」0A000 拒绝——只读会话的写语句
     // 先按只读状态点名，事务保持活跃（沿既有语句级失败语义）。
     if let Some(rejection) = readonly_rejection(database, &plan) {
         return Err(rejection);
     }
+    // MS62 T5：写闸门（与 `execute_stage_routed_gated` 同点同理由——两叶
+    // 入口各挂一次；写形状持至本语句执行完成，读计划不取）。
+    let _write_gate = if policy == WriteGatePolicy::Acquire && write_plan_kind(&plan).is_some() {
+        Some(database.write_gate.lock().await)
+    } else {
+        None
+    };
     // MS60 Iter003（T8）：附加写目标 → 参与事务开启点（原 0A000 拒绝面随
     // R3 行为变更解除）。写目标命中路由即在该文件开启本逻辑事务的参与事务
     // （每逻辑事务每文件一个：已登记即复用同一参与 tx id，跨语句存活）；
@@ -1560,7 +1623,14 @@ pub async fn execute_stage_in_tx_routed(
             };
             // 归一后的 Insert/Upsert 落 `_` 通用臂：会话事务保持活跃，提交/
             // 回滚由调用方收口。
-            Box::pin(execute_stage_in_tx_routed(database, normalized, tx_id, routed)).await
+            Box::pin(execute_stage_in_tx_routed_gated(
+                database,
+                normalized,
+                tx_id,
+                routed,
+                WriteGatePolicy::Held,
+            ))
+            .await
         }
         // MS60 Iter004（T13/D10/D12）：显式事务内 CALL 编排臂——handler +
         // 会话主 tx id + 主库语句快照上下文；无 begin/commit（会话事务拥有

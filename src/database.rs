@@ -259,6 +259,22 @@ pub struct ViewMeta {
     pub columns: Vec<String>,
 }
 
+/// MS62 T5：备份摘要——停写窗口内的逐基表行数取样（`backup_to` 返回值）。
+/// 视图与系统表不参与（视图不进 catalog，系统表为读源虚拟注册）；CLI
+/// 验证段按同名基表逐一比对消费。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupSummary {
+    /// 基表名 → 窗口内行数（catalog 枚举收进 BTreeMap，输出序稳定）。
+    pub table_rows: BTreeMap<String, u64>,
+}
+
+impl BackupSummary {
+    /// 全部基表行数合计（CLI 汇总行消费）。
+    pub fn total_rows(&self) -> u64 {
+        self.table_rows.values().sum()
+    }
+}
+
 /// Database is the central coordinator that owns all major RTsql subsystems.
 #[derive(Clone)]
 pub struct Database {
@@ -331,6 +347,12 @@ pub struct Database {
     diagnostics: Arc<crate::diagnostics::Diagnostics>,
     /// 本会话的基表统计。克隆共享，关闭后再打开为空，不写目录或 WAL。
     pub(crate) session_stats: Arc<SessionStats>,
+    /// MS62 T5：进程内写闸门——写形状语句在两叶入口取得、持至语句完成；
+    /// `backup_to` 停写窗口以同一闸门先行（备份持锁期间写语句在入口等待、
+    /// 不产生脏页，S5）。锁序全局唯一 `write_gate → session_gate`：语句
+    /// 路径的 commit 侧与 `backup_to` 同序获取，无反向获取点。克隆共享
+    /// 同一 `Arc`（`schema_version` 先例——同一次打开）。
+    pub(crate) write_gate: Arc<tokio::sync::Mutex<()>>,
     /// 打开时从页加密器复制的 32 字节。明文库和 `:memory:` 是 `None`。
     #[cfg(feature = "crypto")]
     encryption_key: Option<[u8; 32]>,
@@ -929,6 +951,7 @@ impl Database {
             path: path.to_path_buf(),
             diagnostics: Arc::new(crate::diagnostics::Diagnostics::new()),
             session_stats: Arc::new(SessionStats::default()),
+            write_gate: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(feature = "crypto")]
             encryption_key,
         })
@@ -1545,6 +1568,139 @@ impl Database {
             .await
             .map(|_captured_lsn| ())
             .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))
+    }
+
+    /// MS62 T5：停写备份——停写窗口（写闸门 + 会话闸门 + quiesce）内产出
+    /// 单一 `.db` 完整字节副本并返回窗口内逐基表行数取样（[`BackupSummary`]）。
+    ///
+    /// 序：守卫（任何一步零文件副作用）→ 取 `write_gate` → 取 `session_gate`
+    /// → 回收 → 窄化发布 → 未决组复判 → `quiesce_for_checkpoint` → 九步
+    /// （含零工作早退——两种路径的 `.db` 拷贝同样完整）→ `tokio::fs::copy`
+    /// 字节级拷贝（副本 = 头 + 页单一 `.db`，无伴生依赖；v1 库副本为 v1）
+    /// → 窗口内逐表行数取样 → `resume_after_checkpoint` → 释放两把闸门。
+    ///
+    /// 窗口组合只消费既有原语，不改九步内部与位点契约；quiesce 之后的任何
+    /// 错误路径先 resume 再返回；备份 future 被丢弃时 [`ResumeOnDrop`] 覆盖
+    /// 恢复（S4，与 `checkpoint` 同一守卫）。锁序全局唯一
+    /// `write_gate → session_gate`：窗口内已在执行中的 auto-commit DML 先
+    /// 完成提交、backup 排其后（S6，语句路径 commit 侧同序获取，无死锁）。
+    /// 守卫错误经既有 [`StorageError`] 面点名返回（不新增 SQLSTATE 类别）。
+    pub async fn backup_to(&self, dest: &Path) -> Result<BackupSummary> {
+        // 守卫：零覆盖、零部分产物、零文件副作用（S9/S10）。
+        if self.is_readonly() {
+            return Err(StorageError::ExecutionError(format!(
+                "backup requires a read-write session: {}",
+                self.path.display()
+            )));
+        }
+        if self.mode == OpenMode::Memory {
+            return Err(StorageError::ExecutionError(
+                "backup is not available for :memory: sessions (no database file)".to_string(),
+            ));
+        }
+        if self.has_pending_groups() {
+            return Err(StorageError::ExecutionError(format!(
+                "backup refused: cross-file transaction groups are pending: {}",
+                self.path.display()
+            )));
+        }
+        if dest.exists() {
+            return Err(StorageError::ExecutionError(format!(
+                "backup destination already exists: {}",
+                dest.display()
+            )));
+        }
+        // 守卫已排除只读/内存（两者均无 manager/WAL buffer）；防御臂保持
+        // 总返回面完整，不引入 panic。
+        let Some(manager) = self.checkpoint_manager.clone() else {
+            return Err(StorageError::ExecutionError(format!(
+                "backup requires a read-write session: {}",
+                self.path.display()
+            )));
+        };
+        let Some(wal) = self.wal_buffer.clone() else {
+            return Err(StorageError::ExecutionError(format!(
+                "backup requires a read-write session: {}",
+                self.path.display()
+            )));
+        };
+
+        // 停写窗口：锁序 write_gate → session_gate 与语句路径一致。
+        let _write_gate = self.write_gate.lock().await;
+        // 调用方丢弃本 future 时窗口可能停在 quiesce 上走不到恢复——守卫在
+        // Drop 时把恢复排上运行时（`checkpoint` 同款）。
+        let mut resume_on_drop = ResumeOnDrop::arm(wal.clone());
+        let summary: Result<BackupSummary> = {
+            let _session = wal.session_gate().lock().await;
+            async {
+                // 与 `checkpoint_under_session_gate` 同序：回收 → 窄化发布 →
+                // 未决组复判 → quiesce → 九步。回收/窄化失败不 quiesce。
+                self.reclaim_abandoned_implicit_transactions().await?;
+                self.table_manager.publish_committed_narrowings().await?;
+                if self.has_pending_groups() {
+                    return Err(StorageError::ExecutionError(format!(
+                        "backup refused: cross-file transaction groups are pending: {}",
+                        self.path.display()
+                    )));
+                }
+                wal.quiesce_for_checkpoint().await;
+                manager
+                    .checkpoint(|| self.transaction_manager.current_tx_id())
+                    .await
+                    .map(|_captured_lsn| ())
+                    .map_err(|e| StorageError::WalError(e.to_string()))?;
+                // 九步完成（或零工作早退）后 `.db` 即 checkpoint-clean 完整
+                // 态——字节级拷贝。
+                tokio::fs::copy(self.path(), dest).await?;
+                // 窗口内逐基表行数取样（读语句不取任何闸门，窗口内可执行）。
+                self.sample_table_rows().await
+            }
+            .await
+        };
+        // quiesce 之后的任何错误路径先 resume 再返回；正常路径显式恢复后
+        // 解除守卫，避免 Drop 再排一次。
+        wal.resume_after_checkpoint().await;
+        resume_on_drop.disarm();
+        summary
+    }
+
+    /// 窗口内逐基表行数取样：catalog 基表枚举 + 既有执行通道
+    /// `SELECT COUNT(*)`（引号标识符与裸名解析同值，ast `quote_style`）。
+    /// 视图不进 catalog、系统表为读源虚拟注册——两者天然不参与。
+    async fn sample_table_rows(&self) -> Result<BackupSummary> {
+        let mut table_rows = BTreeMap::new();
+        for row in self.table_manager.catalog().scan_tables().await? {
+            if row.kind != CatalogKind::Table {
+                continue;
+            }
+            let count = self.table_row_count(&row.table_name).await?;
+            table_rows.insert(row.table_name.clone(), count);
+        }
+        Ok(BackupSummary { table_rows })
+    }
+
+    /// 单基表行数——既有执行通道的 `SELECT COUNT(*)`，错误点名表与原因。
+    async fn table_row_count(&self, table: &str) -> Result<u64> {
+        let failure = |detail: String| {
+            StorageError::ExecutionError(format!(
+                "backup row sampling failed for table '{table}': {detail}"
+            ))
+        };
+        let outcome = self
+            .execute_sql(&format!("SELECT COUNT(*) FROM \"{table}\""))
+            .await
+            .map_err(|e| failure(e.message))?;
+        let SqlOutcome::Rows { rows, .. } = outcome else {
+            return Err(failure("expected a row-producing statement".to_string()));
+        };
+        let Some(cell) = rows.first().and_then(|row| row.first()) else {
+            return Err(failure("COUNT(*) returned no rows".to_string()));
+        };
+        match cell {
+            Value::Int(n) if *n >= 0 => Ok(*n as u64),
+            Value::Int(n) => Err(failure(format!("COUNT(*) returned {n}"))),
+            other => Err(failure(format!("COUNT(*) returned {other:?}"))),
+        }
     }
 
     /// T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）：未决组
@@ -2226,5 +2382,38 @@ mod tests {
             "disarmed guard must not register its tx"
         );
         main.rollback(tx2).await.unwrap();
+    }
+
+    /// MS62 T5（S9 未决组臂）：未决组存在时 `backup_to` 点名拒绝且零文件
+    /// 副作用（未决组态下单拷 `.db` 不完整——S9）；组清空后备份可用。
+    /// 未决组登记面为 `pub(crate)`（外部测试不可达），故落在箱内单测。
+    #[tokio::test]
+    async fn backup_to_rejects_pending_groups_without_side_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pg.db");
+        let dest = dir.path().join("copy.db");
+        let db = Database::open(&path).await.unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+
+        db.register_pending_group(7);
+        let err = db.backup_to(&dest).await.unwrap_err();
+        assert!(
+            err.to_string().contains("pending"),
+            "refusal must name the pending groups: {err}"
+        );
+        assert!(
+            !dest.exists(),
+            "refusal must not create any file (zero side effects)"
+        );
+
+        db.unregister_pending_group(7);
+        let summary = db
+            .backup_to(&dest)
+            .await
+            .expect("backup must succeed once groups clear");
+        assert_eq!(summary.table_rows.get("t"), Some(&0));
+        db.close().await.unwrap();
     }
 }

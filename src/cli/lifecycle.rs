@@ -6,13 +6,13 @@
 use super::render::{render, QueryPayload};
 use super::resolve;
 use super::{emit_stderr, emit_stdout, kind, sigint_future, sigterm_future, ExitStatus, FormatArg};
-use crate::database::Database;
+use crate::database::{BackupSummary, Database};
 use crate::executor::Value;
 use crate::parser::PlanError;
 use crate::pipeline::{execute_stage, infer_ctas_column_types, parse_stage, plan_stage};
 use crate::result::{value_to_json, SqlOutcome};
 use crate::storage::catalog::{CatalogColumnRow, CatalogKind, CatalogRow};
-use crate::storage::integrity::{check_integrity, FindingSeverity};
+use crate::storage::integrity::{check_integrity, FindingSeverity, IntegrityReport};
 use crate::storage::page_format::ColumnType;
 use std::path::Path;
 use std::time::Duration;
@@ -333,19 +333,7 @@ pub(super) async fn check_db(
                     Ok(report) => report,
                     Err(e) => return ExitStatus::General(format!("check failed: {e}")),
                 };
-                let mut lines: Vec<String> = Vec::new();
-                for finding in &report.findings {
-                    let tag = match finding.severity {
-                        FindingSeverity::Error => "error",
-                        FindingSeverity::Info => "info",
-                    };
-                    match finding.page {
-                        Some(page) => {
-                            lines.push(format!("{tag}: page {page}: {}", finding.message))
-                        }
-                        None => lines.push(format!("{tag}: {}", finding.message)),
-                    }
-                }
+                let mut lines = integrity_finding_lines(&report);
                 // 干净库恰一行确认；有 finding 时末行为汇总计数。
                 lines.push(if report.findings.is_empty() {
                     format!(
@@ -377,6 +365,196 @@ pub(super) async fn check_db(
         sigterm_future,
     )
     .await
+}
+
+/// MS62 T6：integrity findings 的逐行渲染单源——`check_db` 与 `backup_db`
+/// 验证段共用，文案逐字节一致（tag: page N: 消息）。
+fn integrity_finding_lines(report: &IntegrityReport) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for finding in &report.findings {
+        let tag = match finding.severity {
+            FindingSeverity::Error => "error",
+            FindingSeverity::Info => "info",
+        };
+        match finding.page {
+            Some(page) => lines.push(format!("{tag}: page {page}: {}", finding.message)),
+            None => lines.push(format!("{tag}: {}", finding.message)),
+        }
+    }
+    lines
+}
+
+/// MS62 T6：`backup <db> <dest>`：停写窗口内产出单一 `.db` 完整副本并默认
+/// 自带验证。阶段 1 读写打开源库（advisory 独占锁 + lock_wait；占用经既有
+/// `DatabaseLocked` 面 exit 4，S8），work 闭包内 `db.backup_to(dest_resolved)`
+/// （dest 裸名沿 `resolve_db_path`，含 `/` 直开；已存在由 `backup_to` 点名
+/// 拒绝 exit 1，S10）；阶段 2 对副本只读打开（走 000 打开检测面——外来/
+/// 残缺伴生点名拒绝，S12）执行 `check_integrity` + 逐表行数比对，任一不
+/// 成立 → General 1 点名差异（差异表名与两侧行数 / integrity error 行）；
+/// 成功输出一行汇总（表数/总行数/完整性确认）。副本验证失败时源库与副本
+/// 文件均不再改动（副本残留磁盘，重跑因目标存在拒绝，S3 同面）。退出码
+/// 矩阵不新增类别：占用 4、验证失败 1、钥 5；钥沿既有
+/// `--key`/`--password-file`/`RTSQL_KEY` 通道穿线，副本验证同钥（S7）。
+pub(super) async fn backup_db(
+    db: &str,
+    dest: &str,
+    key: Option<&str>,
+    lock_wait: Option<Duration>,
+) -> ExitStatus {
+    let db_path = match resolve_existing_db(db) {
+        Ok(p) => p,
+        Err(status) => return status,
+    };
+    let dest_path = match resolve::resolve_db_path(dest) {
+        Ok(p) => p,
+        Err(e) => return ExitStatus::General(e),
+    };
+    // 阶段 1：备份（读写打开源库）。摘要经槽位带出——work 闭包的返回面是
+    // ExitStatus，验证段需要窗口内逐表行数；`execute_command_inner` await
+    // 到 work 结束，槽位此时已定。
+    let summary_slot: std::sync::Arc<
+        std::sync::Mutex<Option<std::result::Result<BackupSummary, String>>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot_for_work = summary_slot.clone();
+    let work_dest = dest_path.clone();
+    let status = super::execute_command_inner(
+        &db_path,
+        key,
+        lock_wait,
+        move |db| {
+            let slot = slot_for_work.clone();
+            Box::pin(async move {
+                match db.backup_to(&work_dest).await {
+                    Ok(summary) => {
+                        *slot.lock().unwrap() = Some(Ok(summary));
+                        ExitStatus::Success
+                    }
+                    Err(e) => {
+                        *slot.lock().unwrap() = Some(Err(e.to_string()));
+                        ExitStatus::General(format!("backup failed: {e}"))
+                    }
+                }
+            })
+        },
+        sigint_future,
+        sigterm_future,
+    )
+    .await;
+    if !matches!(status, ExitStatus::Success) {
+        return status;
+    }
+    let summary = match summary_slot.lock().unwrap().take() {
+        Some(Ok(summary)) => summary,
+        _ => {
+            return ExitStatus::General(
+                "backup failed: no summary recorded (internal dispatch error)".to_string(),
+            )
+        }
+    };
+
+    // 阶段 2：验证——副本只读打开（走 000 打开检测面），开库失败经
+    // `open_error_status` 既有映射（锁 4 / 钥 5 / 外来伴生与残缺点名 1）。
+    super::execute_command_inner_mode(
+        &dest_path,
+        key,
+        true,
+        false,
+        lock_wait,
+        move |copy, _attach_session| {
+            Box::pin(async move { verify_backup_copy(copy, &summary).await })
+        },
+        sigint_future,
+        sigterm_future,
+    )
+    .await
+}
+
+/// 验证段：`check_integrity` 无 error 级 finding + 副本表集合与备份取样
+/// 集合一致 + 逐表 `SELECT COUNT(*)` 比对。成功输出一行汇总（表数/总行数/
+/// 完整性确认）；失败 General 1 并点名差异。
+async fn verify_backup_copy(copy: &Database, summary: &BackupSummary) -> ExitStatus {
+    let report = match check_integrity(&copy.buffer_pool, &copy.table_manager).await {
+        Ok(report) => report,
+        Err(e) => {
+            return ExitStatus::General(format!(
+                "backup verification failed: integrity scan error: {e}"
+            ))
+        }
+    };
+    if report.error_count() > 0 {
+        let mut lines = integrity_finding_lines(&report);
+        lines.push(format!(
+            "backup verification failed: {} integrity error finding(s)",
+            report.error_count()
+        ));
+        if let Err(e) = emit_stdout(&lines.join("\n")) {
+            return ExitStatus::General(e);
+        }
+        return ExitStatus::General(format!(
+            "backup verification failed: {} integrity error finding(s)",
+            report.error_count()
+        ));
+    }
+    // 表集合一致：副本多出的表点名（备份窗口后新表不可能进入字节副本，
+    // 出现即副本谱系异常）。
+    let copy_tables = match copy.table_manager.catalog().scan_tables().await {
+        Ok(rows) => rows,
+        Err(e) => {
+            return ExitStatus::General(format!(
+                "backup verification failed: catalog scan error: {e}"
+            ))
+        }
+    };
+    for row in &copy_tables {
+        if row.kind == CatalogKind::Table && !summary.table_rows.contains_key(&row.table_name) {
+            return ExitStatus::General(format!(
+                "backup verification failed: table '{}' exists in the copy but not in the backup summary",
+                row.table_name
+            ));
+        }
+    }
+    // 逐表行数比对（差异表名与两侧行数点名）。
+    for (table, expected) in &summary.table_rows {
+        let actual = match copy_row_count(copy, table).await {
+            Ok(count) => count,
+            Err(e) => {
+                return ExitStatus::General(format!(
+                    "backup verification failed: table '{table}' count error: {e}"
+                ))
+            }
+        };
+        if actual != *expected {
+            return ExitStatus::General(format!(
+                "backup verification failed: table '{table}' row count mismatch: backup {expected}, copy {actual}"
+            ));
+        }
+    }
+    let line = format!(
+        "backup ok: {} tables, {} rows, integrity verified",
+        summary.table_rows.len(),
+        summary.total_rows()
+    );
+    match emit_stdout(&line) {
+        Ok(()) => ExitStatus::Success,
+        Err(e) => ExitStatus::General(e),
+    }
+}
+
+/// 副本单表行数——既有执行通道的 `SELECT COUNT(*)`（只读会话读语句不取
+/// 任何闸门）。
+async fn copy_row_count(copy: &Database, table: &str) -> std::result::Result<u64, String> {
+    match copy
+        .execute_sql(&format!("SELECT COUNT(*) FROM \"{table}\""))
+        .await
+    {
+        Ok(SqlOutcome::Rows { rows, .. }) => match rows.first().and_then(|row| row.first()) {
+            Some(Value::Int(n)) if *n >= 0 => Ok(*n as u64),
+            Some(Value::Int(n)) => Err(format!("COUNT(*) returned {n}")),
+            _ => Err("COUNT(*) returned no integer cell".to_string()),
+        },
+        Ok(other) => Err(format!("expected rows, got {other:?}")),
+        Err(e) => Err(e.message),
+    }
 }
 
 /// `schema <db>`：逐用户表输出一行 CREATE TABLE DDL；空库无输出、静默 exit 0。
