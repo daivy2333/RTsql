@@ -55,7 +55,7 @@
 
 ### D6 写闸门与分类谓词
 
-`Database` 新字段 `write_gate: Arc<tokio::sync::Mutex<()>>`（克隆共享）。计划分类谓词从 `readonly_rejection`（`src/pipeline.rs:851`）的 14 写变体单源抽出（`Insert/Upsert/InsertSelect/Update/Delete/CreateTable/CreateTableAsSelect/CreateIndex/AlterTable/DropIndex/Truncate/CreateView/DropView/Call/DropTable`），`readonly_rejection` 改为消费同一谓词（25006 拒绝面逐字节不变）。获取点：`execute_stage_routed`（:472 主臂与 :707 CTAS routed 臂所在函数）与 `execute_stage_in_tx_routed`（:1443）在计划构造后、执行器创建前；预编译语句经 `execute_with_params`/`execute_in_tx_with_params` 汇入同两函数，自动覆盖。读游标 `prepare_cursor_plan`（:2096）只产读计划，不取闸门。
+`Database` 新字段 `write_gate: Arc<tokio::sync::Mutex<()>>`（克隆共享）。计划分类谓词从 `readonly_rejection`（`src/pipeline.rs:851`）的 15 写变体单源抽出（`Insert/Upsert/InsertSelect/Update/Delete/CreateTable/CreateTableAsSelect/CreateIndex/AlterTable/DropIndex/Truncate/CreateView/DropView/Call/DropTable`），`readonly_rejection` 改为消费同一谓词（25006 拒绝面逐字节不变）。获取点：`execute_stage_routed`（:472 主入口臂与 :707 routed DML 目标库守卫臂所在函数）与 `execute_stage_in_tx_routed`（:1443）在计划构造后、执行器创建前；预编译语句经 `execute_with_params`/`execute_in_tx_with_params` 汇入同两函数，自动覆盖。读游标 `prepare_cursor_plan`（:2032，:2096 为其只读守卫调用点）只产读计划，不取闸门。
 
 ### D7 CLI `rtsql backup` 装配
 

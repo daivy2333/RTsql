@@ -188,4 +188,53 @@ None。
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查（公共规则›验证）：`git show fc16099` 全 17 文件 diff 逐文件阅读，与 Act Response 六节声明逐项核对，全部一致。验证结论沿用 Act Response 验证节（来源注明：产生后工作区 clean、HEAD 未变化，覆盖范围未失效）——lib 564/0/1、受影响集成批 8 目标 68/0、定向审计簇 15 目标 GREEN、加密面 15/15 与 14/14、no-crypto 编译零警告与 6/6+13/13+7/7、CLI 真实入口 exit=1 点名三面实测。不重复运行已通过验证。
+
+按派发重点逐面核对结论：
+
+1. v2 盐锚与配对判定（①）：盐生成源 = `rand::rngs::OsRng`（`FileHeader::current()`，沿 file_storage 加密路径既有先例）；配对比较为开库期一次性 `[u8;32]` 相等（锚本就明文存于头盐区，非机密比较，无时序面）。加密库同一 32B 盐区兼任 Argon2 KDF 盐与配对锚——design D1 明示（「加密库本就随机」），`OpenSecret::Derived` 盐比对仍在加密分支（`:567` 区域）不受影响；明文 v2 盐不进任何 KDF 路径（明文无 KDF，代码证实）。v1 边界闭合：`decode` 按 `version < 2` 维持全零拒绝 + `v1_plaintext_header_still_requires_zero_salt` 单测 + `pair_anchor()` v1→None（不写帧不校验）——三处一致闭合。
+2. WAL 身份帧（②）：恰为「记录 + no-op 臂」，无额外行为——`reader.rs` 零改动（机制选择 1 的直接后果）；`assert_no_pending_wal` 与恢复 `wal_had_tx_records` 把 `DbIdentity` 并入非事务记录 matches!；恢复分类循环既有 `_ => {}` 兜底使其天然 no-op，数据重放仅收集 Insert/Update/Delete；`tx_id()=0`（Checkpoint 先例）；字节级 roundtrip 单测以手工拼帧独立见证布局。空 WAL 追加不 fsync（丢失下次重写）、`rewrite_truncate` 头部前置 + `set_len(identity+suffix)` 后缀原样——LSN=偏移语义不变。
+3. 位点带锚（③）：明文 56B = `[盐32][lsn][ts][wm]`、密封 88B（AAD `rtsql.checkpoint.site.v2`），与派发询问的数值一致；`decode_loaded` 长度前缀分派保留 16/24B v1 容忍（checkpoint 单测 `test_legacy_16b_site_reads_without_watermark` + 24B 往返锁定）；恢复 `redo_from` 过滤消费面未动（recovery.rs 仅加 annotate flag），v2 过滤/重放语义由 `v2_site_roundtrip_preserves_filter_semantics` 锁定。SNAPSHOT「16/24 字节旧位点仍可读」现状与本 change 共存：容忍在解码层保留，新增的只是「v1 位点配 v2 库 = 外来拒绝」打开面——两者作用于不同库代，无冲突。
+4. 撕裂点名（④）：`annotate_wal_read_error` 单点在 recovery.rs，AuthFailed 原样（错钥/篡改定向指因不叠加路径语境）；公开 `full_recover` 传 `false`——v1 打开错误文案与基点逐字节一致；读写打开传 `pair_anchor.is_some()` 门控；`validate_wal_pair` 首帧 AuthFailed 放行交给下游既有判别面（只读臂 `sealed_wal_auth_failure` 定向、读写臂既有 auth 文案），位点 AuthFailed 原样传播。
+5. redo_reduction 夹具配对化（⑤）：夹具先 `Database::open/close` 建立配对库再手写 ghost 帧——未配对 WAL 现按 A2 在打开期先被拒绝，夹具前提调整是必要后果；断言本体（redo 缺表显式失败）零修改，未弱化。计划内（D12 声明类）。
+6. encryption_test 重写与孤儿清理（⑥）：`legacy_plaintext_site_filters_wal_and_carries_watermark` 原前提（16/24B 位点在**当时 v1** 加密库上过滤 + 24B 推进水位）在 v2 升级后经公共 API 不可构造（`open_with_key` 现建 v2 库），且「v1 位点配 v2 库」被 A3 显式取代为拒绝面——重写为 `legacy_site_on_v2_db_rejected_as_foreign` 分类正确；16B 容忍/24B 往返保留在解码层单测；`append_legacy_site_row`/`LEGACY_SITE_ROW` 为被重写测试的专属夹具链，删除属孤儿清理（`KEPT_ROW` 仍被 sealed-replay 族测试消费，保留正确）。
+7. 首跑 563/1 → 更新 → 复跑 564/0（⑦）：失败测为 `open_none_equivalent_to_open_for_plaintext`（随机盐使字节全等见证不再成立），更新属 D12 声明的盐区字节面类；更新后断言未放水（盐区外逐字节相等 + 两库盐互异 + 长度相等），复跑为更新后断言的完成判据运行，非「重试直至通过」——两次运行间仅该断言与两处 cfg 门控变化（Act 已声明）。合规。
+
+偏差分类（Plan Review 五类）：Act 声明的 5 项偏差逐项归类——①机制二选一取默认 = 计划内授权（等价控制流）；②T4 单点落位 = Plan 预留的非实质未知项（落位合理）；③首帧 AuthFailed 放行 = T4 Preserve 的必要实现；④四处断言更新 = D12 计划声明类；⑤签名 threading = 机械必要后果。**无 Act 偏离、无阻塞 finding**。
+
+非阻塞 Minor finding 两项：
+
+- M1（表面注释漂移）：`src/wal/checkpoint.rs::sealed_site_roundtrip_and_torn_magic_is_none` doc 注释「56 字节全 0 仍按明文读前 24 字节」在本 change 后过时——无魔数 56B 现按 v2 含锚位点解析（位点取 `[32..56]`）。断言两态同值（全零）仍 GREEN。属 Plan Review 终审的表面质量范畴，不要求修复。
+- M2（覆盖观察，Plan 遗漏类）：v2 含锚位点携带非零水位 → reopen 推进事务号分配器，现无专测锁定（被重写测试原在 v1 库上锁定该面）。代码层往返布局经本次 Review 独立核对一致（写入前置锚、解析取同位）；24B 往返 + 16B 容忍在 checkpoint 单测；`isolation_level_test` S3（站点水位 reopen 语义的既有在档锁定）不在本 Iteration 计划验证批内。不影响 A1–A5 判定；后续 Iteration 受影响批触及位点水位路径时顺带覆盖即可，不创建修复。
+
+ISS58 注记核对（派发确认项）：tasks.md 注记为条件式（「若定性为缺陷并登记」），与 explorer 定性结论（无 PK 表为在档预期语义、非缺陷、不登记）一致——增补路径关闭；本次 Review 同步把 tasks.md 该行「正由并行 explorer 定性」的过时进行时更新为已定性结论，Map 不变。
+
+**Acceptance Gaps**
+
+（无——A1–A5 全部满足：A1 刻画测试 GREEN + CLI 实测；A2 拒绝面读写/只读实测；A3 拒绝 + roundtrip + 加密变体；A4 legacy 16/16 零断言修改；A5 同谱系零误拒 + checkpoint/恢复/组协议批 GREEN。）
+
+**Evidence**
+
+- 独立检查：`git show fc16099`（17 文件，+1063/−247）逐文件阅读；关键符号现读：`file_header.rs::decode`（version<2 盐门槛）、`file_storage.rs::pair_anchor`、`record.rs::DbIdentity`/`deserialize_with_lsn`、`writer.rs::open_inner`/`rewrite_truncate`/`identity_frame_bytes`、`checkpoint.rs::decode_loaded`/`write_checkpoint_site`、`recovery.rs::annotate_wal_read_error`/`full_recover_for_open`/`wal_had_tx_records`、`database.rs::validate_wal_pair`/assemble 插入点、重放分类 `_ => {}` 臂（recovery.rs）。
+- 沿用结论（来源 = Act Response 验证节，工作区 clean 未变化）：全部验证数字见 Findings 首段。
+- 测试文件核对：`tests/wal_pair_integrity_test.rs` 7 测逐个阅读（no-crypto 6 + crypto cfg 1）；四处断言更新文件（file_header/encryption/checkpoint_redo_reduction/file_storage 等价见证）逐 hunk 阅读。
+
+**Follow-up Decision**
+
+accepted：既有 Acceptance 全部满足且证据齐备；两处 Minor finding（M1 注释漂移、M2 覆盖观察）不阻塞、不要求当前 Cycle 修复；无 change 范围外实质缺陷（Issue 候选 None）。Iteration 000 完成，按 Map 展开下一 Iteration 001（停写备份与备份验证，本次交付中展开并通过 Gate 2）。
+
+**Iteration Plan Update**
+
+（省略——非 replan。）
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/001-quiesced-backup/000-initial.md`

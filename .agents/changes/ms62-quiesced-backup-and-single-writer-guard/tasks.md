@@ -2,7 +2,7 @@
 
 Requirement 与场景正文见 `proposal.md`，技术决定见 `design.md`。Milestone：MS62（Consumes I101）。增补来源：用户 goal「遗留的几个问题全部在这轮工作进行解决」——ISS44 与 F10 并入 Iteration 003（增补轮），SNAPSHOT 刷新登记于 Iteration 004 收尾清单（归 docs-maintainer）。
 
-**增补路径注记**：ISS58（无 PK 表 INSERT 首列重复值 `Duplicate key` 疑似缺陷）正由并行 explorer 在主仓库只读定性——本 change 不为其建 Iteration；ISS58（若定性为缺陷并登记）于后续 Review 增补（登记 → 本 Map 追增一轮增补 Iteration，M23 同构）。
+**增补路径注记**：ISS58（无 PK 表 INSERT 首列重复值 `Duplicate key` 疑似缺陷）已由并行 explorer 只读定性——无 PK 表为在档预期语义、非缺陷、不登记，增补路径关闭（Iteration 000 Cycle 000 Plan Review 核对注记与定性一致）；若后续用户另行登记，按「登记 → 本 Map 追增一轮增补 Iteration」路径执行（M23 同构）。
 
 ## 任务清单
 

@@ -1,0 +1,147 @@
+# Iteration 001 / Cycle 000: 停写备份与备份验证
+
+## Plan Context
+
+- Status: ready
+- Cycle Type: initial
+
+**Cycle Scope**
+
+- Change tasks: T5, T6, T7
+- Inherited scope: MS62 R5–R8（proposal › B 节）与 design D5–D7、D11/D12 相关面；Iteration 000 已交付的打开语义（v2 配对校验、身份帧、残缺点名、`annotate_wal_read_error`）——备份副本的打开验证走该检测面（S12）；v1 库备份可用且副本为 v1（无锚，位点 v1 字节面，R4 边界不变）。
+- Excluded scope: 单写者守卫与行锁处置（Iteration 002）、遗留收口（003）、收尾全量（004）；`rtsql serve` 运行期备份、在线/增量备份（I102）、目标已存在覆盖、ATTACH 附加库备份、`--no-verify` 开关（proposal 场景缺口声明 2：备份默认自带验证）。
+
+**Objective**
+
+`Database::backup_to` 与 `rtsql backup` 两入口可用：停写窗口（写闸门 + 会话闸门 + quiesce）内产出单一 `.db` 完整字节副本并返回窗口内逐表行数取样；CLI 完成备份即验证（副本只读打开 + `check_integrity` 无 error + 逐表行数比对），不一致/占用/边界拒绝非零退出并点名；README 双语备份段与实现一致。S1–S12 可自动化场景有测试锁定，CLI 面经真实子进程入口观察。
+
+**Investigation Facts**
+
+- Starting point: 分支 HEAD = `fc16099`（Iteration 000 accepted，Review 结论与证据见该 Cycle `Plan Review`）。沿用结论（产生后工作区未变化）：lib 564/0/1、受影响批 8 目标 68/0、`wal_pair_integrity` 7/7、CLI 真实入口拒绝面实测。Iteration 000 交付与备份直接相关的面：`FileStorage::pair_anchor()`（v1→None）、WAL 身份帧 0x0D（空 WAL 追加 + `rewrite_truncate` 前置 + 密封信封）、位点 56B 明文/88B 密封（AAD v2）、`validate_wal_pair` 打开期校验、残缺尾部 `WAL '<path>' incomplete or corrupt` 点名。副本打开验证将消费这些面：副本目录含外来伴生按 R2/R3 打开点名（S12），干净副本（单一 `.db`）直通。
+- Current-State Evidence（本 Iteration 新涉及代码，HEAD=`fc16099` 当次读取实测）：
+
+  1. **停写窗口基建（`src/database.rs`）**：
+     - `Database` 字段：`wal_buffer: Option<Arc<WALBuffer>>`（:271，仅 ReadWrite Some）、`checkpoint_manager`（:280）、`mode: OpenMode`（私有，`ReadWrite/ReadOnly/Memory` :36-40；`is_readonly()` :606——ReadOnly true、Memory false）；`path: PathBuf` + `path()` 访问器（内存会话占位值 `":memory:"`）；`has_pending_groups()` :1564（pub(crate)，未决组集合非空）。
+     - `checkpoint()`（:1490）：`ResumeOnDrop::arm` → `checkpoint_under_session_gate()` → 成功路径 `resume_after_checkpoint` + disarm；future 被丢弃时 Drop 臂恢复刷盘循环（S4 取消安全的既有先例，`ResumeOnDrop` :1675-1699）。
+     - `checkpoint_under_session_gate()`（:1510）：无 manager（只读/内存）早退 Ok → `session_gate().lock()`（`WALBuffer::session_gate` buffer.rs:117，持至函数尾）→ `reclaim_abandoned_implicit_transactions` → `publish_committed_narrowings` → `has_pending_groups()` 非空 → Ok 整体跳过（位点/WAL 字节不动）→ `quiesce_for_checkpoint()`（buffer.rs:369）→ `manager.checkpoint(current_tx_id)`。
+     - `CheckpointManager::checkpoint`（checkpoint.rs:402）九步：0 零工作早退（`!pending_wal_at_open && write_count==0 && !has_dirty_pages` → 提升已完成释放 + return 0）；1 捕获 LSN；1b 读分配器水位；2 `flush_all` 脏页全落盘（失败丢弃释放）；3 fsync WAL；4 时间戳；5 写位点（lsn,ts,watermark）；6 追加 Checkpoint 记录；7 `rewrite_truncate(lsn)`；8 写位点 0；9/9b 重置写入/字节计数。**备份依赖事实**：步骤 2 完成后 `.db` 即 checkpoint-clean 完整态；零工作早退路径磁盘已是 clean 态——两种路径的 `.db` 拷贝同样完整（design D5 零工作守卫核查成立）。v2 库 checkpoint 后 WAL = 身份帧 + Checkpoint 标记（000 交付的 `rewrite_truncate` 前置保证）。
+  2. **写语句执行面（`src/pipeline.rs`，T5 闸门插入点）**：全部 6 个执行入口收敛到两叶 `execute_stage_routed`（:462）与 `execute_stage_in_tx_routed`（:1434）；`readonly_rejection`（:851，pub(crate)）现持 **15 写变体臂**（Insert/Upsert/InsertSelect/Update/Delete/CreateTable/CreateTableAsSelect/CreateIndex/AlterTable/DropIndex/Truncate/CreateView/DropView/Call/DropTable → 25006 `cannot execute {kind} in a read-only session`）+ 防御臂 `_ => None`；调用点 4 处：:472（execute_stage_routed 入口）、:707（同函数内 routed DML 目标库守卫，ATTACH 面）、:1443（execute_stage_in_tx_routed 入口）、:2096（`prepare_cursor_plan` :2032 内——只产读计划）。预编译 `execute_with_params`（:124）/`execute_in_tx_with_params`（:1359）汇入两叶。**design D6 记述勘误（不影响获取语义）**：D6 称「:707 CTAS routed 臂」——实际 :707 为 routed DML 目标库只读守卫臂；D6 称「14 写变体」——实际 15 臂，以枚举清单为准。闸门获取语义不变：两叶入口、`readonly_rejection` 之后、执行器创建之前；读计划与 `prepare_cursor_plan` 不取闸门。
+  3. **行数取样面**：`db.table_manager.catalog()` → `scan_tables()`（storage/catalog.rs:325，返回 `__tables` 页链 `Vec<CatalogRow>` 基表行）；视图存于 `Database::views`（ViewMeta map，不进 catalog）——天然不参与枚举与计数；系统表 `__tables`/`__columns` 为读源虚拟注册（MS61），非 catalog 物理行。计数经既有执行通道 `db.execute_sql("SELECT COUNT(*) FROM <表>")` 返回单行单值（parser 支持引号标识符，ast.rs quote_style：引号与裸名解析同值）；窗口内读语句不取任何闸门，quiesce（刷盘循环暂停）不阻塞读执行——`execute_stage_routed` 读臂无闸门消费点（已核实）。
+  4. **CLI 装配面（`src/cli/mod.rs` + `src/cli/lifecycle.rs`）**：`Command` enum（:143，clap derive 子命令，`Checkpoint` doc 即「外部备份前的干净同步点」）+ `execute_command` 分派臂（:450 起 `lifecycle::*` 调用族）+ `args.busy_timeout: Option<u64>`（:128）→ `lock_wait: Option<Duration>`（:386，env 回退 `busy_timeout_from_env`）。`execute_command_inner`（:952）→ `execute_command_inner_mode`（:1068，readonly/in_memory 标志）→ `open_with_env`：读写打开 = advisory 独占锁 + lock_wait 预算（预算耗尽 `StorageError::DatabaseLocked`，file_storage.rs:191/:316）→ `open_error_status`（:927）→ `ExitStatus::Locked` → **exit 4**。退出码矩阵（:83-98）：Success 0 / General 1 / Usage 2 / Sql 3 / Locked 4 / InvalidKey 5 / Signaled 128+n。`check_db`（lifecycle.rs:315）：`resolve_existing_db`（:1108，缺失拒绝）→ readonly 打开（共享锁 + lock_wait）→ `check_integrity(&db.buffer_pool, &db.table_manager)` → findings 逐行渲染（error/info + 页号）+ 汇总行 → `error_count()>0` → `General`（exit 1）——backup 验证段复用此形态与渲染函数（:332 起）。`resolve_db_path`（cli/resolve.rs:30）：裸名 → `$RTSQL_HOME/db/<名>.db`，含 `/` 直开。密钥通道：`--key`/`--password-file`/`RTSQL_KEY`（既有穿线，S7）。
+  5. **README**：`README.md` + `README.zh-CN.md` 双语在位；备份相关现只有 checkpoint 子命令与手工拷贝路径（runbook `file-pair-backup-boundary` 记录其静默不完整风险），需与两入口新行为及 000 检测行为对齐。
+  6. **测试锚点**：CLI 真实子进程先例 `tests/check_command_test.rs`、`tests/checkpoint_command_test.rs`；跨进程占用面 `tests/database_file_lock_test.rs`；lib 夹具纪律（`close_and_release`、临时目录）沿 `tests/wal_pair_integrity_test.rs`；加密形态沿 `tests/encryption_test.rs`（`Database::open_with_key`）；25006 拒绝面既有锁定 `tests/readonly_session_test.rs`。
+
+- Code and Critical Path:
+  - `src/database.rs`：新增 `write_gate: Arc<tokio::sync::Mutex<()>>` 字段（各构造臂装配点克隆共享：读写臂、内存臂、只读臂同构造链）；新增 `backup_to` 方法与 `BackupSummary`；写形状分类谓词单源抽出 + `readonly_rejection` 改消费（25006 面逐字节不变）。
+  - `src/pipeline.rs`：两叶入口对写形状计划取 `write_gate`。
+  - `src/cli/mod.rs` + `src/cli/lifecycle.rs`：`Command::Backup { db, dest }` + 分派臂 + `backup_db`。
+  - `README.md`/`README.zh-CN.md`：备份段修订。
+  - 新测试：`tests/backup_test.rs`（lib 形态）、`tests/backup_cli_test.rs`（子进程形态）。
+
+**Task Definitions**
+
+### T5: `Database::backup_to` 停写窗口与写闸门
+
+- Requirement/Scenario: R5；S2/S3/S4/S5/S6/S9/S10（S7 加密面经字节拷贝天然成立，加密断言归 T6 CLI）。
+- Depends on: None（窗口基建全部在位；000 打开语义已稳定）。
+- Targets: `src/database.rs::Database`（`write_gate` 字段 + 构造点接线）、`src/database.rs::backup_to`（新）与 `BackupSummary`（新）、`src/pipeline.rs::readonly_rejection` + 写形状分类谓词（单源抽出）、`src/pipeline.rs::execute_stage_routed`/`execute_stage_in_tx_routed`（写计划闸门获取）。
+- Current behavior: 无备份入口；写语句执行无进程内写闸门；checkpoint 窗口只覆盖 checkpoint 自身（session_gate + quiesce），无「拷贝 + 取样」延伸窗口；`checkpoint_under_session_gate` 对未决组整体静默跳过。
+- Required behavior:
+  - `pub async fn backup_to(&self, dest: &Path) -> Result<BackupSummary, StorageError>`，序：
+    1. 守卫（任何一步零文件副作用）：`is_readonly()` → 点名拒绝；内存模式（`path()` 为 `":memory:"` 占位）→ 点名拒绝；`has_pending_groups()` → 点名拒绝（此时 checkpoint 整体跳过，单拷 `.db` 不完整，S9）；`dest` 已存在 → 点名拒绝不覆盖（S10）。错误经既有 `StorageError` 面返回点名文案（变体选择沿 database.rs 既有映射先例），不新增 SQLSTATE 类别。
+    2. 取 `write_gate` → 取 `session_gate`（与 `checkpoint_under_session_gate` 同一把 `WALBuffer::session_gate`）→ 回收 → 窄化发布 → pending-group 复判 → `quiesce_for_checkpoint` → 九步（含零工作守卫——两种路径副本均完整）。
+    3. `tokio::fs::copy(self.path(), dest)`（字节级，副本 = 头 + 页单一 `.db`）。
+    4. 窗口内逐表行数取样：`scan_tables()` 枚举基表 + `SELECT COUNT(*)`（既有执行通道）填 `BackupSummary`（基表名 → 行数；视图与系统表不参与）。
+    5. `resume_after_checkpoint` → 释放两把闸门。quiesce 之后的任何错误路径先 resume 再返回；`ResumeOnDrop::arm` 覆盖 future 丢弃（S4）。
+  - 写闸门：写形状计划在两叶入口（`readonly_rejection` 消费点之后同点）取 `write_gate`，持至该语句执行完成；分类谓词从 `readonly_rejection` 单源抽出（15 变体清单为准），`readonly_rejection` 改为消费同一谓词，25006 拒绝面（文案、SQLSTATE、触发集合）逐字节不变；读计划与 `prepare_cursor_plan` 不取闸门。备份持锁期间写语句在入口等待、不产生脏页（S5）；窗口开始时已在执行中的 auto-commit DML 先完成提交、backup 排其后（S6，语句路径锁序 write_gate → commit 内 session_gate 与 backup 一致，无死锁）。
+  - `BackupSummary` 具体形态（struct/容器）属非实质选择留给 Act；实质约束：含逐基表行数且可被 T6 验证段比对消费。
+- Preserve: 只读/内存/未决组/dest 存在四类拒绝零文件副作用与零部分产物（S9/S10）；`checkpoint_under_session_gate` 既有消费点（`close`/显式 `checkpoint`/自动水位）行为逐字节不变；九步内部顺序与位点契约不动；v1 库 backup 可用（副本 v1、位点 v1 字节面）；锁序全局唯一 `write_gate → session_gate`，无反向获取点；`ResumeOnDrop` 取消恢复语义（S4）；副本打开走 000 检测面且干净副本直通（S12 正面）。
+- Forbidden: 不改九步内部与位点写入契约；不为备份改 checkpoint 生命周期（窗口延伸只在 `backup_to` 内组合既有原语）；不给 `prepare_cursor_plan` 或读路径加闸门；不新增身份证明机制或判定层。
+- First test: `tests/backup_test.rs::backup_to_produces_complete_copy_under_concurrent_write`（RED）：源库写基线行 → 启动 `backup_to` 并在窗口内并发发起 INSERT（同句柄另一任务）→ 断言副本（`open_readonly` 打开，走 000 检测面）含基线行、不含窗口内并发行，Summary 行数 = 窗口态；备份返回后该 INSERT 落地、源库可见。命令 `cargo test --test backup_test -- --test-threads=1`。
+- GREEN condition: 上测 + S9 三类拒绝 + S10 dest 存在 + S4 取消恢复（丢弃 future → 刷盘循环恢复、后续写可见）+ S6 提交等待顺序 GREEN；`readonly_session_test` 全目标零断言变化（25006 面不变见证）。
+- Verification: `cargo test --test backup_test --test readonly_session_test --test wal_pair_integrity_test -- --test-threads=1` + lib 批；S5/S6 并发判定按本 Cycle Verification 声明的固定重复次数（20 次）取结果；S2（kill -9 尾部态）以「重开源库观测行数」为真值基准，备份副本行数比对同一真值。
+- Stop when: 窗口组合需要改动 checkpoint 生命周期或九步内部（→ 按条目 Split signals 写拆出建议交调度器，不自行实施）；出现反向锁序（session_gate → write_gate）获取点（返回 Plan）；谓词抽出改变 25006 任何文案或触发集合（返回 Plan）；窗口内读语句需要新闸门消费点才能执行（返回 Plan）。
+
+### T6: CLI `rtsql backup` 子命令与备份验证
+
+- Requirement/Scenario: R6/R7；S1/S2/S3/S7/S8/S10/S12。
+- Depends on: T5。
+- Targets: `src/cli/mod.rs::Command`（`Backup { db, dest }` 变体 + doc）与 `execute_command` 分派臂、`src/cli/lifecycle.rs::backup_db`（新）。
+- Current behavior: 无 backup 子命令；外部备份依赖 `rtsql checkpoint` + 手工拷贝（runbook 在档的静默不完整风险形态）；源被占用时无备份入口可走。
+- Required behavior: `rtsql backup <db> <dest>`：
+  1. `resolve_existing_db` 源（缺失 → 既有面 exit 1）→ `execute_command_inner`（读写打开 = advisory 独占锁 + lock_wait；占用 → `DatabaseLocked` → **exit 4** 点名，S8）→ work 闭包内 `db.backup_to(dest_resolved)`（dest 裸名沿 `resolve_db_path`，含 `/` 直开；已存在 → backup_to 点名拒绝 → exit 1，S10）。
+  2. 验证段（同命令内，默认执行，无 `--no-verify`）：备份成功后对副本 `execute_command_inner_mode` 只读打开（走 000 打开检测面——副本目录恰有外来 `.wal`/`.checkpoint` 按 R2/R3 点名拒绝，S12）→ `check_integrity`（复用 `check_db` 渲染函数）无 error 级 finding + 逐表 `SELECT COUNT(*)` 与 `BackupSummary` 比对 → 成功输出一行汇总（表数/总行数/完整性确认）；任一不成立 → 非零退出（General 1）并点名差异（差异表名与两侧行数）。
+  3. 加密源：钥沿既有 `--key`/`--password-file`/`RTSQL_KEY` 通道穿线，副本验证同钥；错钥验证按既有 `InvalidKey` 面 exit 5（S7 失败边界）。
+  - 副本验证失败时源库与副本文件均不再改动（副本残留磁盘，重跑因目标存在拒绝，S3 同面）。
+- Preserve: 退出码矩阵不新增类别（占用 4、验证失败 1、钥 5、Usage 2）；既有子命令行为与文案零触碰；`--help` 输出含 backup 用法；dest 解析沿 `resolve_db_path` 裸名语义。
+- Forbidden: 不为 `serve` 运行期备份开通道；不覆盖已存在 dest；不新增 SQLSTATE/退出码类别；不加 `--no-verify`。
+- First test: `tests/backup_cli_test.rs::backup_locked_source_exits_4`（RED：子进程 A 以 `rtsql` 持源库 → `rtsql backup` 子进程 exit 4 且 stderr 点名源路径）+ `backup_cli_test.rs::backup_verifies_integrity_and_row_counts`（RED→GREEN：干净库含两表数据 → `rtsql backup` exit 0 + stdout 一行汇总；S1 全链路）。命令真实子进程（沿 `check_command_test` 先例）。
+- GREEN condition: 上两测 + S1 干净路径 + S7 加密备份/错钥失败 + S10 目标存在 + S12 副本遇外来伴生（`--readonly` 副本打开面）GREEN。
+- Verification: CLI 真实子进程入口为本 Iteration 完成判据的一部分（跨进程锁、退出码、stdout/stderr 面只能经真实入口观察——公共规则›验证 端到端类）；`cargo test --test backup_cli_test --test check_command_test --test database_file_lock_test -- --test-threads=1`。
+- Stop when: 占用拒绝面无法经既有 `DatabaseLocked` 通道表达（返回 Plan）；验证段需要新的退出码/SQLSTATE 类别（返回 Plan）；副本只读打开绕不开 000 检测面产生误拒（返回 Plan——意味着备份产物与打开语义不兼容，实质问题）。
+
+### T7: README 双语备份段修订
+
+- Requirement/Scenario: R8。
+- Depends on: T6（文案以落地行为为准）。
+- Targets: `README.md`、`README.zh-CN.md` 备份相关段。
+- Current behavior: README 无 `backup` 子命令说明；文件族配对规则与 000 新检测行为未记载；手工恢复路径无「副本即位点态」说明；无 v2 兼容注记。
+- Required behavior: 双语新增/修订四块：① `rtsql backup` 用法（含目标解析语义与「默认自带验证」）；② 验证语义（副本只读打开 + integrity + 行数比对；失败非零退出点名差异）；③ 文件族配对规则（`.db`/`.wal`/`.checkpoint` 三件绑定；外来/残缺伴生打开点名——000 检测行为；孤立/拼错位不被静默信任）；④ 手工恢复路径（副本 `.db` 放回原位随源 `.wal` 重放自洽——备份窗口强制 checkpoint 保证副本即位点态）+ v2 兼容注记（MS62 后创建的库不能被更早二进制打开，design D12）。文案与 `--help` 及实际行为一致；双语对应段语义一致。
+- Preserve: 既有段落不做无关改写；两份 README 对应段内容同步。
+- Forbidden: 不承诺 Non-goal 行为（serve 运行期备份、增量备份、目标覆盖）。
+- First test: 人工核对步骤（RTM R8 行）：构建 `rtsql` → 逐条执行 README 备份段样例命令 → 所见输出与文案一致（Iteration 验证记录一句话）。
+- GREEN condition: 双语段齐全、样例可执行、与 `--help` 一致。
+- Verification: 人工最短步骤（构建 → 执行样例 → 比对输出）；行为面已由 T5/T6 自动验证覆盖。
+- Stop when: 文案需要描述计划外行为才能自洽（返回 Plan）。
+
+**Invariants**
+
+- 既有入口零回归：`close`/显式/自动 checkpoint、25006 只读拒绝面（文案逐字节）、ATTACH、预编译语句、CALL、busy-timeout 通道行为不变（受影响批锁定）。
+- 打开语义不回退：副本与源库打开都走 000 检测面；备份产物是「打开即合法」的单一 `.db`（无伴生依赖）。
+- 锁序全局唯一 `write_gate → session_gate`；`backup_to` 是唯一同时持两把的路径且顺序与语句路径一致，无反向获取点。
+- v1 库备份可用且副本为 v1（无锚、不写身份帧）；v2 库副本携带 v2 头与身份帧语义（副本 WAL 为 checkpoint 后的「身份帧 + Checkpoint 标记」态或空）。
+- 加密封：副本为字节级拷贝（同密文）；验证以同钥打开；`ResumeOnDrop`/恢复语义不被备份路径削弱。
+- 诊断只观察：备份路径不产生诊断事件语义变化。
+
+**Acceptance**
+
+- A6（R5/S2/S5）：`backup_to` 在并发写下产出完整副本——副本打开（000 检测面）含窗口态全部基线行、Summary 行数 = 窗口态；kill -9 尾部态备份行数 = 含尾部事务真值；窗口内并发写在入口等待、备份返回后落地。
+- A7（R5/S9/S10）：readonly/`:memory:`/未决组/dest 已存在四类点名拒绝，零覆盖、零部分产物、零文件副作用。
+- A8（R5/S4/S6）：备份 future 被丢弃 → 刷盘循环恢复、源库后续写可见（部分副本残留不被信任）；窗口开始时在途 auto-commit DML 先提交，无死锁。
+- A9（R6/S8）：源被占用（含 `rtsql serve` 运行期间）→ exit 4 点名；目标解析沿 `resolve_db_path`。
+- A10（R7/S1/S3/S7/S12）：CLI 备份自带验证——干净库 exit 0 + 汇总行；integrity error/行数不一致/副本遇外来伴生/错钥 → 非零退出点名；副本打开走 000 检测面；备份中途被杀的残留目标重跑被拒（S3）。
+- A11（R8）：README 双语备份段与实现一致、样例可执行、含配对规则与 v2 兼容注记。
+- 映射：R5→T5；R6→T6；R7→T5+T6；R8→T7；场景 S1–S12 → 各 Task Verification 列（S11 手工恢复由 README 步骤 + S12 拒绝面组合覆盖，RTM 已声明不设独立 requirement 行）。
+
+**Verification**
+
+- 受影响回归集（Iteration 001 完成判据）：`cargo test --lib -- --test-threads=1`（database/pipeline/wal/checkpoint/storage 单测）+ `cargo test --test backup_test --test backup_cli_test --test wal_pair_integrity_test --test readonly_session_test --test checkpoint_test --test checkpoint_command_test --test database_file_lock_test --test busy_timeout_test --test check_command_test -- --test-threads=1`。全部分批串行 `--test-threads=1`，计数单步管道读取。
+- CLI 真实子进程入口为完成判据的一部分：跨进程占用（exit 4）、退出码、stdout/stderr 面只经真实 `rtsql` 子进程观察（沿 `check_command_test` 先例）。
+- 并发类（S5/S6/S4）判定方式计划声明：测试内置固定重复次数 20 次取结果（时序敏感类允许重复形态，公共规则›验证）；首跑失败后一次复核判定偶发，复核通过按通过处理并注记。
+- 加密面（S7）：默认 crypto feature 下 `backup_test`/`backup_cli_test` 加密用例；no-crypto 编译面 `cargo check --no-default-features` 零警告 + 受影响用例 cfg 跳过不误报。
+- 收尾验证分级沿 change Map（全量档在 Iteration 004），本 Iteration 不预算全量。
+
+**Gate 2 Readiness**
+
+PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（`BackupSummary` 具体形态、标识符引用方式为非实质选择且已给实质约束与消费面要求）；无需求裁剪（R5–R8 全映射，RTM 无新增 Missing/Simplified——本 Iteration 范围内的映射行与 change tasks.md RTM 一致）；tasks/design/Cycle 一致（D5–D7 ↔ T5–T7；design D6 两处记述偏差——「:707 CTAS 臂」实为 routed DML 目标库守卫臂、「14 写变体」实为 15 臂——已在本 Cycle Investigation Facts 以实测为准修正，不影响获取语义与变体清单）；Current-State Evidence 全部来自当次代码读取（HEAD=`fc16099` 实测行号）；每 Task 含完整执行依据与停止条件；调用者/影响面/测试入口已定位（备份守卫错误变体选择属非实质局部路由，消息点名为实质要求已写明）；无关范围零触碰；Iteration Map 覆盖全部任务且收尾分级明确（004 全量档）；新 Act 只读公共规则 + 本 Cycle 即可建立第一个先行测试（T5 First Test 的夹具、断言面、真值基准均已写明）；非实质未知项仅 `BackupSummary` 形态与引用方式，不会迫使 Act 决定接口或错误语义；验证直接观察目标行为——副本完整性行为类场景优先真实入口，跨进程/退出码面必须真实子进程，无身份证明机制、判定层或自引用验证。goal 派发授权覆盖本 Gate 的用户批准检查点，检查标准未降低。
+
+**Persisted Evidence**
+
+（省略——none：命令、实际结果、修改文件和符号写入 Act Response 即可。）
+
+**Risks and Notes**
+
+- S5 并发写判定对调度敏感：断言「备份返回后写落地 + 副本无该行」，不断言等待内部时序；固定重复次数取结果已声明。
+- 窗口内 `SELECT COUNT(*)` 走完整 pipeline：当前读臂无闸门消费点（已核实）；若未来读路径加闸门点会死锁——T5 Stop 条件覆盖。
+- `checkpoint_under_session_gate` 的 session_gate 锁守卫持至函数尾：`backup_to` 复用该函数则窗口随其返回结束（拷贝/取样需在函数内完成）或内联展开同序原语——组合方式（复用 vs 内联）属等价实现路径，Act 择一记录；约束是「回收/窄化发布/pending-group 判定/quiesce/九步序不变」+「quiesce 后错误路径先 resume」。
+- S2 真值基准：以备份前重开源库（恢复重放后）的观测行数为真值，副本与源双边比对同一真值，不引入第二真值源。
+- `backup_to` 只处理主库文件（ATTACH 附加库备份是 Non-goal）；附加库打开状态下主库备份语义不受影响（未决组经守卫拒绝，已决组不阻断）。
+- 加密库 backup 需持钥会话（`open_with_key` 读写打开）；`backup_to` 本身不接触钥（字节拷贝），钥只在打开与副本验证段消费。
+
+## Act Response
+
+- Status: _（Act 填写：reported | blocked）_
+
+## Plan Review
+
+- Review Result: pending
