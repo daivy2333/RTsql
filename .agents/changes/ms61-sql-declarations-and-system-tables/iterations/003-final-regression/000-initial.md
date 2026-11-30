@@ -156,7 +156,7 @@ Gate 2 全部 PASS（2026-11-29）：Step 5 审查逐项通过（无 TBD/TODO；
 
 ## Act Response
 
-- Status: blocked
+- Status: reported
 
 **阻塞交接（T7-b / S23 行 / Gate 4，2026-11-29，HEAD `6857ee3`）**
 
@@ -258,7 +258,20 @@ Gate 2 全部 PASS（2026-11-29）：Step 5 审查逐项通过（无 TBD/TODO；
 
 **未解决问题**
 
-- S23 行未通过，Iteration 003 / 本 Cycle 不能声明完成；全量批与结构自检结论不受影响（T7-a、T7-c 证据独立成立），但收尾稳定结果「一次达成」被 S23 阻断。等待用户按 goal G2 路径裁定（登记 Issue → 增补 Iteration 修复 → 重跑 S23 与受影响回归批）。
+- S23 行未通过，Iteration 003 / 本 Cycle 不能声明完成；全量批与结构自检结论不受影响（T7-a、T7-c 证据独立成立），但收尾稳定结果「一次达成」被 S23 阻断。等待用户按 goal G2 路径裁定（登记 Issue → 增补 Iteration 修复 → 重跑 S23 与受影响回归批）。（已由下方阻塞恢复收口。）
+
+**阻塞恢复（2026-11-30，Iteration 007 Review `accepted`（`998fb20`）后按 003 Review Follow-up Decision 后继条件恢复本 Cycle）**
+
+- **恢复依据（用户指令）**：goal「开始规划实施当前规划的第一个ms……对中途发现的 iss 登记后在当前 change 增补 iter 解决」经 autopilot 转达；恢复范围严格限本文件 Plan Review Follow-up Decision 的后继条件：重跑 S23 行（CLI 文件库两进程，台账判定列不变）+ 受影响回归批（范围 = `--lib` + auto_increment_test + upsert_test + executor_test），不重跑全量。用户已解决阻塞并要求继续，按 act › 恢复阻塞 执行：保留原阻塞交接（上，不删改），追加本段。
+- **阻塞原因闭环**：原阻塞缺陷已由 experience-recorder 登记为 **ISS57**（master `4e3b623`），经增补 Iteration 007 修复——提交 `3dae56d`：`src/storage/data/table_manager.rs` `auto_increment_advance` Unseeded 回落分支 `map_or` 展开 match，`explicit.checked_add(1)` 为 `None`（显式 `i64::MAX`）时置 `Exhausted` 并返回（与既有 derived-None 臂同构），先行测试 `tests/auto_increment_test.rs::explicit_max_first_insert_exhausts_counter` RED→GREEN（auto_increment_test 7/0，既有 6 用例断言零改动）；007 Plan Review 终态 `accepted`（`998fb20`），后继条件即刻生效。重启分叉次生面（原阻塞交接第 5 点）随同一修复消除。
+- **S23 行重跑（当轮实际运行，判定列不变）**：环境——阻塞时点 worktree 二进制早于修复提交，先于本 worktree 重建 `cargo build --bin rtsql`（退出码 0，无代码警告；重建非源码变更）；库文件 `/tmp/ms61_cli_s23_recover` 新建（`rtsql new` EXIT=0）。逐项观察：
+  1. **进程 1**（stdin 会话三语句：`CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT);` / `INSERT INTO t VALUES (9223372036854775807,'x');` / `INSERT INTO t(b) VALUES('y');`）→ 前两条 stdout `{"affected_rows":0}`、`{"affected_rows":1}`；第三条 stderr `{"error":"statement 3 failed: Execution error: AUTOINCREMENT counter overflow for table 't'; statement: INSERT INTO t (b) VALUES ('y'); previous statement(s) were committed"}`，进程 **EXIT=3**。判定列「第三条报 `AUTOINCREMENT counter overflow for table 't'`、EXIT=3、前两条已提交」逐项成立。
+  2. **进程 2**（新进程开同一文件库）`SELECT COUNT(*) FROM t` → `{"columns":["count_star"],"rows":[[1]]}` **EXIT=0**——判定列 [[1]] 成立；`SELECT id, b FROM t ORDER BY id` → `{"rows":[[9223372036854775807,"x"]]}` EXIT=0——语句零副作用（越界分配未写行）、无回绕负值行。
+  3. **reopen 点名一致性**（后继条件新增项，与 007 用例断言⑤同面）：又一新进程 `INSERT INTO t(b) VALUES('z')` → 同点名 `AUTOINCREMENT counter overflow for table 't'` **EXIT=3**——重启前后一致。
+  - **S23 行改判 ✓ 通过**：首跑失败即 ISS57 缺陷形态（三条全成功 EXIT=0、越界分配写行 id=1、进程 2 COUNT=[[2]]），修复后本判定列全项成立，台账判定列未变。T7-b 29/29 行通过，A2 阻塞项解除。
+- **受影响回归批（沿用 007 结论，不重跑）**：沿 007 Act Response（`3dae56d` 验证段，007 Review 已核对沿用）同命令当次运行结论——`cargo test --lib --test auto_increment_test --test upsert_test --test executor_test -- --test-threads=1` 退出码 0：lib `560 passed; 0 failed; 1 ignored`（ignored = 基线漂移 `contiguous_dirty_page_write_measure`，T7-a 台账已归因非本 change 足迹）、auto_increment_test `7 passed; 0 failed`、executor_test `39 passed; 0 failed`、upsert_test `33 passed; 0 failed`。**沿用依据**：该结论产生后分支仅 `998fb20` 一个提交（007 Plan Review，`git diff --stat 3dae56d..HEAD` 仅 007 Cycle 文件 +41 行文档），`git log 3dae56d..HEAD -- src/ tests/` 为空——覆盖未变化（公共规则›验证）；本恢复自身零代码/测试改动。不重跑全量按后继条件（缺陷路径在全量套件无既有覆盖，T7-a 其余结论沿用）。
+- **恢复后 Gate**：S23 行 Gate 4 通过（上 1–3 当次真实运行）；受影响批 Gate 4 以沿用结论满足；Gate 3 自检无新发现——本轮唯一写入 = 本文件 Act Response 区域（Status 行 + 本段），`src/`、`tests/` 零改动。T7-a、T7-c 结论不受影响继续有效。
+- **Status 流转**：`blocked` → `reported`（原阻塞交接保留于上；本段 + 原各段构成最新完整快照，交 Plan Review 终审 A2）。
 
 ## Plan Review
 
