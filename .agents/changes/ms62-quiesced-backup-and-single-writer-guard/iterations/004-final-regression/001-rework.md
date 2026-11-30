@@ -143,3 +143,49 @@ None——两项确定性失败属本 change 全量回归域内，将由 Plan �
 **未解决问题**
 
 如阻塞交接所列：cli_test 两项确定性失败等待 Plan 决策修复路径；B03 其余 6 目标与 B04–B16 冻结待恢复。
+
+## Plan Review
+
+- Review Result: rework-required
+
+**Findings**
+
+独立检查（代码、diff、产物当次核实，检查时 HEAD=`9a182fd`，工作区洁净；不以上方 Act Response 自检代替）：
+
+1. **提交一致性 ✓**：`git show --stat 9a182fd` = 本 Cycle 文件（Act Response 区 +145）+ `tests/checkpoint_skip_test.rs` 12（+10/−2）；`git status --short` 洁净；`git diff master..HEAD --stat -- tests/cli_test.rs` 为空（cli_test.rs 本分支零触碰属实）。
+2. **T12-R1 修复核实成立 ✓**：diff 严格限于 `stamp_sentinel_site` 单符号 + 模块头注释——读 `.db` 头 `buf[20..52]` 32B 盐 → `Some(anchor)` 第 5 参；哨兵三元组 `write_checkpoint_site(0, 1, 0)` 不变；全部断言零触碰；与 Required behavior/Preserve/Forbidden 逐项一致。单目标 GREEN（6 passed; 0 failed）为当次真实运行（Act Response 验证 1），代码其后零变化，结论沿用成立。
+3. **B03 cli_test 两处确定性失败归因核实成立（阻塞 Acceptance）**：
+   - (a) `key_tampered_sealed_checkpoint_exit_1`（tests/cli_test.rs:3715，断言 :3742）：`assert_eq!(site.len(), 56, "sealed checkpoint site is 56 bytes")` 为 v1 密封位点字节面——`src/wal/checkpoint.rs:16–19` v1 = `RTs1` + nonce 12 + 密文 24 + tag 16 = 56B，v2 = `RTs1` + nonce 12 + 密文 56 + tag 16 = 88B；:107–109/:146–147 `read_site_file` 恰好 56/88 字节且 `RTs1` 开头才按密封位点解码。现行产品对加密库写 88B v2 密封位点（Act 观测 `left: 88, right: 56` 吻合）。篡改语义与长度无关（末字节 ^= 0x01 = tag 篡改 → `authentication failed` + exit 1）——意图保留、仅断言数字与消息过时，修复候选成立。
+   - (b) `test_newer_version_file_exit_1`（tests/cli_test.rs:618，fixture :621–625）：手写 64B 头 version=2 充当「更新版本」；`src/storage/file_header.rs:24` `FORMAT_VERSION = 2`、:135–136 `decode` 仅对 `version > FORMAT_VERSION` 报 `NewerVersion`（"newer version" 文案，`src/storage/error.rs:23`）——v2 已是现行版本，fixture 按 v2 解码（零盐对 v2 明文头合法，:177–179）继续走页面读取 → `IO error: failed to fill whole buffer`。fixture 版本号过时，修复候选成立。同仓权威先例：`tests/file_header_test.rs:175–189` 曾以 version=2 作探针、000 轮改为 `FORMAT_VERSION + 1` 相对探针（:172–173 注释在案）——R3 等价改法有在先形态。
+4. **`key_set_status_remove` flaky 定性核实成立（非阻塞）**：窗口断言 `t0 + 900 <= expires_at <= t1 + 900` 为秒粒度（:4328–4345），失败消息 `expires_at 1796044102 not in [1796044103, 1796044102]` 为秒边界窗口判失（子进程内部 now 与两次采样跨秒）；两次批跑均过、隔离重跑失败一次、复核通过——按公共规则›验证 一次复核通过按通过处理成立；既有用例时序边界，普通失败不构成 Issue（Act 定性正确）。处置以后继 Cycle flaky 判定方式承载（计划声明的固定重复次数形态），不改该用例。
+5. **B00–B02 与 checkpoint_skip 沿用论证核实成立**：`9a182fd` 相对 `d7da375` 的 src/tests 改动仅 `checkpoint_skip_test.rs`（行 23 ∈ B03）；B00（`--lib --bins`）、B01（行 1–11）、B02（行 12–22）不含该文件，且 `src/` 自 `d7da375` 起零变化——798/0/1 沿用成立。后继修复（T12-R2/R3）将仅触 `cli_test.rs`（行 27 ∈ B03），不触及任何已 GREEN 批次目标，沿用依据在修复后继续成立。
+6. **偏差分类复核：Plan 遗漏成立**——两处陈旧断言均为 master 既有用例中的 000 轮演进面（v1 密封位点字节面、「version=2 充当 future」假设），本 change 对 `cli_test.rs` 零改动（不在任何受影响回归集）；父 Cycle Investigation Facts 3 的改动面清单以本 change 修改文件为准，未覆盖「演进面波及的未修改既有测试」的静态清查——遗漏在 Plan，非 Act 偏离（Act 按失败处理纪律单目标复核 + 整批一次复核、注明首跑失败、冻结下游并停止，处置合规）、非现状变化、非新证据。与前次阻塞（checkpoint_skip 哨兵）同根因类——两次零碎暴露；本 Review 以全量静态清查闭合（六类演进面 × 186 文件，适配面收敛为 cli_test.rs 两处，台账与「核不需适配」正面清单全文内联于后继 Cycle），防第三次同类阻塞。
+7. **Act Response 其余声明核对一致**：失败处置纪律合规（单目标复核 159/3 → 整批复核 160/2 并注明 `key_set_status_remove` 隔离首跑失败）；偏差①（B04–B16 切分简写与等分公式不一致、按公式执行）非实质且随阻塞失效待新 Cycle 重切；沿用项三项只读核查（B00–B02 依据、R8 README diff 为空、S22 探针面零命中）当次成立；Experience Candidates `None` 合理；Gate 4 BLOCK 记载属实（T12-R1 单目标档 PASS、Cycle 级 BLOCK → Gate 5）。
+8. **收敛判断**：A25 gap 较父 Cycle 已缩小（checkpoint_skip 4 失败闭合 → cli_test 2 失败；B03 4/11 目标 GREEN 在案）；连续两个 rework 未缩小同一 gap 的重检条件未触发。本 Review 完成系统性静态清查（B03 剩余 7 目标 + B04–B16 全部 153 未跑目标，及全部 186 文件兜底），无第三处同类面存留——若后继仍出现同类阻塞即触发公共规则›三次失败，须返回设计/需求阶段反思。
+
+**Acceptance Gaps**
+
+- A25 判据①：B03 `cli_test` 2 failed（两处确定性失败复核仍败）+ B03 其余 6 目标未执行（cargo 中止语义）+ B04–B16 未启动——「每一批各自 0 failed」不满足。
+- A25 判据②：覆盖对账（missing/extra/duplicate）未开始。
+- A25 判据③：总数对账与差额逐文件归因未开始。
+- A25 判据④：收尾场景表当轮面仅 `backup_cli_test`（6/0，B01）、`backup_test`（5/0，B01）与 B03 已 GREEN 四目标（checkpoint_skip_test 6/0、checkpoint_test 2/0、cli_main_profiling_test 10/0、cli_session_test 46/0）可主张，其余映射目标未执行到。
+- 判据⑤（SNAPSHOT 交接登记）与判据⑥（结构自检四项）已在案成立，不构成 gap，继续保留。
+
+**Evidence**
+
+- `git show --stat 9a182fd`；`git show 9a182fd -- tests/checkpoint_skip_test.rs`（+10/−2 逐行核对）；`git diff master..HEAD --stat -- tests/cli_test.rs`（空）；`git status --short`（洁净）。
+- `tests/cli_test.rs` :616–641（R3 fixture 与断言）、:3713–3757（R2 用例体）、:4328–4345（flaky 窗口）当次读取；`src/wal/checkpoint.rs` :16–19/:107–109/:146–147；`src/storage/file_header.rs` :21–24/:125–181（:135–136 NewerVersion 门槛、:171–179 v1/v2 盐规则）；`src/storage/error.rs:23`；`src/database.rs` :100–170（validate_wal_pair：WAL 身份帧配对 + 位点配对）。
+- 系统性清查执行记录（当次只读 grep/读核，全部 186 文件）：`RTs1`/`write_checkpoint_site`/`read_site`/`.checkpoint`、`CheckpointManager::new` 全调用点、`Database::open` 调用文件集（150）、`RTSQLDB` 手写头、`to_le_bytes`/`from_le_bytes` 字节面、`salt`/`20..52`/`pairing`/`foreign`、`len()` 字面量（24/56/64/88）、`newer version` 文案、`DbIdentity`/`pair_id`、`set_len`/`truncate`/`rewrite_truncate`、WAL 字节写、`HEADER_SIZE` 偏移算术、整文件字节相等/文件大小相等、版本字样断言——命中逐条读核归类，台账全文内联于后继 Cycle Investigation Facts 2。
+- 失败计数与命令：沿用本 Cycle Act Response（HEAD 未变，覆盖未失效）。
+
+**Follow-up Decision**
+
+创建 rework Cycle 而非当前 Cycle 修复：R2/R3 修复落点 `tests/cli_test.rs` 超出 T12-R1 Targets（Forbidden：不改其他测试文件；本 Cycle 变更范围 = `checkpoint_skip_test.rs` 单文件），Act 需要新的 repair item（T12-R2/T12-R3）、新的 Current-State Evidence（88B v2 密封位点写出路径、`FORMAT_VERSION` 现行版本面、清查台账）与重新通过的 Gate 2——符合 iteration-planning › Review 分类「Plan 遗漏需要新的 repair item 或 Gate 2 → rework-required」。目标、范围、依赖、验证方式与验收边界相对 Iteration 004 均不变（修复与清查服务于既有 A25），Iteration Map 不修改、不产生新 Iteration。`replan-required` 不适用（验收边界与验证方式无变化）；「保持 `pending` 当前 Cycle 修复」不适用（Act Response 已 `blocked`，且修复超出当前执行依据变更范围）。已创建 `iterations/004-final-regression/002-rework.md`（Plan Context `Status: ready`，Gate 2 PASS；T12-R2/T12-R3 + 系统性清查台账 + 全量续跑 + 三项对账 + 场景表全量映射 + 结构自检四项，完成形态 = 其 Act Response `Status: reported`）。
+
+**Next Cycle**
+
+`iterations/004-final-regression/002-rework.md`（同 Iteration 目录 rework 本地编号；Gate 2 已通过，`Status: ready`，可交 act 执行 T12-R2/T12-R3 与全量续跑）。
+
+**Next Iteration**
+
+None——Iteration 004 未完成（后继 Cycle 待执行），且 004 为 Map 最后一个 Iteration；本 Iteration 的完成判定随其 Cycle `Review Result: accepted` 作出。
