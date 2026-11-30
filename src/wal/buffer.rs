@@ -778,8 +778,9 @@ mod tests {
     async fn wal_fsync_failpoint_drops_whole_batch_out_of_wal() {
         let file = NamedTempFile::new().unwrap();
         let slot: crate::storage::IoFailPointSlot = Arc::new(std::sync::Mutex::new(None));
-        let writer =
-            Arc::new(WalWriter::open_with_io_failpoint(file.path(), Arc::clone(&slot)).unwrap());
+        let writer = Arc::new(
+            WalWriter::open_with_io_failpoint(file.path(), Arc::clone(&slot), None).unwrap(),
+        );
         let buffer = Arc::new(WALBuffer::new(writer, 100, 10_000));
         buffer.start_flush_loop();
 
@@ -804,8 +805,9 @@ mod tests {
     async fn checked_wait_surfaces_write_batch_failure() {
         let file = NamedTempFile::new().unwrap();
         let slot: crate::storage::IoFailPointSlot = Arc::new(std::sync::Mutex::new(None));
-        let writer =
-            Arc::new(WalWriter::open_with_io_failpoint(file.path(), Arc::clone(&slot)).unwrap());
+        let writer = Arc::new(
+            WalWriter::open_with_io_failpoint(file.path(), Arc::clone(&slot), None).unwrap(),
+        );
         let buffer = Arc::new(WALBuffer::new(writer, 100, 10_000));
         buffer.start_flush_loop();
 
@@ -843,8 +845,9 @@ mod tests {
     async fn mixed_batch_failure_is_asymmetric() {
         let file = NamedTempFile::new().unwrap();
         let slot: crate::storage::IoFailPointSlot = Arc::new(std::sync::Mutex::new(None));
-        let writer =
-            Arc::new(WalWriter::open_with_io_failpoint(file.path(), Arc::clone(&slot)).unwrap());
+        let writer = Arc::new(
+            WalWriter::open_with_io_failpoint(file.path(), Arc::clone(&slot), None).unwrap(),
+        );
         let buffer = Arc::new(WALBuffer::new(writer, 100, 10_000));
 
         let normal = buffer.clone();

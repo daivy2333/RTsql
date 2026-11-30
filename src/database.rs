@@ -66,7 +66,12 @@ async fn assert_no_pending_wal(
     };
     if records
         .iter()
-        .all(|record| matches!(record, WalRecord::Checkpoint { .. }))
+        .all(|record| {
+            matches!(
+                record,
+                WalRecord::Checkpoint { .. } | WalRecord::DbIdentity { .. }
+            )
+        })
     {
         return Ok(());
     }
@@ -85,6 +90,86 @@ async fn sealed_wal_auth_failure(storage: &FileStorage) -> Result<()> {
         Err(StorageError::InvalidKey(detail)) => Err(StorageError::InvalidKey(detail)),
         Err(other) => Err(other),
     }
+}
+
+/// MS62 T2/T3：v2 库打开期配对校验（读写与只读两臂在各自既有校验之前共用；
+/// `:memory:` 无文件存储天然不进入；v1 库 `pair_anchor() == None` 直接放行
+/// ——不写帧、不校验，行为面逐字节不变）。
+///
+/// WAL 面（T2）：`.wal` 非空时首帧必须是身份帧（`DbIdentity`）且锚等于
+/// 头盐，否则以「外来/孤立 WAL」语义点名两路径拒绝。身份帧缺失同样拒绝
+/// ——v2 库的 WAL 生命周期（空初态写入与 `rewrite_truncate` 前置）保证
+/// 非空 WAL 必有身份帧，首帧不是身份帧即外来谱系或残缺。
+///
+/// 位点面（T3）：位点存在且（锚 ≠ 头盐，或 v1 位点配 v2 库）→ 以「外来/
+/// 陈旧位点」语义点名位点路径与 `.db` 路径拒绝——陈旧位点若被恢复按
+/// 位点过滤消费会静默丢段（R3 危害面）。无位点放行。
+///
+/// 首帧读取的 `AuthFailed` 原样放行给后续臂：只读臂的
+/// `assert_no_pending_wal` 另有错钥/篡改的定向判别，读写臂恢复路径保持
+/// 既有「authentication failed」文案（校验不叠加新的指因语境）。其余首帧
+/// 读取错误按残缺/损坏语义附 WAL 路径拒绝（T4 判定面的一部分）。位点
+/// 读取的 `AuthFailed`（密封位点 + 错钥）原样传播——下游无位点判别面。
+fn validate_wal_pair(
+    path: &Path,
+    storage: &FileStorage,
+    #[cfg(feature = "crypto")] cipher: Option<Arc<PageCipher>>,
+) -> Result<()> {
+    let Some(anchor) = storage.pair_anchor() else {
+        return Ok(());
+    };
+    let wal_path = path.with_extension("wal");
+    if wal_path.exists() {
+        let wal_len = std::fs::metadata(&wal_path)
+            .map_err(StorageError::from)?
+            .len();
+        if wal_len > 0 {
+            let to_storage = |e: crate::wal::WalError| StorageError::WalError(e.to_string());
+            #[cfg(feature = "crypto")]
+            let mut reader =
+                WalReader::open_with_cipher(&wal_path, cipher.clone()).map_err(to_storage)?;
+            #[cfg(not(feature = "crypto"))]
+            let mut reader = WalReader::open(&wal_path).map_err(to_storage)?;
+            let first = match reader.read_next_with_lsn() {
+                Ok(first) => first,
+                Err(crate::wal::WalError::AuthFailed) => return Ok(()),
+                Err(err) => {
+                    return Err(StorageError::WalError(
+                        crate::wal::recovery::annotate_wal_read_error(&wal_path, err).to_string(),
+                    ));
+                }
+            };
+            let paired = matches!(
+                first,
+                Some((_, WalRecord::DbIdentity { pair_id })) if pair_id == anchor
+            );
+            if !paired {
+                return Err(StorageError::WalError(format!(
+                    "foreign or orphan WAL '{}': first frame is not a matching identity frame for database '{}'",
+                    wal_path.display(),
+                    path.display()
+                )));
+            }
+        }
+    }
+    // 位点配对锚（T3）。v1 位点（锚 `None`）配 v2 库 = 外来拒绝。
+    let site_path = path.with_extension("checkpoint");
+    #[cfg(feature = "crypto")]
+    let site = crate::wal::read_site_file_anchored_with_cipher(&site_path, cipher)
+        .map_err(|e| StorageError::WalError(e.to_string()))?;
+    #[cfg(not(feature = "crypto"))]
+    let site = crate::wal::read_site_file_anchored(&site_path)
+        .map_err(|e| StorageError::WalError(e.to_string()))?;
+    if let Some(loaded) = site {
+        if loaded.pair_anchor != Some(anchor) {
+            return Err(StorageError::WalError(format!(
+                "foreign or stale checkpoint site '{}': its pairing anchor does not match database '{}'",
+                site_path.display(),
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// MS28 T2（design D5）：FileStorage 的同步构造（锁等待 + 头校验 + KDF 均为
@@ -174,6 +259,22 @@ pub struct ViewMeta {
     pub columns: Vec<String>,
 }
 
+/// MS62 T5：备份摘要——停写窗口内的逐基表行数取样（`backup_to` 返回值）。
+/// 视图与系统表不参与（视图不进 catalog，系统表为读源虚拟注册）；CLI
+/// 验证段按同名基表逐一比对消费。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupSummary {
+    /// 基表名 → 窗口内行数（catalog 枚举收进 BTreeMap，输出序稳定）。
+    pub table_rows: BTreeMap<String, u64>,
+}
+
+impl BackupSummary {
+    /// 全部基表行数合计（CLI 汇总行消费）。
+    pub fn total_rows(&self) -> u64 {
+        self.table_rows.values().sum()
+    }
+}
+
 /// Database is the central coordinator that owns all major RTsql subsystems.
 #[derive(Clone)]
 pub struct Database {
@@ -246,6 +347,33 @@ pub struct Database {
     diagnostics: Arc<crate::diagnostics::Diagnostics>,
     /// 本会话的基表统计。克隆共享，关闭后再打开为空，不写目录或 WAL。
     pub(crate) session_stats: Arc<SessionStats>,
+    /// MS62 T5：进程内写闸门——写形状语句在两叶入口取得、持至语句完成；
+    /// `backup_to` 停写窗口以同一闸门先行（备份持锁期间写语句在入口等待、
+    /// 不产生脏页，S5）。锁序全局唯一 `write_gate → session_gate`：语句
+    /// 路径的 commit 侧与 `backup_to` 同序获取，无反向获取点。克隆共享
+    /// 同一 `Arc`（`schema_version` 先例——同一次打开）。
+    ///
+    /// MS62 Iteration 004（T12-R4/design D15）：持有类别精化——原语
+    /// `Mutex` → `RwLock` 双类分派。独占类 = `backup_to` 停写窗口与一切
+    /// 登记（显式事务）持有：与一切其他持有互斥（与现行 Mutex 行为一致）
+    /// ；共享类 = 语句级持有（两叶 auto-commit/DML 臂）：语句之间不互斥
+    /// ，对独占持有与备份窗口按既有预算通道排队/超时。tokio `RwLock`
+    /// 写优先公平（待决写阻塞新读）支撑备份窗口排序语义（S5/S6）。
+    pub(crate) write_gate: Arc<tokio::sync::RwLock<()>>,
+    /// MS62 T9（Iteration 002）：写闸门等待预算——打开时从 `lock_wait`
+    /// 解析（`None` → `DEFAULT_LOCK_WAIT` 5000ms；`Some(0)` = 进程内即时
+    /// 判定，不适用文件锁的 8ms 可见性下限）。open 一次定型，克隆共享
+    /// 同值，运行期只读。经既有 `--busy-timeout` / `RTSQL_BUSY_TIMEOUT`
+    /// 通道自动覆盖 CLI。
+    lock_wait_budget: Duration,
+    /// MS62 T9（Iteration 002）：显式事务写闸门持有注册表——事务 id →
+    /// 持有的写闸门 guard。显式事务首个写形状语句取得并登记（持至事务
+    /// 终结），`commit` / `rollback` 终结时取出释放（guard drop 语义）；
+    /// 成功与失败路径同施（`commit_dispatch` / `rollback` 入口单点）。
+    /// 会话内内存（`in_tx_participants` 同型：不落盘、不跨会话），克隆
+    /// 句柄共享同一 `Arc`。附加库参与事务登记在该库自身实例的注册表
+    /// （键 = 该库内参与事务 id），组路径释放遍历 roster 全员。
+    in_tx_write_guards: Arc<Mutex<HashMap<u64, tokio::sync::OwnedRwLockWriteGuard<()>>>>,
     /// 打开时从页加密器复制的 32 字节。明文库和 `:memory:` 是 `None`。
     #[cfg(feature = "crypto")]
     encryption_key: Option<[u8; 32]>,
@@ -563,7 +691,7 @@ impl Database {
             ),
             OpenMode::Memory => None,
         };
-        Self::assemble(mode, path, isolation, file_storage, io_failpoint).await
+        Self::assemble(mode, path, isolation, file_storage, io_failpoint, lock_wait).await
     }
 
     /// 用已经派生的 32 字节和期望的盐做读写打开。不改公开口令签名。
@@ -591,6 +719,7 @@ impl Database {
             isolation,
             Some(storage),
             io_failpoint,
+            lock_wait,
         )
         .await
         .map_err(DerivedOpenError::Storage)
@@ -620,6 +749,7 @@ impl Database {
             IsolationLevel::RepeatableRead,
             Some(storage),
             io_failpoint,
+            lock_wait,
         )
         .await
         .map_err(DerivedOpenError::Storage)
@@ -631,6 +761,9 @@ impl Database {
         isolation: IsolationLevel,
         file_storage: Option<FileStorage>,
         io_failpoint: IoFailPointSlot,
+        // MS62 T9（Iteration 002）：打开家族全部构造臂同链穿线（`open_internal`
+        // 与两个 crypto 派生臂）——`None` → `DEFAULT_LOCK_WAIT`。
+        lock_wait: Option<Duration>,
     ) -> Result<Self> {
         #[cfg(feature = "crypto")]
         let wal_cipher = file_storage.as_ref().and_then(FileStorage::page_cipher);
@@ -640,6 +773,18 @@ impl Database {
         // 不重新派生。只读打开不构造管理器。
         #[cfg(feature = "crypto")]
         let checkpoint_cipher = wal_cipher.clone();
+        // MS62 T2/T3：打开期配对校验——只读臂在 `assert_no_pending_wal` 之前、
+        // 读写臂在 `WalWriter::open` 之前执行；两臂共享同一校验。`:memory:`
+        // 无文件存储天然不进入；v1 库锚为 `None` 直接放行。
+        if let Some(storage) = file_storage.as_ref() {
+            #[cfg(feature = "crypto")]
+            validate_wal_pair(path, storage, wal_cipher.clone())?;
+            #[cfg(not(feature = "crypto"))]
+            validate_wal_pair(path, storage)?;
+        }
+        // MS62 T1/T2：v2 配对锚（头盐）。`None` = v1 库——不写身份帧、
+        // 不做配对校验。
+        let pair_anchor = file_storage.as_ref().and_then(FileStorage::pair_anchor);
         if mode == OpenMode::ReadOnly {
             let storage = file_storage
                 .as_ref()
@@ -692,9 +837,10 @@ impl Database {
                 path,
                 io_failpoint.clone(),
                 wal_cipher.clone(),
+                pair_anchor,
             );
             #[cfg(not(feature = "crypto"))]
-            let opened = WalWriter::open_with_io_failpoint(path, io_failpoint.clone());
+            let opened = WalWriter::open_with_io_failpoint(path, io_failpoint.clone(), pair_anchor);
             let wal_writer = Arc::new(
                 opened.map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?,
             );
@@ -716,20 +862,27 @@ impl Database {
         // 的 close()/checkpoint() SHALL 执行完整 checkpoint 截断 WAL。
         let mut pending_wal_at_open = false;
         if mode == OpenMode::ReadWrite {
+            // MS62 T4：v2 打开（配对锚生效）时恢复段 WAL 帧读取错误附路径与
+            // 「残缺/损坏」语义；v1 打开传 false 保持基点文案。
             #[cfg(feature = "crypto")]
-            let recovery_result = RecoveryManager::full_recover_with_cipher(
+            let recovery_result = RecoveryManager::full_recover_for_open(
                 path,
                 buffer_pool.clone(),
                 table_manager.clone(),
                 wal_cipher,
+                pair_anchor.is_some(),
             )
             .await
             .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
             #[cfg(not(feature = "crypto"))]
-            let recovery_result =
-                RecoveryManager::full_recover(path, buffer_pool.clone(), table_manager.clone())
-                    .await
-                    .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
+            let recovery_result = RecoveryManager::full_recover_for_open(
+                path,
+                buffer_pool.clone(),
+                table_manager.clone(),
+                pair_anchor.is_some(),
+            )
+            .await
+            .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))?;
             pending_wal_at_open = recovery_result.wal_had_tx_records;
 
             // MS09 Iter000 001-replan (D10/T6-R3): advance the tx id allocator
@@ -788,10 +941,16 @@ impl Database {
                 buffer_pool.clone(),
                 pending_wal_at_open,
                 checkpoint_cipher,
+                pair_anchor,
             );
             #[cfg(not(feature = "crypto"))]
-            let manager =
-                CheckpointManager::new(path, wal_writer, buffer_pool.clone(), pending_wal_at_open);
+            let manager = CheckpointManager::new(
+                path,
+                wal_writer,
+                buffer_pool.clone(),
+                pending_wal_at_open,
+                pair_anchor,
+            );
             Some(Arc::new(manager))
         } else {
             None
@@ -818,6 +977,9 @@ impl Database {
             path: path.to_path_buf(),
             diagnostics: Arc::new(crate::diagnostics::Diagnostics::new()),
             session_stats: Arc::new(SessionStats::default()),
+            write_gate: Arc::new(tokio::sync::RwLock::new(())),
+            lock_wait_budget: lock_wait.unwrap_or(crate::storage::DEFAULT_LOCK_WAIT),
+            in_tx_write_guards: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "crypto")]
             encryption_key,
         })
@@ -973,8 +1135,15 @@ impl Database {
     /// 提交分流（MS60 Iter003，T9）：注册表取出（清册点）非空 → 组提交路径；
     /// 空 → 既有单文件路径逐字节不变（`transaction_manager.commit` +
     /// `maybe_auto_checkpoint` 顺序合同原样）。
+    ///
+    /// MS62 Iteration 002（T9）：终结释放单点——取出清册后先释放主库与
+    /// 全员写闸门 guard（若有），再进入提交路径（含既有 session_gate
+    /// 等待）——锁序 `write_gate → session_gate` 保持唯一；成功与失败
+    /// 路径同施（释放先于任何可失败操作）。无守卫事务（只读显式事务）
+    /// 查找即空、零行为差异。
     async fn commit_dispatch(&self, tx: Transaction) -> Result<()> {
         let participants = self.take_in_tx_participants(tx.id());
+        self.release_tx_write_guards_for(tx.id(), &participants);
         if participants.is_empty() {
             return match self.transaction_manager.commit(tx, &self.buffer_pool).await {
                 Ok(()) => self.maybe_auto_checkpoint().await,
@@ -1090,6 +1259,12 @@ impl Database {
         {
             return Ok(());
         }
+        // MS62 Iteration 002（T9 补齐）：经 in_tx 叶登记的写闸门 guard 随
+        // 回收释放——回收中止是 commit/rollback 之外的第三条事务终结路径，
+        // 终结释放纪律同施（释放不阻塞、不取锁，先于中止执行；中止失败
+        // 保留登记项重试时释放幂等无害）。经 auto-commit 直达执行器的
+        // 隐式事务不登记守卫，查找即空、零行为差异。
+        self.release_tx_write_gate(tx_id);
         // 解析该事务触及的表（与 `Database::rollback` 同源）。
         let version_tables = self.transaction_manager.tx_version_tables(tx_id).await;
         let mut tables: HashMap<String, Arc<TableMeta>> = HashMap::new();
@@ -1215,6 +1390,9 @@ impl Database {
         // 组回滚：参与文件逐个走既有中止路径（清册由取出完成）。中止次序
         // 参与者先、主库后——主库 abort 是既有尾部，错误面不变。
         let participants = self.take_in_tx_participants(tx_id);
+        // MS62 Iteration 002（T9）：终结释放单点（成功与失败路径同施）——
+        // 主库与全员写闸门 guard 先于中止路径释放（释放不阻塞、不取锁）。
+        self.release_tx_write_guards_for(tx_id, &participants);
         for participant in &participants {
             abort_member(&GroupMember {
                 db: participant.db.clone(),
@@ -1436,6 +1614,141 @@ impl Database {
             .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))
     }
 
+    /// MS62 T5：停写备份——停写窗口（写闸门 + 会话闸门 + quiesce）内产出
+    /// 单一 `.db` 完整字节副本并返回窗口内逐基表行数取样（[`BackupSummary`]）。
+    ///
+    /// 序：守卫（任何一步零文件副作用）→ 取 `write_gate` → 取 `session_gate`
+    /// → 回收 → 窄化发布 → 未决组复判 → `quiesce_for_checkpoint` → 九步
+    /// （含零工作早退——两种路径的 `.db` 拷贝同样完整）→ `tokio::fs::copy`
+    /// 字节级拷贝（副本 = 头 + 页单一 `.db`，无伴生依赖；v1 库副本为 v1）
+    /// → 窗口内逐表行数取样 → `resume_after_checkpoint` → 释放两把闸门。
+    ///
+    /// 窗口组合只消费既有原语，不改九步内部与位点契约；quiesce 之后的任何
+    /// 错误路径先 resume 再返回；备份 future 被丢弃时 [`ResumeOnDrop`] 覆盖
+    /// 恢复（S4，与 `checkpoint` 同一守卫）。锁序全局唯一
+    /// `write_gate → session_gate`：窗口内已在执行中的 auto-commit DML 先
+    /// 完成提交、backup 排其后（S6，语句路径 commit 侧同序获取，无死锁）。
+    /// 守卫错误经既有 [`StorageError`] 面点名返回（不新增 SQLSTATE 类别）。
+    pub async fn backup_to(&self, dest: &Path) -> Result<BackupSummary> {
+        // 守卫：零覆盖、零部分产物、零文件副作用（S9/S10）。
+        if self.is_readonly() {
+            return Err(StorageError::ExecutionError(format!(
+                "backup requires a read-write session: {}",
+                self.path.display()
+            )));
+        }
+        if self.mode == OpenMode::Memory {
+            return Err(StorageError::ExecutionError(
+                "backup is not available for :memory: sessions (no database file)".to_string(),
+            ));
+        }
+        if self.has_pending_groups() {
+            return Err(StorageError::ExecutionError(format!(
+                "backup refused: cross-file transaction groups are pending: {}",
+                self.path.display()
+            )));
+        }
+        if dest.exists() {
+            return Err(StorageError::ExecutionError(format!(
+                "backup destination already exists: {}",
+                dest.display()
+            )));
+        }
+        // 守卫已排除只读/内存（两者均无 manager/WAL buffer）；防御臂保持
+        // 总返回面完整，不引入 panic。
+        let Some(manager) = self.checkpoint_manager.clone() else {
+            return Err(StorageError::ExecutionError(format!(
+                "backup requires a read-write session: {}",
+                self.path.display()
+            )));
+        };
+        let Some(wal) = self.wal_buffer.clone() else {
+            return Err(StorageError::ExecutionError(format!(
+                "backup requires a read-write session: {}",
+                self.path.display()
+            )));
+        };
+
+        // 停写窗口：锁序 write_gate → session_gate 与语句路径一致。独占类
+        // （T12-R4/D15）——与一切登记持有互斥（现行语义不变），并排除一切
+        // 语句级共享持有（窗口内写语句在叶入口按预算排队，S5）。
+        let _write_gate = self.write_gate.write().await;
+        // 调用方丢弃本 future 时窗口可能停在 quiesce 上走不到恢复——守卫在
+        // Drop 时把恢复排上运行时（`checkpoint` 同款）。
+        let mut resume_on_drop = ResumeOnDrop::arm(wal.clone());
+        let summary: Result<BackupSummary> = {
+            let _session = wal.session_gate().lock().await;
+            async {
+                // 与 `checkpoint_under_session_gate` 同序：回收 → 窄化发布 →
+                // 未决组复判 → quiesce → 九步。回收/窄化失败不 quiesce。
+                self.reclaim_abandoned_implicit_transactions().await?;
+                self.table_manager.publish_committed_narrowings().await?;
+                if self.has_pending_groups() {
+                    return Err(StorageError::ExecutionError(format!(
+                        "backup refused: cross-file transaction groups are pending: {}",
+                        self.path.display()
+                    )));
+                }
+                wal.quiesce_for_checkpoint().await;
+                manager
+                    .checkpoint(|| self.transaction_manager.current_tx_id())
+                    .await
+                    .map(|_captured_lsn| ())
+                    .map_err(|e| StorageError::WalError(e.to_string()))?;
+                // 九步完成（或零工作早退）后 `.db` 即 checkpoint-clean 完整
+                // 态——字节级拷贝。
+                tokio::fs::copy(self.path(), dest).await?;
+                // 窗口内逐基表行数取样（读语句不取任何闸门，窗口内可执行）。
+                self.sample_table_rows().await
+            }
+            .await
+        };
+        // quiesce 之后的任何错误路径先 resume 再返回；正常路径显式恢复后
+        // 解除守卫，避免 Drop 再排一次。
+        wal.resume_after_checkpoint().await;
+        resume_on_drop.disarm();
+        summary
+    }
+
+    /// 窗口内逐基表行数取样：catalog 基表枚举 + 既有执行通道
+    /// `SELECT COUNT(*)`（引号标识符与裸名解析同值，ast `quote_style`）。
+    /// 视图不进 catalog、系统表为读源虚拟注册——两者天然不参与。
+    async fn sample_table_rows(&self) -> Result<BackupSummary> {
+        let mut table_rows = BTreeMap::new();
+        for row in self.table_manager.catalog().scan_tables().await? {
+            if row.kind != CatalogKind::Table {
+                continue;
+            }
+            let count = self.table_row_count(&row.table_name).await?;
+            table_rows.insert(row.table_name.clone(), count);
+        }
+        Ok(BackupSummary { table_rows })
+    }
+
+    /// 单基表行数——既有执行通道的 `SELECT COUNT(*)`，错误点名表与原因。
+    async fn table_row_count(&self, table: &str) -> Result<u64> {
+        let failure = |detail: String| {
+            StorageError::ExecutionError(format!(
+                "backup row sampling failed for table '{table}': {detail}"
+            ))
+        };
+        let outcome = self
+            .execute_sql(&format!("SELECT COUNT(*) FROM \"{table}\""))
+            .await
+            .map_err(|e| failure(e.message))?;
+        let SqlOutcome::Rows { rows, .. } = outcome else {
+            return Err(failure("expected a row-producing statement".to_string()));
+        };
+        let Some(cell) = rows.first().and_then(|row| row.first()) else {
+            return Err(failure("COUNT(*) returned no rows".to_string()));
+        };
+        match cell {
+            Value::Int(n) if *n >= 0 => Ok(*n as u64),
+            Value::Int(n) => Err(failure(format!("COUNT(*) returned {n}"))),
+            other => Err(failure(format!("COUNT(*) returned {other:?}"))),
+        }
+    }
+
     /// T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）：未决组
     /// 登记——幂等。必须在准备记录追加**之前**调用（先落册后落记录，堵住
     /// 「准备记录已落而门控未生效」的截断窗口；T7 组协议原语消费）。
@@ -1501,6 +1814,104 @@ impl Database {
             .unwrap()
             .remove(&main_tx_id)
             .unwrap_or_default()
+    }
+
+    // ------------------------------------------------------------------
+    // MS62 Iteration 002（T9）：写闸门守卫——预算等待 / 显式事务持有注册表
+    // ------------------------------------------------------------------
+
+    /// 写闸门独占预算等待（MS62 T9 原语；T12-R4/D15 起为独占类）：预算内
+    /// 取得返回写 guard（`OwnedRwLockWriteGuard`——可存入持有注册表，随取
+    /// 出释放）；超预算 → `DatabaseLocked` 族点名（`database is locked:
+    /// <点名义>`，sqlstate None——经既有语句错误漏斗面，CLI 语句面
+    /// exit 3，退出码矩阵零新增）。`Some(0)` 语义 = 进程内即时判定
+    /// （timeout 0 包裹下，无竞争锁首次 poll 即就绪；有竞争即 Elapsed——
+    /// 不适用文件锁 8ms 可见性下限）。消费面 = 一切登记持有（显式事务
+    /// 写语句在两登记点取得，持至事务终结）与 `backup_to` 停写窗口。
+    pub(crate) async fn acquire_write_gate(
+        &self,
+    ) -> std::result::Result<tokio::sync::OwnedRwLockWriteGuard<()>, SqlError> {
+        match tokio::time::timeout(self.lock_wait_budget, self.write_gate.clone().write_owned())
+            .await
+        {
+            Ok(guard) => Ok(guard),
+            Err(_) => {
+                let e = StorageError::DatabaseLocked(format!(
+                    "write gate held by another writer: {}",
+                    self.path.display()
+                ));
+                Err(SqlError {
+                    message: e.to_string(),
+                    sqlstate: None,
+                })
+            }
+        }
+    }
+
+    /// 写闸门共享预算等待（MS62 Iteration 004 T12-R4/design D15）：语句级
+    /// 持有的共享类获取（`OwnedRwLockReadGuard`——语句间不互斥，多个
+    /// auto-commit 写语句并发执行；对独占持有与备份窗口按同一预算通道
+    /// 排队/超时——读获取在写优先公平下对待决写者排队）。超预算文案、
+    /// sqlstate 与漏斗面同独占类逐字节一致；`Some(0)` 语义同上。消费面 =
+    /// 两叶 auto-commit 语句级获取（`pipeline.rs` 叶与 DML 臂目标库）。
+    pub(crate) async fn acquire_write_gate_shared(
+        &self,
+    ) -> std::result::Result<tokio::sync::OwnedRwLockReadGuard<()>, SqlError> {
+        match tokio::time::timeout(self.lock_wait_budget, self.write_gate.clone().read_owned())
+            .await
+        {
+            Ok(guard) => Ok(guard),
+            Err(_) => {
+                let e = StorageError::DatabaseLocked(format!(
+                    "write gate held by another writer: {}",
+                    self.path.display()
+                ));
+                Err(SqlError {
+                    message: e.to_string(),
+                    sqlstate: None,
+                })
+            }
+        }
+    }
+
+    /// 本事务 id 是否已持有写闸门（显式事务后续写语句的防重入判定——
+    /// 闸门写持有非重入，登记命中即直接进入）。
+    pub(crate) fn tx_write_gate_held(&self, tx_id: u64) -> bool {
+        self.in_tx_write_guards.lock().unwrap().contains_key(&tx_id)
+    }
+
+    /// 登记显式事务的写闸门 guard（幂等：已持有即丢弃新 guard——同事务
+    /// 并发首写的病态竞态兜底）。guard 存入注册表即脱离本语句作用域，
+    /// 持至事务终结释放。
+    pub(crate) fn register_tx_write_gate(
+        &self,
+        tx_id: u64,
+        guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    ) {
+        self.in_tx_write_guards
+            .lock()
+            .unwrap()
+            .entry(tx_id)
+            .or_insert(guard);
+    }
+
+    /// 终结释放：取出即释放（写 guard drop → tokio RwLock 解锁）。
+    /// `commit_dispatch` / `rollback` 入口单点调用（成功与失败路径同施）；
+    /// 组路径对 roster 全员各调其自身实例（各自 tx id）。
+    pub(crate) fn release_tx_write_gate(&self, tx_id: u64) {
+        let _released = self.in_tx_write_guards.lock().unwrap().remove(&tx_id);
+    }
+
+    /// 组/单路径共用的终结释放序：先主库（自身注册表、主事务 id），再
+    /// 参与者（各参与库注册表、各参与事务 id）。释放（guard drop）不阻塞、
+    /// 不取任何锁——先于提交等待 / 中止路径执行即保持锁序
+    /// `write_gate → session_gate` 唯一（commit 侧不持守卫进 session_gate
+    /// 等待）。
+    fn release_tx_write_guards_for(&self, tx_id: u64, participants: &[InTxParticipant]) {
+        self.release_tx_write_gate(tx_id);
+        for participant in participants {
+            participant.db.release_tx_write_gate(participant.tx_id);
+        }
     }
 
     /// MS33 Iteration 001（T2.1）：受控 I/O 失败开关——arm 一次后，主库下一
@@ -2115,5 +2526,108 @@ mod tests {
             "disarmed guard must not register its tx"
         );
         main.rollback(tx2).await.unwrap();
+    }
+
+    /// MS62 T5（S9 未决组臂）：未决组存在时 `backup_to` 点名拒绝且零文件
+    /// 副作用（未决组态下单拷 `.db` 不完整——S9）；组清空后备份可用。
+    /// 未决组登记面为 `pub(crate)`（外部测试不可达），故落在箱内单测。
+    #[tokio::test]
+    async fn backup_to_rejects_pending_groups_without_side_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pg.db");
+        let dest = dir.path().join("copy.db");
+        let db = Database::open(&path).await.unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+
+        db.register_pending_group(7);
+        let err = db.backup_to(&dest).await.unwrap_err();
+        assert!(
+            err.to_string().contains("pending"),
+            "refusal must name the pending groups: {err}"
+        );
+        assert!(
+            !dest.exists(),
+            "refusal must not create any file (zero side effects)"
+        );
+
+        db.unregister_pending_group(7);
+        let summary = db
+            .backup_to(&dest)
+            .await
+            .expect("backup must succeed once groups clear");
+        assert_eq!(summary.table_rows.get("t"), Some(&0));
+        db.close().await.unwrap();
+    }
+
+    /// MS62 Iteration 002（T9 缺口补齐——回归）：经 in_tx 叶登记写闸门
+    /// guard 的事务走放弃回收路径（`abort_by_id`，不经过 commit/rollback
+    /// 释放点）时，guard 必须随回收释放——否则下一个写者按预算得到
+    /// `DatabaseLocked` 且永不自愈，既有放弃回收机制对写闸门不再完备。
+    /// 回收登记面与守卫注册表均为 `pub(crate)`（外部测试不可达），故落在
+    /// 箱内单测。
+    #[tokio::test]
+    async fn reclaim_releases_write_gate_of_abandoned_in_tx_leaf_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_lock_wait(
+            &dir.path().join("t.db"),
+            IsolationLevel::RepeatableRead,
+            None,
+            Some(std::time::Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, n INT)")
+            .await
+            .unwrap();
+        db.execute_sql("INSERT INTO t VALUES (1, 0)").await.unwrap();
+
+        // 显式事务经 in_tx 叶写语句登记守卫（持至终结），随后放弃——不
+        // commit 也不 rollback；守卫析构登记把 tx id 记入回收登记表
+        // （语句 future 被放弃的同型现场）。
+        let tx = db.begin().await.unwrap();
+        let tx_id = tx.id();
+        db.execute_in_tx("UPDATE t SET n = n + 10", &tx)
+            .await
+            .unwrap();
+        assert!(
+            db.tx_write_gate_held(tx_id),
+            "in_tx leaf write must register the tx gate"
+        );
+        drop(tx);
+        drop(db.implicit_tx_guard(tx_id));
+
+        // 回收触发点：中止 tx + 释放写闸门 guard。
+        db.reclaim_abandoned_implicit_transactions().await.unwrap();
+        assert!(
+            !db.transaction_manager
+                .active_transactions()
+                .await
+                .contains(&tx_id),
+            "abandoned tx must be aborted by reclaim"
+        );
+        assert!(
+            !db.tx_write_gate_held(tx_id),
+            "reclaim must release the write gate guard of the abandoned tx"
+        );
+
+        // 行为证明：零预算下新写事务首写立即成功（任何残留守卫都会即时
+        // 失败）；被放弃 tx 的 +10 不落地，只有 +20。
+        let tx2 = db.begin().await.unwrap();
+        db.execute_in_tx("UPDATE t SET n = n + 20", &tx2)
+            .await
+            .expect("new writer must acquire the gate immediately after reclaim");
+        db.commit(tx2).await.unwrap();
+        match db
+            .execute_sql("SELECT n FROM t WHERE id = 1")
+            .await
+            .unwrap()
+        {
+            SqlOutcome::Rows { rows, .. } => assert_eq!(rows[0][0], Value::Int(20)),
+            other => panic!("expected rows, got {other:?}"),
+        }
+
+        db.close().await.unwrap();
     }
 }

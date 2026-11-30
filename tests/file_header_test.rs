@@ -38,8 +38,9 @@ fn header_plus_pages(version: u32, flags: u32, page_size: u32, pages: usize) -> 
 
 // ---- R1: 头布局与生命周期 ----
 
-/// 新库打开即带头（magic/version=1/flags=0/page_size=4096），header-only
-/// 文件 page_count 为 0，重开校验通过。
+/// 新库打开即带头（magic/version=FORMAT_VERSION/flags=0/page_size=4096），
+/// header-only 文件 page_count 为 0，重开校验通过。MS62 T1：v2 明文盐为
+/// 随机非零配对锚（断言随版本化规则更新，D12 声明面），reserved 区仍全零。
 #[tokio::test]
 async fn test_new_database_starts_with_header_and_reopens() {
     let dir = tempdir().unwrap();
@@ -63,14 +64,18 @@ async fn test_new_database_starts_with_header_and_reopens() {
     assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0);
     assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 4096);
     assert!(
-        bytes[20..HEADER_SIZE].iter().all(|&b| b == 0),
-        "salt/reserved must be zero"
+        bytes[20..52].iter().any(|&b| b != 0),
+        "v2 plaintext salt must be random non-zero"
+    );
+    assert!(
+        bytes[52..HEADER_SIZE].iter().all(|&b| b == 0),
+        "plaintext reserved region must be zero"
     );
 
     let reopened = FileStorage::open(&path);
     assert!(
         reopened.is_ok(),
-        "v1 file must reopen: {:?}",
+        "v2 file must reopen: {:?}",
         reopened.err()
     );
 }
@@ -163,12 +168,14 @@ async fn test_version_zero_rejected() {
     assert!(matches!(err, StorageError::NotADatabase(_)), "got: {err:?}");
 }
 
-/// version=2 → NewerFileVersion，消息表明"文件由新版创建"
+/// version = FORMAT_VERSION + 1 → NewerFileVersion，消息表明"文件由新版
+/// 创建"。MS62 T1：v2 起为当前版本（该测试在 v1 基线曾以 version=2 作为
+/// 「更新版本」探针——改为相对当前版本的探针，意图不变）。
 #[tokio::test]
 async fn test_newer_version_rejected() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("v2.db");
-    std::fs::write(&path, header_plus_pages(2, 0, 4096, 1)).unwrap();
+    let path = dir.path().join("newer.db");
+    std::fs::write(&path, header_plus_pages(FORMAT_VERSION + 1, 0, 4096, 1)).unwrap();
 
     let err = expect_err(FileStorage::open(&path));
     assert!(

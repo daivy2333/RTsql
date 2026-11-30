@@ -190,6 +190,15 @@ enum Command {
         /// 裸名或含 `/` 的文件路径
         db: String,
     },
+    /// 停写窗口内备份：源库强制 checkpoint 后产出单一 `.db` 完整副本，并
+    /// 默认自带验证（副本只读打开 + 完整性扫描 + 逐表行数比对）；不一致/
+    /// 占用/边界拒绝非零退出并点名
+    Backup {
+        /// 源库：裸名或含 `/` 的文件路径
+        db: String,
+        /// 副本目标：裸名（集中存储）或含 `/` 的文件路径；已存在时拒绝
+        dest: String,
+    },
     /// 只读结构完整性扫描：页 census + catalog/数据链/溢出链/索引树遍历，
     /// 损坏逐行报告（页位置 + 损坏语义），不修复不修改文件
     Check {
@@ -478,6 +487,9 @@ async fn execute_command(args: &CliArgs, session_kind: &mut Option<OutputKind>) 
             dispatch_key(action, args.format, password, lock_wait).await
         }
         Some(Command::Checkpoint { db }) => lifecycle::checkpoint_db(db, password, lock_wait).await,
+        Some(Command::Backup { db, dest }) => {
+            lifecycle::backup_db(db, dest, password, lock_wait).await
+        }
         Some(Command::Check { db }) => lifecycle::check_db(db, password, lock_wait).await,
         Some(Command::Stats { db, table }) => {
             lifecycle::stats(db, table, args.format, password, lock_wait).await
@@ -706,6 +718,7 @@ fn lifecycle_db_target(command: &Command) -> Option<&str> {
         | Command::Restore { db, .. }
         | Command::Delete { db, .. }
         | Command::Checkpoint { db }
+        | Command::Backup { db, .. }
         | Command::Check { db }
         | Command::Serve { db, .. } => Some(db.as_str()),
         Command::Key {

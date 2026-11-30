@@ -90,7 +90,16 @@ rtsql --format table demo-restored "SELECT id, name, age FROM people ORDER BY id
 
 #### 备份边界与数据库文件族
 
-备份首选 `dump` / `restore` 逻辑导出。磁盘上的一个数据库是由同一名字派生的三个文件组成的文件族——`<db>.db`、`<db>.wal`、`<db>.checkpoint`——文件级拷贝是否安全只取决于你拷到的是哪个状态。
+备份有两条产品路径：`rtsql backup <db> <dest>` 产出自带验证的物理副本（见下），`dump` / `restore` 产出逻辑导出。磁盘上的一个数据库是由同一名字派生的三个文件组成的文件族——`<db>.db`、`<db>.wal`、`<db>.checkpoint`——文件级拷贝是否安全只取决于你拷到的是哪个状态。
+
+`rtsql backup <db> <dest>` 以写入方独占锁打开源库，在停写窗口内（在途语句先完成、新写在闸门入口等待）把 WAL 折入主文件，对单一 `.db` 做字节级拷贝，并在报告成功之前先验证副本。`<dest>` 与数据库名同规则解析：裸名落在集中存储目录（`$RTSQL_HOME/db/<名>.db`），含 `/` 的路径直接使用。目标已存在时拒绝，绝不覆盖。验证默认自带，没有跳过验证的开关：
+
+```bash
+rtsql backup demo demo-backup          # 裸名目标 -> $RTSQL_HOME/db/demo-backup.db
+rtsql backup ~/data/demo.db ~/backups/demo.db
+```
+
+验证在同一条命令内完成：副本写好后，RTsql 以只读方式打开它——经过与任何数据库相同的打开期检查——执行结构完整性扫描（即 `rtsql check` 的检查面），并把每个基表的行数与备份窗口内取样比对（视图仅是 schema 元数据，不参与计数）。成功输出一行——`backup ok: <N> tables, <M> rows, integrity verified`——退出码 `0`。完整性错误或行数不一致以退出码 `1` 结束并点名该 finding 或差异表与两侧行数。验证失败时源库与副本都保持原样：失败的副本留在磁盘上，重跑会因目标已存在被拒（先删除再重试）。源库被其他会话占用（包括正在运行的 `rtsql serve`）在 busy-timeout 预算耗尽后退出码 `4`；密钥错误退出码 `5`；加密源在备份与副本验证两侧都走 `--key` / `--password-file` / `RTSQL_KEY`。
 
 **只在写入方干净关闭之后**（one-shot 命令在 close 时 checkpoint，WAL 已截断），单独拷贝 `<db>.db` 才等价于完整备份。写入进行中或崩溃之后，主文件只含已 checkpoint 的前缀：下表数据来自一个提交了 938 行中 937 行后被 `SIGKILL` 的会话，只拷主文件得到 **938 行中的 1 行**——静默不完整，打开时没有任何报错。
 
@@ -106,7 +115,13 @@ rtsql --format table demo-restored "SELECT id, name, age FROM people ORDER BY id
 
 伴生文件名由主文件名派生，因此任何重命名或移动都必须让 `<db>.wal` 与 `<db>.checkpoint` 随主文件以同一基名同行。写入进行中的文件级拷贝必须包含 `<db>.wal`；否则先让写入方关闭——或运行 `rtsql checkpoint <db>` 将 WAL 折入主文件——再对副本执行 `rtsql <db> "SELECT count(*) FROM t"` 确认。
 
-Schema 变更在语句边界持久：成功的 `CREATE TABLE`、`CREATE INDEX`、`CREATE VIEW`、`ALTER TABLE ADD COLUMN`、`CREATE TABLE AS SELECT` 在语句返回前即将其 catalog 页有序落盘——`__tables` 行最后落盘作为 commit point——因此进程在其后任何时刻被杀死，重开仍能找到该 schema，数据行由 WAL 重放恢复。剩余的崩溃窗口是 `DROP` 类语句（页释放为 checkpoint 基准）；之后用 `rtsql check <db>` 校验，或备份优先使用 `dump` / `restore`。
+这些配对规则不只是文档约定，而是打开期强制执行的：`.db` 与其 `.wal` 携带配对锚（头盐），任何一次打开——源库或备份副本——都会点名拒绝外来谱系的 `.wal`、外来或陈旧谱系的 checkpoint 位点、以及残缺或损坏尾部的 WAL。孤立或拼错名的伴生文件不会被静默信任。`rtsql backup` 产生的副本是单一 `.db`、无伴生依赖：以 checkpoint-clean 数据库的形态直接打开。
+
+手工恢复路径：把副本的 `.db` 放回原名，再以读写方式打开一次——备份之后写入的 WAL 会照常在它之上重放，与在原主文件上重放完全一致。重放自洽的原因是备份窗口在拷贝前强制执行了 checkpoint：副本就是备份时刻的位点态，源库其后提交的内容都在它的 `.wal` 里并从那里重放。恢复后的文件集仍受文件族规则约束：拷回的 `.db` 与留存的 `.wal`/`.checkpoint` 保持同一基名。
+
+由本版本创建或写入过的数据库在文件头携带 v2 配对锚；更早版本的 RTsql 二进制无法打开它们（文件头被按更新的版本拒绝）。这类库的副本是字节级一致的（加密库拷贝的是同一段密文），需要同一把密钥。
+
+Schema 变更在语句边界持久：成功的 `CREATE TABLE`、`CREATE INDEX`、`CREATE VIEW`、`ALTER TABLE ADD COLUMN`、`CREATE TABLE AS SELECT` 在语句返回前即将其 catalog 页有序落盘——`__tables` 行最后落盘作为 commit point——因此进程在其后任何时刻被杀死，重开仍能找到该 schema，数据行由 WAL 重放恢复。剩余的崩溃窗口是 `DROP` 类语句（页释放为 checkpoint 基准）；之后用 `rtsql check <db>` 校验，或重新取一份 `rtsql backup` / `dump` / `restore`。
 
 `rtsql delete <db>` 删除单个数据库文件族；`./install.sh --uninstall --purge-data` 在卸载时清空整个数据目录。两者均不可通过 RTsql 恢复。
 
@@ -180,6 +195,7 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 | `rtsql import <db> <table> <file\|-> --csv` | 按表头列名导入 CSV，或按表头自动建表；`-` 表示 stdin；接受 `:memory:` 目标 |
 | `rtsql delete <db> [--dry-run]` | 删除数据库及其 `.wal` / `.checkpoint` 伴生文件；`--dry-run` 只列出 |
 | `rtsql checkpoint <db>` | 将已提交数据刷入主文件（截断 WAL、推进 checkpoint 位点）；文件级备份或交接前的干净同步点 |
+| `rtsql backup <db> <dest>` | 在停写窗口内把数据库拷贝为单一 `.db` 并默认自带验证（副本只读打开 + 完整性扫描 + 逐表行数比对）；成功输出一行汇总。目标已存在或任一验证不一致退出码 `1`（副本留在磁盘，先删除再重试），源被占用 `4`，密钥错误 `5`；`<dest>` 与数据库名同规则解析（裸名 → 集中存储，含 `/` → 直接使用），绝不覆盖 |
 | `rtsql check <db>` | 只读结构完整性扫描（页 census、catalog、数据链/溢出链、索引树）；损坏按行报告页位置与损坏语义，干净库输出单行确认。退出码：干净 `0`、存在 error 级 finding `1`（info 级不改退出码）、锁冲突 `4`、密钥错误 `5`；`:memory:` 与 `--readonly` 组合为用法错误（`2`）。不修复、不修改文件；存在未决 WAL 的库须先以读写会话打开完成恢复后再检查（纯读会话即可——打开即重放，读写关闭会截断曾含事务记录的 WAL） |
 | `rtsql stats <db> <table>` | 汇总行数、空值率、去重值、范围和数值分位数 |
 | `rtsql sample <db> <table> [n]` | 使用蓄水池抽样；默认 `n` 为 10 |
@@ -214,6 +230,16 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 - **跨库**：只读会话内的 `ATTACH` 将附加库也以只读模式打开。
 - **加密库**：照常传入 `--key`、`--password-file` 或 `RTSQL_KEY`。同一规范路径上的有效派生密钥缓存也可以打开，口令错误仍为退出码 `5`。
 - **仅主命令**：`--readonly` 与生命周期或分析子命令组合是用法错误（退出码 `2`）——这些子命令维持读写打开。
+
+### 单写者会话
+
+同一次打开的数据库内（库用途下包括同一次打开的 `Database` 克隆），写语句在进程内写闸门上串行，并发写者得到确定的单写者合同：
+
+- **显式事务持闸门至终结：** 显式事务的首个写语句取得写闸门并持有到该事务 commit 或 rollback；同事务后续写语句直接进入、不重取。`BEGIN` 与读语句不取闸门，语句失败不中止事务。
+- **第二写者先排队、超时点名：** 另一写事务的首个写语句在同一 busy-timeout 预算内于闸门等待——`--busy-timeout <毫秒>` / `RTSQL_BUSY_TIMEOUT` / `Database::open_with_lock_wait`（默认 5000 ms；`0` 为进程内即时判定）。持有者在预算内终结时，排队写者继续执行、两事务效果按序全量落地（先提交者的更新不再被覆盖）；预算耗尽时该语句以 `database is locked` 错误按语句级失败拒绝（退出码 `3`），事务保持活跃、可在持有者终结后重试。
+- **auto-commit 写语句同型：** auto-commit 写语句自身即完整事务——取闸门持至该语句返回即释放。
+- **跨文件事务：** 路由写语句（目标表解析到附加库的语句）另以参与事务 id 取该文件的闸门；commit / rollback 对 roster 全员（主库与各参与库）逐一释放。注册操作处理器内发出的写入不取附加文件的闸门，仅由 `CALL` 语句对主库闸门的持有覆盖。
+- **跨进程竞争不变：** 其他进程仍在打开期遇到 advisory 文件锁——busy-timeout 预算耗尽后 `database is locked`、退出码 `4`。进程内闸门复用同一预算通道与同一错误族，不新增退出码类别。
 
 ### 内存数据库
 

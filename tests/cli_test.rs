@@ -620,7 +620,7 @@ fn test_newer_version_file_exit_1() {
     let db = dir.path().join("future.db");
     let mut bytes = vec![0u8; 64 + 4096];
     bytes[..8].copy_from_slice(b"RTSQLDB\0");
-    bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
     bytes[16..20].copy_from_slice(&4096u32.to_le_bytes());
     std::fs::write(&db, &bytes).unwrap();
 
@@ -3739,7 +3739,7 @@ fn key_tampered_sealed_checkpoint_exit_1() {
 
     let checkpoint_path = dir.path().join("db/site.checkpoint");
     let mut site = fs::read(&checkpoint_path).expect("sealed checkpoint exists");
-    assert_eq!(site.len(), 56, "sealed checkpoint site is 56 bytes");
+    assert_eq!(site.len(), 88, "sealed checkpoint site is 88 bytes");
     assert_eq!(&site[..4], b"RTs1", "do not flip the magic");
     let last = site.len() - 1;
     site[last] ^= 0x01;

@@ -2,7 +2,8 @@
 //!
 //! Skip predicate: `wal_writer.get_write_count() == 0 && !buffer_pool.has_dirty_pages()`.
 //!
-//! Witness design (design D4): a full checkpoint always rewrites the 24B site
+//! Witness design (design D4): a full checkpoint always rewrites the site
+//! (MS62 v2 layout: a 56B record carrying the 32B header-salt pairing anchor)
 //! with a fresh timestamp and a current tx watermark, appends a Checkpoint
 //! marker record and physically shortens the WAL. Site timestamps have
 //! one-second granularity, so byte comparison across two checkpoints can be
@@ -37,10 +38,17 @@ fn read_bytes_opt(path: &Path) -> Option<Vec<u8>> {
 /// later full checkpoint is guaranteed to change the file bytes.
 /// Must be called while no `Database` holds the file lock.
 fn stamp_sentinel_site(db_path: &Path) {
+    // v2 pairing anchor: the 32B header salt (header bytes 20..52) — the same
+    // anchor `Database::open` validates the site against (see
+    // `header_salt` in wal_pair_integrity_test.rs for the layout precedent).
+    let header = std::fs::read(db_path).unwrap();
+    assert!(header.len() >= 64, "database file must carry the 64B header");
+    let mut anchor = [0u8; 32];
+    anchor.copy_from_slice(&header[20..52]);
     let wal_writer = Arc::new(WalWriter::open(db_path).unwrap());
     let storage = FileStorage::open(db_path).unwrap();
     let buffer_pool = Arc::new(BufferPool::new(10, Arc::new(storage)).unwrap());
-    CheckpointManager::new(db_path, wal_writer, buffer_pool, false)
+    CheckpointManager::new(db_path, wal_writer, buffer_pool, false, Some(anchor))
         .write_checkpoint_site(0, 1, 0)
         .unwrap();
 }

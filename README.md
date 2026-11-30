@@ -90,7 +90,16 @@ rtsql --format table demo-restored "SELECT id, name, age FROM people ORDER BY id
 
 #### Backup boundaries and the database file family
 
-Prefer `dump` / `restore` for backups. A database on disk is a family of three files derived from one name — `<db>.db`, `<db>.wal`, and `<db>.checkpoint` — and a file-level copy is only as safe as the state you copied.
+Backups have two product paths: `rtsql backup <db> <dest>` produces a verified physical copy (below), and `dump` / `restore` produces a logical export. A database on disk is a family of three files derived from one name — `<db>.db`, `<db>.wal`, and `<db>.checkpoint` — and a file-level copy is only as safe as the state you copied.
+
+`rtsql backup <db> <dest>` opens the source under the writer's exclusive lock, folds the WAL into the main file inside a write-quiesced window (in-flight statements finish first, new writes wait at the gate), copies the single `.db` byte for byte, and verifies the copy before reporting success. `<dest>` resolves like a database name: a bare name lands in the centralized storage directory (`$RTSQL_HOME/db/<name>.db`), a path containing `/` is used as is. An existing destination is refused, never overwritten. Verification is built in and there is no flag to skip it:
+
+```bash
+rtsql backup demo demo-backup          # bare dest -> $RTSQL_HOME/db/demo-backup.db
+rtsql backup ~/data/demo.db ~/backups/demo.db
+```
+
+Verification runs in the same command: after the copy is written, RTsql opens it read-only through the same open-time checks as any database, runs the structural integrity scan (the `rtsql check` face), and compares every base table's row count against the sample taken inside the backup window (views are schema-only and are not counted). Success prints one line — `backup ok: <N> tables, <M> rows, integrity verified` — and exits `0`. An integrity error or a row-count difference exits `1` and names the finding or the mismatched table with both row counts. When verification fails, the source and the copy are left as they are: the failed copy stays on disk and a rerun is refused because the destination exists (delete it first). A source locked by another session (including a running `rtsql serve`) exits `4` after the busy-timeout budget; a wrong key exits `5`; encrypted sources take `--key` / `--password-file` / `RTSQL_KEY` for the backup and the copy verification alike.
 
 Copying `<db>.db` alone is equivalent to a full backup **only after the writer closed cleanly** (one-shot commands checkpoint on close, so the WAL is already truncated). While a writer is still running, or after a crash, the main file holds only the checkpointed prefix: the measured rows below come from a session killed with `SIGKILL` after committing 937 of 938 rows, where the main file alone showed **1 of 938 rows** — silently incomplete, with no error on open.
 
@@ -106,7 +115,13 @@ Copying `<db>.db` alone is equivalent to a full backup **only after the writer c
 
 Companion names are derived from the main file name, so any rename or move must carry `<db>.wal` and `<db>.checkpoint` along under the same base name. A file-level copy taken while a writer is active should include `<db>.wal`; otherwise close the writer first — or run `rtsql checkpoint <db>` to fold the WAL into the main file — and verify with `rtsql <db> "SELECT count(*) FROM t"` on the copy.
 
-Schema changes are durable at the statement boundary: a successful `CREATE TABLE`, `CREATE INDEX`, `CREATE VIEW`, `ALTER TABLE ADD COLUMN`, or `CREATE TABLE AS SELECT` writes its catalog pages to disk before the statement returns — the `__tables` row lands last, as the commit point — so a process killed at any later instant still finds the schema on reopen, and WAL replay recovers the rows. The remaining crash window is `DROP` statements (whose page release is checkpoint-based); after that, verify with `rtsql check <db>` or prefer `dump` / `restore` for backups.
+These pairing rules are enforced, not just documented: a `.db` and its `.wal` carry a pairing anchor (the header salt), and every open — of the source or of a backup copy — refuses and names a `.wal` from a different lineage, a checkpoint site from another or stale lineage, or a WAL with an incomplete or corrupt tail. An orphaned or mistyped companion is never silently trusted. A `rtsql backup` copy is a single `.db` with no companion dependencies: it opens as-is, as a checkpoint-clean database.
+
+Manual recovery with a backup copy: put the copy's `.db` back under the original name and open the database read-write once — the WAL written after the backup replays on top of it exactly as it would on the original main file. The replay is coherent because the backup window forces a checkpoint before copying, so the copy is precisely the checkpoint-site state at backup time; anything the source committed later sits in its `.wal` and replays from there. The family rules still apply to the restored set: keep the copied `.db` and the surviving `.wal`/`.checkpoint` under one base name.
+
+Databases created or written by this version carry the v2 pairing anchor in their file headers; older RTsql binaries cannot open them (the header is rejected as a newer file version). The copy of such a database is byte-identical (encrypted databases copy as the same ciphertext) and needs the same key.
+
+Schema changes are durable at the statement boundary: a successful `CREATE TABLE`, `CREATE INDEX`, `CREATE VIEW`, `ALTER TABLE ADD COLUMN`, or `CREATE TABLE AS SELECT` writes its catalog pages to disk before the statement returns — the `__tables` row lands last, as the commit point — so a process killed at any later instant still finds the schema on reopen, and WAL replay recovers the rows. The remaining crash window is `DROP` statements (whose page release is checkpoint-based); after that, verify with `rtsql check <db>` or take a fresh `rtsql backup` / `dump` / `restore`.
 
 `rtsql delete <db>` removes one database family; `./install.sh --uninstall --purge-data` wipes the whole data directory during uninstall. Neither is recoverable through RTsql.
 
@@ -180,6 +195,7 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 | `rtsql import <db> <table> <file\|-> --csv` | Import CSV with a matching header row, or auto-create the table from the header; `-` reads stdin; `:memory:` targets are accepted |
 | `rtsql delete <db> [--dry-run]` | Delete a database and its `.wal` / `.checkpoint` companions; `--dry-run` only lists them |
 | `rtsql checkpoint <db>` | Flush committed data into the main file (truncate WAL, advance the checkpoint site); the clean sync point before a file-level backup or handoff |
+| `rtsql backup <db> <dest>` | Copy the database inside a write-quiesced window into a single `.db` and verify the copy by default (read-only open + integrity scan + per-table row counts); success prints one summary line. Exits `1` on an existing destination or any verification difference (the copy stays on disk; delete it before retrying), `4` on a locked source, `5` on a wrong key; `<dest>` resolves like a database name (bare name → centralized storage, `/` → direct path) and is never overwritten |
 | `rtsql check <db>` | Read-only structural integrity scan (page census, catalog, data/overflow chains, index trees); damage is reported one line per finding with its page and cause, a clean database prints a single confirmation. Exits `0` clean, `1` on error-level findings (informational ones do not change the code), `4` on lock conflict, `5` on a wrong key; `:memory:` and `--readonly` combinations are usage errors (`2`). Never repairs or modifies the file; a database with pending WAL must first be opened read-write once to recover (a pure-read session suffices — replay runs at open and the read-write close truncates a WAL that held transaction records) |
 | `rtsql stats <db> <table>` | Summarize count, null rate, distinct values, ranges, and numeric percentiles |
 | `rtsql sample <db> <table> [n]` | reservoir-sample rows; default `n` is 10 |
@@ -214,6 +230,16 @@ Eight meta commands are available. They are not SQL, need no `;`, and one line i
 - **Cross-database:** `ATTACH` inside a read-only session opens the attached database read-only as well.
 - **Encrypted databases:** pass `--key`, `--password-file`, or `RTSQL_KEY` as usual. A valid derived-key cache for the same canonical path also opens the database, and a wrong password still fails with exit code `5`.
 - **Main command only:** combining `--readonly` with a lifecycle or analysis subcommand is a usage error (exit code `2`) — those commands keep their read-write open.
+
+### Single-writer sessions
+
+Within one open database — including `Database` clones of the same open in library use — write statements serialize on an in-process write gate, so concurrent writers observe a deterministic single-writer contract:
+
+- **Explicit transactions hold the gate to termination:** the first write statement of an explicit transaction takes the write gate and holds it until the transaction commits or rolls back; later write statements of the same transaction re-enter without re-taking. `BEGIN` and read statements are not gated, and a statement that fails does not terminate the transaction.
+- **Second writer queues, then times out:** another write transaction's first write statement waits at the gate inside the same busy-timeout budget — `--busy-timeout <ms>` / `RTSQL_BUSY_TIMEOUT` / `Database::open_with_lock_wait` (default 5000 ms; `0` is an immediate in-process decision). When the holder terminates within the budget, the queued writer proceeds and both transactions' effects land in order (first committer's update is never lost). When the budget is exhausted, the statement fails with the `database is locked` error as a statement-level failure (exit code `3`), leaving the transaction active so it can retry after the holder terminates.
+- **Auto-commit writes are the same shape:** an auto-commit write statement is its own complete transaction — it takes the gate for the statement's duration and releases it when the statement returns.
+- **Cross-file transactions:** a routed write statement — one whose target table resolves to an attached database — also takes that file's gate under the participant transaction's id, and commit / rollback release the gate in every member file (primary and participants alike). Writes issued inside a registered operation handler reach attached files without taking that file's gate; they are covered only by the `CALL` statement's hold on the primary gate.
+- **Cross-process contention is unchanged:** another process still meets the advisory file lock at open time — `database is locked` with exit code `4` after the busy-timeout budget. The in-process gate reuses the same budget channel and the same error family; no new exit-code category is introduced.
 
 ### In-memory databases
 

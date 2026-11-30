@@ -12,12 +12,27 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 密封位点魔数。只有恰好 56 字节且以此开头的文件才走认证。
+/// 密封位点魔数。恰好 56 字节（v1）或 88 字节（v2）且以此开头的文件才走认证。
 const SITE_MAGIC: &[u8] = b"RTs1";
-/// `RTs1` + nonce(12) + 密文(24) + tag(16)
+/// v1：`RTs1` + nonce(12) + 密文(24) + tag(16)
 const SEALED_SITE_LEN: u64 = 56;
+/// MS62 T3 v2：`RTs1` + nonce(12) + 密文(56) + tag(16)——明文含盐 32B 锚。
+const SEALED_SITE_LEN_V2: u64 = 88;
+/// MS62 T3 v2：明文位点 56B = `[盐 32][lsn 8][ts 8][watermark 8]`。
+const PLAIN_SITE_LEN_V2: u64 = 56;
 #[cfg(feature = "crypto")]
 const SITE_AAD: &[u8] = b"rtsql.checkpoint.site.v1";
+/// MS62 T3 v2 密封位点的 AAD 代际（v1 位点继续用 `SITE_AAD`）。
+#[cfg(feature = "crypto")]
+const SITE_AAD_V2: &[u8] = b"rtsql.checkpoint.site.v2";
+
+/// MS62 T3：读取到的位点及其配对锚。v1 位点（16/24B 明文、56B 密封）的
+/// 锚为 `None`——对 v2 库构成「外来位点」拒绝依据，对 v1 库无意义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AnchoredSite {
+    pub site: CheckpointSite,
+    pub pair_anchor: Option<[u8; 32]>,
+}
 
 /// Checkpoint 管理器（位点读写 + 刷脏页 + 截断 WAL）
 pub struct CheckpointManager {
@@ -32,6 +47,9 @@ pub struct CheckpointManager {
     /// 打开主文件时已经派生的那把密钥。`None` 时位点仍是 24 字节明文。
     #[cfg(feature = "crypto")]
     cipher: Option<Arc<PageCipher>>,
+    /// MS62 T3：v2 库的位点配对锚（头盐）。`None` = v1 库——位点保持
+    /// 24B 明文 / 56B 密封 v1 格式（行为面逐字节不变）。
+    pair_anchor: Option<[u8; 32]>,
 }
 
 /// Checkpoint 位点（MS17-T02 Iter002，design D8：24B = lsn + timestamp + tx watermark）
@@ -53,7 +71,8 @@ fn site_io(err: std::io::Error) -> WalError {
     WalError::IoError(err.to_string())
 }
 
-/// 不存在或短于 16 字节返回 `Ok(None)`。否则返回实际长度和最多 56 字节的前缀。
+/// 不存在或短于 16 字节返回 `Ok(None)`。否则返回实际长度和最多 88 字节的
+/// 前缀（v2 密封位点全长）。
 fn load_site(path: &std::path::Path) -> Result<Option<LoadedSite>, WalError> {
     if !path.exists() {
         return Ok(None);
@@ -63,7 +82,7 @@ fn load_site(path: &std::path::Path) -> Result<Option<LoadedSite>, WalError> {
     if len < 16 {
         return Ok(None);
     }
-    let to_read = std::cmp::min(len, SEALED_SITE_LEN) as usize;
+    let to_read = std::cmp::min(len, SEALED_SITE_LEN_V2) as usize;
     let mut prefix = vec![0u8; to_read];
     file.read_exact(&mut prefix).map_err(site_io)?;
     Ok(Some(LoadedSite { len, prefix }))
@@ -84,63 +103,123 @@ fn parse_plain_site(bytes: &[u8]) -> CheckpointSite {
     }
 }
 
+/// MS62 T3：长度前缀分派（不改变 16/24B v1 既有容忍面）——
+/// - `RTs1` + 恰好 56：v1 密封位点（AAD v1，明文 24B，锚 None）；
+/// - `RTs1` + 恰好 88：v2 密封位点（AAD v2，明文 56B 含锚）；
+/// - `RTs1` + 其他长度：撕裂/异物 → `Ok(None)`（既有语义）；
+/// - 无魔数 + 恰好 56：v2 明文位点（锚 = 前 32B）；
+/// - 其余明文：v1 容忍（16–23B 无水位，≥24B 只用前 24B），锚 None。
 fn decode_loaded(
     loaded: LoadedSite,
-    unseal: impl FnOnce(&[u8]) -> Result<CheckpointSite, WalError>,
-) -> Result<Option<CheckpointSite>, WalError> {
+    unseal: impl FnOnce(bool, &[u8]) -> Result<AnchoredSite, WalError>,
+) -> Result<Option<AnchoredSite>, WalError> {
     if loaded.prefix.starts_with(SITE_MAGIC) {
-        if loaded.len != SEALED_SITE_LEN {
-            return Ok(None);
+        if loaded.len == SEALED_SITE_LEN {
+            return unseal(false, &loaded.prefix[SITE_MAGIC.len()..]).map(Some);
         }
-        return unseal(&loaded.prefix[SITE_MAGIC.len()..]).map(Some);
+        if loaded.len == SEALED_SITE_LEN_V2 {
+            return unseal(true, &loaded.prefix[SITE_MAGIC.len()..]).map(Some);
+        }
+        return Ok(None);
+    }
+    if loaded.len == PLAIN_SITE_LEN_V2 {
+        let mut pair_anchor = [0u8; 32];
+        pair_anchor.copy_from_slice(&loaded.prefix[..32]);
+        return Ok(Some(AnchoredSite {
+            site: parse_plain_site(&loaded.prefix[32..56]),
+            pair_anchor: Some(pair_anchor),
+        }));
     }
     let plain_len = std::cmp::min(loaded.prefix.len(), 24);
-    Ok(Some(parse_plain_site(&loaded.prefix[..plain_len])))
+    Ok(Some(AnchoredSite {
+        site: parse_plain_site(&loaded.prefix[..plain_len]),
+        pair_anchor: None,
+    }))
 }
 
-fn reject_sealed_site(_: &[u8]) -> Result<CheckpointSite, WalError> {
+fn reject_sealed_site(_: bool, _: &[u8]) -> Result<AnchoredSite, WalError> {
     Err(WalError::AuthFailed)
 }
 
-/// 读取位点文件。等价于不带 cipher 的读取。
+/// 读取位点文件（带锚）。等价于不带 cipher 的读取。
 ///
 /// 不存在或短于 16 字节：`Ok(None)`。以 `RTs1` 开头、长度不少于 16 且不是
-/// 56：`Ok(None)`。恰好 56 字节且以 `RTs1` 开头：`AuthFailed`（这里没有
-/// cipher）。其余不少于 16 字节的文件按明文：16 至 23 字节没有水位，不少于
-/// 24 字节只用前 24 字节。
-pub(crate) fn read_site_file(path: &std::path::Path) -> Result<Option<CheckpointSite>, WalError> {
+/// 56/88：`Ok(None)`。恰好 56（v1）或 88（v2）字节且以 `RTs1` 开头：
+/// `AuthFailed`（这里没有 cipher）。其余不少于 16 字节的文件按明文。
+pub(crate) fn read_site_file_anchored(
+    path: &std::path::Path,
+) -> Result<Option<AnchoredSite>, WalError> {
     match load_site(path)? {
         Some(loaded) => decode_loaded(loaded, reject_sealed_site),
         None => Ok(None),
     }
 }
 
-/// 带打开时那把密钥的位点读取。`cipher` 为 `None` 时与 [`read_site_file`] 相同。
-/// 恰好 56 字节且以 `RTs1` 开头时：没有 cipher、认证失败、或明文不是 24 字节，
-/// 都是 `AuthFailed`，不是 `Ok(None)`。有密钥时不回落到不带密钥的明文解析。
+/// 读取位点文件。等价于不带 cipher 的读取（丢弃锚，兼容既有消费面）。
+/// crypto 构建的生产消费面走 [`read_site_file_with_cipher`]——本函数只在
+/// no-crypto 构建与测试中可达。
+#[cfg(any(not(feature = "crypto"), test))]
+pub(crate) fn read_site_file(path: &std::path::Path) -> Result<Option<CheckpointSite>, WalError> {
+    Ok(read_site_file_anchored(path)?.map(|anchored| anchored.site))
+}
+
+/// 带打开时那把密钥的位点读取（带锚）。`cipher` 为 `None` 时与
+/// [`read_site_file_anchored`] 相同。`RTs1` 恰好 56/88 字节时：没有 cipher、
+/// 认证失败、或明文宽度不符，都是 `AuthFailed`，不是 `Ok(None)`。有密钥时
+/// 不回落到不带密钥的明文解析。
+#[cfg(feature = "crypto")]
+pub(crate) fn read_site_file_anchored_with_cipher(
+    path: &std::path::Path,
+    cipher: Option<Arc<PageCipher>>,
+) -> Result<Option<AnchoredSite>, WalError> {
+    let Some(cipher) = cipher else {
+        return read_site_file_anchored(path);
+    };
+    let Some(loaded) = load_site(path)? else {
+        return Ok(None);
+    };
+    decode_loaded(loaded, |v2, body| unseal_site(&cipher, v2, body))
+}
+
+/// 带打开时那把密钥的位点读取（丢弃锚，兼容既有消费面）。
 #[cfg(feature = "crypto")]
 pub(crate) fn read_site_file_with_cipher(
     path: &std::path::Path,
     cipher: Option<Arc<PageCipher>>,
 ) -> Result<Option<CheckpointSite>, WalError> {
-    let Some(cipher) = cipher else {
-        return read_site_file(path);
-    };
-    let Some(loaded) = load_site(path)? else {
-        return Ok(None);
-    };
-    decode_loaded(loaded, |body| unseal_site(&cipher, body))
+    Ok(read_site_file_anchored_with_cipher(path, cipher)?.map(|anchored| anchored.site))
 }
 
 #[cfg(feature = "crypto")]
-fn unseal_site(cipher: &PageCipher, body: &[u8]) -> Result<CheckpointSite, WalError> {
+fn unseal_site(
+    cipher: &PageCipher,
+    v2: bool,
+    body: &[u8],
+) -> Result<AnchoredSite, WalError> {
+    let aad: &[u8] = if v2 { SITE_AAD_V2 } else { SITE_AAD };
     let plain = cipher
-        .unseal(SITE_AAD, body)
+        .unseal(aad, body)
         .map_err(|_| WalError::AuthFailed)?;
-    if plain.len() != 24 {
-        return Err(WalError::AuthFailed);
+    if v2 {
+        // 明文 56B = [盐 32][lsn 8][ts 8][watermark 8]
+        if plain.len() != 56 {
+            return Err(WalError::AuthFailed);
+        }
+        let mut pair_anchor = [0u8; 32];
+        pair_anchor.copy_from_slice(&plain[..32]);
+        Ok(AnchoredSite {
+            site: parse_plain_site(&plain[32..56]),
+            pair_anchor: Some(pair_anchor),
+        })
+    } else {
+        if plain.len() != 24 {
+            return Err(WalError::AuthFailed);
+        }
+        Ok(AnchoredSite {
+            site: parse_plain_site(&plain),
+            pair_anchor: None,
+        })
     }
-    Ok(parse_plain_site(&plain))
 }
 
 impl CheckpointManager {
@@ -155,10 +234,18 @@ impl CheckpointManager {
         wal_writer: Arc<WalWriter>,
         buffer_pool: Arc<BufferPool>,
         pending_wal_at_open: bool,
+        pair_anchor: Option<[u8; 32]>,
     ) -> Self {
         #[cfg(feature = "crypto")]
         {
-            Self::new_with_cipher(db_path, wal_writer, buffer_pool, pending_wal_at_open, None)
+            Self::new_with_cipher(
+                db_path,
+                wal_writer,
+                buffer_pool,
+                pending_wal_at_open,
+                None,
+                pair_anchor,
+            )
         }
         #[cfg(not(feature = "crypto"))]
         {
@@ -168,12 +255,14 @@ impl CheckpointManager {
                 wal_writer,
                 buffer_pool,
                 pending_wal_at_open,
+                pair_anchor,
             }
         }
     }
 
     /// 与 [`Self::new`] 相同，并保存打开主文件时已经派生的密钥。
-    /// `None` 时写入仍是 24 字节明文。
+    /// `cipher` 为 `None` 时写入仍是明文。MS62 T3：`pair_anchor` 为 v2 库
+    /// 的位点配对锚；`None`（v1 库）保持 v1 位点字节面。
     #[cfg(feature = "crypto")]
     pub(crate) fn new_with_cipher(
         db_path: &std::path::Path,
@@ -181,6 +270,7 @@ impl CheckpointManager {
         buffer_pool: Arc<BufferPool>,
         pending_wal_at_open: bool,
         cipher: Option<Arc<PageCipher>>,
+        pair_anchor: Option<[u8; 32]>,
     ) -> Self {
         let checkpoint_path = db_path.with_extension("checkpoint");
         Self {
@@ -189,6 +279,7 @@ impl CheckpointManager {
             buffer_pool,
             pending_wal_at_open,
             cipher,
+            pair_anchor,
         }
     }
 
@@ -214,9 +305,15 @@ impl CheckpointManager {
 
     /// 写入 checkpoint 位点。
     ///
-    /// 没有 cipher 时仍是 24 字节：`lsn`、`timestamp`、`tx_watermark` 三个小端
-    /// u64。有 cipher 时以截断方式写整个文件：`RTs1` 接这 24 字节的
-    /// `PageCipher::seal` 输出，AAD 为 `rtsql.checkpoint.site.v1`，共 56 字节。
+    /// MS62 T3：v2 库（`pair_anchor` 为 `Some`）的位点携带配对锚——明文
+    /// 56B = `[盐 32][lsn 8][timestamp 8][tx_watermark 8]`；有 cipher 时
+    /// 以这 56B 为明文密封：`RTs1` + seal 输出（AAD
+    /// `rtsql.checkpoint.site.v2`），共 88 字节。
+    ///
+    /// v1 库（`pair_anchor` 为 `None`）保持既有字节面：没有 cipher 时 24
+    /// 字节（三个小端 u64）；有 cipher 时 `RTs1` + 24 字节 seal 输出
+    /// （AAD `rtsql.checkpoint.site.v1`），共 56 字节。
+    ///
     /// 步骤 5 和步骤 8 都调用本函数。
     ///
     /// MS17-T02 Iter002（design D8）：水位 MUST 在 LSN 捕获之后读取
@@ -228,23 +325,32 @@ impl CheckpointManager {
         timestamp: u64,
         tx_watermark: u64,
     ) -> Result<(), WalError> {
-        let mut plain = [0u8; 24];
-        plain[..8].copy_from_slice(&lsn.to_le_bytes());
-        plain[8..16].copy_from_slice(&timestamp.to_le_bytes());
-        plain[16..].copy_from_slice(&tx_watermark.to_le_bytes());
+        let mut plain = Vec::with_capacity(56);
+        if let Some(anchor) = self.pair_anchor {
+            plain.extend_from_slice(&anchor);
+        }
+        plain.extend_from_slice(&lsn.to_le_bytes());
+        plain.extend_from_slice(&timestamp.to_le_bytes());
+        plain.extend_from_slice(&tx_watermark.to_le_bytes());
+        debug_assert_eq!(plain.len(), if self.pair_anchor.is_some() { 56 } else { 24 });
 
         #[cfg(feature = "crypto")]
         let bytes = if let Some(cipher) = &self.cipher {
-            let sealed = cipher.seal(SITE_AAD, &plain);
+            let aad: &[u8] = if self.pair_anchor.is_some() {
+                SITE_AAD_V2
+            } else {
+                SITE_AAD
+            };
+            let sealed = cipher.seal(aad, &plain);
             let mut out = Vec::with_capacity(SITE_MAGIC.len() + sealed.len());
             out.extend_from_slice(SITE_MAGIC);
             out.extend_from_slice(&sealed);
             out
         } else {
-            plain.to_vec()
+            plain
         };
         #[cfg(not(feature = "crypto"))]
-        let bytes = plain.to_vec();
+        let bytes = plain;
 
         let mut file = OpenOptions::new()
             .create(true)
@@ -395,7 +501,7 @@ mod tests {
         let wal_writer = Arc::new(WalWriter::open(db_path).unwrap());
         let storage = FileStorage::open(db_path).unwrap();
         let buffer_pool = Arc::new(BufferPool::new(10, Arc::new(storage)).unwrap());
-        CheckpointManager::new(db_path, wal_writer, buffer_pool, false)
+        CheckpointManager::new(db_path, wal_writer, buffer_pool, false, None)
     }
 
     /// ms07-rest-tx-checkpoint-pushdown「Checkpoint 零工作跳过」：WAL 无追加
@@ -524,7 +630,7 @@ mod tests {
         let wal_writer = Arc::new(WalWriter::open(db_path).unwrap());
         let storage = FileStorage::open(db_path).unwrap();
         let buffer_pool = Arc::new(BufferPool::new(10, Arc::new(storage)).unwrap());
-        CheckpointManager::new_with_cipher(db_path, wal_writer, buffer_pool, false, Some(test_cipher()))
+        CheckpointManager::new_with_cipher(db_path, wal_writer, buffer_pool, false, Some(test_cipher()), None)
     }
 
     /// 带 cipher 的位点是 56 字节且以 `RTs1` 开头；半截魔数和短魔数不是位点；
