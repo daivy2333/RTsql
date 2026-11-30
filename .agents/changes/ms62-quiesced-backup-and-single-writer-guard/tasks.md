@@ -1,8 +1,8 @@
 # tasks — ms62-quiesced-backup-and-single-writer-guard
 
-Requirement 与场景正文见 `proposal.md`，技术决定见 `design.md`。Milestone：MS62（Consumes I101）。增补来源：用户 goal「遗留的几个问题全部在这轮工作进行解决」——ISS44 与 F10 并入 Iteration 003（增补轮），SNAPSHOT 刷新登记于 Iteration 004 收尾清单（归 docs-maintainer）。
+Requirement 与场景正文见 `proposal.md`，技术决定见 `design.md`。Milestone：MS62（Consumes I101）。增补来源：用户 goal「遗留的几个问题全部在这轮工作进行解决」——ISS44 与 F10 并入 Iteration 003（增补轮），SNAPSHOT 刷新登记于 Iteration 004 收尾清单（归 docs-maintainer）；已登记 ISS58 并入 Iteration 005（增补轮，2026-11-30 goal 续派）。
 
-**增补路径注记**：ISS58（无 PK 表 INSERT 首列重复值 `Duplicate key` 疑似缺陷）已由并行 explorer 只读定性——无 PK 表为在档预期语义、非缺陷、不登记，增补路径关闭（Iteration 000 Cycle 000 Plan Review 核对注记与定性一致）；若后续用户另行登记，按「登记 → 本 Map 追增一轮增补 Iteration」路径执行（M23 同构）。
+**增补路径注记**：无 PK 表 INSERT 首列重复值 `Duplicate key` 疑似缺陷经并行 explorer 只读定性——无 PK 表为在档预期语义、非缺陷、不登记，该增补路径关闭（Iteration 000 Cycle 000 Plan Review 核对注记与定性一致，R14 注记职责完成）。已登记 ISS58（CALL write_row 参与库写闸门缺失，主仓库 `.agents/issues/ISS58-call-write-row-missing-participant-write-gate.md`，处置 scheduled → 本 change）按「登记 → 本 Map 追增一轮增补 Iteration」路径并入为 Iteration 005（M23 同构）；ISS58 条目关闭归 experience-recorder。
 
 ## 任务清单
 
@@ -19,6 +19,7 @@ Requirement 与场景正文见 `proposal.md`，技术决定见 `design.md`。Mil
 | T9 | 守卫形态落地（D8 预裁定：显式写事务首个写语句持写闸门至终结 + busy-timeout 预算点名）或复现证明不需要守卫的合同确立；`RowLockTable` 处置记录 | R9/R10 | 002 |
 | T10 | ISS44 残留验证：受影响批 + 真实 CLI 两态探针，闭环依据入 Act Response | R11 | 003 |
 | T11 | F10 对齐：`write_target_refs` 透过顶层 EXPLAIN + 六族 42P01 同面测试 + real_t 0A000 不变锁定 | R12 | 003 |
+| T13 | ISS58：`write_row` 参与库写闸门（D13 同型登记）+ CALL 放弃自愈触发点 + 单写者守卫测试族扩展 | R15 | 005 |
 | T12 | 收尾全量：M19 分批（等分规则）+ 批次对账 + 差额归因；SNAPSHOT 刷新交接清单 | R13 | 004 |
 
 ## Iteration Plan
@@ -60,10 +61,19 @@ Requirement 与场景正文见 `proposal.md`，技术决定见 `design.md`。Mil
 - Diagnostic boundary: `pipeline.rs::register_table` 单点（F10）；探针差异归因（ISS44 只允许「无差异」结论，出现差异即返回 Plan 重新调查）。
 - Non-goals: ISS44 条目文件改写（recorder 职责）；`EXPLAIN CREATE TABLE` 系统名两层文案对齐（design D9 记录不改）；openspec 规格改写（文件已退出工作区）。
 
+### Iteration 005: CALL 参与库写闸门与放弃自愈（ISS58）【增补轮】
+
+- Tasks: T13
+- Depends on: 002（D6 写闸门基建、持有注册表、`reclaim_implicit_tx` F1 释放点——005 只消费不新增释放机制）
+- Stable result: CALL 经 `write_row` 写附加库时取得参与库写闸门（与路由参与路径同型：预算等待 + 按 tx id 登记持至事务终结 + 防重入）；CALL 放弃场景参与库自愈触发点补齐；单写者守卫测试族覆盖 CALL 形态（互斥两方向 + 零预算 DatabaseLocked + 放弃自愈 + 主库面/组释放回归）。
+- Verification boundary: 受影响回归集——`single_writer_guard_test`（新增 CALL 形态用例）+ `caller_operation_test`/`caller_operation_tx_test`/`group_tx_session_test`（CALL 与组路径既有面）+ `backup_test`（窗口交互面）+ `database.rs`/`pipeline.rs` 内嵌单测（lib）；`cargo test --test <受影响目标> -- --test-threads=1` + `cargo test --lib -- --test-threads=1`。并发判定沿计划声明的零预算即时判定技术（非时序敏感）。收尾分级在 Iteration 004。
+- Diagnostic boundary: `pipeline.rs::write_row` 附加分支与参与回收触发点、`database.rs` 注册表/释放面消费正确性；失败先分类到「闸门获取/登记持有/终结释放/放弃自愈」四段。
+- Non-goals: auto-commit 路由 DML 附加目标的跨主句柄闸门面（design D13 报告不并入，Issue 候选）；CALL 生命周期语义变化（begin/commit/守卫武装结构）；行级锁接线（I103）；ISS58 条目文件改写（recorder 职责）。
+
 ### Iteration 004: 收尾全量回归与状态交接
 
 - Tasks: T12
-- Depends on: 000–003 全部 accepted
+- Depends on: 000–003、005 全部 accepted
 - Stable result: 全量分批回归 0 failed（批次表 + 覆盖对账 + 差额归因齐全）；SNAPSHOT 刷新项交接 docs-maintainer。
 - Verification boundary: **收尾验证分级 = 全量档**。论证（公共规则 › 验证）：①改动触及跨模块公共面——`.db` 格式头 v2（数据格式）、WAL 帧序列与位点格式（编码与生命周期原语）、打开路径（全模块共享入口）；②到达里程碑门槛（MS62 收尾）。配方沿 `.agents/runbooks/m19-batched-full-regression.md`：`--lib --bins` 单独成批 + `tests/*.rs` 字典序等分批（B = ceil(N/12)，每批 11/12 个）+ 批内 `--test-threads=1` + 批间串行 + 单步管道读计数 + 覆盖对账（missing/extra/duplicate = 0）+ 与前基线的差额归因。
 - Diagnostic boundary: 失败批先单用例复核再一次整批复核（首跑失败注记）；无关失败不迁就，按 change 纪律写入 Act Response 停止交用户/Plan。
@@ -75,6 +85,7 @@ Requirement 与场景正文见 `proposal.md`，技术决定见 `design.md`。Mil
 - 001：备份入口 + 验证 + 文档是一个可交付面（I101 依据：备份与验证必须同批）；lib 与 CLI 共享同一窗口机制，不拆。
 - 002：复现 + 形态 = 一个「确定结论」结果，工作量小但验收边界自足（守卫落地或合同确立二选一）；不与 001 合并（故障域不同：并发事务合同 vs 文件族完整性）。
 - 003：增补轮独立（用户点名遗留项），两任务共享「遗留缺陷闭合」验收形态；ISS44 仅验证、F10 单点代码修改，合并满足工作量下限。
+- 005：增补轮独立（已登记 ISS58），单一内聚结果（附加库参与事务路径的单写者不变量闭合：闸门 + 自愈触发点 + 测试族扩展）；不与 003 合并（故障域不同：遗留文案/验证收口 vs 并发互斥）；工作量满足下限（单点机制修改 + 双方向并发测试 + 放弃自愈测试 + 回归面）。
 - 004：收尾轮先例（MS61 003-final-regression 同构），只承载全量验证与交接。
 
 ## Requirements Traceability Matrix
@@ -95,5 +106,6 @@ Requirement 与场景正文见 `proposal.md`，技术决定见 `design.md`。Mil
 | R12 F10 同面 | T11 | `system_table_test::explain_wrapped_write_targets_match_unwrapped_surface` |
 | R13 收尾验证与交接 | T12 | M19 批次表 + 对账（Iteration 004 Act Response） |
 | R14 ISS58 注记 | — | tasks.md 增补路径注记（本文件顶部；无测试） |
+| R15 CALL 参与库写闸门 | T13 | `single_writer_guard_test::call_attached_write_excludes_routed_in_tx_writer`（名以 Act 实际落点为准） |
 
 Simplified/裁剪：无（未裁剪任何用户点名需求；S8 手工恢复与 S4 取消等场景由 lib 测试 + 计划声明的人工核对步骤覆盖，不设独立 requirement 行）。

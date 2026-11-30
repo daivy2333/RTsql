@@ -166,3 +166,39 @@ Persisted Evidence：none（计划声明省略；探针为可低成本复跑的�
 Experience Candidates：None（本 Cycle 无范围外实质缺陷发现；探针两态零差异，ISS44 闭环本身即缺陷已修复的见证，条目处置归 recorder）。
 
 未解决问题：无阻塞；遗留 Minor 见自检节。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+独立检查 = `git show eb88da2` 完整 diff（3 文件 +109：Cycle 52、pipeline.rs 14、system_table_test.rs 43）逐 hunk 读毕 + 现行代码读核（HEAD=`eb88da2`，工作区洁净，覆盖未变化）。Act 已报告且覆盖未失效的验证结论直接沿用并注明来源（RED/GREEN、受影响批 41/0、lib 566/0/1、探针两轮 9 通道 IDENTICAL——来源：Act Response 验证节；不重跑）。
+
+1. **T11 单匹配臂改判正确性成立**：pipeline.rs 改动为单 hunk（:4673 起 +14 行 = 注释 6 行 + `Statement::Explain { statement, .. }` 匹配臂 8 行），臂体与 Task Definition Required behavior 逐项一致——内层 `Insert` → `1`；`Update/Delete/CreateIndex/AlterTable/Truncate` → `usize::MAX`；其余 → `_ => 0`；与顶层既有六族分类同族同序同语义。虚拟注册分支本体（`ref_pos >= write_target_refs` + 系统名判定）、`extract_all_table_names` 的 Explain 内层递归契约（:4270）、planner Explain 臂 0A000 守卫（parser/planner/mod.rs，非 Query 内层 → `EXPLAIN of non-SELECT statements`）经现行代码读核全部在位且 diff 零触碰。嵌套 `EXPLAIN EXPLAIN` 落内层 `_ => 0`，与改判前行为逐字节一致（内层非 Query 恒 0A000，单层改判即完备的预判成立）；`EXPLAIN CREATE TABLE __tables` 面零改动（内层 CreateTable → `_ => 0`、非 CTAS refs 为空 → `register_table` 早退 → 0A000）——A18 的 D9 记录面维持成立。
+2. **同面断言质量成立**：新测试六族循环 SQL 清单与既有 `write_targets_keep_plan_time_rejection` 同族同文；`assert_eq!` 对 sqlstate 与 message 逐字节锁定；未包裹对照 Ok 即 panic（计划期失败零副作用的对照安全性成立）；`plan_stage` 真实入口。RED 实证（INSERT 族 left "0A000" / right "42P01"）与 Investigation Facts 预判机制链（注册先于守卫）逐点一致。real_t 0A000 锁定由 `explain_test` 既有四测承担——文件不在 diff（零断言变化独立核实），批内 10/10 绿（沿用）。
+3. **T10 零代码改动成立**：diff 中 src 改动全部属 T11 单臂，无其他 src/tests 改动；ISS44 条目文件不在 diff。计数声明独立核实：`system_table_test` 7 / `explain_test` 10 / `cli_main_profiling_test` 10 / `diagnostics_statement_test` 14（grep 实测），与「受影响批 24/0」（10+14）及收尾批「4 目标 41/0」一致；T10 闭环三要素（`0887ee3` 祖先、src 零 `RTSQL_PROFILING`、`profiling.rs` 不存在）为 Act 当次实测且 HEAD 未变，沿用。
+4. **偏差三项全部非阻塞，分类如下**：①全新库分态——**Plan 遗漏**（Task Definition「同一临时库」未考虑两态先后执行同库的库状态漂移假差异；该假差异直触「任何差异 = 不通过」停止条件，Act 的「同目录两全新库」为全局最优等价结构：两态间唯一变量 = `RTSQL_PROFILING`，判定结构不变）；②import 参数形态——**Plan 错误**（计划写的调用形态与实际 CLI 面不符；Task Definition 预授权「按 `--help` 实际面取最小等价调用」，Act 在预授权内执行，判定结构不变）；③探针两轮——**Plan 遗漏**（有利方向：计划探针结构仅覆盖 import 错误退出路径，旧三段计时出口的成功完成路径未被观察；第二轮为不同输入形态、不同消费路径的首次观察，非已通过验证的重复运行）。
+5. **遗留 Minor（不处理）**：`system_table_test.rs` 前存 rustfmt 偏差 9 处（MS61 既有代码因插入行号下移）——沿用 002 增量口径（只保证新增行洁净），不阻塞。
+6. **范围外 Issue 候选**：本 Cycle 范围内无新增（003 两任务为遗留收口面；write_row 参与库闸门旁路已由 recorder 登记为 ISS58，本 Review 同批为其展开 Iteration 005，不重复报告）。
+
+**Evidence**
+
+- diff 结构核实：`git show eb88da2`（3 文件 +109，hunk 定位逐一核对）；`git diff 3cbb978..HEAD --stat` 与 Act 声明一致。
+- 现行代码读核：`write_target_refs` 新臂与既有分类（pipeline.rs :4669-4690 现行）、虚拟注册分支（ref_pos 判定 + 系统名拦截）、extraction Explain 递归（:4270）、planner 守卫（parser/planner/mod.rs :583-613）。
+- 计数实测：四测试文件 `#[tokio::test]`/`#[test]` 计数 7/10/10/14。
+- 沿用（来源注明）：RED/GREEN 单跑、收尾批 41/0、lib 566/0/1、探针两轮 9 通道 IDENTICAL、零新增警告（stash 基线对比）、闭环三要素——全部来自 Act Response 验证节，HEAD 未变化、覆盖未变化，按公共规则 › 验证 沿用不重跑。
+- A17 ✓ / A18 ✓（Act Response Acceptance 对照与 diff、代码、沿用结论逐项一致）。
+
+**Follow-up Decision**
+
+`accepted`——A17/A18 全部成立，Acceptance Gaps 无（本节按模板省略）；偏差三项均为 Plan 侧遗漏/错误且 Act 处置正确（等价结构、预授权取面、有利方向补观察），实质合同（同面 42P01、0A000 守卫不变、两态零差异、闭环三要素）全部按执行依据达成；Minor 一项不触及 Acceptance。Iteration 003 完成（T10、T11 交付）。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`.agents/changes/ms62-quiesced-backup-and-single-writer-guard/iterations/005-iss58-call-participant-write-gate/000-initial.md`（Status: ready——本 Review 同批展开；用户 goal 2026-11-30 续派增补已登记 ISS58，插入 003 之后、004 之前，change `tasks.md` Map/T13/RTM R15/004 Depends 与 proposal R15/S24、design D13 同批更新。005 与 000–003 无代码交集面依赖 002 闸门基建，Starting point 引用 002/003 最终 Act Response 与 accepted Review）
+

@@ -6,7 +6,7 @@
 
 ## 目标与非目标
 
-目标：R1–R13（proposal）。非目标：proposal「明确不做」节；`serve` 运行期备份、在线备份（I102）、进程内多写者（I103）、行锁接线、v1 兼容面变化。
+目标：R1–R15（proposal；R14 为注记性条目）。非目标：proposal「明确不做」节；`serve` 运行期备份、在线备份（I102）、进程内多写者（I103）、行锁接线、v1 兼容面变化、auto-commit 路由 DML 附加目标的跨主句柄闸门面（D13 报告不并入）。
 
 ## 决定
 
@@ -85,6 +85,18 @@ Iteration 002 复现先行（T8）：观测测试锁定同句柄并发 `begin()`
 - 写闸门引入新的等待点：CALL 操作、显式事务、预编译语句全部汇入两入口，受影响批覆盖；锁序单一（write_gate → session_gate），无反向获取点（backup_to 是唯一同时持两把的路径且顺序一致）。
 - 回滚：整个 change 在独立分支，主分支基点不动；格式 v2 无存量数据（无在用库），revert 即完全回滚。
 
+### D13 ISS58：`write_row` 参与库写闸门（与路由参与闸门同型）+ CALL 放弃自愈触发点
+
+`OperationContext::write_row`（`src/pipeline.rs:2885` 起）附加目标分支（现 :2925-2938：`open_or_reuse_participant` 开参与事务 + auto-commit 语境 `arm_participant_guard` 记账守卫）补参与库写闸门机制点，形态与 `execute_stage_in_tx_routed_gated` 附加写目标点（:1546-1548）逐项同型：`participant_db.acquire_write_gate()` 预算等待（`lock_wait_budget`；超预算 `DatabaseLocked` 族点名）→ `participant_db.register_tx_write_gate(participant_tx_id, guard)` 按参与事务 id 登记 → `tx_write_gate_held` 防重入（同事务后续 write_row 或路由写语句命中即直进——显式事务内 CALL 与路由语句共享参与事务 id，键 = 主事务 id，天然互认）→ 持至事务终结。主库分支（`Arc::ptr_eq` 命中）零改动——CALL 语句已在叶入口（:504-505）持主库闸门，主库 write_row 写路径被其覆盖。锁序沿「自身主库闸门 → 参与库闸门」既有全局单向序，无反向获取点。
+
+释放面复用 002 四族终结路径，零新增释放机制：①组提交（`commit_dispatch` :1139 `release_tx_write_guards_for` roster 遍历——CALL 参与事务经 `open_or_reuse_participant` 已登记 roster）；②组回滚（:1388 同构）；③放弃回收（auto-commit CALL 守卫析构登记参与事务 id → 参与库 `reclaim_implicit_tx` 的 F1 释放点覆盖）；④注册表随 Database 实例析构。**第二缺口（本轮调查发现，随本决定补齐）**：③的回收触发点在 CALL-only 重复路径不可达——回收触发点清单（CALL 臂 :651 只及主库、DML 臂 :754 及目标库、checkpoint/backup/auto-checkpoint 及自身实例）中无「CALL 参与路径触发参与库回收」点；闸门落地后若 CALL 于行中放弃，参与库闸门残留且后续同文件 CALL 全部预算超时，直至某个路由 DML/checkpoint/backup 触及该附加文件才自愈。补齐：write_row 参与路径在参与闸门获取前对参与库执行既有 `reclaim_abandoned_implicit_transactions`（镜像 DML 臂 :754「回收先于本语句写」纪律；空登记零成本直通）——闸门获取点纪律的一部分，不改 CALL begin/commit/守卫武装生命周期语义。
+
+- 备选 1：write_row 语句级作用域持闸门（每行获取/释放）——两次 write_row 之间参与库闸门空窗，同文件其他主句柄写者可插入 CALL 行间（CALL 参与事务全程未提交），单写者不变量出现行间缺口；且与 ISS58 处置口径「同型——登记持至事务终结」不符；否。
+- 备选 2：CALL 臂统一对 route_dbs 逐库回收——触及 CALL 编排臂生命周期结构（超出闸门获取点边界，本 change Stop 条件排除）；write_row 参与路径就地触发更局部且与 :754 同构；否。
+- 备选 3：不做（ISS58 保持 open）——用户 goal「遗留的几个问题全部在这轮工作进行解决」+ 条目处置 scheduled 指向本 change；否。
+
+**报告不并入（D13 边界）**：auto-commit 路由 DML 写附加目标不经目标库闸门（闸门获取点仅 :505 主库叶、:1519 主库显式叶、:1547 参与库显式叶三处）——同一「写附加文件不取该文件闸门」缺口，但仅在 lib 多主句柄共享附加 `Arc<Database>` 的构造下可达（同句柄全部语句经主库闸门串行；CLI/serve 单句柄单进程，CALL 注册表为空）。超出 ISS58 登记面（CALL/write_row）与本轮 goal 遗留清单，作为 Issue 候选在 Iteration 005 交付中报告，是否增补归用户/调度器裁定；本 Iteration 的互斥验收对「取闸门的路由写者」（显式事务参与路径）成立。
+
 ## 实现顺序
 
-Iteration 000（配对身份 + 打开检测）→ 001（备份：D5–D7，验证打开副本依赖 000 的打开语义）→ 002（单写者：D8，复用 D6 写闸门）→ 003（遗留收口：D9/D10，独立）→ 004（收尾全量）。000/001 有依赖（打开路径字节面）；002 依赖 001 的写闸门基建；003 独立可并行但按序执行；004 最后。
+Iteration 000（配对身份 + 打开检测）→ 001（备份：D5–D7，验证打开副本依赖 000 的打开语义）→ 002（单写者：D8，复用 D6 写闸门）→ 003（遗留收口：D9/D10，独立）→ 005（ISS58 增补轮：D13，依赖 002 闸门基建与释放面）→ 004（收尾全量）。000/001 有依赖（打开路径字节面）；002 依赖 001 的写闸门基建；003 独立可并行但按序执行；005 依赖 002 的闸门/注册表/回收释放面；004 最后。

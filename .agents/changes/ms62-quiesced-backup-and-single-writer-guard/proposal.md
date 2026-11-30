@@ -1,6 +1,6 @@
 # Proposal — ms62-quiesced-backup-and-single-writer-guard
 
-来源：MS62 停写备份与单写者守卫（`.agents/docs/milestones/MS62-quiesced-backup-and-single-writer-guard.md`，Consumes: I101）。用户 goal（2026-11-29 派发原文）：「继续规划实施下一个ms吧，遗留的几个问题全部在这轮工作进行解决，别的要求不变，开始吧」——三项遗留（ISS44、F10 文案族、SNAPSHOT 刷新）并入本 change；ISS58 疑似缺陷由并行 explorer 定性，本 change 只登记增补路径注记，不建 Iteration。
+来源：MS62 停写备份与单写者守卫（`.agents/docs/milestones/MS62-quiesced-backup-and-single-writer-guard.md`，Consumes: I101）。用户 goal（2026-11-29 派发原文）：「继续规划实施下一个ms吧，遗留的几个问题全部在这轮工作进行解决，别的要求不变，开始吧」——三项遗留（ISS44、F10 文案族、SNAPSHOT 刷新）并入本 change；无 PK 表重复值疑似缺陷经并行 explorer 定性为非缺陷不登记（R14 注记，增补路径关闭）。用户 goal（2026-11-30 续派原文）：「继续规划实施下一个ms吧，遗留的几个问题全部在这轮工作进行解决，别的要求不变，开始吧」——已登记 ISS58（CALL write_row 参与库写闸门缺失）按「登记 → 本 Map 追增一轮增补 Iteration」路径并入为 Iteration 005（R15）。
 
 ## 需求清单
 
@@ -28,7 +28,8 @@
 - **R11 ISS44 残留验证与闭环依据**：`RTSQL_PROFILING` 已设置与未设置时主命令/import 的 stdout、stderr、退出码逐字节一致（旧三段计时表无残留）。代码事实：缺陷本体已由 MS58 T1（`0887ee3`，master 基点 `fd6bb7b` 的祖先）修复——`src/profiling.rs` 整文件删除、调用点全部去参、`cli_main_profiling_test.rs` 与 `diagnostics_statement_test.rs` 已翻转为无影响断言；ISS44 条目指向的两份 openspec 规格文件已随 2026-11-28 init 升级（`768c0f9`）退出工作区，闭环不再涉及规格改写。本轮交付：受影响回归集验证 + 真实 CLI 探针，闭环依据写入 Act Response，条目状态翻转归 experience-recorder。
 - **R12 F10 文案族对齐**：`EXPLAIN` 包裹的写语句引用系统表名（`__tables`/`__columns`）时，计划期拒绝与未包裹的同面写语句一致（42P01 `Table '<系统名>' not found`），不再先行落入 `EXPLAIN of non-SELECT statements` 0A000。包裹与未包裹的写目标均为既有真实表时 0A000 守卫面不变；`EXPLAIN CREATE TABLE __tables` 包裹形态维持 0A000 守卫（与未包裹的 MS61 保留名守卫文案分属两层，差异记录于 design D9 不改）。
 - **R13 收尾验证与状态同步**：收尾验证分级写入最后 Iteration（全量分批 M19 + 受影响回归集，论证见 design D11）；SNAPSHOT 刷新在 tasks.md 收尾 Iteration 清单登记，归收尾时 docs-maintainer 执行（用户本轮已要求）。
-- **R14 ISS58 增补路径注记**：无 PK 表 INSERT 首列重复值 `Duplicate key` 疑似缺陷正由并行 explorer 定性——本 change 不建 Iteration，tasks.md 注记「ISS58（若定性为缺陷并登记）于后续 Review 增补」。
+- **R14 ISS58 增补路径注记**：无 PK 表 INSERT 首列重复值 `Duplicate key` 疑似缺陷经并行 explorer 定性——无 PK 表为在档预期语义、非缺陷、不登记，本条注记职责完成（Iteration 000 Cycle 000 Plan Review 核对注记与定性一致）。
+- **R15 CALL 写附加库取得参与库写闸门**（ISS58，2026-11-30 登记，增补轮 Iteration 005）：CALL 操作处理器经 `OperationContext::write_row` 写附加库（参与事务路径）时，在参与库自身写闸门上预算等待取得并按参与事务 id 登记持至事务终结——与路由语句的参与库写入（`execute_stage_in_tx_routed_gated` 附加写目标点）同型互斥；单写者不变量覆盖附加库参与事务路径。释放面沿 002 四族终结路径（组提交/回滚 roster 遍历、放弃回收、注册表随实例析构）；CALL 放弃场景的参与库回收触发点随本条补齐（同文件下一次写触发点自愈，不自锁）。路由语句写路径既有闸门行为、CALL 主库写路径（语句叶主库闸门）不变。
 
 ## BDD 场景草图
 
@@ -69,14 +70,23 @@
 - S22 ISS44 探针：`RTSQL_PROFILING=1` 与未设置两态跑同一组主命令与 import → stdout、stderr、退出码逐字节一致；既有翻转测试（`cli_main_profiling_test.rs`、`diagnostics_statement_test.rs`）受影响批 GREEN。
 - S23 F10 同面：`EXPLAIN INSERT INTO __tables VALUES …`（及 UPDATE/DELETE/CREATE INDEX/ALTER/TRUNCATE 六族）→ 计划期 42P01 `Table '__tables' not found`，与未包裹逐字节同面；`EXPLAIN INSERT INTO real_t …` 维持 0A000 `EXPLAIN of non-SELECT statements`（`explain_test.rs` 既有锁定不变）；未包裹六族 42P01 面不变（`system_table_test.rs::write_targets_keep_plan_time_rejection` 不变）。
 
+### ISS58（R15；并发场景经 lib 双主句柄共享附加 Arc 构造——附加文件互斥只在跨主句柄面可达，同句柄全部语句经主库闸门串行）
+
+- S24a 排队互斥（Happy）：主句柄 M1 的 CALL 写附加文件 F 行中（F 闸门未取，现状缺口），主句柄 M2 显式事务路由写 F 已持 F 参与库闸门 → 现状两者并发写 F（RED 观测：M2 写语句在 CALL 行中即成功落地）；修复后 CALL 参与写取得 F 闸门 → M2 的后续写语句排队至 CALL 语句收口后落地，两写者先后完整落地、终值一致（零丢失更新）。
+- S24b 预算超时（Sad）：CALL 行中持有 F 闸门 → 另一主句柄零预算写 F → 即时 `DatabaseLocked` 族点名（与跨进程占用同一合同）；CALL 收口（提交/回滚）释放后重试成功。
+- S24c 放弃自愈（Edge）：CALL 中途被放弃（future 于 await 点丢弃）→ 主库与参与库守卫析构登记 → 同一附加文件的下一次写触发点（CALL 参与路径与路由 DML 目标路径同纪律）回收释放 → 后续 CALL 正常执行，不自锁（现状无闸门不构成 RED，RED 于闸门落地后、触发点补齐前观测）。
+- S24d 读不受阻：F 闸门持有期间对 F 的读语句与只读打开不受影响（MVCC 读路径无闸门——S21 同面）。
+- S24e 主库面不变（组合回归）：CALL 主库写仍经语句叶主库闸门（显式事务持主库闸门时 auto-commit CALL 零预算即时 `DatabaseLocked`）；显式事务内 CALL 与同事务路由语句共享参与事务 id——闸门防重入命中即直进，无双取；组提交/组回滚 roster 遍历释放 CALL 登记的参与闸门（002 `group_*_releases_participant_gates` 同族扩展到 CALL 登记形态）。
+
 ## 明确不做（Non-goals）
 
 - `rtsql serve` 运行期间的备份入口（MS62 Non-goals：两条候选路径需设计决定，与「CLI 与 serve 没有操作注册通道」现行决定冲突）。serve 持库时 `rtsql backup` 按占用拒绝（S8），这是占用面不是备份入口。
 - 不停写的在线备份与 WAL 分段化（I102）、进程内多写者（I103）、跨进程多写。
 - 行级写锁接线（`RowLockTable` 保持不接线，归 I103）。
 - 旧库文件兼容（v1 库不参与配对身份；当前没有在用的库——用户 2026-11-29）。
-- ISS58（无 PK 表 INSERT 首列重复值）——待并行 explorer 定性，按 tasks.md 注记路径后补。
-- ISS44 条目状态翻转（recorder 职责）与 SNAPSHOT 刷新正文（docs-maintainer 收尾职责）——本轮只交付验证与登记。
+- 无 PK 表 INSERT 首列重复值——explorer 定性为非缺陷不登记（R14 注记关闭，2026-11-30）；已登记 ISS58（write_row 参与库闸门）经 R15/Iteration 005 承载，不再是 Non-goal。
+- auto-commit 路由 DML 写附加目标不经目标库闸门的跨主句柄面（Iteration 005 调查发现，仅 lib 多主句柄共享附加 Arc 可达；超出 ISS58 登记面与本轮 goal 遗留清单，作为 Issue 候选报告，是否增补归用户/调度器裁定）。
+- ISS44 条目状态翻转（recorder 职责）、ISS58 条目关闭（recorder 职责）与 SNAPSHOT 刷新正文（docs-maintainer 收尾职责）——本轮只交付验证、修复与登记。
 - 增量备份、备份调度、远程目标、备份并发多副本管理。
 
 ## 场景缺口声明
@@ -87,3 +97,5 @@
 2. `rtsql backup` 默认执行验证（R7 同入口），不设 `--no-verify` 开关。
 3. 单写者守卫形态预裁定为「排队 + 既有锁等待预算 → 点名错误」（design D8），复现结果可推翻：推翻时守卫不落地或形态改判，均在本 Iteration 内记录并调整 Acceptance 表述。
 4. 备份验证的行数比对源为停写窗口内取样（backup_to 返回值），不是验证时刻的源库实时行数。
+5. （Iteration 005 / R15）CALL 参与库写闸门形态与 `execute_stage_in_tx_routed_gated` 附加写目标点同型：预算等待取得、按参与事务 id 登记进参与库持有注册表、持至事务终结、`tx_write_gate_held` 防重入；auto-commit CALL 的语句即完整事务，持至语句收口（组提交/组回滚/放弃回收三终结路径释放）。锁序沿「自身主库闸门 → 参与库闸门」既有全局单向序。
+6. （Iteration 005 / R15）同文件多写者跨多附加文件理论上可构造获取序环（两主句柄各以相反次序写两个附加文件）——与 002 既有形态同源（闸门按语句次序取得、持至事务终结），预算上限兜底为 `DatabaseLocked`，不新增环检测机制（002 Risks 已接受边界，005 不扩大）。

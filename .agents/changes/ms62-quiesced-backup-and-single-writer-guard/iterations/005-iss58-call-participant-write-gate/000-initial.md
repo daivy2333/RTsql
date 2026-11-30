@@ -1,0 +1,100 @@
+# Iteration 005 / Cycle 000: CALL 参与库写闸门与放弃自愈（ISS58）
+
+## Plan Context
+
+- Status: ready
+- Cycle Type: initial
+
+**Cycle Scope**
+
+- Change tasks: T13
+- Inherited scope: R15（proposal › 遗留收口节）与 design D13 全部内容；Iteration 002 交付的闸门基建与释放面（D6/D8：`write_gate` 字段、`acquire_write_gate` 预算等待、持有注册表、`release_tx_write_guards_for` roster 遍历、`reclaim_implicit_tx` F1 释放点）只消费不改动。Starting point 引用 Iteration 002/003 最终 Act Response 的改动与验证结论及 accepted Review：分支 HEAD = `eb88da2`（003 Review 同批 accepted；src/ 相对 `1967454` 仅 pipeline.rs T11 单匹配臂 +14 行，tests/ 仅 system_table_test 新测试，003 验证段当次实测：受影响批 4 目标 41/0、lib 566/0/1、零新增警告，产生后工作区未变化，直接沿用）。002 基线（`1967454` 验证段）：受影响批 11 目标 120/0、lib 566/0/1。测试纪律沿 change 全局：串行 `--test-threads=1`、计数单步管道读取、并发判定用零预算即时判定技术（非时序敏感，无固定重复形态需求）。ISS58 来源与处置口径见条目（主仓库 `.agents/issues/ISS58-call-write-row-missing-participant-write-gate.md`，Status: open，处置 scheduled → 本 change 增补 Iteration）；本 Cycle 交付修复与测试，条目关闭归 experience-recorder。
+- Excluded scope: auto-commit 路由 DML 写附加目标不经目标库闸门的跨主句柄面（design D13「报告不并入」——Issue 候选，见 Risks）；CALL 生命周期语义变化（begin/commit/守卫武装结构，Stop 条件）；行级锁接线（I103）；多附加文件获取序环检测机制（proposal 缺口声明 6，预算兜底）；ISS58 条目文件改写（recorder 职责）；收尾全量（Iteration 004）。
+
+**Objective**
+
+- **T13（ISS58 修复，design D13）**：`OperationContext::write_row` 附加目标分支取得参与库写闸门——与 `execute_stage_in_tx_routed_gated` 附加写目标点（:1546-1548）逐项同型（预算等待取得、按参与事务 id 登记持至事务终结、`tx_write_gate_held` 防重入），CALL 附加文件写入与路由语句参与库写入互斥（S24a/S24b）；CALL 放弃场景的参与库回收触发点补齐（S24c，第二缺口闭合）；单写者守卫测试族扩展覆盖 CALL 形态（互斥两方向 + 零预算 `DatabaseLocked` + 放弃自愈 + 主库面/组释放回归，S24d/S24e）。完成后单写者不变量在附加库参与事务路径成立（对取闸门的路由写者），路由写路径与 CALL 主库写路径行为逐字节不变。
+
+**Investigation Facts**
+
+- Starting point: 分支 HEAD = `eb88da2`（Iteration 003 accepted，T11 单匹配臂为本分支对 pipeline.rs 的唯一在案改动）。本 Iteration 首次触及的代码为 `src/pipeline.rs::OperationContext::write_row` 附加目标分支与 `tests/single_writer_guard_test.rs` 扩展；`database.rs` 闸门/注册表/释放面零改动预期（只消费）。
+
+- Current-State Evidence（HEAD=`eb88da2` 当次读取实测）：
+
+  1. **缺陷面（ISS58）**：`write_row`（src/pipeline.rs:2885 起，签名 :2886）：`resolve_table` → `get_table` 表存在门 → 行宽门 → 附加目标分支（:2925-2938，`Arc::ptr_eq(&db, &self.database)` else 臂）：`open_or_reuse_participant(&self.database, self.main_tx_id, &entry)`（:2928，键 = 主事务 id；内部 `register_in_tx_participant` 登记 roster，:2797 起）+ `arm_participants` 门控的 `arm_participant_guard`（:2876 起，推入 `db.implicit_tx_guard(participant_tx_id)`——放弃回收**记账**守卫，非写闸门）→ 构造 `PhysicalPlan::Insert` → `create_executor_from_plan`（目标库自身 tx id）→ 逐行写。**全程无参与库 `write_gate` 获取点**——全文件闸门获取点仅三处（:505 主库 auto-commit 叶、:1519 主库显式事务叶、:1547 参与库附加写目标点，grep 实测无第四处）。
+  2. **同型模板（002 交付，:1546-1548）**：`if !participant_db.tx_write_gate_held(*participant_tx_id) { let guard = participant_db.acquire_write_gate().await?; participant_db.register_tx_write_gate(*participant_tx_id, guard); }`——预算等待、按参与事务 id 登记、防重入、持至事务终结。
+  3. **闸门原语（database.rs，零改动消费）**：`acquire_write_gate`（:1820）——`tokio::time::timeout(self.lock_wait_budget, self.write_gate.clone().lock_owned())`，超时 → `DatabaseLocked("write gate held by another writer: <path>")`（sqlstate None，既有语句错误漏斗，CLI 语句面 exit 3）；`None` 预算 → 5000ms 默认，`Some(0)` 即时判定。持有注册表：`tx_write_gate_held`（:1842）、`register_tx_write_gate`（:1849，`or_insert` 幂等防重入兜底）、`release_tx_write_gate`（:1864，取出即释放）。
+  4. **释放面（002 四族终结路径，零新增机制预期）**：`release_tx_write_guards_for(tx_id, participants)`（:1873，主库自身注册表 + roster 参与者各按其自身库注册表/自身 tx id）在 `commit_dispatch`（:1139，释放先于提交路径与 session_gate 等待）与 `rollback`（:1388，释放先于中止）入口单点；`reclaim_implicit_tx`（:1244）中止前 `release_tx_write_gate`（F1，002 补齐的第三条终结路径）；注册表随 Database 实例析构（第四族，结构性）。
+  5. **CALL 两臂**：auto-commit 臂（pipeline.rs:643-720）——`reclaim_abandoned_implicit_transactions`（:651，**仅主库**）→ `begin` → 主库 `implicit_tx_guard` → 上下文（`arm_participants: true`、`guards`/`armed_participants` 向量）→ handler → 成功 `database.commit(tx)`（`commit_dispatch` 按 roster 现状分流组提交并释放全员闸门）+ 全守卫解除；失败 `database.rollback`（组回滚释放）+ 解除；放弃 = CALL future 丢弃 → 各守卫析构 → 各自库登记 → 下一触发点回收。显式事务臂（:1662-1697）——`arm_participants: false`（无语句放弃语义），参与事务键 = 会话事务 id，随会话 COMMIT/ROLLBACK 组分流收口。
+  6. **第二缺口（本 Iteration 补齐项）**：回收触发点清单——CALL 臂 :651（主库）、DML 臂 :754（target_db，可为附加库）、CTAS 臂 :1106、`maybe_auto_checkpoint`（database.rs:1306）、`checkpoint_under_session_gate`（:1582）、`backup_to`（:1675）、alter_table.rs:112（目标库）——**无任何触发点在 CALL 参与路径触及参与库**。闸门落地后，CALL 行中放弃会在参与库残留：登记的参与事务（守卫析构登记）+ 注册表中的闸门 guard；后续同文件 CALL（CALL 臂只回收主库 → write_row 开新参与事务 → 闸门获取被残留 guard 阻塞）全部预算超时 `DatabaseLocked`，直至某个路由 DML（:754）/checkpoint/backup 触及该附加文件才自愈——F1 同形「不自锁不可达」缺口，属闸门获取点纪律（镜像 :754「回收先于本语句写」），非 CALL 生命周期语义变化。
+  7. **可达性**：CALL ∈ `write_plan_kind`（pipeline.rs:937）→ CALL 语句在叶入口（:504-505）持**主库**闸门至语句收口——同句柄全部语句（含显式事务、路由 DML）经同一把主库闸门串行，同句柄面无并发窗口；附加文件（附加库自身 `write_gate`）的互斥缺口只在**跨主句柄共享附加 `Arc<Database>`** 的 lib 面可达（`AttachRoute` 公开 API；`tests/single_writer_guard_test.rs::two_db_fixture` 即双库 + 路由共享先例）。CLI/serve：CALL 注册表恒空 → 计划期 42883 先于执行，且单句柄单进程。
+  8. **释放闭合性核验（登记形态下 write_row 新登记点的四族覆盖）**：①组提交 roster ✓（参与事务经 `open_or_reuse_participant` 已登记 roster，释放遍历按参与者自身库/自身 tx id 命中新登记点）；②组回滚 ✓（:1388 同构）；③放弃回收——机制在（F1 释放点），**触发点缺**（第二缺口，随本 Cycle 补齐）；④注册表随实例析构 ✓。显式事务内 CALL 与同事务路由语句共享参与事务 id（键 = 主事务 id）→ 闸门防重入天然互认，无双取（tokio Mutex 非重入，`tx_write_gate_held` 命中即直进）。
+  9. **测试族先例（同构基础）**：`tests/single_writer_guard_test.rs`——`open_zero_budget`（:131）、`two_db_fixture`（:313：主库 + 附加库 `Database::open_with_lock_wait(..., Some(Duration::ZERO))` + `AttachRoute` 键 "o"）、`routed_plan`（:298）、`execute_stage_in_tx_routed` 公开入口、`execute_stage_routed` 公开入口（pipeline.rs:467 包装）；零预算 `DatabaseLocked` 即时判定技术（`auto_commit_write_times_out_while_tx_holds_gate` :253 形态）；组释放两测（`group_commit_releases_participant_gates` :342、`group_rollback_releases_participant_gates` :375）。CALL handler 注册与 `write_row` 调用形态：`register_operation(name, argc, handler)` + `Arc::new(move |ctx: OperationContext, args: Vec<Value>| Box::pin(async move { ctx.write_row(...).await }))`（tests/caller_operation_test.rs:51-53、:113）；CALL 执行经 `db.execute_sql("CALL name(args)")`（经 `execute_stage_routed` 公开链，route 由 `plan_stage_routed` 注入计划节点）。
+
+- Code and Critical Path:
+  - `src/pipeline.rs::OperationContext::write_row` 附加目标分支（:2925-2938）——T13 唯一产品代码修改点（闸门获取 + 登记 + 防重入 + 参与库回收触发点；主库 `Arc::ptr_eq` 分支零改动）。
+  - `tests/single_writer_guard_test.rs`——新增 CALL 形态用例落点（互斥两方向、放弃自愈、主库纪律、组释放扩展）。
+  - `src/database.rs` 闸门/注册表/释放面——零改动（只消费）；若实施发现必须改动即 Stop（执行依据失效）。
+
+**Implementation Guidance**
+
+- 实施顺序：T13-a 互斥闸门（RED→GREEN）→ T13-b 放弃自愈触发点（闸门落地后建立 RED → 补触发点 → GREEN）→ T13-c 回归面。T13-b 的 RED 依赖闸门已落地（无闸门时 CALL 放弃不留残闸、重跑前真通过），两步 RED 顺序为本 Task Definition 预声明的既定次序，非验证重复。
+- write_row 参与回收触发的放置要求（非实质细节留给 Act）：先于参与闸门获取执行（回收先释放残留 guard，避免新获取等自己的泄漏）；空登记回收为零成本直通（`drain` 空即返回）；不得为「每行一次」无谓重复触发而改动参与事务复用结构。
+- 并发测试构造：CALL 侧 handler 内以 `Notify`/channel 控点停留（行 1 写入后通知测试、等待放行），另一写者侧零预算即时判定——全部判定为确定性断言，无 sleep/时序窗。
+
+**Task Definitions**
+
+### T13: CALL 参与库写闸门 + CALL 放弃自愈触发点 + 单写者守卫测试族扩展
+
+- Requirement/Scenario: R15；S24a、S24b、S24c、S24d、S24e。
+- Depends on: Iteration 002 交付面（D6/D8 闸门基建、持有注册表、F1 释放点——accepted，`1967454`）。
+- Targets: `src/pipeline.rs::OperationContext::write_row` 附加目标分支；`tests/single_writer_guard_test.rs`（新增用例；既有用例零断言变化）。
+- Current behavior: CALL 经 `write_row` 写附加库不取参与库写闸门（Current-State Evidence 1）——CALL 行中，其他主句柄持参与库闸门的显式事务路由写语句可并发写入同一附加文件（S24a RED 面：互斥缺失）；CALL 放弃无自愈问题未显形（无闸门即无残留）。CALL 主库写经语句叶主库闸门（CALL ∈ `write_plan_kind`），显式事务内 CALL 经会话组路径收口（既有行为，保持不变）。
+- Required behavior: ①附加目标分支在参与库自身闸门上预算等待取得并以参与事务 id 登记（`:1546-1548` 同型 + `tx_write_gate_held` 防重入），持至事务终结——auto-commit CALL 持至语句收口（commit_dispatch/rollback 释放），显式事务 CALL 与同事务路由语句共享登记（键 = 主事务 id 派生的同一参与事务 id），CALL 行中其他主句柄写参与库的显式事务路由写语句按预算排队（S24a GREEN）/零预算即时 `DatabaseLocked`（S24b），CALL 收口释放后重试成功；②write_row 参与路径在参与闸门获取前对参与库执行既有 `reclaim_abandoned_implicit_transactions`（S24c：CALL 放弃 → 同文件下一次 CALL 正常执行，放弃的行零落地）；③主库分支、路由参与闸门点、两叶行为、释放面四族、busy-timeout 预算通道与 `DatabaseLocked` 文案全部不变。
+- Preserve: `write_row` 主库分支（`Arc::ptr_eq` 命中）零改动；CALL 两臂结构（begin/commit/rollback/守卫武装/解除序）零改动；`acquire_write_gate`/注册表/`release_tx_write_guards_for`/`reclaim_implicit_tx` 零改动；锁序「自身主库闸门 → 参与库闸门」全局单向不变；附加库读路径不受闸门影响（S24d）；既有 `single_writer_guard_test`/`caller_operation_test`/`caller_operation_tx_test`/`group_tx_session_test`/`backup_test` 断言零变化。
+- Forbidden: 不改 CALL 臂生命周期结构（触发该条件即 Stop，见 Stop when）；不改 `database.rs` 闸门原语语义；不为多附加文件获取序环新增检测机制；不触碰 auto-commit 路由 DML 附加目标闸门面（D13 报告不并入）；不改 ISS58 条目文件；不修改既有测试断言。
+- First test（RED 先行；与 Iteration 001/002 已交付面的交互显式回归断言在内）:
+  - **T13-a 互斥两方向**（`tests/single_writer_guard_test.rs` 新用例，`two_db_fixture` 同构扩展为双主句柄共享附加 Arc + CALL 注册）：方向 1（S24a RED）——CALL（M1，handler 写 F 行 1 后于控点停留）行中，M2 显式事务路由写 F 零预算即时判定：现状**成功**（互斥缺失，RED 断言失败）；修复后 `DatabaseLocked`，CALL 放行收口后重试成功、两写者先后完整落地、终值断言零丢失更新。方向 2（S24b）——M2 显式事务路由写 F 先持参与库闸门（行中停留），M1 的 CALL `write_row` 零预算即时 `DatabaseLocked`（现状成功，同测试族 RED 面），M2 提交释放后 CALL 重试完成。命令 `cargo test --test single_writer_guard_test -- --test-threads=1`。**交互回归断言（002 交付面）**：M2 侧即 `:1546-1548` 参与闸门持有面的在案复用（路由写者持闸门行为本身被两方向断言直接锁定）；CALL 收口后的零预算重试成功即「CALL 登记的参与闸门经终结路径释放」的直接证明。
+  - **T13-b 放弃自愈**（闸门落地后建 RED）：CALL 行中放弃（task abort 于控点）→ 放弃的行零落地断言 → 同文件重跑同 CALL：现状（有闸门无触发点）`DatabaseLocked`（RED）→ 补触发点后成功且终值一致（GREEN）。
+  - **T13-c 回归面（GREEN 保持 + 显式交互断言）**：①CALL 主库闸门纪律（S24e）——M 显式事务首写持主库闸门行中，同句柄 auto-commit CALL 零预算即时 `DatabaseLocked`（002 叶纪律对 CALL 路径的在案延续，改动前后都必须 GREEN）；②组释放扩展（S24e/002 释放纪律）——auto-commit CALL 写 F 提交后、显式事务 CALL + 回滚后，M2 对 F 的零预算路由首写均成功（CALL 登记点经 roster 释放的直接断言）；③S24d——F 闸门持有期间 M2 对 F 的 SELECT 正常返回；④**001 交付面（备份窗口）**：`backup_test` 批全绿（窗口机制零回归；CALL 与普通写语句同叶同闸门点，S5/S6 既有断言对 CALL 经同一叶成立，结构核对由本 Review 承担）。
+- GREEN condition: T13-a 两方向新用例 GREEN（修复前 RED 实证在案）+ T13-b 自愈用例 RED→GREEN + T13-c 全部 GREEN + 既有 `single_writer_guard_test` 全目标 GREEN（零断言变化）。
+- Verification: `cargo test --test single_writer_guard_test --test caller_operation_test --test caller_operation_tx_test --test group_tx_session_test --test backup_test -- --test-threads=1`（分批或单批串行）+ `cargo test --lib -- --test-threads=1`（`database.rs`/`pipeline.rs` 内嵌单测随改动面回归）。全绿即通过；失败按「闸门获取/登记持有/终结释放/放弃自愈」四段归因，行为偏离执行依据即停止。
+- Stop when: 修复需要改动 CALL 臂 begin/commit/守卫武装生命周期结构、`database.rs` 闸门原语，或需要超出「参与闸门获取点 + 参与回收触发」的新机制点 → 阻塞回报 Plan（ISS58 处置口径「在 write_row 增加参与库写闸门机制点」范围内才可继续）；零预算确定性构造不可达（无法在不依赖时序的前提下观测互斥）→ 停止并报告最接近的可观测断言，不得虚构不可运行测试；`write_row` 附加分支外还需要其他产品代码修改点 → 返回 Plan。
+
+**Invariants**
+
+- 锁序「自身主库闸门 → 参与库闸门」全局单向，无反向获取点；不新增环检测机制（多附加文件交叉获取由预算兜底，proposal 缺口声明 6）。
+- 释放面四族零新增机制；写闸门登记入口由两处（:1519-1520 主库、:1546-1548 参与库路由点）增至三处（+ write_row 参与点）——终结释放按各库自身注册表/自身 tx id 键释放，与登记点数量正交，覆盖性由 T13-a/T13-c 断言锁定。
+- 同句柄可观察行为逐字节不变（主库写、显式事务、路由 DML、备份窗口、CLI 面）；附加库读路径不受闸门影响。
+- 测试串行 `--test-threads=1`；零新增编译警告（002 基线口径，新告警即停）。
+- ISS58 条目文件零触碰；`database.rs` 零改动预期（实施中发现必须改动即 Stop）。
+
+**Acceptance**
+
+- A19（R15/S24a/S24b → T13-a）：CALL 附加写入与显式事务路由参与库写入互斥两方向锁定——CALL 行中持参与库闸门（M2 路由写者零预算即时 `DatabaseLocked`，CALL 收口后重试成功，终值零丢失更新）；路由写者持闸门行中（CALL 零预算即时 `DatabaseLocked`，释放后完成）；两方向修复前 RED 实证在案（新测试 RED→GREEN）。
+- A20（R15/S24c → T13-b）：CALL 行中放弃后同文件下一次 CALL 正常执行（自愈），放弃的行零落地；放弃自愈不依赖路由 DML/checkpoint/backup 等其他触发点经过。
+- A21（R15/S24d/S24e → T13-c）：CALL 主库闸门纪律不变（显式事务持主库闸门时 CALL 零预算 `DatabaseLocked`）；组提交/组回滚释放 CALL 登记的参与闸门（CALL 收口后 M2 零预算首写成功）；F 读路径不受闸门影响；既有受影响批全绿零断言变化（含 `backup_test`——001 窗口面零回归）。
+- 映射：R15→T13（A19–A21）；First Test 映射沿 change `tasks.md` RTM（R15 行 = `single_writer_guard_test::call_attached_write_excludes_routed_in_tx_writer`，名以 Act 实际落点为准）。
+
+**Verification**
+
+- 受影响回归集（Iteration 005 完成判据）：`cargo test --test single_writer_guard_test --test caller_operation_test --test caller_operation_tx_test --test group_tx_session_test --test backup_test -- --test-threads=1` + `cargo test --lib -- --test-threads=1`，分批串行、计数单步管道读取。
+- 真实入口：并发互斥与自愈经 lib 公开入口（`execute_sql`/`execute_stage_routed`/`execute_stage_in_tx_routed`/`register_operation`——002 族同构）；CLI 无 CALL 执行面（注册表恒空，42883 先于执行）为结构性事实，互斥/自愈验收无 CLI 面——非裁剪，不可达面不虚构。
+- 并发判定技术：零预算即时判定（`Database::open_with_lock_wait(..., Some(Duration::ZERO))`）+ handler 内 Notify 控点，全部断言确定性、无时序窗、无固定重复形态。
+- 收尾验证分级沿 change Map（全量档在 Iteration 004，覆盖 005 改动面），本 Iteration 不预算全量。
+
+**Gate 2 Readiness**
+
+PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（修改点单值：write_row 附加分支；获取/登记/防重入/触发点形态全部写明；测试构造的 Notify 控点与零预算技术已给先例行号，handler 具体写法为非实质实现选择）；无需求裁剪（R15 按 ISS58 条目处置口径原文映射——「预算等待取得、登记持至事务终结、组路径释放遍历覆盖；路由语句写路径既有闸门行为不变」逐项落入 Required behavior/Preserve，RTM 无新增 Missing/Simplified；CLI 面不可达为结构性事实非裁剪）；tasks/design/Cycle 一致（D13 ↔ T13；005 条目 Verification boundary 与本 Cycle Verification 列一致；004 Depends 已含 005）；Current-State Evidence 全部来自当次代码读取与 grep 实测（HEAD=`eb88da2`：write_row 全路径无闸门、三获取点、四族释放点行号、CALL 两臂结构、回收触发点清单、测试族先例）；Task 含完整执行依据与三段 RED/GREEN 条件（T13-b 的两步 RED 次序已预声明）及停止条件；调用者/影响面/测试入口已定位（write_row 附加分支单点、CALL 两臂、roster/注册表释放链、two_db_fixture 同构基础）；无关范围零触碰（auto-commit 路由 DML 闸门面、ISS58 条目、database.rs 原语均排除且进入 Forbidden）；Iteration Map 覆盖全部任务且收尾分级明确（004 全量档，005 改动面入其覆盖）；新 Act 只读公共规则 + 本 Cycle 即可建立第一个先行测试（T13-a 方向 1 的夹具形态、断言序列、先例行号齐备）；非实质未知项仅 handler 控点写法与触发点微观放置，不会迫使 Act 决定接口或错误语义；验证直接观察目标行为——互斥/超时/自愈/释放全部经 lib 真实入口断言，无身份证明机制、判定层或自引用验证。goal 派发授权覆盖本 Gate 的用户批准检查点（Gate 2 对新 Cycle 放行），检查标准未降低。
+
+**Persisted Evidence**
+
+（省略——none：命令、实际结果、修改文件和符号写入 Act Response 即可，无需论证。并发用例均为可低成本重跑的单命令观察。）
+
+**Risks and Notes**
+
+- auto-commit 路由 DML 写附加目标不经目标库闸门（跨主句柄 lib 面可达）——本 Iteration 调查发现的同族第三面，**只报告不并入**（D13 边界、proposal Non-goals）：Plan Review/计划交付将其作为 Issue 候选报告，登记与处置归 recorder/用户；005 的互斥验收对「取闸门的路由写者」（显式事务参与路径）成立。
+- 多附加文件交叉获取理论上可构造获取序环（两主句柄相反次序）——002 已接受边界（预算兜底 `DatabaseLocked`），005 不新增机制。
+- T13-b 放弃构造依赖 task abort 于 handler 控点——future 在 await 点丢弃即触发守卫析构链（MS34 既有机制），夹具细节非实质，Act 可调整控点形态；若 abort 时机无法确定性落位于「行 1 已写、闸门已登记」之后，以 Notify 握手保证（测试侧等待行 1 落地信号后再 abort）。
+- write_row 参与回收触发的微观放置（参与打开前/闸门获取前的具体行位）为非实质局部选择，放置要求见 Implementation Guidance。
+- CALL 行中放弃在显式事务语境不适用（`arm_participants: false`，无语句放弃语义——显式事务泄漏持闸门至句柄离场 = 002 Risks 已接受退化边界，预算上限保护）；T13-b 仅锁 auto-commit CALL 形态。
