@@ -352,7 +352,14 @@ pub struct Database {
     /// 不产生脏页，S5）。锁序全局唯一 `write_gate → session_gate`：语句
     /// 路径的 commit 侧与 `backup_to` 同序获取，无反向获取点。克隆共享
     /// 同一 `Arc`（`schema_version` 先例——同一次打开）。
-    pub(crate) write_gate: Arc<tokio::sync::Mutex<()>>,
+    ///
+    /// MS62 Iteration 004（T12-R4/design D15）：持有类别精化——原语
+    /// `Mutex` → `RwLock` 双类分派。独占类 = `backup_to` 停写窗口与一切
+    /// 登记（显式事务）持有：与一切其他持有互斥（与现行 Mutex 行为一致）
+    /// ；共享类 = 语句级持有（两叶 auto-commit/DML 臂）：语句之间不互斥
+    /// ，对独占持有与备份窗口按既有预算通道排队/超时。tokio `RwLock`
+    /// 写优先公平（待决写阻塞新读）支撑备份窗口排序语义（S5/S6）。
+    pub(crate) write_gate: Arc<tokio::sync::RwLock<()>>,
     /// MS62 T9（Iteration 002）：写闸门等待预算——打开时从 `lock_wait`
     /// 解析（`None` → `DEFAULT_LOCK_WAIT` 5000ms；`Some(0)` = 进程内即时
     /// 判定，不适用文件锁的 8ms 可见性下限）。open 一次定型，克隆共享
@@ -366,7 +373,7 @@ pub struct Database {
     /// 会话内内存（`in_tx_participants` 同型：不落盘、不跨会话），克隆
     /// 句柄共享同一 `Arc`。附加库参与事务登记在该库自身实例的注册表
     /// （键 = 该库内参与事务 id），组路径释放遍历 roster 全员。
-    in_tx_write_guards: Arc<Mutex<HashMap<u64, tokio::sync::OwnedMutexGuard<()>>>>,
+    in_tx_write_guards: Arc<Mutex<HashMap<u64, tokio::sync::OwnedRwLockWriteGuard<()>>>>,
     /// 打开时从页加密器复制的 32 字节。明文库和 `:memory:` 是 `None`。
     #[cfg(feature = "crypto")]
     encryption_key: Option<[u8; 32]>,
@@ -970,7 +977,7 @@ impl Database {
             path: path.to_path_buf(),
             diagnostics: Arc::new(crate::diagnostics::Diagnostics::new()),
             session_stats: Arc::new(SessionStats::default()),
-            write_gate: Arc::new(tokio::sync::Mutex::new(())),
+            write_gate: Arc::new(tokio::sync::RwLock::new(())),
             lock_wait_budget: lock_wait.unwrap_or(crate::storage::DEFAULT_LOCK_WAIT),
             in_tx_write_guards: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "crypto")]
@@ -1662,8 +1669,10 @@ impl Database {
             )));
         };
 
-        // 停写窗口：锁序 write_gate → session_gate 与语句路径一致。
-        let _write_gate = self.write_gate.lock().await;
+        // 停写窗口：锁序 write_gate → session_gate 与语句路径一致。独占类
+        // （T12-R4/D15）——与一切登记持有互斥（现行语义不变），并排除一切
+        // 语句级共享持有（窗口内写语句在叶入口按预算排队，S5）。
+        let _write_gate = self.write_gate.write().await;
         // 调用方丢弃本 future 时窗口可能停在 quiesce 上走不到恢复——守卫在
         // Drop 时把恢复排上运行时（`checkpoint` 同款）。
         let mut resume_on_drop = ResumeOnDrop::arm(wal.clone());
@@ -1811,16 +1820,44 @@ impl Database {
     // MS62 Iteration 002（T9）：写闸门守卫——预算等待 / 显式事务持有注册表
     // ------------------------------------------------------------------
 
-    /// 写闸门预算等待：预算内取得返回 guard（`OwnedMutexGuard`——可存入
-    /// 持有注册表，随取出释放）；超预算 → `DatabaseLocked` 族点名
-    /// （`database is locked: <点名义>`，sqlstate None——经既有语句错误
-    /// 漏斗面，CLI 语句面 exit 3，退出码矩阵零新增）。`Some(0)` 语义 =
-    /// 进程内即时判定（timeout 0 包裹下，无竞争锁首次 poll 即就绪；有
-    /// 竞争即 Elapsed——不适用文件锁 8ms 可见性下限）。
+    /// 写闸门独占预算等待（MS62 T9 原语；T12-R4/D15 起为独占类）：预算内
+    /// 取得返回写 guard（`OwnedRwLockWriteGuard`——可存入持有注册表，随取
+    /// 出释放）；超预算 → `DatabaseLocked` 族点名（`database is locked:
+    /// <点名义>`，sqlstate None——经既有语句错误漏斗面，CLI 语句面
+    /// exit 3，退出码矩阵零新增）。`Some(0)` 语义 = 进程内即时判定
+    /// （timeout 0 包裹下，无竞争锁首次 poll 即就绪；有竞争即 Elapsed——
+    /// 不适用文件锁 8ms 可见性下限）。消费面 = 一切登记持有（显式事务
+    /// 写语句在两登记点取得，持至事务终结）与 `backup_to` 停写窗口。
     pub(crate) async fn acquire_write_gate(
         &self,
-    ) -> std::result::Result<tokio::sync::OwnedMutexGuard<()>, SqlError> {
-        match tokio::time::timeout(self.lock_wait_budget, self.write_gate.clone().lock_owned())
+    ) -> std::result::Result<tokio::sync::OwnedRwLockWriteGuard<()>, SqlError> {
+        match tokio::time::timeout(self.lock_wait_budget, self.write_gate.clone().write_owned())
+            .await
+        {
+            Ok(guard) => Ok(guard),
+            Err(_) => {
+                let e = StorageError::DatabaseLocked(format!(
+                    "write gate held by another writer: {}",
+                    self.path.display()
+                ));
+                Err(SqlError {
+                    message: e.to_string(),
+                    sqlstate: None,
+                })
+            }
+        }
+    }
+
+    /// 写闸门共享预算等待（MS62 Iteration 004 T12-R4/design D15）：语句级
+    /// 持有的共享类获取（`OwnedRwLockReadGuard`——语句间不互斥，多个
+    /// auto-commit 写语句并发执行；对独占持有与备份窗口按同一预算通道
+    /// 排队/超时——读获取在写优先公平下对待决写者排队）。超预算文案、
+    /// sqlstate 与漏斗面同独占类逐字节一致；`Some(0)` 语义同上。消费面 =
+    /// 两叶 auto-commit 语句级获取（`pipeline.rs` 叶与 DML 臂目标库）。
+    pub(crate) async fn acquire_write_gate_shared(
+        &self,
+    ) -> std::result::Result<tokio::sync::OwnedRwLockReadGuard<()>, SqlError> {
+        match tokio::time::timeout(self.lock_wait_budget, self.write_gate.clone().read_owned())
             .await
         {
             Ok(guard) => Ok(guard),
@@ -1838,7 +1875,7 @@ impl Database {
     }
 
     /// 本事务 id 是否已持有写闸门（显式事务后续写语句的防重入判定——
-    /// tokio Mutex 非重入，登记命中即直接进入）。
+    /// 闸门写持有非重入，登记命中即直接进入）。
     pub(crate) fn tx_write_gate_held(&self, tx_id: u64) -> bool {
         self.in_tx_write_guards.lock().unwrap().contains_key(&tx_id)
     }
@@ -1849,7 +1886,7 @@ impl Database {
     pub(crate) fn register_tx_write_gate(
         &self,
         tx_id: u64,
-        guard: tokio::sync::OwnedMutexGuard<()>,
+        guard: tokio::sync::OwnedRwLockWriteGuard<()>,
     ) {
         self.in_tx_write_guards
             .lock()
@@ -1858,7 +1895,7 @@ impl Database {
             .or_insert(guard);
     }
 
-    /// 终结释放：取出即释放（`OwnedMutexGuard` drop → tokio Mutex 解锁）。
+    /// 终结释放：取出即释放（写 guard drop → tokio RwLock 解锁）。
     /// `commit_dispatch` / `rollback` 入口单点调用（成功与失败路径同施）；
     /// 组路径对 roster 全员各调其自身实例（各自 tx id）。
     pub(crate) fn release_tx_write_gate(&self, tx_id: u64) {

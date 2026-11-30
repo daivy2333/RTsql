@@ -155,6 +155,13 @@ pub(crate) async fn abort_member(member: &GroupMember) {
             tables.insert(name.clone(), meta);
         }
     }
+    // MS62 Iteration 004（T12-R5/design D15）：终结释放纪律覆盖组取消 unwind
+    // ——成员经 in-tx 叶登记的写闸门 guard 随中止释放（镜像
+    // `Database::reclaim_implicit_tx` 先例：释放先于中止、幂等、不阻塞不取
+    // 锁）。组回滚分流已在 `Database::rollback` 先行释放（remove 不存在键为
+    // no-op，幂等无害）；此前的组取消 unwind 漏列本路径，参与库登记 guard
+    // 滞锁至实例析构（MS60 S5 决议前取消后会话不可用）。
+    member.db.release_tx_write_gate(member.tx_id);
     // 中止失败（I/O 形态）不改变协议结果：决议未持久化的成员在恢复期按未提交
     // 中性化兜底（mark_uncommitted_aborted 与 AbortTxn 分类双保险）。
     let _ = member

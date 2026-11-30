@@ -145,3 +145,86 @@ PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（类别分派逐点�
 - RED 即适配条款不设立：本 Cycle 修复面是 `src/` 机制（计划内），`tests/` 零改动是验收的一部分——任何「以测试适配替代机制修复」的尝试即越界停止。
 - flow3 机制精化修正了父 Cycle 阻塞交接的根因归类（终结释放缺失，而非「同句柄并发非显式语句无豁免」）——Act 以本文件 Investigation Facts 2 为准，不回读父 Cycle 归纳。
 - `cli_test.rs` 两个长期 `#[ignore]` 校准/诊断用例为已知基线形态，ignored 非 failed；批内计数以当次实际输出为准。
+
+## Act Response
+
+- Status: reported
+
+**实际改动（T12-R4 + T12-R5，已完成；`tests/` 零改动）**
+
+- `src/database.rs`（T12-R4）：①`write_gate` 字段 `Arc<tokio::sync::Mutex<()>>` → `Arc<tokio::sync::RwLock<()>>`（:362 一带），构造点同步（:980 一带），字段文档补 D15 双类语义（独占 = 备份窗口 + 一切登记持有；共享 = 语句级持有；写优先公平支撑 S5/S6 排序）；②`acquire_write_gate` 原语改独占类（`write_owned()`，返回 `OwnedRwLockWriteGuard<()>`），超预算 `DatabaseLocked` 文案与漏斗面逐字节不变；新增 `acquire_write_gate_shared` 共享类原语（`read_owned()`，返回 `OwnedRwLockReadGuard<()>`），同预算通道、同文案、`Some(0)` 即时判定两类同等成立；③持有注册表 `in_tx_write_guards` 值类型随迁移（`OwnedRwLockWriteGuard<()>`），`tx_write_gate_held` 防重入 / `register_tx_write_gate` 幂等登记 / `release_tx_write_gate` remove 即释放的对外语义零改动（注释内 stale 原语名同步）；④`backup_to` 停写窗口 `.lock().await` → `.write().await`（独占类，:1672 一带）。
+- `src/pipeline.rs`（T12-R4）：①叶获取点 :509-513 改调 `acquire_write_gate_shared`（语句级 = 共享类）；②DML 臂目标获取点 :795-799 改调 `acquire_write_gate_shared`（语句级 = 共享类）；`Arc::ptr_eq` 主库回落分支结构零改动（注释同步：共享类下无条件再取仍自锁——写优先 RwLock 下待决写者卡死后续读者、写者等本语句读持有）；③登记三获取点 :1548-1553 / :1579-1583 / :2980-2984 代码零改动（类别 = 独占经原语字面成立）；InsertSelect `WriteGatePolicy::Held` 递归策略零改动。
+- `src/transaction/group.rs`（T12-R5）：`abort_member` 在 `abort_by_id` 前单点补 `member.db.release_tx_write_gate(member.tx_id)`（镜像 `Database::reclaim_implicit_tx` 纪律：释放先于中止、幂等、不阻塞不取锁）；unwind 编排（`PreparePhaseGuard` drop / spawn / `unregister_pending_group` 清册）、coordinator、`abort_by_id` 语义零改动。
+- `git diff --stat` 核实：恰三 src 文件（database.rs +69 行档、pipeline.rs +23 行档、group.rs +7 行档，合计 74 insertions / 25 deletions），`tests/`、`Cargo.toml` 零 diff。
+
+**与计划的偏差**
+
+- 无实质偏差。执行依据声明的一处非实质选择如实记录：API 形态取**双方法**（`acquire_write_gate` 独占 + `acquire_write_gate_shared` 共享）而非类别参数——独占名沿用既有调用面（登记三点零改动），共享名显式表义；D15 已声明该选择由 act 择一记录。另两处目标点内注释同步（`tx_write_gate_held`「tokio Mutex 非重入」→「闸门写持有非重入」、DML 臂回落分支自锁机理按 RwLock 语义精确化），属「相关注释」修改面。RED 沿用依据当次复核成立：`git diff cb77b58..51181f3 -- src/ tests/` 为空（仅 change 文档四文件），父 Cycle 三轮同签名失败现场未变化。
+
+**自检（Gate 3，T12-R4/R5）**
+
+- diff 严格限于三文件 Targets；预期台账 E1–E14 对应测试文本零改动（`git diff cb77b58 --stat -- tests/` = 0 文件）；登记三点、三处终结释放点、`release_tx_write_guards_for`、`abort_by_id`、事务 begin/commit/abort 生命周期零触碰；零新增依赖（tokio "sync" feature 既有）；零新增警告（各批运行输出无 warning）；无身份证明机制、判定层或新增封装命令（判定只用 cargo 原生退出码 + `grep -E "^test result: "` 单步管道）。无 Critical/Important；无遗留 Minor。
+
+**验证命令与实际结果（全部当轮真实运行）**
+
+1. T12-R4 单目标 GREEN（RED 沿用，未重跑）：`cargo test --test ddl_layout_publication_test -- --test-threads=1` → exit 0，`11 passed; 0 failed`（flow1/flow2 转绿，计数与 First test 预期一致）；`cargo test --test statement_cancellation_test -- --test-threads=1` → exit 0，`9 passed; 0 failed`（flow4 转绿）。
+2. T12-R5 单目标 GREEN（RED 沿用，未重跑）：`cargo test --test group_commit_protocol_test -- --test-threads=1` → exit 0，`10 passed; 0 failed`（flow3 转绿）。
+3. 守卫危害面回归（步骤 3，E5–E14）：`cargo test --test single_writer_guard_test -- --test-threads=1` → exit 0，18 passed / 0 failed（T8 + A12 三测试 + 组/单释放面 + CALL 族 + S25 族全 GREEN）；`cargo test --test backup_test -- --test-threads=1` → exit 0，5 passed / 0 failed（S5/S6 固定 20 轮在位）；`cargo test --lib -- --test-threads=1` → exit 0，566 passed / 0 failed / 1 ignored（箱内闸门单测 GREEN）。
+4. 全量 17 批重跑（步骤 4，无沿用，全部当轮首跑）：执行时 `ls tests/*.rs | sort | wc -l` = 186 与计划一致，切分 B01–B06 行 1–66 各 11、B07–B16 行 67–186 各 12、B00 = lib+bins；批内 `--test-threads=1`、批间严格串行：
+
+   | 批 | 目标数 | exit | passed | failed | ignored | 备注 |
+   |---|---|---|---|---|---|---|
+   | B00 | 2 | 0 | 566 | 0 | 1 | lib 566/0/1；bins 0/0/0 |
+   | B01 | 11 | 0 | 141 | 0 | 0 | backup_cli_test 6/0（行 7）、backup_test 5/0（行 8） |
+   | B02 | 11 | 0 | 91 | 0 | 0 | caller_operation_test 11/0、caller_operation_tx_test 7/0 |
+   | B03 | 11 | 0 | 297 | 0 | 2 | cli_main_profiling_test 10/0（行 25）、concurrent_test 10/0（行 30）、cli_test 162/0/2（既有 ignore 基线） |
+   | B04 | 11 | 0 | 123 | 0 | 0 | ddl_layout_publication_test 11/0（行 44，父 Cycle 阻塞批转 GREEN） |
+   | B05 | 11 | 0 | 109 | 0 | 0 | diagnostics_statement_test 在批（行 51） |
+   | B06 | 11 | 0 | 183 | 0 | 0 | encryption_test（行 59）、explain_test（行 61）、explicit_tx_test（行 62）在批 |
+   | B07 | 12 | 0 | 92 | 0 | 0 | group_commit_protocol_test 10/0（行 70，父 Cycle 阻塞批转 GREEN）、group_tx_session_test 8/0（行 72） |
+   | B08 | 12 | 0 | 108 | 0 | 0 | |
+   | B09 | 12 | 0 | 79 | 0 | 0 | legacy_compat_test 16/0 在批 |
+   | B10 | 12 | 0 | 151 | 0 | 0 | network_server_test 0/0/0（行 103，cfg 门控零用例基线） |
+   | B11 | 12 | 0 | 235 | 0 | 0 | |
+   | B12 | 12 | 0 | 102 | 0 | 0 | |
+   | B13 | 12 | 0 | 152 | 0 | 0 | single_writer_guard_test 18/0（行 147） |
+   | B14 | 12 | 0 | 166 | 0 | 0 | statement_cancellation_test 9/0（行 151，父 Cycle 阻塞批转 GREEN）、system_table_test（行 161） |
+   | B15 | 12 | 0 | 163 | 0 | 0 | |
+   | B16 | 12 | 0 | 86 | 0 | 0 | wal_pair_integrity_test 在批（行 180） |
+
+   全部 17 批 exit 0、摘要行 failed 0；无一批触发失败处理纪律，`key_set_status_remove` flaky 政策未启用（批内首跑即过）。合计：B01–B16 = 2278 passed / 0 failed / 2 ignored；加 B00 = 2844 passed / 0 failed / 3 ignored。
+
+5. 三项对账（步骤 5）：①覆盖对账——批次表文件集合（66 + 120 = 186 行）对执行时 `ls tests/*.rs | sort` 实际集合逐项比对：missing 0 / extra 0 / duplicate 0（`comm` 双向 + `uniq -d` 单步管道判定）；②总数对账——目标数口径 186 文件目标 + 2 内部目标（lib、bins）= 188；摘要行口径 B00 产 2 行 + B01–B06 各 11 行（66）+ B07–B16 各 12 行（120）= 188 行，双口径一致；③差额归因——相对父 Cycle（`cb77b58`）基线：`src/` 恰三文件机制改动（R4 原语双类化 + R5 unwind 释放补全）、`tests/` 零 diff → 测试用例数零变化，基线数字只作参考、判据为每批 0 failed（已满足）。
+6. 场景表当轮映射（步骤 7，全部当轮 GREEN 佐证）：S1/S2/S3/S7/S8/S10/S12 → backup_cli_test（B01 行 7，6/0）+ encryption_test（B06）；S5/S6/S9 → backup_test（B01 行 8，5/0）；S13–S16 → wal_pair_integrity_test（B16）；S17 → legacy_compat_test（B09）；S18–S21 → single_writer_guard_test 002 族（B13，18/0）+ explicit_tx_test（B06）+ concurrent_test（B03，10/0）；S22 → cli_main_profiling_test（B03，10/0）+ diagnostics_statement_test（B05）+ **当轮人工两态探针**（见 7）；S23 → system_table_test（B14）+ explain_test（B06）；S24a–e → single_writer_guard_test 005 族（B13）；S25a–e → single_writer_guard_test 006 族（B13）。
+7. S22 当轮人工两态探针（当轮执行，一句话记录）：构建 `target/debug/rtsql`（dev profile，17.61s Finished）后，独立 TempDir 工作目录 + `RTSQL_HOME`、清 `RTSQL_KEY`/`RTSQL_BUSY_TIMEOUT`，`RTSQL_PROFILING=1` 与未设置两态各跑主命令组 8 条（new / CREATE TABLE / INSERT / import stdin CSV / `--format json` SELECT / missing-table 错误面 / BEGIN-SELECT-COMMIT / parse 错误面）→ 8 命令 × 2 态的 stdout、stderr、退出码 `diff -r` 逐字节一致（探针 PASS；首次调用因输出目录未建未产生任何观察，建目录后首跑即过）。
+8. R8 README 沿用核查保留成立：`git diff 1967454..HEAD -- README.md README.zh-CN.md` 为空 → 沿用核查有效，不转当轮人工执行。
+
+**Repair item 状态（本地登记，不新增全局 task）**
+
+- T12-R4：完成（单目标 GREEN + 危害面 E5–E14 保持 + 全量 B04/B14 转绿零回归）。
+- T12-R5：完成（flow3 GREEN + `group_commit_releases_participant_gates` / `group_rollback_releases_participant_gates` 保持 GREEN + `Database::rollback` 组分流幂等无害经 B07 全批 GREEN 佐证）。
+
+**SNAPSHOT 刷新交接登记（沿用父 Cycle 清单，经 D15 核对）**
+
+- 条目三项：ISS44 翻转 closed / ISS58 关闭 / ISS59 关闭。
+- 事实面四项：v2 文件族配对身份与打开拒绝面、`rtsql backup` 入口与自带验证、单写者守卫合同、附加库写闸门两形态。
+- D15 核对结论：事实面「单写者守卫合同」表述「同句柄并发写事务排队互斥」在类别语义下仍准确（写事务 = 登记持有 = 独占类，排队互斥不变；共享类仅作用于 auto-commit 语句对，登记表述未覆盖该面）——实施中未发现表述偏差，登记零更新。
+
+**change 结构自检四项（步骤 9）**
+
+1. tasks 状态与实际完成一致：T12 属 Iteration 004，Map 条目不变（rework 不修改 Map）；T12-R4/R5 repair item 完成状态如上本地登记；R13 验收映射由本 Response 批次表 + 对账承载——一致。
+2. design 与已实现行为一致：design D15「决定」逐点对照落地（原语类型、独占/共享分派清单含 :505/:780/:1543/:1571/:2972/backup 六点、R5 释放点、公平性依赖、`Some(0)` 两类同等、零改动清单全保留）；API 形态（双方法）为 D15 预留非实质选择，已记录——一致。
+3. Iteration 与 Cycle 文件齐全：`iterations/` 七目录（000/001/002/003/004/005/006）+ 004 目录四 Cycle 文件（000-initial、001-rework、002-rework、003-rework）——齐全。
+4. `Review Result` 与流程状态一致：本 Cycle 无 Plan Review 段（Review pending）+ Plan Context `ready` + Act Response `reported` + 无后继 Cycle——一致（最终结论待 Plan Review 写入）。
+
+**Persisted Evidence**
+
+（none——批次表、对账与探针结果已完整写入本 Response，全部验证可由批次命令低成本重跑；未创建 Evidence 目录。）
+
+**Experience Candidates**
+
+None（本 Cycle 无 change 范围外实质缺陷发现；Issue 候选无）。
+
+**未解决问题**
+
+None（A25 判据①②③④全部满足：判据①四流按现状文本 GREEN；②危害面回归 GREEN 零改动；③全量 17 批 0 failed + 三项对账齐全；④场景表全部当轮映射含 S22 探针 PASS、R8 沿用成立、登记在案、结构自检四项通过）。
