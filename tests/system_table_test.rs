@@ -131,6 +131,49 @@ async fn write_targets_keep_plan_time_rejection() {
     }
 }
 
+/// MS62 Iteration 003 (T11, R12/S23, A18)：`EXPLAIN` 包裹的写语句在计划期
+/// 对系统名写目标与未包裹逐字节同面——`write_target_refs` 透过顶层
+/// `Explain` 改判内层写语句（F10 同面对齐，design D9）后，六族系统名写
+/// 目标 ref 跳过虚拟注册，直落 `get_table` 42P01。包裹形态不得经 planner
+/// 0A000 守卫改写错误面。`EXPLAIN CREATE TABLE __tables` 两层文案差异按
+/// D9 记录维持不改，不在断言内。
+#[tokio::test]
+async fn explain_wrapped_write_targets_match_unwrapped_surface() {
+    let (db, _dir) = open_db().await;
+
+    for sql in [
+        "INSERT INTO __tables VALUES ('x', 'table', NULL, 1, FALSE, FALSE, NULL)",
+        "UPDATE __tables SET kind = 'view'",
+        "DELETE FROM __tables",
+        "ALTER TABLE __tables ADD COLUMN x INT",
+        "TRUNCATE __tables",
+        "CREATE INDEX idx1 ON __tables(name)",
+    ] {
+        // 对照基准：未包裹同语句（计划期失败零副作用，对照安全）
+        let unwrapped = parse_sql(sql).unwrap();
+        let unwrapped_err = match plan_stage(&db, sql, &unwrapped[0]).await {
+            Err(e) => e,
+            Ok(_) => panic!("{sql}: unwrapped write target must stay plan-time TableNotFound"),
+        };
+
+        let wrapped_sql = format!("EXPLAIN {sql}");
+        let wrapped = parse_sql(&wrapped_sql).unwrap();
+        let wrapped_err = match plan_stage(&db, &wrapped_sql, &wrapped[0]).await {
+            Err(e) => e,
+            Ok(_) => panic!("{wrapped_sql}: wrapped write target must be rejected at plan time"),
+        };
+
+        assert_eq!(
+            wrapped_err.sqlstate, unwrapped_err.sqlstate,
+            "{sql}: wrapped/unwrapped sqlstate must match byte-for-byte"
+        );
+        assert_eq!(
+            wrapped_err.message, unwrapped_err.message,
+            "{sql}: wrapped/unwrapped message must match byte-for-byte"
+        );
+    }
+}
+
 /// T6-c（R10/S18，A1）：`__tables` 每目录表/视图行返回一行——kind=`table`/
 /// `view`；空库 COUNT=0；自增表 `auto_increment`=true。
 #[tokio::test]

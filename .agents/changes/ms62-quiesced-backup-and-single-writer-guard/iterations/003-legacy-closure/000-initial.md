@@ -114,3 +114,55 @@ PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（T11 修改形态、�
 - 包裹 `CREATE INDEX` 的重名索引名检查不注入（catch-all 臂 :347 按顶层 stmt 判定，顶层为 Explain 不注入）——F10/S23 范围仅系统名写目标，重名包裹面不在断言内，不得扩大。
 - `EXPLAIN` 包裹六族的 parser 可解析性以 RED 首跑实测为准（sqlparser 0.44 通用语句路径，判断可解析）；不可解析即 Stop（T11 Stop when）。
 - ISS44 条目翻转、ISS58 登记/处置均归 experience-recorder（用户指令触发）；本 change 产物不预写其结论。
+
+## Act Response
+
+- Status: reported
+
+### 实际改动
+
+**T10（ISS44 零代码验证收口）**：零代码改动（src/、tests/ 均未触碰，全量 diff 仅 T11 两文件）；ISS44 条目文件只读未改写。闭环依据三要素：
+
+1. **修复提交**：`0887ee3` 为本分支 HEAD（`3cbb978`）祖先——本次 `git merge-base --is-ancestor 0887ee3 HEAD` 实测为真；当次 `grep -rn RTSQL_PROFILING src/` 零命中、`src/profiling.rs` 不存在（当次 `ls` 实测）——缺陷本体不可达。
+2. **受影响批**：`cargo test --test cli_main_profiling_test --test diagnostics_statement_test -- --test-threads=1` → 10 passed + 14 passed，**0 failed**（串行；最终态复见于收尾批）。
+3. **真实 CLI 两态探针**（见验证节两轮结果）：`RTSQL_PROFILING` 未设置与 `RTSQL_PROFILING=1` 两态三通道（stdout/stderr/退出码）逐字节一致——import 消费面错误退出路径与成功完成路径各取一轮。
+
+**T11（F10 对齐）**：
+
+- `tests/system_table_test.rs::explain_wrapped_write_targets_match_unwrapped_surface`（新，本文件 :134-176 形态）：六族（INSERT/UPDATE/DELETE/ALTER TABLE/TRUNCATE/CREATE INDEX）`EXPLAIN` 包裹形态逐一与同夹具未包裹同语句对照，`plan_stage` 真实入口断言 sqlstate 与错误文案 `assert_eq!` 逐字节相等；既有测试零断言变化。
+- `src/pipeline.rs::register_table` 的 `write_target_refs` match（:4673 起新增单臂）：`Statement::Explain { statement, .. }` 改判内层语句——内层 `Insert` → `1`；`Update/Delete/CreateIndex/AlterTable/Truncate` → `usize::MAX`；其余 → `0`。虚拟注册分支本体、extraction 次序契约、planner Explain 守卫零触碰。
+
+### 与计划的偏差（均非实质，无阻塞）
+
+1. **T10 探针库形态**：Task Definition 写「同一临时库」；两步调用均改库状态，两态先后跑同一物理库会让第二态结果因库状态差异而不同（与 profiling 无关的假差异，直触「任何差异 = 不通过」停止条件）。取全局最优等价结构：同一临时目录内 `rtsql new` 建两个全新同名库（每态一库），同一组调用各跑一态——两态之间唯一变量为 `RTSQL_PROFILING`。判定结构不变（三通道逐字节比对）。
+2. **T10 import 参数面**：计划形态 `rtsql import <db> --csv <csv> --table t` 与实际面不符，按 Task Definition 预授权以 `rtsql import --help` 实际面取最小等价调用：`rtsql import <db> t <csv> --csv`（位置参数）。判定结构不变。
+3. **T10 探针两轮**：首轮 CSV（`1,a`）与主命令已插行撞主键，import 走错误退出路径（两态一致通过）；为使旧三段计时出口的成功完成路径也被观察，第二轮以非冲突 CSV（`2,b`）同结构再取一组（成功路径，两态一致）。两轮均为探针输入形态选择（Task Definition 留给 Act 的非实质项），非已通过验证的重复运行。
+
+### 自检发现（Gate 3）与遗留 Minor
+
+- 无 Critical/Important 发现。全量 diff 自查：改动面恰为 T11 两文件（pipeline.rs 单臂 + 新测试），无计划外修改；T10 零代码成立。
+- 遗留 Minor（不处理，供 Review）：`tests/system_table_test.rs` 前存 rustfmt 偏差 9 处（:182 起，MS61 既有代码因本 Cycle 插入行号下移）不修——沿用 002 口径只保证新增行洁净（`rustfmt --check` 实测：`src/pipeline.rs` 全文件洁，新测试块 :134-176 无偏差项）。
+
+### 验证命令与实际结果（全部 `--test-threads=1` 串行）
+
+- **T11 RED（先行测试，修复前）**：`cargo test --test system_table_test explain_wrapped_write_targets_match_unwrapped_surface -- --test-threads=1` → **FAILED**：INSERT 族 `wrapped/unwrapped sqlstate must match byte-for-byte: left: "0A000", right: "42P01"`——现状包裹面 0A000，与 Investigation Facts 预判逐项一致；包裹形态六族均可解析至计划面（首族抵达断言）。
+- **T11 GREEN（修复后单跑）**：同命令 → **1 passed / 0 failed**（六族循环全量走完，任一族不同面即以族名 panic）。
+- **T10 探针首轮**（临时目录两库、调用组 `rtsql new` / `rtsql <db> "CREATE TABLE t (id INT, name TEXT); INSERT INTO t VALUES (1,'a')"` / `rtsql import <db> t <csv> --csv`，`env -u RTSQL_PROFILING` vs `env RTSQL_PROFILING=1`，逐调用捕获 stdout/stderr/退出码后 `diff` 逐通道比对）：9 通道比对全部 **IDENTICAL**；import 面 `{"error":"import row 1 of 1 failed: Execution error: Duplicate key"}` + 退出码 3（错误路径，两态一致）。
+- **T10 探针第二轮**（同结构、CSV `2,b`）：9 通道比对全部 **IDENTICAL**；import 面 `{"affected_rows":1}` + 退出码 0（成功路径，两态一致）；主命令面 `{"affected_rows":0}` `{"affected_rows":1}` + 退出码 0，`rtsql new` 面空输出 + 退出码 0，两态一致。
+- **受影响回归集（Iteration 003 完成判据批，最终态）**：`cargo test --test system_table_test --test explain_test --test cli_main_profiling_test --test diagnostics_statement_test -- --test-threads=1` → **4 目标 41/0**（10 + 14 + 10 + 7；system_table_test 7 测含新测试，explain_test 10 测含 `explain_dml_rejected`/`explain_ddl_rejected`/`explain_plan_error_not_exempt`/`explain_modifiers_rejected_and_desc_accepted` 真实表 0A000 锁定全绿——既有断言零变化）。
+- **lib**：`cargo test --lib -- --test-threads=1` → **566 passed / 0 failed / 1 ignored**（与 002 基线逐项一致）。
+- **零新增警告（002 stash 基线口径）**：stash 改动后基线构建与恢复后当前构建各取 `^warning` 行集合，`diff` 为空（两侧均仅 `/home/daivy/.cargo/config` 弃用提示一处，非本仓代码）。
+- **T10 闭环事实当次实测**：`git merge-base --is-ancestor 0887ee3 HEAD` → 真；`grep -rn RTSQL_PROFILING src/` → 零命中；`ls src/profiling.rs` → 不存在。
+
+### Acceptance 对照
+
+- **A17 ✓（R11/S22 → T10）**：受影响批当轮 0 failed（10+14）；两态探针三通道逐字节一致（错误与成功两路径各一轮）；闭环依据三要素（修复提交 `0887ee3` 祖先关系、批结果、探针两轮结果）完整录入本 Response。
+- **A18 ✓（R12/S23 → T11）**：六族包裹系统名 42P01 与未包裹逐字节同面（新测试 RED→GREEN 锁定）；真实表包裹 0A000 守卫不变（explain_test 10/10 绿，零断言变化）；未包裹面不变（system_table_test 全绿零断言变化）；`EXPLAIN CREATE TABLE __tables` 维持 0A000（diff 核对：内层 `_ => 0` 臂保持，无任何针对该面的改动或断言——D9 记录面零触碰）。
+
+**Invariants 核对**：变更范围 = `write_target_refs` 单匹配臂 + 新测试（diff 恰此两处）；错误语义仅沿既有 `get_table` 42P01 面与 planner 0A000 守卫两层面表达，零新增 SQLSTATE/文案类别；未包裹六族 42P01、`CREATE TABLE __tables` 保留名守卫、`att.__tables` 附加限定名 42P01、真实表包裹 0A000 四个既有面逐字节不变（批绿 + 零断言变化 + diff 结构核对）；测试全串行；零新增警告；T10 零代码、ISS44 条目零触碰。
+
+Persisted Evidence：none（计划声明省略；探针为可低成本复跑的单命令观察，命令与实际结果已完整录入本 Response，未创建 evidence 目录）。
+
+Experience Candidates：None（本 Cycle 无范围外实质缺陷发现；探针两态零差异，ISS44 闭环本身即缺陷已修复的见证，条目处置归 recorder）。
+
+未解决问题：无阻塞；遗留 Minor 见自检节。

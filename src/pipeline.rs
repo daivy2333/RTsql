@@ -4673,6 +4673,20 @@ async fn register_table(
         | Statement::CreateIndex { .. }
         | Statement::AlterTable { .. }
         | Statement::Truncate { .. } => usize::MAX,
+        // MS62 Iteration 003 (T11/D9/F10)：顶层 `EXPLAIN` 改判内层语句——
+        // 包裹写语句的系统名写目标与未包裹同面（计划期 42P01），不再经
+        // planner 0A000 守卫改写错误面。嵌套 `EXPLAIN EXPLAIN` 被 planner
+        // 点名拒绝（explain_test 既有锁定），单层改判即完备；内层其余语句
+        // （含 CREATE TABLE）落 0，维持既有面。
+        Statement::Explain { statement, .. } => match statement.as_ref() {
+            Statement::Insert { .. } => 1,
+            Statement::Update { .. }
+            | Statement::Delete { .. }
+            | Statement::CreateIndex { .. }
+            | Statement::AlterTable { .. }
+            | Statement::Truncate { .. } => usize::MAX,
+            _ => 0,
+        },
         _ => 0,
     };
 
