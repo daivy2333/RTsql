@@ -150,3 +150,44 @@ PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（修改点单值：wr
 ### Experience Candidates
 
 无——本 Cycle 未发现 change 范围外实质缺陷。design D13 已记录的 auto-commit 路由 DML 附加目标闸门旁路维持「报告不并入」边界（调度器已另行登记处置，不重复报告）。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+独立检查（非 Act 自检代替）：完整阅读 `306c70f` 全 diff（3 文件 +486：`src/pipeline.rs` +22、`tests/single_writer_guard_test.rs` +412 纯新增、Cycle 文件 +52），逐项核对 Act Response 声明与代码一致。偏差分类区分阻塞与非阻塞如下。
+
+1. **产品改动正确性核对 ✓（无偏差）**：①闸门获取段（`pipeline.rs:2947-2949`）与 `:1546-1548` 模板逐项同型——预算来源 = 参与库自身 `lock_wait_budget`（`acquire_write_gate`，database.rs:1820）、登记键 = 参与事务 id 进参与库注册表（`register_tx_write_gate` :1849，`or_insert` 幂等）、`tx_write_gate_held`（:1842）防重入、持至注册表终结；主库 `Arc::ptr_eq` 命中分支零改动。②参与库回收纪律（T13-b，`:2929-2937`）镜像 DML 臂 `:754` 漏斗（`Reclaim failed:` 文案 + sqlstate None 同构），次序 reclaim（:2929）→ `open_or_reuse_participant`（:2941）→ 闸门获取（:2947）→ `arm_participant_guard`（:2951）——回收先于参与开启与闸门获取成立；空登记直通经 `reclaim_abandoned_implicit_transactions` 的 drain 空即返（database.rs:1221-1224）成立。③`database.rs` 与 CALL 两臂生命周期结构零改动（diff 只含 3 文件，Stop 条件未触发）。
+
+2. **释放面闭合核对 ✓（无新泄漏面）**：四族对新登记点全到达——①组提交 `commit_dispatch`（database.rs:1137）与②组回滚 `rollback`（:1381）经 `take_in_tx_participants(main_tx_id)` → `release_tx_write_guards_for`（:1873）按参与者自身库/自身 tx id 释放；write_row 的 `open_or_reuse_participant` 在闸门获取前已把参与事务登记进主库 roster（键 = `self.main_tx_id` = CALL 臂 begin 的 tx id），CALL 臂 `database.commit(tx)`/`database.rollback(tx)` 恰按同键取出——T13-c ②（`call_registered_gates_released_by_commit_and_rollback`）以零预算首写直接断言。③放弃回收：`arm_participant_guard` 武装的 `implicit_tx_guard` 析构登记参与库放弃集 → `reclaim_implicit_tx`（:1244）的 F1 释放点（:1260 `release_tx_write_gate`）随回收释放残闸；005 新触发点（:2929）使 CALL-only 重复路径可达 F1——T13-b 断言自愈不经其他触发点。关键无窗口核验：`register_tx_write_gate`（:2949）与 `arm_participant_guard`（:2951）之间无 await 点，同一 poll 段内完成——future 丢弃只可能发生在 `acquire_write_gate` await 中（无闸门可残）或两行之后（闸门 + 记账守卫双登记、可自愈），不存在「有闸无登记」不可自愈态。④注册表随实例析构（结构性）。显式事务泄漏持闸门至句柄离场 = 002 Risks 已接受退化边界（预算上限保护），本 Cycle 未变化。
+
+3. **T13-b 第一步 RED 形状偏差（`Duplicate key` 非 Plan 预判「重跑前真通过」）→ 分类：Plan 错误，非阻塞**。Plan 的 Implementation Guidance 预判「无闸门时 CALL 放弃不留残闸、重跑前真通过」，与 Investigation Facts 6 自相矛盾——事实 6 已载明回收触发点缺口独立于闸门存在：无触发点时放弃的参与事务保持活跃、未提交行残留，重跑同 id 被 PK 门拒绝（`Duplicate key`）。Act 按事实链正确定性（偏差 1 末段「回收触发点缺口在行面独立于闸门存在」），两步 RED 次序照常执行，第二步呈声明的 `database is locked` 形状。被测缺陷本体（触发点缺失）定位正确，Acceptance 未受影响；记为 Plan 内部预判失准，不构成返工条件。
+
+4. **重跑 CALL 改用同写行为非挂起 handler（`gate_write`）→ 分类：Act 偏离，预授权内非实质**。Risks 3 明示「夹具细节非实质，Act 可调整控点形态」；同文件、同行值、CALL-only 路径、同 id 经 PK 门证明零落地全部保持；挂起根因（重跑 write_row 成功后原挂起 handler 进入 `pending()` 永不返回）经临时插桩定位为测试自身缺陷、非产品死锁——定位手段合规（调试性插桩非验证判定层），插桩还原无痕经本 Review 独立核实（全 diff grep `eprintln!/dbg!/println!` 唯一命中为 Act Response 偏差 1 的叙述文本，代码零残留）。
+
+5. **握手控点 Notify 替代 oneshot → 分类：Act 偏离，非实质实现选择**（`Fn` handler 合同下 oneshot 端点不可克隆/移动；`Notify` permit 语义先通知后等待同样确定）——Task Development 点名技术的等价落点，不影响确定性论证（全部断言无 sleep/时序窗，六用例核对属实）。
+
+6. **测试质量核对 ✓**：6 新用例 + `shared_target_fixture`（双主句柄独立主库闸门 + 共享附加 Arc 零预算）确定性构造成立；终值断言无放水（方向 1 终值 `(1,10)+(2,20)` 零丢失更新、自愈用例终值单行、组释放用例锁定回滚 CALL 行不落地）；改前 7 用例 → 改后 13（+6 纯新增，0 删改，git 计数核实）；002 交付面的交互断言在案（方向 1/2 的 M2 侧即 `:1546` 持有面复用，收口后零预算重试成功即终结释放直接证明）。
+
+7. **验证结论沿用声明**：HEAD = `306c70f`、工作区洁净、其后零提交零改动（本 Review 只读 git 核实）——act 报告的全部验证结论（T13-a 双向 RED 实证 `AffectedRows(1)` → GREEN、T13-b 两步 RED → GREEN、T13-c 改动前后 GREEN、受影响批 5 目标 44/0、lib 566/0/1 与 002/003 基线一致、零新增警告（stash 基线 diff 为空）、rustfmt 洁净）覆盖未变化，按公共规则 › 验证 沿用，不重跑。
+
+8. **Minor（不阻塞，记录在案）**：Act Response T13-a RED 行「同轮 T13-c ①②③ 与既有 10 用例 GREEN」与最终态「新 6 用例 + 既有 7 用例」表述存在张力——按 13 总数核算仅在「10 = T13-c ①②③（3）+ 既有（7）」读法下自洽，属措辞歧义、数字不矛盾。既有 `caller_operation_test` 两条 unused import 警告为既有现场，Act 依 Surgical Changes 不清理，维持。
+
+**Evidence**
+
+- `git show 306c70f` 全 diff 独立阅读（本 Review 当次执行）；`src/pipeline.rs:2925-2955`（回收触发点 + 闸门获取段现位置）、`:1546-1549`（002 模板）、`:745-775`（DML 臂回收漏斗）、`src/database.rs:1137/1216-1224/1244/1260/1381/1820-1875`（commit_dispatch、reclaim 漏斗、F1、rollback、闸门原语）当次读取核对。
+- 验证结论来源：Iteration 005 Act Response 验证段（`306c70f` 提交内）；沿用依据 = 上述第 7 条只读 git 核实。
+
+**Follow-up Decision**
+
+A19、A20、A21 全部成立（Act Response Acceptance 对照与 diff、代码、沿用结论逐项一致，本 Review 独立核对）；偏差 3/4/5 全部非实质且不阻塞既有 Acceptance；无 Acceptance Gaps。`accepted`——Iteration 005 完成；ISS58 修复交付，条目关闭归 experience-recorder（用户指令）。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/006-iss59-autocommit-routed-dml-target-gate/000-initial.md`（ISS59 增补轮，2026-11-30 goal 续派并入，按 tasks.md Map 展开于 004 收尾轮之前）
