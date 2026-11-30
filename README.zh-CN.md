@@ -88,6 +88,8 @@ rtsql --format table demo-restored "SELECT id, name, age FROM people ORDER BY id
 
 `dump` 输出 SQL 文本，不会加密该文件；应按明文数据库导出数据保护。`restore` 要求目标数据库为空；文件参数使用 `-` 时从 stdin 读取 dump。
 
+隐式键表的一条保真说明：未声明主键的表以首列为主键（引擎既定语义），`dump`——同 `rtsql schema` 与会话中的 `.schema`——在该列为 `INTEGER` 时会渲染出 `PRIMARY KEY`（键控真实存在，只是声明来源是隐式的）。`restore` 按渲染出的 DDL 重建，副本目录因此把该键记为已声明：`SELECT ... FROM __tables` 中的 `explicit_primary_key` 由源库的 `false` 变为 `true`，且该表在副本上的主键等值连接可能改走 `SortMergeJoin` 而非哈希连接——结果集相同，内存记账高于哈希连接。偏差仅限该目录旗标与连接计划两层：数据行、约束执行与渲染出的 schema 文本往返保真（`schema` / `.schema` 输出与源库逐字节相同），一次 restore 即收敛，后续 dump / restore 不再产生新偏差。
+
 #### 备份边界与数据库文件族
 
 备份有两条产品路径：`rtsql backup <db> <dest>` 产出自带验证的物理副本（见下），`dump` / `restore` 产出逻辑导出。磁盘上的一个数据库是由同一名字派生的三个文件组成的文件族——`<db>.db`、`<db>.wal`、`<db>.checkpoint`——文件级拷贝是否安全只取决于你拷到的是哪个状态。

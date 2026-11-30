@@ -88,6 +88,8 @@ rtsql --format table demo-restored "SELECT id, name, age FROM people ORDER BY id
 
 `dump` writes SQL text and does not encrypt that file. Protect the dump as you would any plaintext database export. `restore` requires an empty target database; pass `-` instead of a file path to read the dump from stdin.
 
+A fidelity note for implicitly keyed tables: a table created without a declared primary key keys on its first column (the engine's established default), and `dump` — like `rtsql schema` and the session's `.schema` — renders `PRIMARY KEY` on that column when it is `INTEGER` (the keying is real; only the declaration was implicit). Because `restore` replays the rendered DDL, the restored copy's catalog records the key as declared: `explicit_primary_key` in `SELECT ... FROM __tables` reads `true` where the source database had `false`, and primary-key equality joins on such a table in the copy may use `SortMergeJoin` instead of the hash join — the result set is identical, and memory accounting runs higher than the hash join's. The deviation is confined to that catalog flag and the join plan: rows, constraint enforcement, and the rendered schema text round-trip unchanged (the `schema` / `.schema` output is byte-identical between source and copy), and one restore converges the state — further dump / restore cycles add no new deviation.
+
 #### Backup boundaries and the database file family
 
 Backups have two product paths: `rtsql backup <db> <dest>` produces a verified physical copy (below), and `dump` / `restore` produces a logical export. A database on disk is a family of three files derived from one name — `<db>.db`, `<db>.wal`, and `<db>.checkpoint` — and a file-level copy is only as safe as the state you copied.

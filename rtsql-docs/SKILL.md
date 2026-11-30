@@ -341,6 +341,8 @@ echo 'id,name
 
 A file-based import against a missing database is exit `1` with no file created; `:memory:` is accepted for `import` (and `import` only) while `--key`, `--password-file`, or `RTSQL_KEY` on an in-memory import is a usage error, exit `2`, and does not create a cache directory.
 
+The implicit-primary-key channel above has one dump / restore consequence, and it applies to every table created without a declared key — plain `CREATE TABLE`, `CREATE TABLE AS SELECT`, and the auto-created imports alike. `rtsql dump`, `rtsql schema`, and the `.schema` meta command render `PRIMARY KEY` on the implicitly keyed first column when it is `INTEGER` (the keying is real; only the declaration was implicit), and `restore` replays that DDL as a declared key: in the copy, `explicit_primary_key` in `SELECT ... FROM __tables` reads `true` where the source had `false`, and primary-key equality joins on such a table may use `SortMergeJoin` instead of the hash join — the result set is identical, and memory accounting runs higher than the hash join's. Rows, constraint enforcement, and the rendered `schema` / `.schema` text round-trip unchanged (the text is byte-identical between source and copy), and one restore converges the state; further dump / restore cycles add no new deviation.
+
 ### Analyze data
 
 ```bash
