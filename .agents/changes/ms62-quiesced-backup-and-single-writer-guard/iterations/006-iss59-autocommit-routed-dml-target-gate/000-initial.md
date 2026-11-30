@@ -98,3 +98,71 @@ PASS——Step 5 审查 11 项逐项通过：无 TBD/TODO（修改点单值：DM
 - InsertSelect 归一递归若存在本调查未见的第二次 DML 臂进入路径，即触发 Stop when 第 2 条返回 Plan（D14 防重入裁定失效）——Current-State Evidence 2 的单进结构为当次读码结论，实施时以 T14-d ② 的 GREEN 面用例守门。
 - 多附加文件交叉获取理论序环（两主句柄相反次序）——002 已接受边界（预算兜底 `DatabaseLocked`），006 不新增机制（proposal 缺口声明 6/7）。
 - 既有 `caller_operation_test` 两条 unused import 警告为既有现场（005 Act Response 已核对 stash 基线），本 Cycle 不触碰不清理。
+
+## Act Response
+
+- Status: reported
+
+### 实际改动
+
+**T14（ISS59 修复，design D14）**：`src/pipeline.rs::execute_stage_routed_gated` 的 DML 臂（Insert/Upsert/Update/Delete 匹配臂）在回收块之后、`transaction_manager.begin` 之前单点新增目标闸门获取段（+24 行，现行 :761-784）：
+
+```rust
+let _target_write_gate = if !std::ptr::eq(target_db, database) {
+    Some(target_db.acquire_write_gate().await?)
+} else {
+    None
+};
+```
+
+- **语句级作用域**：guard 绑定于臂顶（回收 → 闸门 → begin → 记账守卫次序，次序不可倒置项保持原序），持至 DML 臂块作用域终结——臂内全部终结路径（executor 构造失败 abort :808-822、执行错误 abort :834-849、abort 失败返回、commit 失败返回、成功落出）之后释放；语句 future 被放弃时随析构释放，放弃零残闸。`?` 失败路径（闸门超预算 `DatabaseLocked` 族）在 begin 之前返回——闸门失败零事务残留。
+- **不进持有注册表**（D14 裁定落地）：无 `register_tx_write_gate` 调用——grep 实测登记入口维持三处既有（现行 :1544 显式事务叶、:1572 参与叶、:2973 `write_row`）；两条 abort 直连路径（经 `transaction_manager.abort` 不经 `Database::rollback` 释放单点）因 guard 随臂析构而不需要释放点，防残闸裁定成立。
+- **主库目标零改动**：`std::ptr::eq` 命中（回落分支）不获取——叶 :504-505 已持主库闸门，tokio Mutex 非重入防自锁；主库面行为逐字节不变。
+- **InsertSelect 归一递归**：目标闸门获取不 gate 于 `policy`——`Held` 只防主库闸门重取（叶 :504 条件不变），目标库闸门是另一把 Mutex；外层 InsertSelect 臂不进 DML 臂、递归（`WriteGatePolicy::Held`，现行 :656-662）恰一次进 DML 臂取目标闸门一次，无双取自锁面（T14-d ② GREEN 面守门，Stop 条件未触发）。
+- **锁序**：叶主库闸门 → 臂目标闸门，「自身主库闸门 → 参与库闸门」全局单向不变；diff 无反向获取点。
+
+**测试（`tests/single_writer_guard_test.rs`，+313 行纯新增、0 删改，既有 13 用例零断言变化）**——新用例五（夹具/辅助全部复用 005 交付面：`shared_target_fixture`、`routed_plan`、`write_pair_handler`、`attached_rows`、`assert_database_locked`）：
+
+1. `auto_commit_routed_dml_excluded_while_participant_gate_held`（A22/S25a，RTM R16 行名精确落位）——main1 显式事务路由写 o.u (1,10) 成功（:1572 参与闸门登记、语句返回闸门持至终结）行中，main2 auto-commit 路由 INSERT 零预算即时 `DatabaseLocked`；main1 提交释放后重试成功；终值 [(1,10),(2,20)] 零丢失更新。
+2. `auto_commit_routed_dml_excluded_while_call_participant_gate_held`（A22/S25b）——main1 CALL（`write_row` 写 (1,10) 后 Notify 控点停留）行中持参与闸门（:2973 面），main2 auto-commit 路由写零预算即时 `DatabaseLocked`；放行收口（roster 组释放）后重试成功；终值同上。
+3. `auto_commit_routed_dml_release_leaves_no_residual_gate`（A23/S25c，改动前后均 GREEN）——main2 auto-commit 路由写完成后：main1 显式事务路由首写零预算即时成功、auto-commit CALL `write_row` 零预算即时成功、显式事务 CALL + 回滚（回滚行 (4,40) 不落地）；终值 [(1,10),(2,20),(3,30)]。
+4. `attached_reads_unaffected_while_call_holds_gate`（A23/S25d，改动前后均 GREEN）——CALL 控点行中，附加库直读与路由读（`SELECT` 经 `execute_stage_routed`）正常返回。
+5. `main_target_routed_write_and_insert_select_recursion_unaffected`（A24/S25e，GREEN 保持 + 显式交互断言）——①CALL 行中与空场两态，main2 auto-commit 路由写**主库表**（ptr 等价回落分支）均成功；②`INSERT INTO o.u SELECT id, n FROM t` 归一递归空场单次获取成功、终值 [(1,10),(7,70),(8,80)]（双取自锁即零预算显形）。
+
+### 与计划的偏差（均非实质，无阻塞）
+
+1. **同一性判定 `Arc::ptr_eq` → `std::ptr::eq`**：Guidance 建议形态 `Arc::ptr_eq(target_db, database)` 无法直接编译——`routed_db` 返回 `(&Database, &str)`（未命中路由即原样返回 `database` 引用），两个操作数均为 `&Database` 而非 `Arc` 句柄。改用 `std::ptr::eq(target_db, database)`（地址相等 ⇔ 主库回落分支；附加目标经 `Arc::as_ref` 解引用，同一堆分配同址），语义与 `Arc::ptr_eq` 逐点等价。备选「`routed_db` 改返回 `&Arc<Database>`」属共享 helper 签名改动，超出 Task Definition 单点修改范围。Guidance 明示获取点形态属「非实质细节留给 Act」，记录在案。
+2. **RTM R16 行名落位**：`single_writer_guard_test::auto_commit_routed_dml_excluded_while_participant_gate_held` 由方向 A 用例精确采用；方向 B 用例名追加 `call` 限定（`名以 Act 实际落点为准` 授权范围内）。
+3. **rustfmt**：`tests/single_writer_guard_test.rs` 4 处偏差全部落在本 Cycle 新增块，一次应用后 check 洁净（005 同手法）；`src/pipeline.rs` 首检即洁。
+
+### 自检发现（Gate 3）与遗留 Minor
+
+- 无 Critical/Important。全量 diff 自查：`src/pipeline.rs` +24 行恰为 DML 臂单点获取段（注释齐备，含 D14 裁定与次序强制说明）；`tests/single_writer_guard_test.rs` +313 行纯新增 0 删改；`database.rs` 零改动（Stop 条件未触发——闸门原语只消费）；002/005 交付面（现行 :1543/:1571/:2973 获取点）零触碰；`AttachRoute` 公开语义与路由生命周期结构零改动；ISS59 条目文件零触碰；写闸门获取点现为五处（:505/:780 新/:1543/:1571/:2972）、登记入口维持三处零新增。
+- 遗留 Minor（既有现场，不处理）：`caller_operation_test` 两条 unused import 警告（`Child`/`Write`）——本 Cycle 未触碰该文件，警告集合与 005 基线一致零新增。
+
+### 验证命令与实际结果（全部 `--test-threads=1` 串行）
+
+- **T14-a RED（先行测试，改动前全目标运行）**：`cargo test --test single_writer_guard_test -- --test-threads=1` → 16 passed / **2 FAILED**：`auto_commit_routed_dml_excluded_while_participant_gate_held`（`must be excluded while M1 holds the gate: AffectedRows(1)`）与 `auto_commit_routed_dml_excluded_while_call_participant_gate_held`（`must be excluded while CALL holds the gate: AffectedRows(1)`）——互斥缺失实证（行中成功落地）；同轮 T14-b/c/d 三用例与既有 13 用例 GREEN（改动前合法观察在案）。
+- **GREEN**：同命令（实现落地 + rustfmt 后）→ **18 passed / 0 failed**（2.72s）。
+- **受影响回归批（Iteration 006 完成判据）**：`cargo test --test single_writer_guard_test --test caller_operation_test --test caller_operation_tx_test --test group_tx_session_test --test backup_test -- --test-threads=1` → **5 目标 49/0**（18 + 11 + 7 + 8 + 5；`backup_test` 5/0 = 001 窗口面零回归；既有用例零断言变化）。
+- **lib**：`cargo test --lib -- --test-threads=1` → **566 passed / 0 failed / 1 ignored**（与 002/005 基线逐项一致）。
+- **rustfmt（--edition 2021 --check，仅改动文件）**：`src/pipeline.rs` 洁；`tests/single_writer_guard_test.rs` 一次应用后洁。
+- **警告**：仅 caller_operation_test 两条既有 unused import 与 `/home/daivy/.cargo/config` 弃用提示（非本仓代码）；零新增警告。
+
+### Acceptance 对照
+
+- **A22 ✓（R16/S25a/S25b → T14-a）**：互斥两向锁定且修复前 RED 实证在案（受影响面 `AffectedRows(1)` 即行中成功落地）；显式事务路由写者持闸门（语句返回闸门仍在）行中 auto-commit 路由 DML 零预算即时 `DatabaseLocked`、提交释放后重试成功；CALL 参与写行中（Notify 控点）同向锁定、收口后重试成功；终值两写者零丢失更新。
+- **A23 ✓（R16/S25c/S25d → T14-b/T14-c）**：auto-commit 路由 DML 完成后闸门随语句事务终结释放、注册表零残留（他句柄显式事务路由首写与 CALL `write_row` 零预算即时成功、显式事务 CALL 回滚行不落地）；附加库读路径不受闸门影响（直读与路由读正常返回）。
+- **A24 ✓（R16/S25e → T14-d）**：主库目标行为逐字节不变（ptr 等价回落分支两态成功，002 `auto_commit_write_times_out_while_tx_holds_gate` 既有用例零断言变化锁定同句柄主库闸门面；受影响批 49/0 全绿含 `backup_test`——001 窗口面零回归）；InsertSelect 归一递归附加目标单次获取（GREEN 面用例锁定，无双取自锁）。
+
+**Invariants 核对**：锁序「自身主库闸门 → 参与库闸门」全局单向（臂目标闸门在叶主库闸门之后取得，diff 无反向获取点，无新增环检测机制）；释放面四族零新增机制、注册表零新增登记点（登记入口维持 :1544/:1572/:2973 三处，本 Iteration 获取点 :779 不登记——终结释放与既有四族正交）；主库目标可观察行为逐字节不变（受影响批 + lib 零回归 + diff 结构核对——DML 臂附加分支外零触碰）；附加库读路径不受闸门影响（T14-c + `backup_test` 直读批绿）；测试全串行 `--test-threads=1`；零新增警告；`database.rs` 与 ISS59 条目零触碰。
+
+### 语句级作用域与不进注册表裁定（D14）落地核实
+
+- 作用域机制：`let _target_write_gate` 绑定于臂顶、drop 于臂块末（编译器作用域规则，非运行时钩子）——互斥窗口 = 本语句事务全程（auto-commit 语句即完整事务），与叶 :504-505 主库闸门纪律同源；持闸门者行中断言（两向）+ 完成态零残留断言（T14-b）合成覆盖合同（Risks 首条声明的边界保持：auto-commit DML 自身行中持闸方向不可确定性构造，如实注明非裁剪）。
+- 注册表正交：本路径无 `register_tx_write_gate` 调用；两条 abort 直连路径（executor 构造失败 :808 区、执行错误 :834 区）无释放点需求——guard 随臂析构，防残闸裁定经 T14-b 完成态断言验证。
+- 回收次序：回收（:777 区）→ 闸门（:779）→ begin（:787 区）——被放弃语句残闸先自愈再排队；闸门失败返回时 begin 未执行、零事务残留（`?` 早返回）。
+
+### Experience Candidates
+
+无——本 Cycle 未发现 change 范围外实质缺陷；Stop 条件全部未触发（AttachRoute 结构零改动、InsertSelect 单进结构实测成立、database.rs 零改动、零预算确定性构造可达）。

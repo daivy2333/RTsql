@@ -840,3 +840,316 @@ async fn attached_read_unaffected_while_participant_gate_held() {
     close_and_release(main2).await;
     close_and_release_arc(other).await;
 }
+
+// ---------------------------------------------------------------------------
+// Iteration 006（T14 / ISS59）：auto-commit 路由 DML 附加目标写闸门
+// ---------------------------------------------------------------------------
+
+/// T14-a 方向 A（A22 / S25a；RED = 现状 auto-commit 路由 DML 行中成功落地，
+/// 互斥缺失）：main1 显式事务路由写 o.u (1,10) 成功（002 `:1546` 参与闸门
+/// 登记、语句返回闸门持至终结）行中，main2 auto-commit 路由
+/// `INSERT INTO o.u VALUES (2, 20)`（`execute_stage_routed`）零预算即时判定
+/// → `DatabaseLocked`（目标库写闸门被 main1 显式事务持有）；main1 提交释放
+/// 后 main2 重试成功、两写者先后完整落地（终值零丢失更新）。main2 重试成功
+/// 即「目标闸门可经既有终结路径到达」的直接证明。
+#[tokio::test]
+async fn auto_commit_routed_dml_excluded_while_participant_gate_held() {
+    let (_dir, main1, main2, other, route1, route2) = shared_target_fixture().await;
+
+    // main1 显式事务路由首写：取得参与库闸门（登记持至终结）。
+    let tx1 = main1.begin().await.unwrap();
+    let (plan, routed) = routed_plan(&main1, &route1, "INSERT INTO o.u VALUES (1, 10)").await;
+    execute_stage_in_tx_routed(&main1, plan, tx1.id(), &routed)
+        .await
+        .expect("M1 routed first write must succeed and hold the participant gate");
+
+    // 行中：main2 auto-commit 路由写零预算即时判定（现状成功 = RED）。
+    let (plan, routed) = routed_plan(&main2, &route2, "INSERT INTO o.u VALUES (2, 20)").await;
+    let err = execute_stage_routed(&main2, plan, &routed)
+        .await
+        .expect_err("auto-commit routed DML must be excluded while M1 holds the gate");
+    assert_database_locked(err, "auto-commit routed DML during M1 tx");
+
+    // main1 提交释放后 main2 重试成功；两写者先后完整落地。
+    main1
+        .commit(tx1)
+        .await
+        .expect("M1 commit releases the gate");
+    let (plan, routed) = routed_plan(&main2, &route2, "INSERT INTO o.u VALUES (2, 20)").await;
+    match execute_stage_routed(&main2, plan, &routed).await {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 1),
+        other_outcome => panic!("retry must succeed after gate release: {other_outcome:?}"),
+    }
+    assert_eq!(
+        attached_rows(&other, "SELECT id, n FROM u ORDER BY id").await,
+        vec![(1, 10), (2, 20)],
+        "both writers must land in order without lost updates"
+    );
+
+    close_and_release(main1).await;
+    close_and_release(main2).await;
+    close_and_release_arc(other).await;
+}
+
+/// T14-a 方向 B（A22 / S25b；RED = 现状 CALL 行中 auto-commit 路由写成功）：
+/// main1 CALL（handler 写 o.u (1,10) 后于 Notify 控点停留）行中持参与闸门
+///（005 `write_row` 参与面登记），main2 auto-commit 路由写零预算即时判定 →
+/// `DatabaseLocked`；放行 CALL 收口提交（roster 释放全员闸门）后 main2 重试
+/// 成功、两写者先后完整落地。
+#[tokio::test]
+async fn auto_commit_routed_dml_excluded_while_call_participant_gate_held() {
+    let (_dir, main1, main2, other, route1, route2) = shared_target_fixture().await;
+
+    let landed = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let landed_for_test = landed.clone();
+    let release_for_test = release.clone();
+    let hold_handler: OperationHandler =
+        Arc::new(move |ctx: OperationContext, args: Vec<Value>| {
+            let landed = landed.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                ctx.write_row("o.u", vec![args[0].clone(), args[1].clone()])
+                    .await?;
+                landed.notify_one();
+                release.notified().await;
+                Ok(())
+            })
+        });
+    main1
+        .register_operation("gate_hold", 2, hold_handler)
+        .expect("register");
+
+    let (call_plan, call_routed) = routed_plan(&main1, &route1, "CALL gate_hold(1, 10)").await;
+    let caller = main1.clone();
+    let call_task =
+        tokio::spawn(async move { execute_stage_routed(&caller, call_plan, &call_routed).await });
+    landed_for_test.notified().await;
+
+    // CALL 行中：main2 auto-commit 路由写零预算即时判定（现状成功 = RED）。
+    let (plan, routed) = routed_plan(&main2, &route2, "INSERT INTO o.u VALUES (2, 20)").await;
+    let err = execute_stage_routed(&main2, plan, &routed)
+        .await
+        .expect_err("auto-commit routed DML must be excluded while CALL holds the gate");
+    assert_database_locked(err, "auto-commit routed DML during CALL");
+
+    // 放行 CALL：提交收口释放参与闸门，main2 重试成功。
+    release_for_test.notify_one();
+    let call_outcome = call_task
+        .await
+        .expect("call task must finish after release")
+        .expect("CALL must commit after release");
+    assert_eq!(call_outcome, SqlOutcome::AffectedRows(1));
+    let (plan, routed) = routed_plan(&main2, &route2, "INSERT INTO o.u VALUES (2, 20)").await;
+    match execute_stage_routed(&main2, plan, &routed).await {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 1),
+        other_outcome => {
+            panic!("retry must succeed after CALL released the gate: {other_outcome:?}")
+        }
+    }
+    assert_eq!(
+        attached_rows(&other, "SELECT id, n FROM u ORDER BY id").await,
+        vec![(1, 10), (2, 20)],
+        "both writers must land in order without lost updates"
+    );
+
+    close_and_release(main1).await;
+    close_and_release(main2).await;
+    close_and_release_arc(other).await;
+}
+
+/// T14-b（A23 / S25c；改动前后均 GREEN——完成态零残留合成证明）：main2
+/// auto-commit 路由写 o.u 完成后，main1 侧零预算判定即时成功——显式事务
+/// 路由首写（002 参与闸门获取不被残闸阻塞）、auto-commit CALL `write_row`
+///（005 参与面不被阻塞）、显式事务 CALL + 回滚（回滚行不落地）。
+#[tokio::test]
+async fn auto_commit_routed_dml_release_leaves_no_residual_gate() {
+    let (_dir, main1, main2, other, route1, route2) = shared_target_fixture().await;
+    main1
+        .register_operation("gate_hold", 2, write_pair_handler("o.u"))
+        .expect("register");
+
+    // main2 auto-commit 路由写完成：闸门随语句事务终结释放（零残留前提）。
+    let (plan, routed) = routed_plan(&main2, &route2, "INSERT INTO o.u VALUES (2, 20)").await;
+    match execute_stage_routed(&main2, plan, &routed).await {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 1),
+        other_outcome => panic!("auto-commit routed DML must run: {other_outcome:?}"),
+    }
+
+    // main1 显式事务路由首写零预算即时成功（无残闸）。
+    let tx1 = main1.begin().await.unwrap();
+    let (plan, routed) = routed_plan(&main1, &route1, "INSERT INTO o.u VALUES (1, 10)").await;
+    execute_stage_in_tx_routed(&main1, plan, tx1.id(), &routed)
+        .await
+        .expect("participant gate must be free after auto-commit routed DML finished");
+    main1.commit(tx1).await.expect("M1 commit");
+
+    // main1 auto-commit CALL write_row 零预算即时成功（无残闸）。
+    let (call_plan, call_routed) = routed_plan(&main1, &route1, "CALL gate_hold(3, 30)").await;
+    match execute_stage_routed(&main1, call_plan, &call_routed).await {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 1),
+        other_outcome => {
+            panic!("CALL must run after auto-commit routed DML finished: {other_outcome:?}")
+        }
+    }
+
+    // 显式事务 CALL + 回滚：组回滚纪律既有面——回滚行 (4,40) 不落地。
+    let txm = main1.begin().await.unwrap();
+    let (call_plan, call_routed) = routed_plan(&main1, &route1, "CALL gate_hold(4, 40)").await;
+    match execute_stage_in_tx_routed(&main1, call_plan, txm.id(), &call_routed).await {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 1),
+        other_outcome => panic!("explicit-tx CALL must run: {other_outcome:?}"),
+    }
+    main1.rollback(txm).await.expect("session rollback");
+
+    assert_eq!(
+        attached_rows(&other, "SELECT id, n FROM u ORDER BY id").await,
+        vec![(1, 10), (2, 20), (3, 30)],
+        "committed rows must land in order; the rolled-back CALL row must not"
+    );
+
+    close_and_release(main1).await;
+    close_and_release(main2).await;
+    close_and_release_arc(other).await;
+}
+
+/// T14-c（A23 / S25d；改动前后均 GREEN）：CALL 行中持闸门（Notify 控点），
+/// main2 对附加库的直读与路由读（`SELECT` 经 `execute_stage_routed`）正常
+/// 返回——附加库读路径不受闸门影响。
+#[tokio::test]
+async fn attached_reads_unaffected_while_call_holds_gate() {
+    let (_dir, main1, main2, other, route1, route2) = shared_target_fixture().await;
+
+    let landed = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let landed_for_test = landed.clone();
+    let release_for_test = release.clone();
+    let hold_handler: OperationHandler =
+        Arc::new(move |ctx: OperationContext, args: Vec<Value>| {
+            let landed = landed.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                ctx.write_row("o.u", vec![args[0].clone(), args[1].clone()])
+                    .await?;
+                landed.notify_one();
+                release.notified().await;
+                Ok(())
+            })
+        });
+    main1
+        .register_operation("gate_hold", 2, hold_handler)
+        .expect("register");
+
+    let (call_plan, call_routed) = routed_plan(&main1, &route1, "CALL gate_hold(1, 10)").await;
+    let caller = main1.clone();
+    let call_task =
+        tokio::spawn(async move { execute_stage_routed(&caller, call_plan, &call_routed).await });
+    landed_for_test.notified().await;
+
+    // 闸门持有期间读正常返回。
+    assert_eq!(
+        attached_rows(&other, "SELECT id, n FROM u ORDER BY id").await,
+        vec![(1, 10)],
+        "attached direct reads must not be blocked by the write gate"
+    );
+    let (read_plan, read_routed) = routed_plan(&main2, &route2, "SELECT id FROM o.u").await;
+    match execute_stage_routed(&main2, read_plan, &read_routed).await {
+        Ok(SqlOutcome::Rows { rows, .. }) => assert_eq!(rows.len(), 1),
+        other_outcome => {
+            panic!("routed read must run while CALL holds the gate: {other_outcome:?}")
+        }
+    }
+
+    release_for_test.notify_one();
+    call_task
+        .await
+        .expect("call task must finish after release")
+        .expect("CALL must commit after release");
+    close_and_release(main1).await;
+    close_and_release(main2).await;
+    close_and_release_arc(other).await;
+}
+
+/// T14-d（A24 / S25e；GREEN 保持 + 显式交互断言）：①主库目标 ptr_eq 回落
+/// 分支零改动——CALL（持附加闸门）行中与空场两态，main2 auto-commit 路由写
+/// **主库表**均成功（不取附加闸门、不受其影响）；同句柄显式事务持主库闸门
+/// 时 auto-commit 主库写零预算 `DatabaseLocked` 由 002
+/// `auto_commit_write_times_out_while_tx_holds_gate` 既有用例锁定（本 Cycle
+/// 零断言变化）。②InsertSelect 归一递归——`INSERT INTO o.u SELECT ...`
+/// 路由形态空场执行成功、终值正确（目标闸门单次获取；若存在双取自锁即零
+/// 预算显形 `DatabaseLocked`）。
+#[tokio::test]
+async fn main_target_routed_write_and_insert_select_recursion_unaffected() {
+    let (_dir, main1, main2, other, route1, route2) = shared_target_fixture().await;
+    exec_ok(&main2, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await;
+    exec_ok(&main2, "INSERT INTO t VALUES (7, 70)").await;
+
+    // ① 持闸门者行中（CALL 控点持附加闸门）：主库目标路由写成功。
+    let landed = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let landed_for_test = landed.clone();
+    let release_for_test = release.clone();
+    let hold_handler: OperationHandler =
+        Arc::new(move |ctx: OperationContext, args: Vec<Value>| {
+            let landed = landed.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                ctx.write_row("o.u", vec![args[0].clone(), args[1].clone()])
+                    .await?;
+                landed.notify_one();
+                release.notified().await;
+                Ok(())
+            })
+        });
+    main1
+        .register_operation("gate_hold", 2, hold_handler)
+        .expect("register");
+    let (call_plan, call_routed) = routed_plan(&main1, &route1, "CALL gate_hold(1, 10)").await;
+    let caller = main1.clone();
+    let call_task =
+        tokio::spawn(async move { execute_stage_routed(&caller, call_plan, &call_routed).await });
+    landed_for_test.notified().await;
+
+    let (plan, routed) = routed_plan(&main2, &route2, "INSERT INTO t VALUES (8, 80)").await;
+    match execute_stage_routed(&main2, plan, &routed).await {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 1),
+        other_outcome => panic!(
+            "main-target routed DML must be unaffected by the attached gate: {other_outcome:?}"
+        ),
+    }
+
+    // 放行 CALL 收口，附加闸门释放。
+    release_for_test.notify_one();
+    let call_outcome = call_task
+        .await
+        .expect("call task must finish after release")
+        .expect("CALL must commit after release");
+    assert_eq!(call_outcome, SqlOutcome::AffectedRows(1));
+
+    // ② InsertSelect 归一递归：附加目标空场单次获取（GREEN 面）。
+    let (plan, routed) = routed_plan(&main2, &route2, "INSERT INTO o.u SELECT id, n FROM t").await;
+    match execute_stage_routed(&main2, plan, &routed).await {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 2),
+        other_outcome => {
+            panic!("routed INSERT SELECT must take the target gate exactly once: {other_outcome:?}")
+        }
+    }
+    assert_eq!(
+        attached_rows(&other, "SELECT id, n FROM u ORDER BY id").await,
+        vec![(1, 10), (7, 70), (8, 80)],
+        "CALL row and normalized INSERT SELECT rows must all land"
+    );
+
+    // ① 空场（闸门全释放）主库目标路由写再成功。
+    let (plan, routed) = routed_plan(&main2, &route2, "INSERT INTO t VALUES (9, 90)").await;
+    match execute_stage_routed(&main2, plan, &routed).await {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 1),
+        other_outcome => {
+            panic!("main-target routed DML must run in the empty field: {other_outcome:?}")
+        }
+    }
+
+    close_and_release(main1).await;
+    close_and_release(main2).await;
+    close_and_release_arc(other).await;
+}

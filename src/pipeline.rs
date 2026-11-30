@@ -758,6 +758,30 @@ async fn execute_stage_routed_gated(
                 });
             }
 
+            // MS62 Iter006（T14/D14，ISS59）：附加目标写闸门——路由 DML 命中
+            // 附加目标时在目标库自身闸门上预算等待取得（排队 + busy-timeout
+            // 预算，超预算 `DatabaseLocked` 族经既有语句错误漏斗），语句级作
+            // 用域持至本语句事务终结（auto-commit 语句即完整事务，与叶主库
+            // 闸门纪律同源；叶 `:504` 持有的是主库闸门，本点持有目标库闸门，
+            // 锁序「自身主库闸门 → 参与库闸门」单向不变）。主库目标零改动：
+            // 回落分支即同一 `Database`，叶已持其闸门，tokio Mutex 非重入，
+            // 无条件获取将自锁。不进持有注册表（D14 裁定）：注册表服务跨语
+            // 句事务，本路径事务生灭于单语句且两条 abort 直连路径不经
+            // `Database::rollback` 释放单点——guard 随臂作用域终结释放（臂内
+            // 全部终结路径之后），语句 future 被放弃时随析构释放、零残闸。
+            // 次序强制：回收（上）→ 闸门 → begin（下）——被放弃语句的残闸
+            // 先自愈再排队；闸门失败返回时无已开启事务残留。
+            //
+            // 同一性判定用 `std::ptr::eq`：`routed_db` 返回 `&Database`（未
+            // 命中路由即原样返回 `database` 引用），地址相等 ⇔ 主库回落分支，
+            // 与 `Arc::ptr_eq` 语义逐点等价（附带目标经 `Arc` 解引用取
+            // `&Database`，同一堆分配同址）。
+            let _target_write_gate = if !std::ptr::eq(target_db, database) {
+                Some(target_db.acquire_write_gate().await?)
+            } else {
+                None
+            };
+
             // DML must run inside a real transaction (MS06-T01 spec) — the
             // transaction, buffer pool and WAL all belong to the target db.
             let tx = target_db.transaction_manager.begin().await;
