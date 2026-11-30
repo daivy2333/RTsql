@@ -231,6 +231,16 @@ Eight meta commands are available. They are not SQL, need no `;`, and one line i
 - **Encrypted databases:** pass `--key`, `--password-file`, or `RTSQL_KEY` as usual. A valid derived-key cache for the same canonical path also opens the database, and a wrong password still fails with exit code `5`.
 - **Main command only:** combining `--readonly` with a lifecycle or analysis subcommand is a usage error (exit code `2`) — those commands keep their read-write open.
 
+### Single-writer sessions
+
+Within one open database — including `Database` clones of the same open in library use — write statements serialize on an in-process write gate, so concurrent writers observe a deterministic single-writer contract:
+
+- **Explicit transactions hold the gate to termination:** the first write statement of an explicit transaction takes the write gate and holds it until the transaction commits or rolls back; later write statements of the same transaction re-enter without re-taking. `BEGIN` and read statements are not gated, and a statement that fails does not terminate the transaction.
+- **Second writer queues, then times out:** another write transaction's first write statement waits at the gate inside the same busy-timeout budget — `--busy-timeout <ms>` / `RTSQL_BUSY_TIMEOUT` / `Database::open_with_lock_wait` (default 5000 ms; `0` is an immediate in-process decision). When the holder terminates within the budget, the queued writer proceeds and both transactions' effects land in order (first committer's update is never lost). When the budget is exhausted, the statement fails with the `database is locked` error as a statement-level failure (exit code `3`), leaving the transaction active so it can retry after the holder terminates.
+- **Auto-commit writes are the same shape:** an auto-commit write statement is its own complete transaction — it takes the gate for the statement's duration and releases it when the statement returns.
+- **Cross-file transactions:** a routed write statement — one whose target table resolves to an attached database — also takes that file's gate under the participant transaction's id, and commit / rollback release the gate in every member file (primary and participants alike). Writes issued inside a registered operation handler reach attached files without taking that file's gate; they are covered only by the `CALL` statement's hold on the primary gate.
+- **Cross-process contention is unchanged:** another process still meets the advisory file lock at open time — `database is locked` with exit code `4` after the busy-timeout budget. The in-process gate reuses the same budget channel and the same error family; no new exit-code category is introduced.
+
 ### In-memory databases
 
 `rtsql :memory: <sql>` runs the whole session in memory. The full SQL surface is available, including DDL, transactions, and `ATTACH`, and no file is created: there is no `.db`, `.wal`, or `.checkpoint` companion, `close()` and `checkpoint()` do nothing, and the data is discarded when the process exits.

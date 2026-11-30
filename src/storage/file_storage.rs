@@ -105,7 +105,9 @@ fn read_only_violation(op: &str) -> StorageError {
 /// 策略的一部分）；`DEFAULT_LOCK_WAIT` 是 busy-timeout 通道的默认预算
 /// （proposal 默认假设 1）。
 const LOCK_VISIBILITY_FLOOR: Duration = Duration::from_millis(8);
-const DEFAULT_LOCK_WAIT: Duration = Duration::from_millis(5000);
+/// MS62 T9：改为 `pub(crate)`——`Database` 打开时把解析后的预算存入
+/// `lock_wait_budget` 字段，进程内写闸门等待与文件锁等待共用同一通道。
+pub(crate) const DEFAULT_LOCK_WAIT: Duration = Duration::from_millis(5000);
 
 /// MS33 Iteration 001（T2.1）：受控 I/O 失败注入点。armed 值由同型注入点
 /// 消费——数据页写入与 WAL fsync 各自独立判定，互不干扰。

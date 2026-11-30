@@ -40,6 +40,9 @@ pub use error::{Result, StorageError};
 pub use file_header::{FileHeader, FLAG_ENCRYPTED, FORMAT_VERSION, HEADER_SIZE, KNOWN_FLAGS_MASK};
 #[cfg(feature = "crypto")]
 pub(crate) use file_storage::DerivedOpenError;
+/// MS62 T9（Iteration 002）：busy-timeout 通道默认预算单源——进程内写闸门
+/// 等待与文件锁等待共用。
+pub(crate) use file_storage::DEFAULT_LOCK_WAIT;
 pub(crate) use file_storage::{consume_io_failpoint, IoFailPointSlot};
 pub use file_storage::{FileStorage, IoFailPoint};
 pub use memory_storage::MemoryStorage;

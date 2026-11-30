@@ -353,6 +353,20 @@ pub struct Database {
     /// 路径的 commit 侧与 `backup_to` 同序获取，无反向获取点。克隆共享
     /// 同一 `Arc`（`schema_version` 先例——同一次打开）。
     pub(crate) write_gate: Arc<tokio::sync::Mutex<()>>,
+    /// MS62 T9（Iteration 002）：写闸门等待预算——打开时从 `lock_wait`
+    /// 解析（`None` → `DEFAULT_LOCK_WAIT` 5000ms；`Some(0)` = 进程内即时
+    /// 判定，不适用文件锁的 8ms 可见性下限）。open 一次定型，克隆共享
+    /// 同值，运行期只读。经既有 `--busy-timeout` / `RTSQL_BUSY_TIMEOUT`
+    /// 通道自动覆盖 CLI。
+    lock_wait_budget: Duration,
+    /// MS62 T9（Iteration 002）：显式事务写闸门持有注册表——事务 id →
+    /// 持有的写闸门 guard。显式事务首个写形状语句取得并登记（持至事务
+    /// 终结），`commit` / `rollback` 终结时取出释放（guard drop 语义）；
+    /// 成功与失败路径同施（`commit_dispatch` / `rollback` 入口单点）。
+    /// 会话内内存（`in_tx_participants` 同型：不落盘、不跨会话），克隆
+    /// 句柄共享同一 `Arc`。附加库参与事务登记在该库自身实例的注册表
+    /// （键 = 该库内参与事务 id），组路径释放遍历 roster 全员。
+    in_tx_write_guards: Arc<Mutex<HashMap<u64, tokio::sync::OwnedMutexGuard<()>>>>,
     /// 打开时从页加密器复制的 32 字节。明文库和 `:memory:` 是 `None`。
     #[cfg(feature = "crypto")]
     encryption_key: Option<[u8; 32]>,
@@ -670,7 +684,7 @@ impl Database {
             ),
             OpenMode::Memory => None,
         };
-        Self::assemble(mode, path, isolation, file_storage, io_failpoint).await
+        Self::assemble(mode, path, isolation, file_storage, io_failpoint, lock_wait).await
     }
 
     /// 用已经派生的 32 字节和期望的盐做读写打开。不改公开口令签名。
@@ -698,6 +712,7 @@ impl Database {
             isolation,
             Some(storage),
             io_failpoint,
+            lock_wait,
         )
         .await
         .map_err(DerivedOpenError::Storage)
@@ -727,6 +742,7 @@ impl Database {
             IsolationLevel::RepeatableRead,
             Some(storage),
             io_failpoint,
+            lock_wait,
         )
         .await
         .map_err(DerivedOpenError::Storage)
@@ -738,6 +754,9 @@ impl Database {
         isolation: IsolationLevel,
         file_storage: Option<FileStorage>,
         io_failpoint: IoFailPointSlot,
+        // MS62 T9（Iteration 002）：打开家族全部构造臂同链穿线（`open_internal`
+        // 与两个 crypto 派生臂）——`None` → `DEFAULT_LOCK_WAIT`。
+        lock_wait: Option<Duration>,
     ) -> Result<Self> {
         #[cfg(feature = "crypto")]
         let wal_cipher = file_storage.as_ref().and_then(FileStorage::page_cipher);
@@ -952,6 +971,8 @@ impl Database {
             diagnostics: Arc::new(crate::diagnostics::Diagnostics::new()),
             session_stats: Arc::new(SessionStats::default()),
             write_gate: Arc::new(tokio::sync::Mutex::new(())),
+            lock_wait_budget: lock_wait.unwrap_or(crate::storage::DEFAULT_LOCK_WAIT),
+            in_tx_write_guards: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "crypto")]
             encryption_key,
         })
@@ -1107,8 +1128,15 @@ impl Database {
     /// 提交分流（MS60 Iter003，T9）：注册表取出（清册点）非空 → 组提交路径；
     /// 空 → 既有单文件路径逐字节不变（`transaction_manager.commit` +
     /// `maybe_auto_checkpoint` 顺序合同原样）。
+    ///
+    /// MS62 Iteration 002（T9）：终结释放单点——取出清册后先释放主库与
+    /// 全员写闸门 guard（若有），再进入提交路径（含既有 session_gate
+    /// 等待）——锁序 `write_gate → session_gate` 保持唯一；成功与失败
+    /// 路径同施（释放先于任何可失败操作）。无守卫事务（只读显式事务）
+    /// 查找即空、零行为差异。
     async fn commit_dispatch(&self, tx: Transaction) -> Result<()> {
         let participants = self.take_in_tx_participants(tx.id());
+        self.release_tx_write_guards_for(tx.id(), &participants);
         if participants.is_empty() {
             return match self.transaction_manager.commit(tx, &self.buffer_pool).await {
                 Ok(()) => self.maybe_auto_checkpoint().await,
@@ -1224,6 +1252,12 @@ impl Database {
         {
             return Ok(());
         }
+        // MS62 Iteration 002（T9 补齐）：经 in_tx 叶登记的写闸门 guard 随
+        // 回收释放——回收中止是 commit/rollback 之外的第三条事务终结路径，
+        // 终结释放纪律同施（释放不阻塞、不取锁，先于中止执行；中止失败
+        // 保留登记项重试时释放幂等无害）。经 auto-commit 直达执行器的
+        // 隐式事务不登记守卫，查找即空、零行为差异。
+        self.release_tx_write_gate(tx_id);
         // 解析该事务触及的表（与 `Database::rollback` 同源）。
         let version_tables = self.transaction_manager.tx_version_tables(tx_id).await;
         let mut tables: HashMap<String, Arc<TableMeta>> = HashMap::new();
@@ -1349,6 +1383,9 @@ impl Database {
         // 组回滚：参与文件逐个走既有中止路径（清册由取出完成）。中止次序
         // 参与者先、主库后——主库 abort 是既有尾部，错误面不变。
         let participants = self.take_in_tx_participants(tx_id);
+        // MS62 Iteration 002（T9）：终结释放单点（成功与失败路径同施）——
+        // 主库与全员写闸门 guard 先于中止路径释放（释放不阻塞、不取锁）。
+        self.release_tx_write_guards_for(tx_id, &participants);
         for participant in &participants {
             abort_member(&GroupMember {
                 db: participant.db.clone(),
@@ -1768,6 +1805,76 @@ impl Database {
             .unwrap()
             .remove(&main_tx_id)
             .unwrap_or_default()
+    }
+
+    // ------------------------------------------------------------------
+    // MS62 Iteration 002（T9）：写闸门守卫——预算等待 / 显式事务持有注册表
+    // ------------------------------------------------------------------
+
+    /// 写闸门预算等待：预算内取得返回 guard（`OwnedMutexGuard`——可存入
+    /// 持有注册表，随取出释放）；超预算 → `DatabaseLocked` 族点名
+    /// （`database is locked: <点名义>`，sqlstate None——经既有语句错误
+    /// 漏斗面，CLI 语句面 exit 3，退出码矩阵零新增）。`Some(0)` 语义 =
+    /// 进程内即时判定（timeout 0 包裹下，无竞争锁首次 poll 即就绪；有
+    /// 竞争即 Elapsed——不适用文件锁 8ms 可见性下限）。
+    pub(crate) async fn acquire_write_gate(
+        &self,
+    ) -> std::result::Result<tokio::sync::OwnedMutexGuard<()>, SqlError> {
+        match tokio::time::timeout(self.lock_wait_budget, self.write_gate.clone().lock_owned())
+            .await
+        {
+            Ok(guard) => Ok(guard),
+            Err(_) => {
+                let e = StorageError::DatabaseLocked(format!(
+                    "write gate held by another writer: {}",
+                    self.path.display()
+                ));
+                Err(SqlError {
+                    message: e.to_string(),
+                    sqlstate: None,
+                })
+            }
+        }
+    }
+
+    /// 本事务 id 是否已持有写闸门（显式事务后续写语句的防重入判定——
+    /// tokio Mutex 非重入，登记命中即直接进入）。
+    pub(crate) fn tx_write_gate_held(&self, tx_id: u64) -> bool {
+        self.in_tx_write_guards.lock().unwrap().contains_key(&tx_id)
+    }
+
+    /// 登记显式事务的写闸门 guard（幂等：已持有即丢弃新 guard——同事务
+    /// 并发首写的病态竞态兜底）。guard 存入注册表即脱离本语句作用域，
+    /// 持至事务终结释放。
+    pub(crate) fn register_tx_write_gate(
+        &self,
+        tx_id: u64,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        self.in_tx_write_guards
+            .lock()
+            .unwrap()
+            .entry(tx_id)
+            .or_insert(guard);
+    }
+
+    /// 终结释放：取出即释放（`OwnedMutexGuard` drop → tokio Mutex 解锁）。
+    /// `commit_dispatch` / `rollback` 入口单点调用（成功与失败路径同施）；
+    /// 组路径对 roster 全员各调其自身实例（各自 tx id）。
+    pub(crate) fn release_tx_write_gate(&self, tx_id: u64) {
+        let _released = self.in_tx_write_guards.lock().unwrap().remove(&tx_id);
+    }
+
+    /// 组/单路径共用的终结释放序：先主库（自身注册表、主事务 id），再
+    /// 参与者（各参与库注册表、各参与事务 id）。释放（guard drop）不阻塞、
+    /// 不取任何锁——先于提交等待 / 中止路径执行即保持锁序
+    /// `write_gate → session_gate` 唯一（commit 侧不持守卫进 session_gate
+    /// 等待）。
+    fn release_tx_write_guards_for(&self, tx_id: u64, participants: &[InTxParticipant]) {
+        self.release_tx_write_gate(tx_id);
+        for participant in participants {
+            participant.db.release_tx_write_gate(participant.tx_id);
+        }
     }
 
     /// MS33 Iteration 001（T2.1）：受控 I/O 失败开关——arm 一次后，主库下一
@@ -2414,6 +2521,76 @@ mod tests {
             .await
             .expect("backup must succeed once groups clear");
         assert_eq!(summary.table_rows.get("t"), Some(&0));
+        db.close().await.unwrap();
+    }
+
+    /// MS62 Iteration 002（T9 缺口补齐——回归）：经 in_tx 叶登记写闸门
+    /// guard 的事务走放弃回收路径（`abort_by_id`，不经过 commit/rollback
+    /// 释放点）时，guard 必须随回收释放——否则下一个写者按预算得到
+    /// `DatabaseLocked` 且永不自愈，既有放弃回收机制对写闸门不再完备。
+    /// 回收登记面与守卫注册表均为 `pub(crate)`（外部测试不可达），故落在
+    /// 箱内单测。
+    #[tokio::test]
+    async fn reclaim_releases_write_gate_of_abandoned_in_tx_leaf_tx() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_lock_wait(
+            &dir.path().join("t.db"),
+            IsolationLevel::RepeatableRead,
+            None,
+            Some(std::time::Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, n INT)")
+            .await
+            .unwrap();
+        db.execute_sql("INSERT INTO t VALUES (1, 0)").await.unwrap();
+
+        // 显式事务经 in_tx 叶写语句登记守卫（持至终结），随后放弃——不
+        // commit 也不 rollback；守卫析构登记把 tx id 记入回收登记表
+        // （语句 future 被放弃的同型现场）。
+        let tx = db.begin().await.unwrap();
+        let tx_id = tx.id();
+        db.execute_in_tx("UPDATE t SET n = n + 10", &tx)
+            .await
+            .unwrap();
+        assert!(
+            db.tx_write_gate_held(tx_id),
+            "in_tx leaf write must register the tx gate"
+        );
+        drop(tx);
+        drop(db.implicit_tx_guard(tx_id));
+
+        // 回收触发点：中止 tx + 释放写闸门 guard。
+        db.reclaim_abandoned_implicit_transactions().await.unwrap();
+        assert!(
+            !db.transaction_manager
+                .active_transactions()
+                .await
+                .contains(&tx_id),
+            "abandoned tx must be aborted by reclaim"
+        );
+        assert!(
+            !db.tx_write_gate_held(tx_id),
+            "reclaim must release the write gate guard of the abandoned tx"
+        );
+
+        // 行为证明：零预算下新写事务首写立即成功（任何残留守卫都会即时
+        // 失败）；被放弃 tx 的 +10 不落地，只有 +20。
+        let tx2 = db.begin().await.unwrap();
+        db.execute_in_tx("UPDATE t SET n = n + 20", &tx2)
+            .await
+            .expect("new writer must acquire the gate immediately after reclaim");
+        db.commit(tx2).await.unwrap();
+        match db
+            .execute_sql("SELECT n FROM t WHERE id = 1")
+            .await
+            .unwrap()
+        {
+            SqlOutcome::Rows { rows, .. } => assert_eq!(rows[0][0], Value::Int(20)),
+            other => panic!("expected rows, got {other:?}"),
+        }
+
         db.close().await.unwrap();
     }
 }

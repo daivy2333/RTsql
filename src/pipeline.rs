@@ -496,8 +496,13 @@ async fn execute_stage_routed_gated(
     // 持锁期间写语句在入口等待、不产生脏页（S5）；锁序 write_gate →
     // session_gate 与 `backup_to` 一致（窗口内在途语句先提交，S6 无死锁）。
     // 读计划与 `open_rows`（`prepare_cursor_plan`）不取闸门。
+    //
+    // MS62 T9（Iteration 002）：取得改预算等待（打开时 `lock_wait` 存入
+    // `lock_wait_budget`；`None` → 5000ms 默认、`Some(0)` 即时判定）——
+    // auto-commit 每语句即完整事务，持至语句完成（语义同型）；超预算
+    // `DatabaseLocked` 族点名（既有语句错误漏斗，CLI 语句面 exit 3）。
     let _write_gate = if policy == WriteGatePolicy::Acquire && write_plan_kind(&plan).is_some() {
-        Some(database.write_gate.lock().await)
+        Some(database.acquire_write_gate().await?)
     } else {
         None
     };
@@ -1501,11 +1506,19 @@ async fn execute_stage_in_tx_routed_gated(
     }
     // MS62 T5：写闸门（与 `execute_stage_routed_gated` 同点同理由——两叶
     // 入口各挂一次；写形状持至本语句执行完成，读计划不取）。
-    let _write_gate = if policy == WriteGatePolicy::Acquire && write_plan_kind(&plan).is_some() {
-        Some(database.write_gate.lock().await)
-    } else {
-        None
-    };
+    //
+    // MS62 T9（Iteration 002）：显式事务写形状语句改守卫语义——首个写形状
+    // 语句预算等待取得闸门 guard 后登记进持有注册表（脱离语句作用域，持
+    // 至事务终结：`commit_dispatch` / `rollback` 入口单点释放）；本事务
+    // 后续写语句登记命中即直接进入（防重入，`Held` 同型）；取得超预算 →
+    // `DatabaseLocked` 族点名（语句级失败不中止事务——重试即再走预算等待）。
+    if policy == WriteGatePolicy::Acquire
+        && write_plan_kind(&plan).is_some()
+        && !database.tx_write_gate_held(tx_id)
+    {
+        let guard = database.acquire_write_gate().await?;
+        database.register_tx_write_gate(tx_id, guard);
+    }
     // MS60 Iter003（T8）：附加写目标 → 参与事务开启点（原 0A000 拒绝面随
     // R3 行为变更解除）。写目标命中路由即在该文件开启本逻辑事务的参与事务
     // （每逻辑事务每文件一个：已登记即复用同一参与 tx id，跨语句存活）；
@@ -1513,13 +1526,30 @@ async fn execute_stage_in_tx_routed_gated(
     // 登记解析参与快照）。语句失败不中止参与事务（镜像主库语句级失败语义
     // ——`explicit_tx_survives_failed_statement` 合同）；只读拒绝（上）仍
     // 先于本点。
-    let attached_participant_tx: Option<u64> = match dml_write_target(&plan) {
+    //
+    // MS62 T9（Iteration 002）：附加写目标另在参与库自身闸门上预算等待取得
+    // 并登记进参与库注册表（键 = 参与事务 id，持至事务终结；组路径释放遍历
+    // roster 全员——漏释放任一成员 = 实质缺陷，跨文件用例锁定）。锁序主库
+    // → 参与库全局一致（同语句先主库叶、后参与库）。幂等：同事务后续附加
+    // 写语句登记命中即直接进入。
+    let attached_participant: Option<(Arc<Database>, u64)> = match dml_write_target(&plan) {
         Some(target) => match routed.get(target) {
-            Some(entry) => Some(open_or_reuse_participant(database, tx_id, entry).await),
+            Some(entry) => {
+                let participant_tx_id = open_or_reuse_participant(database, tx_id, entry).await;
+                Some((entry.db.clone(), participant_tx_id))
+            }
             None => None,
         },
         None => None,
     };
+    if let Some((participant_db, participant_tx_id)) = &attached_participant {
+        if !participant_db.tx_write_gate_held(*participant_tx_id) {
+            let guard = participant_db.acquire_write_gate().await?;
+            participant_db.register_tx_write_gate(*participant_tx_id, guard);
+        }
+    }
+    let attached_participant_tx =
+        attached_participant.map(|(_, participant_tx_id)| participant_tx_id);
     // MS32 Iter003（design D4）：语句级预算（与 `execute_stage_routed` 同点
     // 构造——两叶子覆盖全部执行入口）。
     let budget: SharedBudget = Arc::new(QueryBudget::new(database.query_memory_limit()));

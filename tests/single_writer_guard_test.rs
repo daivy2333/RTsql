@@ -1,0 +1,430 @@
+//! MS62 Iteration 002 / Cycle 000（change
+//! ms62-quiesced-backup-and-single-writer-guard）：单写者守卫复现与形态裁定
+//! （R9/R10；T8 观测先行，T9 按 T8 实测择 Branch A/B）。
+
+use std::path::PathBuf;
+
+use tempfile::TempDir;
+
+use rtsql::database::Database;
+use rtsql::result::SqlOutcome;
+use rtsql::Value;
+
+fn db_path(dir: &TempDir) -> PathBuf {
+    dir.path().join("src.db")
+}
+
+async fn close_and_release(db: Database) {
+    db.close()
+        .await
+        .unwrap_or_else(|e| panic!("close failed: {e}"));
+    drop(db);
+}
+
+async fn exec_ok(db: &Database, sql: &str) {
+    db.execute_sql(sql)
+        .await
+        .unwrap_or_else(|e| panic!("statement failed: {sql:?} -> {e}"));
+}
+
+/// 读单行单列 INT 值（auto-commit）。
+async fn scalar_int(db: &Database, sql: &str) -> i64 {
+    match db.execute_sql(sql).await {
+        Ok(SqlOutcome::Rows { rows, .. }) => match rows[0][0] {
+            Value::Int(n) => n,
+            ref other => panic!("{sql:?}: expected Int, got {other:?}"),
+        },
+        Ok(other) => panic!("{sql:?}: expected rows, got {other:?}"),
+        Err(e) => panic!("{sql:?}: {e}"),
+    }
+}
+
+/// 显式事务内读单行单列 INT 值（读己之写 / 快照读见证点）。
+async fn scalar_int_in_tx(db: &Database, sql: &str, tx: &rtsql::transaction::Transaction) -> i64 {
+    match db.execute_in_tx(sql, tx).await {
+        Ok(SqlOutcome::Rows { rows, .. }) => match rows[0][0] {
+            Value::Int(n) => n,
+            ref other => panic!("{sql:?}: expected Int, got {other:?}"),
+        },
+        Ok(other) => panic!("{sql:?}: expected rows, got {other:?}"),
+        Err(e) => panic!("{sql:?}: {e}"),
+    }
+}
+
+/// T8（A14）→ T9（A12）计划内更新（守卫按新合同承接观测序）：同句柄并发
+/// 显式写事务在守卫下的确定性合同——并发 begin 立即成功、首写持闸门至
+/// 终结、先提交者效果全量落地、后者在其终结后继续（串行等价）。
+///
+/// 序（无时序断言，全 await 链）：tx1 begin → tx2 begin → tx1 同行 UPDATE
+/// （守卫登记，持至终结）→ commit tx1（终结释放）→ tx2 同行 UPDATE（闸门
+/// 已释、预算内直接取得）→ commit tx2 → 全新 auto-commit 读终值。
+///
+/// 原始见证（守卫落地前现状，全文记录于本 Cycle Act Response；接手执行
+/// 以临时克隆在 7c19f46 复测确认）：两个 begin / 两条 UPDATE / 两个 commit
+/// 全部成功、无任何闸门与冲突检测；tx2 的同行 UPDATE 读取了 tx1 **未提交**
+/// 版本（索引重指向的链头字节读，无提交态过滤）——终值 20 = 双增量（脏读
+/// 累积），非丢失更新（单增量 10）、亦非串行化拒绝。实测与 design D8 预判
+/// 形态不符（预判：终值 10），但「无互斥、需守卫」结论成立 → Branch A。
+/// 守卫后同一 scripted 序（tx2 UPDATE 先于 commit tx1 await）中 tx2 的
+/// UPDATE 会预算等待直至超时 `DatabaseLocked`——排队正面与超时面由守卫
+/// 测试组（`second_write_tx_queues_until_first_commits` /
+/// `second_write_tx_times_out_to_database_locked`）承接；本测试改为守卫
+/// 语义序（T9 Required behavior 5 声明的更新点）。
+#[tokio::test]
+async fn concurrent_begin_write_observation() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    exec_ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await;
+    exec_ok(&db, "INSERT INTO t VALUES (1, 0)").await;
+
+    let tx1 = db.begin().await.unwrap();
+    let tx2 = db.begin().await.unwrap();
+
+    // 并发 begin：守卫不互斥 begin（只互斥写语句），两者立即成功。
+    let tx1_update = db.execute_in_tx("UPDATE t SET n = n + 10", &tx1).await;
+    assert!(
+        tx1_update.is_ok(),
+        "tx1 (first writer) update must succeed and take the gate: {tx1_update:?}"
+    );
+
+    // tx1 终结释放闸门；tx2 的写语句此后预算内直接取得（排队正面的
+    // 无竞争形态）。
+    db.commit(tx1).await.expect("tx1 commit must succeed");
+    let tx2_update = db.execute_in_tx("UPDATE t SET n = n + 10", &tx2).await;
+    assert!(
+        tx2_update.is_ok(),
+        "tx2 update must succeed after tx1 commit released the gate: {tx2_update:?}"
+    );
+    // tx2 读回（读己之写）：tx2 的 UPDATE 在 tx1 终结释放后执行——读到
+    // 已提交链头 10 并写入 20；读回 = 自身写后值 20（串行等价；序差异
+    // 的等待见证由守卫测试组 oneshot 通道承载——顺序 await 下脏读与
+    // 串行读数值重合，可观测差异是「未终结前写语句不返回」）。
+    let tx2_read = scalar_int_in_tx(&db, "SELECT n FROM t WHERE id = 1", &tx2).await;
+    assert_eq!(
+        tx2_read, 20,
+        "tx2 accumulates on tx1's committed effect (serial-equivalent)"
+    );
+
+    // 两个 commit 都成功：先提交者更新不再被覆盖（S19 正面）。
+    let commit2 = db.commit(tx2).await;
+    assert!(commit2.is_ok(), "tx2 commit must succeed: {commit2:?}");
+
+    // 全新 auto-commit 读终值：两事务效果按序全量落地（10 + 10 串行等价）。
+    let final_n = scalar_int(&db, "SELECT n FROM t WHERE id = 1").await;
+    assert_eq!(
+        final_n, 20,
+        "final value must carry both effects in order; tx2 in-tx read = {tx2_read}"
+    );
+
+    close_and_release(db).await;
+}
+
+// ---------------------------------------------------------------------------
+// T9（Branch A，A12）：写闸门守卫——排队 / 超时 / 预算 / 释放面
+// ---------------------------------------------------------------------------
+
+use std::time::Duration;
+
+use rtsql::transaction::IsolationLevel;
+
+/// 打开（预算 Some(0) = 进程内即时判定）。
+async fn open_zero_budget(dir: &TempDir) -> Database {
+    Database::open_with_lock_wait(
+        &db_path(dir),
+        IsolationLevel::RepeatableRead,
+        None,
+        Some(Duration::ZERO),
+    )
+    .await
+    .unwrap()
+}
+
+/// 单行种子表。
+async fn seed_one_row(db: &Database) {
+    exec_ok(db, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await;
+    exec_ok(db, "INSERT INTO t VALUES (1, 0)").await;
+}
+
+/// T9 先行测试 1（A12 超时臂；RED：当前实现第二写事务首写语句返回 Ok）：
+/// 预算 `Some(0)` 下，tx1 首写持闸门至终结，tx2 首写语句即时判定 →
+/// `DatabaseLocked` 族点名（`database is locked: ` 文案；语句级失败不中止
+/// 事务）。tx1 commit 释放后 tx2 重试即成功——单文件提交臂释放面。
+#[tokio::test]
+async fn second_write_tx_times_out_to_database_locked() {
+    let dir = TempDir::new().unwrap();
+    let db = open_zero_budget(&dir).await;
+    seed_one_row(&db).await;
+
+    let tx1 = db.begin().await.unwrap();
+    db.execute_in_tx("UPDATE t SET n = n + 10", &tx1)
+        .await
+        .expect("tx1 first write must succeed (gate free)");
+
+    let tx2 = db.begin().await.unwrap();
+    let tx2_first = db.execute_in_tx("UPDATE t SET n = n + 20", &tx2).await;
+    let err = tx2_first.expect_err("tx2 first write must time out to DatabaseLocked under Some(0)");
+    assert!(
+        err.message.contains("database is locked"),
+        "timeout must name the DatabaseLocked family, got: {err:?}"
+    );
+
+    // 语句级失败不中止事务：tx1 commit 释放闸门后 tx2 原事务重试成功。
+    db.commit(tx1).await.expect("tx1 commit");
+    db.execute_in_tx("UPDATE t SET n = n + 20", &tx2)
+        .await
+        .expect("tx2 retry must succeed after tx1 commit released the gate");
+    db.commit(tx2).await.expect("tx2 commit");
+
+    // 排队语义（超时后重试形态）：tx2 的重试在 tx1 提交后执行——终值累积。
+    assert_eq!(
+        scalar_int(&db, "SELECT n FROM t WHERE id = 1").await,
+        30,
+        "tx1 (+10) then tx2 (+20) must both land in order after retry"
+    );
+
+    close_and_release(db).await;
+}
+
+/// T9 先行测试 2（A12 排队臂，时序敏感类固定重复 20 次取结果；RED：当前
+/// 实现 tx2 写语句先于 commit 完成即返回）：默认预算（None → 5000ms）下，
+/// tx1 首写持闸门；tx2 首写在闸门排队——tx1 commit 前 tx2 的写语句不得
+/// 返回（oneshot 标记在 commit 前为空）；commit 后 tx2 完成、两事务效果按
+/// 序全量落地（终值 30）。
+#[tokio::test]
+async fn second_write_tx_queues_until_first_commits() {
+    for round in 0..20 {
+        queue_round(round).await;
+    }
+}
+
+async fn queue_round(round: usize) {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    seed_one_row(&db).await;
+
+    let tx1 = db.begin().await.unwrap();
+    db.execute_in_tx("UPDATE t SET n = n + 10", &tx1)
+        .await
+        .expect("tx1 first write must succeed");
+
+    // 同句柄克隆（同一次 open——闸门与注册表 Arc 共享）。
+    let db2 = db.clone();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let tx2 = db2.begin().await.unwrap();
+        let update = db2.execute_in_tx("UPDATE t SET n = n + 20", &tx2).await;
+        let commit = db2.commit(tx2).await;
+        let _ = done_tx.send((update, commit));
+    });
+
+    // 给排队者到达闸门等待的窗口；此时 tx1 尚未 commit——标记必须为空
+    // （tx2 写语句未返回 = 排队证明；RED 态下该写语句立即完成，标记就绪）。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        done_rx.try_recv().is_err(),
+        "round {round}: tx2 write must still be queued before tx1 commits"
+    );
+
+    db.commit(tx1).await.expect("tx1 commit releases the gate");
+    let (update2, commit2) = done_rx
+        .await
+        .expect("tx2 task must complete after tx1 commit");
+    assert!(
+        update2.is_ok(),
+        "tx2 queued write must succeed within default budget: {update2:?}"
+    );
+    assert!(commit2.is_ok(), "tx2 commit must succeed: {commit2:?}");
+    task.await.expect("queue task");
+
+    // 两事务效果按序全量落地（S19 正面——先提交者的更新不再被覆盖）。
+    assert_eq!(
+        scalar_int(&db, "SELECT n FROM t WHERE id = 1").await,
+        30,
+        "round {round}: both effects must land in order"
+    );
+
+    close_and_release(db).await;
+}
+
+/// T9（A12 auto-commit 同型臂）：tx 持闸门期间，auto-commit 写语句按同一
+/// 预算通道即时判定 → `DatabaseLocked` 族点名；rollback 释放后同一语句
+/// 成功——auto-commit 叶取闸门持至语句完成 + rollback 释放面。
+#[tokio::test]
+async fn auto_commit_write_times_out_while_tx_holds_gate() {
+    let dir = TempDir::new().unwrap();
+    let db = open_zero_budget(&dir).await;
+    seed_one_row(&db).await;
+
+    let tx1 = db.begin().await.unwrap();
+    db.execute_in_tx("UPDATE t SET n = n + 10", &tx1)
+        .await
+        .expect("tx1 first write must succeed");
+
+    let blocked = db
+        .execute_sql("INSERT INTO t VALUES (2, 5)")
+        .await
+        .expect_err("auto-commit write must time out while tx1 holds the gate");
+    assert!(
+        blocked.message.contains("database is locked"),
+        "auto-commit timeout must name the DatabaseLocked family, got: {blocked:?}"
+    );
+
+    db.rollback(tx1)
+        .await
+        .expect("tx1 rollback releases the gate");
+    db.execute_sql("INSERT INTO t VALUES (2, 5)")
+        .await
+        .expect("auto-commit write must succeed after rollback released the gate");
+    assert_eq!(
+        scalar_int(&db, "SELECT n FROM t WHERE id = 1").await,
+        0,
+        "rolled-back tx1 (+10) must not land"
+    );
+
+    close_and_release(db).await;
+}
+
+// ---------------------------------------------------------------------------
+// T9（Branch A）：组提交 / 组回滚的 roster 全员释放面（跨文件显式事务）
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rtsql::parser::parse_sql;
+use rtsql::pipeline::{execute_stage_in_tx_routed, plan_stage_routed, AttachRoute, RoutedTables};
+
+/// 计划期路由判定（先例 tests/group_tx_session_test.rs `routed_plan`）。
+async fn routed_plan(
+    main: &Database,
+    route: &AttachRoute,
+    sql: &str,
+) -> (rtsql::PhysicalPlan, RoutedTables) {
+    let stmts = parse_sql(sql).expect("parse routed sql");
+    let stmt = stmts.first().expect("one statement");
+    let mut routed = RoutedTables::new();
+    let plan = plan_stage_routed(main, sql, stmt, Some(route), &mut routed)
+        .await
+        .unwrap_or_else(|e| panic!("plan {sql}: {e}"));
+    (plan, routed)
+}
+
+/// 双库夹具：主库 t(id, n) + 附加库（Some(0) 打开）u(id, n)，route 键 "o"。
+async fn two_db_fixture() -> (TempDir, Database, Arc<Database>, AttachRoute) {
+    let dir = TempDir::new().unwrap();
+    let main = open_zero_budget(&dir).await;
+    // 附加库路径：与主库同目录不同名。
+    let other_path = dir.path().join("other.db");
+    let other = Database::open_with_lock_wait(
+        &other_path,
+        IsolationLevel::RepeatableRead,
+        None,
+        Some(Duration::ZERO),
+    )
+    .await
+    .unwrap();
+    exec_ok(&main, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await;
+    exec_ok(&main, "INSERT INTO t VALUES (1, 0)").await;
+    exec_ok(&other, "CREATE TABLE u (id INT PRIMARY KEY, n INT)").await;
+    exec_ok(&other, "INSERT INTO u VALUES (1, 0)").await;
+    let other = Arc::new(other);
+    let mut dbs = HashMap::new();
+    dbs.insert("o".to_string(), other.clone());
+    let route = AttachRoute::new(dbs);
+    (dir, main, other, route)
+}
+
+/// T9（roster 释放面——组提交；守卫前真空通过、守卫后承载证明）：显式事务
+/// 主库 + 附加库各写一次（参与库闸门按参与 tx id 登记进参与库注册表）→
+/// commit 组路径释放全员 → 新显式事务对两文件的首写即时判定成功
+/// （Some(0) 下任一成员漏释放即 DatabaseLocked）。
+#[tokio::test]
+async fn group_commit_releases_participant_gates() {
+    let (_dir, main, _other, route) = two_db_fixture().await;
+
+    let tx = main.begin().await.unwrap();
+    let (plan, routed) = routed_plan(&main, &route, "INSERT INTO t VALUES (2, 10)").await;
+    execute_stage_in_tx_routed(&main, plan, tx.id(), &routed)
+        .await
+        .expect("main write in tx");
+    let (plan, routed) = routed_plan(&main, &route, "INSERT INTO o.u VALUES (2, 20)").await;
+    execute_stage_in_tx_routed(&main, plan, tx.id(), &routed)
+        .await
+        .expect("attached write in tx (participant gate registered)");
+    main.commit(tx).await.expect("group commit");
+
+    // 全员释放证明：新显式事务对主库与附加库的首写即时判定成功。
+    let tx2 = main.begin().await.unwrap();
+    let (plan, routed) = routed_plan(&main, &route, "INSERT INTO t VALUES (3, 1)").await;
+    execute_stage_in_tx_routed(&main, plan, tx2.id(), &routed)
+        .await
+        .expect("primary gate must be released by group commit");
+    let (plan, routed) = routed_plan(&main, &route, "INSERT INTO o.u VALUES (3, 2)").await;
+    execute_stage_in_tx_routed(&main, plan, tx2.id(), &routed)
+        .await
+        .expect("participant gate must be released by group commit");
+    main.commit(tx2).await.expect("second group commit");
+
+    close_and_release(main).await;
+}
+
+/// T9（roster 释放面——组回滚；守卫前真空通过、守卫后承载证明）：显式事务
+/// 主库 + 附加库各写一次 → rollback（参与者中止路径）释放全员 → 新显式
+/// 事务对两文件的首写即时判定成功。
+#[tokio::test]
+async fn group_rollback_releases_participant_gates() {
+    let (_dir, main, _other, route) = two_db_fixture().await;
+
+    let tx = main.begin().await.unwrap();
+    let (plan, routed) = routed_plan(&main, &route, "INSERT INTO t VALUES (2, 10)").await;
+    execute_stage_in_tx_routed(&main, plan, tx.id(), &routed)
+        .await
+        .expect("main write in tx");
+    let (plan, routed) = routed_plan(&main, &route, "INSERT INTO o.u VALUES (2, 20)").await;
+    execute_stage_in_tx_routed(&main, plan, tx.id(), &routed)
+        .await
+        .expect("attached write in tx (participant gate registered)");
+    main.rollback(tx).await.expect("group rollback");
+
+    // 全员释放证明：新显式事务对主库与附加库的首写即时判定成功。
+    let tx2 = main.begin().await.unwrap();
+    let (plan, routed) = routed_plan(&main, &route, "INSERT INTO t VALUES (3, 1)").await;
+    execute_stage_in_tx_routed(&main, plan, tx2.id(), &routed)
+        .await
+        .expect("primary gate must be released by group rollback");
+    let (plan, routed) = routed_plan(&main, &route, "INSERT INTO o.u VALUES (3, 2)").await;
+    execute_stage_in_tx_routed(&main, plan, tx2.id(), &routed)
+        .await
+        .expect("participant gate must be released by group rollback");
+    main.commit(tx2).await.expect("commit after rollback round");
+
+    close_and_release(main).await;
+}
+
+/// T9（释放面不变量；守卫前真空通过、守卫后承载证明）：tx1 首写持闸门 →
+/// rollback → tx2 首写即时判定成功（Some(0) 下若未释放即 DatabaseLocked）。
+#[tokio::test]
+async fn rollback_releases_write_gate_for_next_writer() {
+    let dir = TempDir::new().unwrap();
+    let db = open_zero_budget(&dir).await;
+    seed_one_row(&db).await;
+
+    let tx1 = db.begin().await.unwrap();
+    db.execute_in_tx("UPDATE t SET n = n + 10", &tx1)
+        .await
+        .expect("tx1 first write must succeed");
+    db.rollback(tx1).await.expect("tx1 rollback");
+
+    let tx2 = db.begin().await.unwrap();
+    db.execute_in_tx("UPDATE t SET n = n + 20", &tx2)
+        .await
+        .expect("tx2 first write must succeed after rollback released the gate");
+    db.commit(tx2).await.expect("tx2 commit");
+    assert_eq!(
+        scalar_int(&db, "SELECT n FROM t WHERE id = 1").await,
+        20,
+        "only tx2's effect must land"
+    );
+
+    close_and_release(db).await;
+}
