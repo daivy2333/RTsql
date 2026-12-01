@@ -1,0 +1,180 @@
+# Iteration 000 / Cycle 000: 建表声明、持久化与 INSERT 执行闭环
+
+## Plan Context
+
+- Status: ready
+- Cycle Type: initial
+
+**Cycle Scope**
+
+- Change tasks: T1, T2, T3, T4
+- Inherited scope: MS63 Scope 全部（milestone `MS63-declarative-check-constraint.md`）；proposal.md 裁定 1–4 与附带语义决定；design.md D1–D8（D9–D12 属后继 Iteration）。
+- Excluded scope: UPDATE 求值门（T5/001）、INSERT SELECT 与 CALL write_row 装配（T6/001——本 Cycle 中这两处直构计划点显式 `checks: Vec::new()`，行为与现状相同）、ADD COLUMN 带 CHECK（T7/002）、渲染与 DROP 连带（T8/T9/003）、README 文档。
+
+**Objective**
+
+CREATE TABLE 接受列级与表级 CHECK 声明（含 `CONSTRAINT name`、自动命名、语法域点名拒绝、重复名拒绝、建表期编译验证），约束文本随 catalog 表行持久化并在重开后恢复；INSERT 与 UPSERT（插入臂 + DO UPDATE 臂）对全宽行求值约束——违反时整语句零副作用并报点名错误（约束名、表名、违反值）且 SQLSTATE 23514，UNKNOWN 满足；无 CHECK 表的可观察行为逐字节不变。
+
+**Investigation Facts**
+
+- Starting point: master b52871a（change 分支基点），工作区干净。变更前基线验证（本次实际运行，2026-12-01，全部 `--test-threads=1` 串行）：`planner_test` 113 passed、`alter_table_test` 16、`constraint_enforcement_test` 26、`schema_persistence_test` 8、`insert_column_list_test` 7、`subset_insert_test` 6、`update_expression_test` 14、`upsert_test` 33、`insert_select_test` 10、`cli_test` 162 passed + 2 ignored、`--lib` 566 passed + 1 ignored——合计 960 passed / 0 failed。
+- Current-State Evidence（全部为当前分支实读确认）:
+  - 三处 CHECK 点名拒绝: `src/parser/planner/ddl_dml.rs:1157`（`extract_column_constraints` 的 `ColumnOption::Check` 臂）、`:1501` 附近（`build_create_table` 的 `TableConstraint::Check` 臂）、`:1694`（ADD COLUMN 臂——002 翻转，本 Cycle 不动）。见证测试: `tests/planner_test.rs:838`（列级）、`:958`（表级，`CONSTRAINT chk` 形态）、`tests/alter_table_test.rs:186`（ADD COLUMN——002）。
+  - 建表计划臂: `build_create_table` 在 `ddl_dml.rs:1326`；列提取（`convert_data_type` + `extract_column_constraints`）与 `column_defs` 构建、重复列名拒绝、DEFAULT 校验、目录行容量预检（`catalog_column_row_fits` 先例）依次进行；表级 `constraints` 循环消费 `PRIMARY KEY`/`UNIQUE`（MS23）并拒绝 CHECK/FK/INDEX；`CreateTableNode { table_name, columns, primary_key, auto_increment_column }` 为返回计划。DDL 分派走 pipeline 专用分支（`src/pipeline.rs` plan_stage，`Statement::CreateTable` 臂）——`PlanBuilder::new()` **不注册表**（builder `self.tables` 为空），CHECK 编译前需把新表列名清单注册进 `self.tables`（builder 为语句级临时对象，无跨语句泄漏）。
+  - 表达式编译: `src/parser/planner/expression.rs:334` `build_expression(&self, table_name, &Expr) -> ExpressionRef`，列引用经 `self.tables.get(table_name)` 列名清单解析为 `ColumnExpression { column_name, column_index }`；占位符臂在 `Expr::Value(Placeholder)`——裸 `?` 未编号形态点名 ParseError、`$N` 编译为 `ParameterExpression`（CHECK 语法域 walker 必须在编译前拒绝全部占位符形态）；子查询等未支持形态落 catch-all `UnsupportedExpression("EXPRESSION")`（`:722` 附近）。WHERE 谓词编译同文件（`PredicateRef` 产物）。
+  - 求值内核: `src/executor/predicate.rs:47` `PredicateRef = Arc<dyn Predicate>`（`Send + Sync + Debug`）；`evaluate_ternary(&self, row: &[Value]) -> Ternary { True, False, Unknown }`；`ComparisonPredicate::evaluate_ternary`（`:108`）: NULL 操作数 → `Unknown`；Date/Timestamp、Decimal/Blob 跨变体比较 → `Err(ValueError::TypeMismatch)`；其余跨类型走 `Value::equals/gt/...` 布尔兜底。`fold`（行选择语义）把 Unknown 折为不匹配——CHECK 门**不得用 `evaluate`/`fold`**，直接消费 `evaluate_ternary` 三态。
+  - 建表执行器: `src/executor/create_table.rs:99` 调 `TableManager::create_table_with_constraints(&name, columns 五元组 (name, type, not_null, unique, default), &pk, explicit_primary_key, auto_increment)`。
+  - TableMeta 与持久化: `src/storage/data/table_manager.rs:409` `TableMeta`（columns/not_null/defaults/pk/unique_indexes/secondary_indexes/narrowing/auto_increment…）；`create_table_with_constraints` 在 `:1091`（dup 检查 → 数据页分配 → PK 索引 → UNIQUE 索引 → TableMeta 构建 → 写锁插入 → catalog 持久化）；`open_or_init` 在 `:915`（`scan_tables` → 逐表 `scan_columns`（按 `column_index` 排序、按 `column_count` 截断）→ `IndexManager::from_root` → TableMeta 重建）；直构 catalog 的单元测试先例在 `:3153` 起。
+  - catalog 表行序列化: `src/storage/catalog.rs:1292` `serialize_catalog_row` / `:1409` `deserialize_catalog_row`。现有尾段写序: `u16 name_len|name` 头 + 固定段 + `unique_roots` 节 + `secondary_indexes` 节 + kind 字节（View 携 `u16 sql_len|sql`）+ explicit_pk 字节 + [世代尾段（仅需要时）] + [自增标记（仅 true，1 字节行末）]。读链: 世代尾段 helper `read_secondary_generation_tail`（`:1516`）返回消费偏移；自增标记读法 = 世代尾段后剩余**恰 1 字节**读为标记（`:1608-1619`）。目录行原地更新函数先例（deserialize→mutate→serialize）: `update_unique_index_root`（`:659`）等。约束节按 design D5 插入世代尾段后、自增标记前；读取链三形态判定见 D5。
+  - 写路径门序: `InsertExecutor::next`（`src/executor/insert.rs:126` 起）逐行: 日期 coerce → FLOAT 升格 → decimal/blob coerce → AUTOINCREMENT 分配（`:160`）→ NOT NULL 门（`:174`）→ PK 键位门（`:187`）→ PK 重复预检 → UNIQUE 预检（`:215`）→ 一般类型门（`:238`）→ serialize+写。CHECK 门插在类型门之后、serialize 之前。`UpsertExecutor` 插入臂同形门序（`src/executor/upsert.rs:148` NOT NULL 同位）；DO UPDATE 臂赋值合并后 NOT NULL（`:426`）→ 键位/rekey 预检 → UNIQUE 碰撞预检 → 写（`old_values` 合并 `values`）。执行器返回 Err 时整语句由 pipeline DML 臂隐式事务回滚（批量 INSERT 部分行已写的行随之回滚——既有 NOT NULL 同面）。
+  - 计划节点: `src/executor/plan.rs:270` `InsertNode { table_name, columns, values, param_slots }`、`:343` `UpsertNode { table_name, values, param_slots, arbiter, action }`，均 `#[derive(Debug, Clone)]`。
+  - 元数据通道: `src/pipeline.rs:4520` `register_table_schema(builder, key, table_meta)`——schema 注入单点（register_table/pk_type/defaults/unique_columns/column_types 既有 set 系列先例），写臂与读臂共用；直构计划点: `write_row`（`pipeline.rs:2915`，CALL 写路径，直构 `InsertNode`）与 `normalize_insert_select`（INSERT SELECT 归一臂）——本 Cycle 显式 `checks: Vec::new()`，001 装配。
+  - 错误面: `src/storage/error.rs` 具名变体先例 `NullConstraintViolation { column }`（`:111`）；`src/pipeline.rs:2136` `storage_error_sqlstate`（现仅 `QueryMemoryExceeded → 53200`，其余 `None`）——CHECK 23514 映射在此单点追加；`executor_creation_error`（`:2146`）同 pattern。`PlanError::sqlstate()` 映射在 `src/parser/error.rs:153`（新变体 `CheckConstraintBroken` 需在此加映射 0A000）。CLI 渲染 `src/cli/mod.rs:75`。
+  - 视图先例（文本存法）: 视图定义以 `query.to_string()` 持久化（`ddl_dml.rs`）；用时 `crate::parser::ast::parse_sql` 重解析（`query.rs:1431`），失败 `PlanError::InvalidQuery` 点名视图（`:1434`）。
+- Code and Critical Path: SQL 文本 → `parse_stage` → `plan_stage`（DDL 分支: `build_create_table` 提取+编译验证 → `CreateTableNode`）→ `create_executor_from_plan` → `CreateTableExecutor` → `create_table_with_constraints`（TableMeta + catalog 表行尾段）→ 重开 `open_or_init`（尾段读回 TableMeta.checks）；写路径: `plan_stage` 默认臂（`register_table` → `register_table_schema` 注入 checks 文本）→ `build_insert`（编译 checks → `InsertNode`/`UpsertNode`）→ `InsertExecutor`/`UpsertExecutor` 求值门 → 违反 `CheckViolation` → `storage_error_sqlstate` 23514 → CLI/PG 渲染。状态所有权: checks 文本归 `TableMeta`（storage 层，纯数据）；编译产物只活在 plan 节点（M21 层向——storage 不得反向依赖 planning/execution）。
+
+**Implementation Guidance**
+
+1. 实施顺序 T1 → T2 → T3 → T4: T1 编译单元是 T2 提取臂的前提；T3 的 SQL 级持久化证明（重开恢复）依赖 T2 的声明接受；T4 最后闭合写路环（其重开测试即 T3 的端到端证明）。每任务完成后按 Gate 3 自检。
+2. `PlanError::CheckConstraintBroken` 与 `StorageError::CheckViolation` 的字段命名、`CompiledCheck` 结构内部形态、自动命名的消歧计数实现为非实质局部选择，Act 在 Task Definition 边界内自定。
+3. 语法域 walker 在编译前消费 sqlparser `Expr`（拒绝子查询三形态 `Subquery`/`Exists`/IN 子查询、函数名 `NOW`、占位符全部形态、限定列引用非目标表名）；限定列引用 `t.col` 且 `t == 目标表名` 时降为 `col` 后交编译面。
+4. 建表期编译验证发生在 `build_create_table` 内（builder `self.tables` 注册新表列清单后调用编译 helper）——编译失败即建表计划期点名拒绝，零副作用先于任何执行器动作。
+5. catalog 约束节读写遵循既有尾段模式：仅非空写出（无约束表字节面与 b52871a 逐字节一致）；读取对截断/损坏条目整节读空（不 reject 行）；单元测试覆盖 D5 列出的五行形态（旧行、新无约束行、新有约束行、各自含自增标记组合）。
+6. 求值门消费 `evaluate_ternary` 三态（不得经 `fold` 把 Unknown 折成拒绝或放行的二值）：`True` 继续、`Unknown` 满足、`False` → `CheckViolation`（detail = 引用列违反值渲染）、`Err` → `CheckViolation`（detail = 求值失败原因）。
+7. `write_row` 与 `normalize_insert_select` 直构计划点在本 Cycle 仅补显式空字段（编译器强制），不装配编译 checks——装配属 T6/001。
+
+**Task Definitions**
+
+### T1: planner CHECK 编译单元与错误变体
+
+- Requirement/Scenario: R7（S9 语法域拒绝）、R12（损坏文本路径的编译侧基础）
+- Depends on: None
+- Targets: `src/parser/planner/` 新增 CHECK 编译单元（模块文件与挂载点自定，模式同 planner 七模块）、`src/parser/error.rs`（`PlanError::CheckConstraintBroken(String)` 变体 + `sqlstate()` 0A000 映射）
+- Current behavior: 不存在编译单元；CHECK 表达式在 SQL 层只能到达三处 `UnsupportedConstraint("CHECK")` 拒绝；损坏文本无对应错误变体。
+- Required behavior: 存在 `compile` 形态入口——输入（表名、列清单 `Vec<(String, ColumnType)>`、约束名、表达式文本），输出 `CompiledCheck { name, referenced_columns: Vec<usize>, predicate: PredicateRef }`；文本先经 `crate::parser::ast::parse_sql` 以 `SELECT <expr>` 形态重解析（视图先例同源）取回 `Expr`，语法域 walker 拒绝后经 `build_expression` 编译；未知列名 → 既有 `ColumnNotFound`（42703）；语法域违规与损坏文本 → 点名错误（SQL 层不可达的损坏文本走 `CheckConstraintBroken`）。单元测试可不经 SQL 直呼该入口。
+- Preserve: `build_expression` 既有错误合同与全部臂行为不变（只新增调用方）；`PlanError` 既有变体与 `sqlstate()` 映射逐字节不变（只追加）。
+- Forbidden: 不改三处拒绝臂（T2 才翻转建表两处）；不改执行器与 storage。
+- First test: lib 单元测试（编译单元所在模块 `#[cfg(test)]` 或 planner_test）：`compile("t", [("age", Int)], "age > 0")` 返回 Ok 且谓词对 `(Int(5))` 行求值 True、对 `(Int(-1))` False、对 `(Null)` Unknown——**RED 形态 = 编译失败（单元不存在）**；坏文本用例（`SELECT (a IN (SELECT 1))` 文本、`NOW() > x`、`?`、`u.a > 0` 外表限定、未知列）各自点名错误。
+- GREEN condition: 上述单测全 GREEN；`cargo test --lib -- --test-threads=1` 既有 566 用例不回归。
+- Verification: `cargo test --lib -- --test-threads=1`（串行，M19 单目标约束）。
+- Stop when: 编译面无法在不改动 `build_expression` 既有行为的前提下复用（需改既有臂签名/语义）→ 返回 Plan。
+
+### T2: CREATE TABLE 声明臂与持久化透传
+
+- Requirement/Scenario: R1（S1/S5/S9/S15）、R4 前半（执行器→TableMeta 透传）
+- Depends on: T1
+- Targets: `src/parser/planner/ddl_dml.rs`（`extract_column_constraints` 列级臂 `:1157`、`build_create_table` 表级臂 `:1501` 改提取；建表期编译验证与命名）、`src/executor/plan.rs`（`CreateTableNode` 增 checks 文本清单）、`src/executor/create_table.rs`（透传）、`src/storage/data/table_manager.rs`（`create_table_with_constraints` 增 checks 参数 → `TableMeta.checks`）
+- Current behavior: 三个目标臂报 `UnsupportedConstraint("CHECK")`（0A000）；`CreateTableNode` 无约束字段；`TableMeta` 无 checks。
+- Required behavior: 列级 `CHECK (expr)` 与表级 `[CONSTRAINT name] CHECK (expr)` 提取为文本（`Expr::to_string()`，视图先例）；命名按 D1（用户名采纳；自动名 `<table>_<col>_check` / `<table>_check` 起底、`_2` 起消歧）；重复约束名计划期点名拒绝（S15）；每条建表期编译验证（T1 helper；失败点名拒绝零副作用）；`CreateTableExecutor` 把文本清单交 `create_table_with_constraints`，`TableMeta.checks` 承载（catalog 持久化在 T3，本任务内同会话内存面即可观察）。既有 `CONSTRAINT chk` 见证 SQL（`planner_test.rs:961`）建表成功且约束名为 `chk`。
+- Preserve: PK/UNIQUE/NOT NULL/DEFAULT/AUTOINCREMENT/方言项/GENERATED 既有臂与其错误面逐字节不变；`build_create_table` 其余校验次序不变（CHECK 提取不影响既有门的触发优先级）；无 CHECK 的建表语句计划与执行路径行为逐字节不变。
+- Forbidden: 不动 ADD COLUMN 臂（`:1694`，002 翻转）；不动 CTAS 表约束拒绝；不动 catalog 序列化（T3）；不为 CHECK 引入新的 SQLSTATE。
+- First test: `tests/planner_test.rs` 新增 `create_table_column_level_check_accepted`（`CREATE TABLE t (age INT CHECK (age > 0))` 返回 CreateTable 计划而非 `Unsupported constraint: CHECK`）——**RED**（当前被拒）；随后翻转既有见证 `planner_test.rs:838`、`:958` 为新合同（建表成功/约束名保留）。
+- GREEN condition: 新增与翻转的 planner_test 用例 GREEN；`cargo test --test planner_test -- --test-threads=1` 全 GREEN。
+- Verification: 同上；另加 lib 级用例（create_table_with_constraints 直呼或经 SQL）确认 `TableMeta.checks` 非空且文本往返等价。
+- Stop when: 建表期编译验证需要执行器期信息（表级行上下文超出列清单）才能完成 → 返回 Plan。
+
+### T3: catalog 约束节持久化与 open 重建
+
+- Requirement/Scenario: R4（S6 正常路径）、R11（缺段读空）
+- Depends on: T1（无编译依赖；SQL 级用例依赖 T2 的声明接受）
+- Targets: `src/storage/catalog.rs`（`CatalogRow.checks`、`serialize_catalog_row`/`deserialize_catalog_row` 约束节、目录表行约束节更新函数——T7/T9 复用）、`src/storage/data/table_manager.rs`（`create_table_with_constraints` 持久化约束节；`open_or_init` 重建 `TableMeta.checks`）
+- Current behavior: `CatalogRow` 无 checks 字段；表行尾段以世代尾段/自增标记结束。
+- Required behavior: 按 design D5——写序在世代尾段之后、自增标记之前，仅非空写出 `u32 count | count × (u16 name_len | name | u16 expr_len | expr_bytes)`；读链：世代尾段后剩余 ≥4 字节 → 约束节（条目解析失败整节读空），随后剩余恰 1 字节读自增标记，剩余恰 1 字节 → 旧自增标记，0 字节 → 两者皆无；`open_or_init` 把读回文本写入 `TableMeta.checks`；新增目录表行约束节更新函数（deserialize→mutate→serialize 先例形态）。五行形态往返互不歧义：旧行（无节无自增）、旧行+自增、新行无约束、新行有约束、新行有约束+自增。
+- Preserve: 无约束表的 catalog 行字节面与 b52871a 逐字节一致（序列化输出不变）；既有尾段（unique/sec/kind/explicit_pk/世代/自增）读写行为逐字节不变；`open_or_init` 对无约束行产出空 checks、行为不变。
+- Forbidden: 不做格式版本化/迁移（Non-goal：旧库文件兼容工程）；不改列行序列化；不动 checkpoint/WAL。
+- First test: `catalog.rs` 单元测试 `catalog_row_check_section_roundtrip`（构造含 checks 的 `CatalogRow` 序列化→反序列化等值 + 五形态歧义矩阵 + 无约束行字节面与旧行为一致断言）——**RED 形态 = 编译失败（字段不存在）**；`table_manager.rs` 单元测试 `open_or_init` 直构含约束 catalog 行后 `TableMeta.checks` 复原（直构先例 `:3153` 起）。
+- GREEN condition: 上述单测 GREEN；`cargo test --lib -- --test-threads=1` 全 GREEN。
+- Verification: 同上。
+- Stop when: 约束节与自增标记的读取链出现歧义形态（某一行布局两种读法皆成立）→ 返回 Plan（布局错误是接口语义问题）。
+
+### T4: 元数据通道、Insert/Upsert 求值门与错误面
+
+- Requirement/Scenario: R2（S3）、R3（S4）、R6 插入臂部分（S8/S8 插入臂）、R4 端到端（S6）、R11（S13 既有回归）
+- Depends on: T1, T2, T3
+- Targets: `src/pipeline.rs`（`register_table_schema` 增 checks 文本注入；`storage_error_sqlstate` 增 23514 映射；`write_row`/`normalize_insert_select` 直构点补显式空字段）、`src/parser/planner/ddl_dml.rs`（`build_insert` 含 UPSERT 声明流程：目标表 checks 编译装配进 `InsertNode`/`UpsertNode`）、`src/executor/plan.rs`（`InsertNode`/`UpsertNode` 增 checks 字段）、`src/executor/insert.rs`（类型门后、serialize 前求值门）、`src/executor/upsert.rs`（插入臂同位门 + DO UPDATE 合并行既有预检后、写前求值门；DO NOTHING 不求值）、`src/storage/error.rs`（`CheckViolation { table, constraint, detail }`）
+- Current behavior: 写路径无 CHECK 门；`storage_error_sqlstate` 仅 QueryMemoryExceeded 映射；错误面无 CHECK 变体。
+- Required behavior: 目标表有 checks 的 INSERT/UPSERT 语句在计划期装配编译产物（`CompiledCheck`），执行期每行（UPSERT DO UPDATE 为合并后全行）在既有门序之后、任何写入之前求值——`True`/`Unknown` 通过（UNKNOWN 满足），`False` → `CheckViolation`（message 点名约束名、表名与引用列违反值，如 `CHECK constraint 't_age_check' violated for table 't': age = -5`；具体文案形态自定但三要素必须齐备），`Err` → `CheckViolation`（detail 说明求值失败）；`storage_error_sqlstate` 对该变体返回 `23514`。违反经既有 DML 事务臂回滚整语句（零副作用）。目标表无 checks 时装配空清单、执行器跳过门（路径零开销、行为不变）。重开端到端：建表（带 CHECK）→ 关闭 → 重开 → INSERT 违反行被拒（约束从 catalog 恢复）。
+- Preserve: NOT NULL/键位/UNIQUE/类型门的存在位置、顺序与错误文本逐字节不变（CHECK 门在其后）；`UpsertExecutor` DO NOTHING 语义不变；无 CHECK 表的 INSERT/UPSERT 可观察行为逐字节不变（S13 既有回归面）；`storage_error_sqlstate` 既有映射不变（只追加）；`write_row`/`normalize_insert_select` 行为不变（空 checks）。
+- Forbidden: 不改 `storage_error_sqlstate` 既有分支；不给 NOT NULL 等既有错误补 SQLSTATE；不动 UpdateExecutor（T5/001）；不动 DELETE；不装配 `write_row`/`normalize_insert_select` 的编译 checks（T6/001）。
+- First test: `tests/constraint_enforcement_test.rs` 新增 `check_violation_insert_rejected_named`（lib Database：建表带 CHECK → INSERT 违反行 → 错误文本含约束名与违反值）——**RED**（当前建表即被拒，T2 后建表成功但插入不再拒绝则此测试仍 RED 直至本任务）；`check_null_operand_satisfies`（NULL 插入成功）。SQLSTATE 断言经 lib `SqlError`/Response sqlstate 通道或 CLI 渲染行尾 `[SQLSTATE 23514]`（入口形态与该文件既有用例同面）。
+- GREEN condition: constraint_enforcement_test 新增用例 + `check_constraint_survives_reopen`（schema_persistence_test，建表→关闭→重开→违反拒绝）GREEN；`upsert_test` 新增插入臂与 DO UPDATE 臂违反用例 GREEN；受影响回归目标全 GREEN。
+- Verification: `cargo test --test constraint_enforcement_test -- --test-threads=1`、`--test schema_persistence_test`、`--test upsert_test`、`--test subset_insert_test`、`--test insert_column_list_test`、`--lib`（全串行）；重开端到端用例走真实 open/close 通道（tempfile 库文件，同文件既有形态）。
+- Stop when: 求值门无法置于类型门之后而不改动既有门序语义（如类型门位置本身需移动）→ 返回 Plan；`PredicateRef` 无法进入 plan 节点（Debug/Clone/Send 约束不满足）→ 返回 Plan。
+
+**Invariants**
+
+- M21 层向：storage 只持有文本（`StoredCheck`/`Vec<StoredCheck>` 纯数据）；编译产物（`PredicateRef`）只活在 plan 节点；不新增跨层环边。
+- 公共规则 › 行为约束：不引入身份证明机制、判定层、Evidence 工具；验证走真实 SQL 入口。
+- 无 CHECK 表全部行为逐字节不变（含 catalog 字节面、plan/exec 路径、错误面）。
+- 既有门序与错误合同逐字节不变；新增只追加（error 变体、SQLSTATE 映射、尾段节、builder set 系列）。
+- 测试串行（M19：单目标 `--test-threads=1`；新增用例自带独立 TempDir，不依赖执行顺序/并发度）。
+
+**Acceptance**
+
+- A1（R1/S1/S5/S9/S15）: 列级与表级 CHECK 声明接受，命名规则与重复名拒绝生效，语法域四类点名拒绝（子查询/NOW/占位符/外表限定），建表期编译验证失败零副作用点名。Task: T1+T2。测试: planner_test 新增与翻转用例。
+- A2（R2/S3）: INSERT 违反 → 点名约束名+表名+违反值 + 23514 + 整语句零副作用（批量部分行违反回滚全无）。Task: T4。测试: constraint_enforcement_test。
+- A3（R3/S4）: UNKNOWN 满足（NULL 插入成功；NOT NULL 声明在场时 NOT NULL 门先行）。Task: T4。测试: constraint_enforcement_test。
+- A4（R6/S8）: UPSERT 插入臂与 DO UPDATE 臂违反拒绝；DO NOTHING 不求值不写。Task: T4。测试: upsert_test。
+- A5（R4/S6）: 约束随 catalog 持久化，关闭重开后 INSERT 违反仍被拒。Task: T2+T3+T4。测试: schema_persistence_test `check_constraint_survives_reopen`。
+- A6（R11/S13）: 无 CHECK 表行为逐字节不变。Task: T2/T3/T4 联合。测试: 既有回归集 GREEN（基线 b52871a 960 passed）。
+- A7（R12）: 损坏文本编译路径点名拒绝（单元级——SQL 层不可达）。Task: T1。测试: 编译单元坏文本用例。
+
+**Verification**
+
+逐 scenario 最简直接判定（全部走真实入口；命令串行 `--test-threads=1`）:
+
+- S1/S5/S9/S15 → `cargo test --test planner_test -- --test-threads=1`（声明接受 + 拒绝矩阵 + 命名）。
+- S3/S4 → `cargo test --test constraint_enforcement_test -- --test-threads=1`（违反点名与 23514、NULL 满足、批量回滚）。
+- S6 → `cargo test --test schema_persistence_test -- --test-threads=1`（真实 open/close 往返）。
+- S8 → `cargo test --test upsert_test -- --test-threads=1`（两臂违反 + DO NOTHING）。
+- S13 → `--lib` + `planner_test` + `constraint_enforcement_test` + `schema_persistence_test` + `upsert_test` + `subset_insert_test` + `insert_column_list_test` 全 GREEN（基线沿用结论 + 本 change 未破坏）。
+- R12 → `cargo test --lib -- --test-threads=1`（编译单元坏文本用例）。
+- 交叉验证（真实 CLI 入口抽样，可选）：`rtsql new` + SQL 写违反行观察 `[SQLSTATE 23514]` 渲染——已由 constraint_enforcement_test 的 SQLSTATE 断言覆盖时无需重复。
+
+**Gate 2 Readiness**
+
+PASS——Step 5 审查全部通过（TBD 无、无未批准裁剪、tasks/design/Cycle 一致、Current-State Evidence 来自当前分支实读与当次基线运行、Task Definition 完整、调用者与测试入口已定位、范围未越界、Iteration Plan 覆盖全部任务且平衡审计完成、Act 只读本文件与公共规则即可开工、非实质未知项留 Risks、验证直接判定目标行为）；Gate 1 由 autopilot goal 授权覆盖（授权原文见 proposal「需求来源与授权」）；RTM 无 Missing、无 Simplified；design 闭合（接口与错误语义均已定型）；Persisted Evidence 省略（none，Act Response 足以承载）。
+
+**Risks and Notes**
+
+- CHECK 表达式含 Date/Timestamp/DECIMAL/BLOB 跨类型比较时求值返回 `TypeMismatch` → 按 D7 以求值失败拒绝写入（点名约束），作者需写同族字面量；这是错误面行为不是缺陷。
+- 自动命名冲突概率与消歧计数实现（`_2` 起递增）为局部选择；错误文案三要素（约束名/表名/违反值）齐备前提下具体措辞自定。
+- `write_row`/`normalize_insert_select` 在本 Cycle 显式空 checks 是计划内中间态（T6/001 装配），不是缺口。
+- 大表批量 INSERT 违反行靠事务回滚保证零副作用——与 NOT NULL 既有语义同面，不新增预检趟。
+- 升级演练语料（sqlparser 升级破坏存量文本的回归面）不在本 change（design D12 已记录失败语义）。
+
+## Act Response
+
+- Status: <reported | blocked>
+
+### 实际改动
+
+（Act 填写）
+
+### 与计划的偏差
+
+### 阻塞交接
+
+### 自检
+
+### 验证
+
+### Persisted Evidence
+
+### Experience Candidates
+
+### 未解决问题
+
+## Plan Review
+
+- Review Result: pending
+
+**Findings**
+
+**Evidence**
+
+**Follow-up Decision**
+
+**Next Cycle**
+
+**Next Iteration**
