@@ -196,18 +196,46 @@ None。
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-**Acceptance Gaps**
+复审范围（2026-12-03，HEAD 84e1cb4、工作区干净）：本 Cycle 交付 diff `a89fa1b..84e1cb4` 全量逐行独立阅读（11 文件：ddl_dml.rs、plan.rs、alter_table.rs、insert.rs、update.rs、upsert.rs、table_manager.rs、catalog.rs、alter_table_test.rs、ddl_layout_publication_test.rs、本 Cycle 文档）；关键符号在 HEAD 工作区实读核对（清单见 Evidence）。Act Response 各项声明与代码逐项核对一致；验证结论按公共规则 › 验证 沿用（当次实跑、最终树 = 当前树、覆盖未变化，未重跑）。
+
+Acceptance 逐项判定（全部满足）：
+
+1. A12（R8/S11）——满足。First test `add_column_check_validates_existing_rows`（alter_table_test.rs:227）：违反点名 `t_c_check` + 新列违反值 `c = 0`（渲染新宽列位实测覆盖——传旧 meta 时 `render_check_violation_values` 的 filter_map 会丢弃 index 2，断言成立即证明参数化生效）+ 23514 + 零副作用（随后无 CHECK 加列仍成功、三行原样）；满足路径 `add_column_check_satisfied_passes_and_enforces`（违反 INSERT 拒、NULL 行成、close/reopen 后仍拒 = 约束随 catalog 持久化恢复）与空表 `add_column_check_empty_table_succeeds_and_enforces` 均在树核实。
+2. A13（R7/R12 的 ADD COLUMN 面）——满足。`add_column_check_compile_rejections_are_plan_time`：NOW / 子查询计划期点名能力名 + 零副作用（两次拒绝后合法加列仍成功）；损坏文本不可经 SQL 产生由提取期编译即验证承载（编译趟对 Err 机械上抛，D12 不设专项 SQL 用例——Iteration Verification 既定豁免）。
+3. A14（ISS28 纪律扩展面）——满足。`failed_add_column_with_check_leaks_no_constraint`（ddl_layout_publication_test.rs:489）：`arm_io_failure(IoFailPoint::DataWrite)` 真实写盘失败落于提交点 + close/reopen → column_count 与列名断言列缺席 + 无 `m` 的合法 INSERT 照常成功 = 陈旧约束未泄漏的行为判定（INSERT 计划期编译持久化 checks，陈旧约束引用不存在列即 42703 拒绝——判定有效；夹具 `t` 三列 30 行已实读核实，INSERT 值数匹配）。
+4. A15（无 CHECK 表逐字节不变）——满足。无 CHECK 路径全链零行为面：计划臂 `new_checks` 空 → 编译趟整体跳过、无 `self.tables` 改写；执行器 `!compiled_checks.is_empty()` 门 → 校验整体跳过；`alter_add_column` `checks_changed = false` → 不调 `update_table_checks`、三失败点补偿传 `None`（两步序列与现状逐字节一致）、活布局换入 `target_checks` ≡ `old.checks.clone()`；`rollback_abandoned_add_column` 传 `None` → 空 checks_pages、刷盘序不变。回归面 GREEN：alter_table_test 既有 16、ddl_layout_publication_test 既有 11、ddl_catalog_transactional_test 3、planner_test 122、--lib 581 + 1 ignored（Act 最终树当次实跑，沿用）；DROP COLUMN 臂、`create_table_sql`、UNIQUE/PK/FK/DialectSpecific 拒绝臂 diff 零触碰（diff 实读确认）。
+
+5 项计划偏差逐项核实（全部非阻塞）：
+
+1. **`build_alter_table(&self)` → `&mut self`**——Act 偏离（机械后果）。Investigation Facts 已明示编译前必须扩展 `self.tables` 注册条目，可变借用为该要求的直接后果；全库唯一调用点 mod.rs:587（`build_plan(&mut self)` 分派臂）实读确认无需改动；builder 为语句级临时对象（pipeline.rs `PlanBuilder::new()` 六处构造点逐一确认），扩展无跨语句泄漏。非实质。
+2. **`rollback_abandoned_add_column` 扩展（catalog.rs，Targets 未单列）**——Act 偏离（计划范围内必要后果），必要性独立核实成立：`flush_commit_point` = `flush_all_except` 先刷全部脏页再刷提交页（buffer_pool.rs:321、catalog.rs:303-305），且提交点先于 `outcome.is_closed()` 判定执行 ⇒ abandoned 退出时新约束已落盘，不恢复约束节并刷盘则重开即得引用不存在列的陈旧约束（写入计划期 42703——砖化面），与 A14/E 的补偿序要求同源；恢复序（约束节 → 列数 → 列行）与刷盘序（checks → count → column）实读核对一致，恢复页显式 `flush_pages` 正确，`None` 时回退面与现状逐字节一致。Minor（不要求修复）：该 `Some` 分支无直接行为测试见证——计划 GREEN 条件只要求 io 注入补偿用例一处（已交付），既有 abandoned 用例覆盖 `None` 分支；`Some` 分支与已测 `compensate_column_add` 恢复序代码对称且经实读核对，缺口留记录不阻塞。
+3. **求值门参数化取「签名拆参」而非「扩列 meta 构造」**——Plan Context Risks 明示的非实质局部选择（两形态皆可），实施取改动面更小的拆参；三态实现单点零复制。合规。
+4. **probe 处 `schema_col.data_type.clone()`**——机械借用调整（编译趟仍消费该字段于新列清单位），行为不变。非实质。
+5. **补偿用例场景自纠**——测试自身场景错误（带 `DEFAULT 0` + `m > 0` 会让 30 行存量行在校验门零副作用拒绝、注入永不消费、close 处引爆），先行 RED 实测后修正场景（无 DEFAULT 形态 → 存量行 NULL → Unknown 放行 → 推进到提交点消费注入）再 GREEN；失败注入 + close/reopen + 行为判定三要素全保留，非弱化断言，产品代码未动。TDD 路径合规。
+
+`evaluate_check_gate` 签名参数化跨写口波及面独立核实（调度器点名项）——**三写口既有语义与错误面零变化，成立**。实现为纯机械拆参：`table_meta.name.clone()` ≡ `table_name.to_string()`、`table_meta.columns.get(idx)` ≡ `columns.get(idx)`，四处 DML 调用点传入的正是 `self.table_meta.name.as_str()` + `&self.table_meta.columns`（即原派生来源本身，逐字节等价）；三态分支（True/Unknown 过、False → `CheckViolation` + 渲染 detail、Err → `CheckViolation` + `evaluation failed: {e}`）、`CheckViolation` Display、`render_check_violation_values` 逐行逻辑未变；全库调用点枚举共 5 处（insert.rs:345、update.rs:334、upsert.rs:319、upsert.rs:532、alter_table.rs:106 新增）——4 处 DML 全部适配、无遗漏；`pub(crate)` 可见性不变。回归见证：constraint_enforcement_test 28、--lib 581（含 insert/update/upsert 单测目标）最终树 GREEN（沿用）。
+
+独立检查补充结论（无新 finding）：编译趟严格置于全部既有门之后（类型转换 → DEFAULT 校验 → 容量预检 → NOT NULL 无 DEFAULT 非空拒绝 → 编译趟 → 节点构造，ddl_dml.rs:1855-1925 顺序实读成立，「CHECK 趟最末」保持）；`taken_names` 种子取 `self.table_checks`（D1 `_2` 消歧保持）；`compile_columns` 与 `self.tables` 扩展同为「现有列 + 新列」同序，新列位 = 旧宽 = 执行器 `full_row.push` 位（planner :1888-1922、alter_table.rs:82-84 三处对齐实读核对）；执行器初值填充不 coerce（与 ALTER 后读者 DEFAULT overlay 读回同形态）、`DataScanExecutor::new` 六参同 pipeline auto-commit Scan 臂先例、窄化在途 `ensure_readable` 拒绝面由既有机制承载（data_scan.rs:394）；校验在 spawn 前完成、此刻未写任何目录页/数据页 = 零副作用结构成立；M21 层向（`alter_add_column` 只持 `&[StoredCheck]` 文本、`CompiledCheck` 只活节点字段与执行器局部）无跨层环边；无身份证明机制、无判定层（验证全走真实 SQL 入口 / 真实 IO 注入 / close-reopen）；`compensate_column_add` 文档注释 Minor 修复（三步序说明）已在树核实。补偿/回退为池内写的崩溃窗口残余与既有 ISS28 同类（补偿非事务为既定纪律），不构成新缺口。
+
+Issue 候选：None（本 Cycle 未发现 change 范围外实质缺陷）。
 
 **Evidence**
 
+- diff 与代码：`git diff a89fa1b..84e1cb4` 全量（11 文件）；ddl_dml.rs:1706-1925（`&mut self` 签名、`column_list` 拥有版、矩阵 Check 收集臂、既有门序不变、编译趟 :1888-1922）；check.rs:43-77（`compile_check` 签名、列解析与 build_where 通道）；plan.rs:612-622（`AddColumn` 增 `checks`/`compiled_checks` 两字段）；plan_format.rs:266-274（`..` 模式不受影响）；alter_table.rs:52-135（spawn 前校验块、六参扫描构造、`checks.clone()` 进 spawn、`evaluate_check_gate` 消费）；insert.rs:134-185（求值门/渲染参数化）、:345（DML 调用点）；update.rs:334、upsert.rs:319/:532（调用点机械适配）；table_manager.rs:1351-1610（`new_checks` 参数、`checks_changed`/`target_checks`、约束节更新步置于列行写入后刷盘前、三失败点接线 None/`Some(&old.checks)`/`then_some`、补偿三步序 + 文档 Minor 修复）；catalog.rs:585-645（`rollback_abandoned_add_column` 恢复序与刷盘序）、:811-825（`update_table_checks` 不刷盘，对照 `append_secondary_index` :790-808 显式提交点）；buffer_pool.rs:297/:321（`flush_pages`/`flush_all_except`）；pipeline.rs:265-341（builder 语句级构造点）、:4660/:4673（`register_table_schema` 注入通道）；data_scan.rs:123-160/:394（六参签名、`ensure_readable`）；planner/mod.rs:585-589（唯一调用点）。
+- 验证沿用（公共规则 › 验证，未重跑）：Act Response 验证节 2026-12-03 最终树当次实跑——RED 轨迹（4 用例 `Plan error: Unsupported constraint: CHECK in ADD COLUMN` 0A000 + 补偿用例 close 处 `WalError("injected io failure")`）与 GREEN 收尾（`cargo build` 0 warning；alter_table_test 20 = 16+4、ddl_layout_publication_test 12 = 11+1、ddl_catalog_transactional_test 3、planner_test 122、constraint_enforcement_test 28、--lib 581 + 1 ignored，全部串行 `--test-threads=1`）；测试计数与树内实数一致（`#[test]`/`#[tokio::test]` 计数核对 20/12/3，与 GREEN 报告吻合）。基线与 000/001 结论沿用来源已在 Plan Context Starting point 注明。本 Review 为代码/diff 实读与声明核对，未重跑已通过验证。
+
 **Follow-up Decision**
 
-**Iteration Plan Update**
+A12–A15 全部满足，无 Acceptance Gap、无阻塞项；5 项偏差全部核实为非阻塞（偏差 1/4 机械后果、偏差 3 计划明示非实质选择、偏差 2 计划范围内必要后果且必要性独立成立、偏差 5 测试场景自纠 TDD 合规）；`evaluate_check_gate` 参数化跨写口零变化独立成立。按 iteration-planning Review 分类（Acceptance 已满足且只有非阻塞 Minor finding）判定 `accepted`——Iteration 002 完成；Minor finding（abandoned `Some` 分支无直接测试见证）留记录不要求修复，不创建后继 Cycle。
 
 **Next Cycle**
 
+None
+
 **Next Iteration**
+
+`iterations/003-<title>/000-initial.md`（Iteration 003「渲染往返、DROP COLUMN 连带与收尾验证」，T8/T9/T10，tasks.md Map；目录名按展开时 Map 惯例定）——展开时 Starting point 优先引用本 Iteration 最终 Act Response（84e1cb4）的改动与验证结论及本 accepted Review，只补查 T8/T9 新涉及代码。本次派发边界仅 Review Iteration 002，不展开 003，待调度器下一批派发执行。
