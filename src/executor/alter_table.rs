@@ -11,7 +11,7 @@
 //! 显式事务内调用在 pipeline 执行期拒绝（D13，0A000），不达此执行器。
 
 use crate::database::Database;
-use crate::executor::{ExecResult, Executor, PhysicalPlan};
+use crate::executor::{DataScanExecutor, ExecResult, Executor, InsertExecutor, PhysicalPlan};
 use crate::storage::page_format::ColumnType as StorageColumnType;
 use crate::storage::Result;
 use std::sync::Arc;
@@ -54,6 +54,8 @@ impl Executor for AlterTableExecutor {
                 column_type,
                 not_null,
                 default_value,
+                checks,
+                compiled_checks,
             } => {
                 // planner ColumnType → storage ColumnType（to_schema_column
                 // 同款映射：String 无宽度参数 → String(255)）
@@ -72,6 +74,43 @@ impl Executor for AlterTableExecutor {
                     }
                     crate::executor::ColumnType::Blob => StorageColumnType::Blob,
                 };
+                // MS63 Iter002（R8/S11）：存量行校验——spawn 之前（此刻未写
+                // 任何目录页/数据页，违反 = 零副作用点名错误）。旧 meta 的语句
+                // 快照取全部可见行（窄化在途时扫描 `ensure_readable` 明确拒绝
+                // ——零副作用失败，用户重试）；逐行补新列初值（声明 DEFAULT
+                // 或 NULL，不 coerce——与 ALTER 后任何读者经 DEFAULT overlay
+                // 读回的值形态一致）后只求值新约束三值门（既有约束由三写口
+                // 门持续维护，不重评）。违反值渲染按新宽列位传入（新列违反值
+                // 不得从 detail 丢失）。空表零行自然通过。
+                if !compiled_checks.is_empty() {
+                    let old_meta = self.database.table_manager.get_table(&node.table_name).await?;
+                    let mut wide_columns = old_meta.columns.clone();
+                    wide_columns.push((column_name.clone(), storage_type.clone()));
+                    let new_column_initial = default_value
+                        .clone()
+                        .unwrap_or(crate::executor::Value::Null);
+                    let mut scan = DataScanExecutor::new(
+                        old_meta.clone(),
+                        self.database.buffer_pool.clone(),
+                        None,
+                        None,
+                        None,
+                        Some(self.database.transaction_manager.clone()),
+                    );
+                    while let Some(item) = scan.next().await? {
+                        let ExecResult::Row(values) = item else {
+                            continue;
+                        };
+                        let mut full_row = values;
+                        full_row.push(new_column_initial.clone());
+                        InsertExecutor::evaluate_check_gate(
+                            compiled_checks,
+                            &full_row,
+                            old_meta.name.as_str(),
+                            &wide_columns,
+                        )?;
+                    }
+                }
                 // 加列放进独立任务。语句 future 只等结果通道；丢弃它会关掉接收端，
                 // 任务继续做提交或回退，不随这次丢弃取消。
                 let table_manager = std::sync::Arc::clone(&self.database.table_manager);
@@ -79,6 +118,7 @@ impl Executor for AlterTableExecutor {
                 let column_name = column_name.clone();
                 let not_null = *not_null;
                 let default_value = default_value.clone();
+                let checks = checks.clone();
                 let path = self.database.path().to_path_buf();
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 std::mem::drop(tokio::spawn(async move {
@@ -89,6 +129,7 @@ impl Executor for AlterTableExecutor {
                             storage_type,
                             not_null,
                             default_value,
+                            &checks,
                             &path,
                             tx,
                         )

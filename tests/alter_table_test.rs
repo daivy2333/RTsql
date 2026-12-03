@@ -60,6 +60,25 @@ fn expect_plan_error(resp: Response, what: &str, needle: &str) {
     }
 }
 
+/// MS63 Iter002：CHECK 违反响应断言——错误消息点名约束、SQLSTATE 23514。
+async fn expect_check_violation(db: &Database, sql: &str, what: &str, needle: &str) {
+    let resp = to_response(db.execute_sql(sql).await);
+    match resp {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains(needle),
+                "{what}: error must name {needle:?}, got: {message}"
+            );
+            assert_eq!(
+                sqlstate.as_deref(),
+                Some("23514"),
+                "{what}: expected SQLSTATE 23514, got: {message}"
+            );
+        }
+        other => panic!("{what}: expected Error, got {other:?}"),
+    }
+}
+
 /// 种子：`t(id INT PRIMARY KEY, v INT)` 含若干行。
 async fn seed_two_col(db: &Database) {
     exec_ok(db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", "create t").await;
@@ -195,6 +214,142 @@ async fn add_column_constraint_declarations_rejected() {
     ] {
         expect_plan_error(to_response(db.execute_sql(sql).await), what, "Unsupported");
     }
+}
+
+// ===========================================================================
+// MS63 Iteration 002（R8-S11 / R7 / R12 / R11）：ADD COLUMN 带 CHECK
+// ===========================================================================
+
+/// MS63 / R8-S11（First test / A12）：ADD COLUMN 带 CHECK 按存量行校验——
+/// 违反行零副作用点名错误（约束名 + 违反值含新列 + 23514）。存量行新列取
+/// DEFAULT 0 违反 `c > 0`，错误必须点名 `t_c_check` 且违反值含新列 `c = 0`。
+#[tokio::test]
+async fn add_column_check_validates_existing_rows() {
+    let (db, _dir) = open_db().await;
+    seed_two_col(&db).await;
+
+    let resp = to_response(
+        db.execute_sql("ALTER TABLE t ADD COLUMN c INT DEFAULT 0 CHECK (c > 0)")
+            .await,
+    );
+    match resp {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("t_c_check"),
+                "error must name the constraint t_c_check: {message}"
+            );
+            assert!(
+                message.contains("c = 0"),
+                "violation values must include the new column: {message}"
+            );
+            assert_eq!(
+                sqlstate.as_deref(),
+                Some("23514"),
+                "expected SQLSTATE 23514, got: {message}"
+            );
+        }
+        other => panic!("expected Error naming the violation, got {other:?}"),
+    }
+
+    // 零副作用：列未加入——随后无 CHECK 的合法加列仍成功。
+    exec_ok(&db, "ALTER TABLE t ADD COLUMN note VARCHAR", "add after").await;
+    let rows = query_rows(
+        to_response(db.execute_sql("SELECT note FROM t").await),
+        "note",
+    );
+    assert_eq!(rows.len(), 3, "existing rows must be untouched");
+}
+
+/// MS63 / R8-S11（A12 满足分支 + 持久化）：存量行满足（无 DEFAULT → NULL →
+/// Unknown）则成功且约束随列生效——后续违反 INSERT 点名拒绝、NULL 行成功、
+/// close/reopen 后违反行仍被拒。
+#[tokio::test]
+async fn add_column_check_satisfied_passes_and_enforces() {
+    let dir = tempdir().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        seed_two_col(&db).await;
+        // 存量行新列读 NULL → 求值 Unknown → 满足，加列成功。
+        exec_ok(&db, "ALTER TABLE t ADD COLUMN c INT CHECK (c > 0)", "add").await;
+        // 违反 INSERT（c = -5）拒绝点名 + 23514。
+        expect_check_violation(
+            &db,
+            "INSERT INTO t (id, v, c) VALUES (4, 40, -5)",
+            "insert violate",
+            "t_c_check",
+        )
+        .await;
+        // NULL 行成功（Unknown 满足）。
+        exec_ok(&db, "INSERT INTO t (id, v) VALUES (5, 50)", "null row").await;
+        db.close().await.unwrap();
+    }
+    {
+        // 关闭重开：约束经 catalog 持久化恢复，违反行仍被拒。
+        let db = Database::open(&path).await.unwrap();
+        expect_check_violation(
+            &db,
+            "INSERT INTO t (id, v, c) VALUES (6, 60, -5)",
+            "post-reopen violate",
+            "t_c_check",
+        )
+        .await;
+        exec_ok(&db, "INSERT INTO t (id, v, c) VALUES (7, 70, 5)", "ok row").await;
+    }
+}
+
+/// MS63 / R8-S11（A12 空表分支）：空表带 CHECK 加列成功且约束生效。
+#[tokio::test]
+async fn add_column_check_empty_table_succeeds_and_enforces() {
+    let (db, _dir) = open_db().await;
+    exec_ok(&db, "CREATE TABLE e (id INT PRIMARY KEY)", "create").await;
+    exec_ok(
+        &db,
+        "ALTER TABLE e ADD COLUMN c INT CHECK (c > 0)",
+        "add on empty",
+    )
+    .await;
+    exec_ok(&db, "INSERT INTO e VALUES (1, 5)", "ok row").await;
+    expect_check_violation(
+        &db,
+        "INSERT INTO e VALUES (2, -1)",
+        "violate row",
+        "e_c_check",
+    )
+    .await;
+}
+
+/// MS63 / R7 / R12（A13）：ADD COLUMN CHECK 的提取期编译拒绝——NOW / 子查询
+/// 形态计划期点名能力名、零副作用。
+#[tokio::test]
+async fn add_column_check_compile_rejections_are_plan_time() {
+    let (db, _dir) = open_db().await;
+    seed_two_col(&db).await;
+
+    expect_plan_error(
+        to_response(
+            db.execute_sql("ALTER TABLE t ADD COLUMN c INT CHECK (NOW() < c)")
+                .await,
+        ),
+        "now rejection",
+        "CHECK NONDETERMINISTIC FUNCTION NOW",
+    );
+    expect_plan_error(
+        to_response(
+            db.execute_sql("ALTER TABLE t ADD COLUMN d INT CHECK (v > (SELECT MAX(v) FROM t))")
+                .await,
+        ),
+        "subquery rejection",
+        "CHECK SUBQUERY",
+    );
+
+    // 零副作用：两次拒绝后列均未加入——合法加列仍成功。
+    exec_ok(&db, "ALTER TABLE t ADD COLUMN c INT", "add after").await;
+    let rows = query_rows(
+        to_response(db.execute_sql("SELECT c FROM t").await),
+        "c after rejections",
+    );
+    assert_eq!(rows.len(), 3, "existing rows must be untouched");
 }
 
 /// R1-S6：加列（含 DEFAULT）跨重启持久；dump→restore 往返保真。

@@ -1355,6 +1355,7 @@ impl TableManager {
         column_type: ColumnType,
         not_null: bool,
         default_value: Option<Value>,
+        new_checks: &[StoredCheck],
         db_path: &Path,
         outcome: oneshot::Sender<Result<()>>,
     ) -> Result<()> {
@@ -1382,6 +1383,12 @@ impl TableManager {
                 .ok_or_else(|| StorageError::TableNotFound(table.to_string()))?;
 
             let count_before = old.columns.len() as u32;
+            // MS63 Iter002（D9）：带 CHECK 时的约束追加面——目标清单 = 既有 +
+            // 新增（声明序）。无 CHECK 时 `checks_changed` 为假，约束节更新、
+            // 补偿恢复与活布局扩展全部不触发（路径与现状逐字节一致）。
+            let checks_changed = !new_checks.is_empty();
+            let mut target_checks = old.checks.clone();
+            target_checks.extend(new_checks.iter().cloned());
             let col_row = CatalogColumnRow {
                 table_name: old.name.clone(),
                 column_index: count_before,
@@ -1393,14 +1400,39 @@ impl TableManager {
             };
             // change 2026-10-25-ms37-defect-ledger-closure
             // Iteration 006 / Cycle 000（T7 / ISS28）：列行写入失败 ⇒ 同样补偿
-            // （行可能已部分写入；补偿是幂等的——找不到该行即无操作）。
+            // （行可能已部分写入；补偿是幂等的——找不到该行即无操作）。此刻
+            // 约束节尚未被本语句触及，无需恢复（MS63 Iter002）。
             if let Err(e) = self.catalog.insert_column_row(&col_row).await {
-                self.compensate_column_add(table, col_row.column_index, count_before)
+                self.compensate_column_add(table, col_row.column_index, count_before, None)
                     .await;
                 if !outcome.is_closed() {
                     let _ = outcome.send(Err(e));
                 }
                 return Ok(());
+            }
+            // MS63 Iter002（D9/T7 序）：约束节更新置于列行写入之后、列数刷盘
+            // 提交点之前——提交点 `flush_commit_point` 一并发布两变更（单发布
+            // 点纪律）。纯缓冲池页变更、不刷盘。
+            if checks_changed {
+                if let Err(e) = self
+                    .catalog
+                    .update_table_checks(table, target_checks.clone())
+                    .await
+                {
+                    // 约束节写入可能部分生效 ⇒ 补偿先恢复旧清单，再沿既有序
+                    // 回退列数与列行。
+                    self.compensate_column_add(
+                        table,
+                        col_row.column_index,
+                        count_before,
+                        Some(&old.checks),
+                    )
+                    .await;
+                    if !outcome.is_closed() {
+                        let _ = outcome.send(Err(e));
+                    }
+                    return Ok(());
+                }
             }
             // change 2026-10-13 T3 (D4): the column-count rewrite is the ALTER
             // ADD COLUMN commit point — flushed last so a reopened catalog never
@@ -1417,8 +1449,13 @@ impl TableManager {
                 .update_table_column_count_ddl(table, count_before + 1)
                 .await
             {
-                self.compensate_column_add(table, col_row.column_index, count_before)
-                    .await;
+                self.compensate_column_add(
+                    table,
+                    col_row.column_index,
+                    count_before,
+                    checks_changed.then_some(&old.checks),
+                )
+                .await;
                 if !outcome.is_closed() {
                     let _ = outcome.send(Err(e));
                 }
@@ -1433,9 +1470,16 @@ impl TableManager {
 
             if outcome.is_closed() {
                 // 接收端已关闭：不换入活布局，不交回成功。回退刷盘失败时也不再补偿。
+                // MS63 Iter002：提交点已把新约束随列数一并发布到盘 ⇒ 回退同样
+                // 先恢复约束节旧清单（None 时回退面与现状逐字节一致）。
                 let _ = self
                     .catalog
-                    .rollback_abandoned_add_column(table, col_row.column_index, count_before)
+                    .rollback_abandoned_add_column(
+                        table,
+                        col_row.column_index,
+                        count_before,
+                        checks_changed.then(|| old.checks.clone()),
+                    )
                     .await;
                 return Ok(());
             }
@@ -1465,9 +1509,9 @@ impl TableManager {
                 // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
                 auto_increment: old.auto_increment,
                 auto_increment_counter: old.auto_increment_counter.clone(),
-                // MS63：加列换入的活布局继承既有 CHECK 约束文本清单（ADD
-                // COLUMN 带 CHECK 属 Iteration 002 范围）。
-                checks: old.checks.clone(),
+                // MS63 Iter002：换入布局的 CHECK 清单 = 既有 + 新增（声明序）；
+                // 无 CHECK 时 `target_checks` 即既有清单克隆（行为与现状一致）。
+                checks: target_checks,
 
             });
             tables.insert(table.to_string(), meta);
@@ -1511,10 +1555,34 @@ impl TableManager {
     /// 先降列数 ⇒ 中途崩溃留下的孤儿列行不可见（`open_or_init` 按列数截断列
     /// 定义），与「ADD COLUMN 的提交点顺序」相反。
     ///
+    /// MS63 Iter002（D9）：带 CHECK 时追加**先恢复约束节旧清单**为第一步——
+    /// 陈旧约束驻留表行与列数无关、重开即生效（砖化面），先恢复 ⇒ 恢复完成
+    /// 后只剩上述 ISS28 已处置的列可见性窗口；`restore_checks` 为 `None` 时
+    /// 补偿序列与现状逐字节一致。
+    ///
     /// 回退**不做存储 IO**（只改缓冲池页）⇒ 在存储正在失败时也能完成 ⇒ 补偿
     /// 本身不成为新的失败源：补偿失败时**保留**语句的原始失败（不把补偿失败
     /// 变成新的失败源）。
-    async fn compensate_column_add(&self, table: &str, column_index: u32, count_before: u32) {
+    async fn compensate_column_add(
+        &self,
+        table: &str,
+        column_index: u32,
+        count_before: u32,
+        restore_checks: Option<&[StoredCheck]>,
+    ) {
+        // MS63 Iter002（D9/T7 序）：补偿序扩展——**先**恢复约束节旧清单、
+        // **再**降列数、**再**移除列行。陈旧约束驻留表行与列数无关、重开即
+        // 生效，引用不存在列的约束使该表写入计划期 42703 点名失败（砖化面）
+        // ——与 ISS28 同理（失败语句目录面变更不得随下一次成功刷盘泄漏）；
+        // 先恢复约束节 ⇒ 恢复完成后只剩既有 ISS28 已处置的列可见性窗口。
+        // 恢复仍只改缓冲池页、无存储 IO、幂等、不成为新失败源（纪律不变）。
+        // `None` 时跳过（无 CHECK 路径补偿序列与现状逐字节一致）。
+        if let Some(old_checks) = restore_checks {
+            let _ = self
+                .catalog
+                .update_table_checks(table, old_checks.to_vec())
+                .await;
+        }
         if self
             .catalog
             .restore_table_column_count_no_flush(table, count_before)

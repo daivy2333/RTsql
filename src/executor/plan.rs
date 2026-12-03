@@ -614,6 +614,11 @@ pub enum AlterTableOp {
         column_type: ColumnType,
         not_null: bool,
         default_value: Option<Value>,
+        /// MS63 Iter002（R8/D9）：ADD COLUMN 声明的 CHECK 约束——文本清单
+        /// 随列持久化（存储只持文本），编译产物清单供执行器对存量行求值；
+        /// 与文本清单同源同序，无 CHECK 时两清单为空（既有路径行为不变）。
+        checks: Vec<crate::storage::catalog::StoredCheck>,
+        compiled_checks: Vec<CompiledCheck>,
     },
     /// `DROP COLUMN <col>`（单隐式事务逐行重写）
     DropColumn { column_name: String },

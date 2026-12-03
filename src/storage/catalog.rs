@@ -585,8 +585,34 @@ impl Catalog {
         name: &str,
         column_index: u32,
         count_before: u32,
+        restore_checks: Option<Vec<StoredCheck>>,
     ) -> Result<()> {
         let _guard = self.lock.lock().await;
+        // MS63 Iter002（D9/T7 序）：约束节**先**恢复——提交点已把新约束随列数
+        // 一并发布到盘 ⇒ 本回退必须同样先恢复约束节（与列数无关、重开即生效，
+        // 引用不存在列的陈旧约束使该表写入计划期 42703 点名失败——砖化面），
+        // 再降列数、移除列行，并把恢复写随回退一并刷盘。`None` 时跳过（无
+        // CHECK 路径回退面与现状逐字节一致）。
+        let checks_pages: Vec<PageId> = match restore_checks {
+            Some(checks) => update_field_in_chain(
+                &self.buffer_pool,
+                &self.storage,
+                PageId(TABLES_PAGE_ID),
+                name,
+                |data| {
+                    let mut row = deserialize_catalog_row(data)?;
+                    if row.table_name != name {
+                        return Ok(None);
+                    }
+                    row.checks = checks.clone();
+                    Ok(Some(serialize_catalog_row(&row)))
+                },
+            )
+            .await?
+            .into_iter()
+            .collect(),
+            None => Vec::new(),
+        };
         let count_page = update_field_in_chain(
             &self.buffer_pool,
             &self.storage,
@@ -613,6 +639,7 @@ impl Catalog {
         )
         .await?;
         let count_pages: Vec<PageId> = count_page.into_iter().collect();
+        self.buffer_pool.flush_pages(&checks_pages).await?;
         self.buffer_pool.flush_pages(&count_pages).await?;
         self.buffer_pool.flush_pages(&column_pages).await?;
         Ok(())

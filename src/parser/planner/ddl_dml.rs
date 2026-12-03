@@ -8,11 +8,12 @@
 use super::PlanBuilder;
 use crate::executor::datetime::coerce_datetime_write;
 use crate::executor::{
-    AlterTableNode, AlterTableOp, ColumnConstraint, ColumnDef, ColumnType, ConflictAction,
-    ConflictArbiter, CreateIndexNode, CreateTableAsSelectNode, CreateTableNode, CreateViewNode,
-    DeleteNode, DropIndexNode, DropTableNode, DropViewNode, InsertNode, InsertSelectNode,
-    JoinCondition, ParameterExpression, PhysicalPlan, TruncateNode, UpdateAssignment, UpdateNode,
-    UpdateValue, UpsertAssignment, UpsertNode, UpsertValueExpr, Value, ValueParamSlot,
+    AlterTableNode, AlterTableOp, ColumnConstraint, ColumnDef, ColumnType, CompiledCheck,
+    ConflictAction, ConflictArbiter, CreateIndexNode, CreateTableAsSelectNode, CreateTableNode,
+    CreateViewNode, DeleteNode, DropIndexNode, DropTableNode, DropViewNode, InsertNode,
+    InsertSelectNode, JoinCondition, ParameterExpression, PhysicalPlan, TruncateNode,
+    UpdateAssignment, UpdateNode, UpdateValue, UpsertAssignment, UpsertNode, UpsertValueExpr,
+    Value, ValueParamSlot,
 };
 use crate::parser::ast::*;
 use crate::parser::error::PlanError;
@@ -1704,7 +1705,7 @@ impl PlanBuilder {
     /// 先行——缺失即 42P01）；附加库目标点名拒绝；ADD 的约束声明 / NOT NULL
     /// × 非空 × 无 DEFAULT 计划期校验，列重复名拒绝。
     pub(crate) fn build_alter_table(
-        &self,
+        &mut self,
         stmt: &sqlparser::ast::Statement,
     ) -> Result<PhysicalPlan, PlanError> {
         let sqlparser::ast::Statement::AlterTable {
@@ -1739,11 +1740,13 @@ impl PlanBuilder {
         self.reject_attached_write(&table_name)?;
 
         // 表存在性（pipeline 通道下缺失在 register_table 即被点名拒绝，
-        // 此处为直呼构造的防御臂）
-        let column_list = self
+        // 此处为直呼构造的防御臂）。MS63 Iter002：取拥有版——ADD COLUMN 带
+        // CHECK 时编译趟要把新列名追加进注册条目（`self.tables.insert`）。
+        let mut column_list = self
             .tables
             .get(&table_name)
-            .ok_or_else(|| PlanError::TableNotFound(table_name.clone()))?;
+            .ok_or_else(|| PlanError::TableNotFound(table_name.clone()))?
+            .clone();
 
         let op = match &operations[0] {
             sqlparser::ast::AlterTableOperation::AddColumn {
@@ -1763,8 +1766,20 @@ impl PlanBuilder {
                         column_name, table_name
                     )));
                 }
-                // 约束声明矩阵：UNIQUE/CHECK/FK/方言项点名拒绝（MS23 复用）；
-                // PRIMARY KEY（is_primary Unique）单独点名
+                // MS63 Iter002（R8）：CHECK 提取容器——`taken_names` 种子取
+                // builder 既有约束清单（`self.table_checks`，register_table_schema
+                // 注入），命名复用建表臂同一 `allocate_check_name`（不复制
+                // helper）；提取只收集不校验，编译验证趟在全部既有校验门之后
+                // （建表臂「既有门先于 CHECK 趟、相对次序不变」先例同型）。
+                let mut taken_names: Vec<String> = self
+                    .table_checks
+                    .get(&table_name)
+                    .map(|checks| checks.iter().map(|c| c.name.clone()).collect())
+                    .unwrap_or_default();
+                let mut new_checks: Vec<StoredCheck> = Vec::new();
+                // 约束声明矩阵：UNIQUE/CHECK/FK/方言项——UNIQUE/FK/方言项点名
+                // 拒绝（MS23 复用），PRIMARY KEY（is_primary Unique）单独点名；
+                // CHECK 改收集（MS63 Iter002，R8）
                 for option in &column_def.options {
                     match &option.option {
                         sqlparser::ast::ColumnOption::Unique {
@@ -1779,8 +1794,13 @@ impl PlanBuilder {
                         } => {
                             return Err(PlanError::UnsupportedConstraint("UNIQUE in ADD COLUMN"));
                         }
-                        sqlparser::ast::ColumnOption::Check(_) => {
-                            return Err(PlanError::UnsupportedConstraint("CHECK in ADD COLUMN"));
+                        sqlparser::ast::ColumnOption::Check(expr) => {
+                            let base = format!("{table_name}_{column_name}_check");
+                            let name = allocate_check_name(&base, &mut taken_names);
+                            new_checks.push(StoredCheck {
+                                name,
+                                expr: expr.to_string(),
+                            });
                         }
                         sqlparser::ast::ColumnOption::ForeignKey { .. } => {
                             return Err(PlanError::UnsupportedConstraint(
@@ -1837,7 +1857,9 @@ impl PlanBuilder {
                     table_name: table_name.clone(),
                     column_index: column_list.len() as u32,
                     column_name: schema_col.name.clone(),
-                    column_type: schema_col.data_type,
+                    // MS63 Iter002：克隆——storage 类型在下方 CHECK 编译趟仍被
+                    // 消费（新列清单位），行为不变。
+                    column_type: schema_col.data_type.clone(),
                     not_null: schema_col.not_null,
                     unique: schema_col.unique,
                     default_value: schema_col.default_value,
@@ -1862,11 +1884,50 @@ impl PlanBuilder {
                         )));
                     }
                 }
+                // MS63 Iter002（R7/R12/D8 同型）：CHECK 编译验证趟——按「现有
+                // 列 + 新列」宽度逐条编译。列引用经 `self.tables` 注册清单解析
+                // ⇒ 先把条目扩展为新宽度（builder 为语句级临时对象，无跨语句
+                // 泄漏）；列类型清单 = 既有 storage 类型（`self.table_column_types`
+                // 注入通道）+ 新列声明类型。编译失败（语法域四类点名拒绝 /
+                // 未知列 42703）= 计划期点名拒绝零副作用。编译产物与文本清单
+                // 同源同序，执行器对存量行求值消费。
+                let mut compiled_checks: Vec<CompiledCheck> = Vec::new();
+                if !new_checks.is_empty() {
+                    let mut compile_columns: Vec<(String, crate::storage::page_format::ColumnType)> =
+                        column_list
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                (
+                                    name.clone(),
+                                    self.table_column_types
+                                        .get(&table_name)
+                                        .and_then(|types| types.get(i).cloned())
+                                        .unwrap_or(crate::storage::page_format::ColumnType::String(
+                                            255,
+                                        )),
+                                )
+                            })
+                            .collect();
+                    compile_columns.push((column_name.clone(), schema_col.data_type));
+                    column_list.push(column_name.clone());
+                    self.tables.insert(table_name.clone(), column_list);
+                    for check in &new_checks {
+                        compiled_checks.push(self.compile_check(
+                            &table_name,
+                            &compile_columns[..],
+                            &check.name,
+                            &check.expr,
+                        )?);
+                    }
+                }
                 AlterTableOp::AddColumn {
                     column_name,
                     column_type,
                     not_null,
                     default_value,
+                    checks: new_checks,
+                    compiled_checks,
                 }
             }
             sqlparser::ast::AlterTableOperation::DropColumn {

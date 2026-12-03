@@ -316,7 +316,12 @@ impl UpsertExecutor {
 
         // MS63（D7）：CHECK 求值门——类型门之后、serialize 之前（与
         // `InsertExecutor` 同位门序，`evaluate_check_gate` 共享实现）。
-        InsertExecutor::evaluate_check_gate(&self.checks, row_values, &self.table_meta)?;
+        InsertExecutor::evaluate_check_gate(
+            &self.checks,
+            row_values,
+            self.table_meta.name.as_str(),
+            &self.table_meta.columns,
+        )?;
 
         let size = compute_tuple_size(row_values, &self.schema);
         let mut buf = vec![0u8; size];
@@ -524,7 +529,12 @@ impl UpsertExecutor {
         // MS63（D7）：CHECK 求值门——DO UPDATE 合并行既有预检（NOT NULL/
         // 键位 rekey/UNIQUE 碰撞/类型门）之后、写之前，对合并后全行求值
         //（`evaluate_check_gate` 共享实现）。
-        InsertExecutor::evaluate_check_gate(&self.checks, &values, &self.table_meta)?;
+        InsertExecutor::evaluate_check_gate(
+            &self.checks,
+            &values,
+            self.table_meta.name.as_str(),
+            &self.table_meta.columns,
+        )?;
 
         let size = compute_tuple_size(&values, &self.schema);
         let mut buf = vec![0u8; size];

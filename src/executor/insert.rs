@@ -131,24 +131,30 @@ impl InsertExecutor {
     /// 空清单零开销直通。调用方（InsertExecutor 一般类型门之后、
     /// UpsertExecutor 两臂既有预检之后）保证本门先于任何写入——违反经既有
     /// DML 事务臂回滚整语句（零副作用）。
+    ///
+    /// MS63 Iter002：违反值渲染列清单参数化（表名 + 列清单取代 `TableMeta`）
+    /// ——ALTER ADD COLUMN 存量行校验按「旧宽行 + 新列初值」组装新宽行，
+    /// 渲染须覆盖新宽列位（新列违反值不得从 detail 丢失）；DML 调用方传
+    /// `table_meta.name` / `table_meta.columns`，三态语义与错误面不变。
     pub(crate) fn evaluate_check_gate(
         checks: &[CompiledCheck],
         row: &[Value],
-        table_meta: &TableMeta,
+        table_name: &str,
+        columns: &[(String, ColumnType)],
     ) -> Result<()> {
         for check in checks {
             match check.predicate.evaluate_ternary(row) {
                 Ok(Ternary::True) | Ok(Ternary::Unknown) => {}
                 Ok(Ternary::False) => {
                     return Err(StorageError::CheckViolation {
-                        table: table_meta.name.clone(),
+                        table: table_name.to_string(),
                         constraint: check.name.clone(),
-                        detail: render_check_violation_values(check, row, table_meta),
+                        detail: render_check_violation_values(check, row, columns),
                     });
                 }
                 Err(e) => {
                     return Err(StorageError::CheckViolation {
-                        table: table_meta.name.clone(),
+                        table: table_name.to_string(),
                         constraint: check.name.clone(),
                         detail: format!("evaluation failed: {e}"),
                     });
@@ -161,10 +167,12 @@ impl InsertExecutor {
 
 /// MS63（D4）：违反值渲染——约束引用列逐列 `name = value`（Value Display
 /// 原样渲染），逗号连接；零引用约束（常量谓词）退化为固定说明。
+/// MS63 Iter002：列清单参数化（`TableMeta.columns` 或执行器组装的新宽列
+/// 清单同形消费）。
 fn render_check_violation_values(
     check: &CompiledCheck,
     row: &[Value],
-    table_meta: &TableMeta,
+    columns: &[(String, ColumnType)],
 ) -> String {
     if check.referenced_columns.is_empty() {
         return "check evaluated to false".to_string();
@@ -172,7 +180,7 @@ fn render_check_violation_values(
     check
         .referenced_columns
         .iter()
-        .filter_map(|&idx| table_meta.columns.get(idx).map(|(name, _)| (idx, name)))
+        .filter_map(|&idx| columns.get(idx).map(|(name, _)| (idx, name)))
         .map(|(idx, name)| {
             let value = row.get(idx).map(Value::to_string).unwrap_or_default();
             format!("{name} = {value}")
@@ -334,7 +342,12 @@ impl Executor for InsertExecutor {
             // MS63（D7）：CHECK 求值门——一般类型门之后、serialize 之前，
             // 逐行对全宽行求值（Unknown 满足；违反零副作用拒绝，批量行经
             // 既有事务臂回滚全无）。空清单零开销直通。
-            Self::evaluate_check_gate(&self.checks, &coerced, &self.table_meta)?;
+            Self::evaluate_check_gate(
+                &self.checks,
+                &coerced,
+                self.table_meta.name.as_str(),
+                &self.table_meta.columns,
+            )?;
 
             let row_values = &coerced;
             let size = compute_tuple_size(row_values, &self.schema);

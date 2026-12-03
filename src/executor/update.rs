@@ -331,7 +331,12 @@ impl UpdateExecutor {
         // （True/Unknown 通过、False → 点名 `CheckViolation`、Err → 求值失败
         // detail）；违反经既有 DML 事务臂回滚整语句（单行原行保持、全表形态
         // 含语句内先行已写行一并回滚，零副作用）。空清单零开销直通。
-        InsertExecutor::evaluate_check_gate(&self.checks, &values, &self.table_meta)?;
+        InsertExecutor::evaluate_check_gate(
+            &self.checks,
+            &values,
+            self.table_meta.name.as_str(),
+            &self.table_meta.columns,
+        )?;
 
         // Step 4: Serialize new tuple
         let size = compute_tuple_size(&values, &self.schema);

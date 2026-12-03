@@ -480,6 +480,53 @@ async fn successful_add_column_still_adds_the_column() {
     );
 }
 
+/// MS63 Iter002 / A14（ISS28 纪律扩展面）：带 CHECK 的 ADD COLUMN 在提交点
+/// 失败（真实写盘失败）⇒ 重开后**列与约束均不泄漏**——约束节回退先于列数
+/// 降级；引用不存在列 `m` 的陈旧约束若驻留表行，对 `t` 的任何写入都会计划期
+/// 42703 失败（砖化面）⇒ 此处以「不带 `m` 的合法写入照常成功」为不泄漏的
+/// 行为判定。
+#[tokio::test]
+async fn failed_add_column_with_check_leaks_no_constraint() {
+    let dir = TempDir::new().unwrap();
+    let db = setup(&dir).await;
+    let before = observe(&db, "t").await;
+    assert_unchanged(&before, "before the DDL");
+
+    // 真实写盘失败（既有注入点）⇒ 带 CHECK 的 ADD COLUMN 在提交点失败。
+    // 无 DEFAULT：存量行新列为 NULL（Unknown 满足）⇒ 校验门放行，语句推进
+    // 到提交点消费注入（带 DEFAULT 0 + `m > 0` 会在存量行校验门零副作用
+    // 失败、注入不被消费）。
+    db.arm_io_failure(IoFailPoint::DataWrite);
+    let outcome = db
+        .execute_sql("ALTER TABLE t ADD COLUMN m INT CHECK (m > 0)")
+        .await;
+    assert!(
+        outcome.is_err(),
+        "the ADD COLUMN must fail when the commit-point write fails: {outcome:?}"
+    );
+
+    // 其后一次成功刷盘（close ⇒ checkpoint ⇒ flush）——失败语句留下的目录面
+    // 变更（列行 / 列数 / 约束节）若未被补偿，此刻就会落盘。
+    db.close().await.unwrap();
+    drop(db);
+
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    let after = observe(&db, "t").await;
+    assert_eq!(
+        after.column_count, before.column_count,
+        "the failed ADD COLUMN must not leave a raised column count: {after:?}"
+    );
+    assert!(
+        !after.columns.contains(&"m".to_string()),
+        "the failed ADD COLUMN must not leave column 'm' behind: {after:?}"
+    );
+    // 约束未泄漏：不带 `m` 的合法写入照常成功（陈旧约束驻留时会计划期点名
+    // 失败——砖化面）。
+    db.execute_sql("INSERT INTO t VALUES (99, 'v99', 'w99')")
+        .await
+        .unwrap();
+}
+
 /// T7 / A25：窄化 DDL 在**提交前**被放弃 ⇒ 不留任何目录面变更（重开后列数与
 /// 列定义 == 语句执行前的值）。
 #[tokio::test]

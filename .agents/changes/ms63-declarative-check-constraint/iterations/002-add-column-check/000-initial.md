@@ -123,25 +123,76 @@ PASS——Step 5 审查全部通过（无 TBD/TODO；无未批准需求裁剪；
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
+T7 全部交付，Task Definition 五项可观察行为 A–E 达成：
+
+- **A（计划臂 CHECK 提取 + 编译）** `src/parser/planner/ddl_dml.rs::build_alter_table` ADD COLUMN 臂：约束矩阵 `ColumnOption::Check` 臂从 `UnsupportedConstraint("CHECK in ADD COLUMN")` 点名拒绝改收集——`allocate_check_name(&format!("{table_name}_{column_name}_check"), &mut taken_names)` 消歧（复用建表臂同一 helper，不复制），`StoredCheck { name, expr: expr.to_string() }` 逐 option 收集（同列多条 CHECK 逐条提取）；UNIQUE/PK/FK/DialectSpecific 拒绝臂文本不变。CHECK 编译验证趟置于全部既有校验门（重复列 → 约束矩阵 → 类型转换 → NOT NULL/DEFAULT 提取 → `validate_default_value` → 容量预检 → NOT NULL 无 DEFAULT 非空拒绝）之后：列类型清单 = `self.table_column_types` 注入通道（缺位 String(255) 兜底，`compile_table_checks` 先例同型）+ 新列 `schema_col.data_type`；`self.tables` 注册条目扩展为「现有列名 + 新列名」（`compile_check` 列引用解析通道，builder 语句级临时对象无跨语句泄漏）；逐条 `self.compile_check` 编译——失败（语法域四类点名拒绝 / 未知列 42703）计划期点名拒绝零副作用。
+- **B（节点）** `src/executor/plan.rs::AlterTableOp::AddColumn`：新增 `checks: Vec<StoredCheck>` 与 `compiled_checks: Vec<CompiledCheck>` 两字段（同源同序；derive 与现有一致；`plan_format.rs` ADD COLUMN `..` 模式不受影响；无 CHECK 时两清单为空）。
+- **C（执行器存量行校验）** `src/executor/alter_table.rs::AlterTableExecutor` AddColumn 臂 spawn 之前：`table_manager.get_table` 旧 meta → `DataScanExecutor::new(old_meta, buffer_pool, None, None, None, Some(transaction_manager))`（pipeline auto-commit Scan 臂同型）语句快照全可见行（窄化在途经 `ensure_readable` 明确拒绝零副作用失败）→ 逐行旧宽值补新列初值（节点 `default_value` 或 `Value::Null`，不 coerce——与 ALTER 后读者 DEFAULT overlay 读回形态一致）→ 只求值新约束清单 `InsertExecutor::evaluate_check_gate`（既有约束不重评；空表零行自然通过）。违反 → `CheckViolation`（表名 + 约束名 + 违反值渲染含新列，SQLSTATE 23514 经 `execute_executor`/`storage_error_sqlstate` 既有通道）；求值 Err → `CheckViolation`（求值失败 detail）。此刻未 spawn、未写任何目录页/数据页 = 零副作用（S11）。
+- **C 附属（渲染列清单参数化）** `src/executor/insert.rs::evaluate_check_gate` 签名 `table_meta: &TableMeta` → `table_name: &str, columns: &[(String, ColumnType)]`（`render_check_violation_values` 同步参数化）——ALTER 存量行校验按新宽列位传入，新列违反值不从 detail 丢失；三态语义、`CheckViolation` Display、错误面零改写（`table_meta.name.clone()` ≡ `table_name.to_string()`、`table_meta.columns.get(idx)` ≡ `columns.get(idx)`）；DML 三调用点机械适配：`insert.rs:337`、`upsert.rs:319`、`upsert.rs:532`、`update.rs:334`（`&self.table_meta` 拆为 `name.as_str()` + `&self.table_meta.columns`，行为逐字节等价）。
+- **D（持久化与生效）** `src/storage/data/table_manager.rs::alter_add_column` 增 `new_checks: &[StoredCheck]` 参数：列行写入 → （带 CHECK 时）`catalog.update_table_checks(old.checks + 新约束)` 约束节更新（纯缓冲池页、不刷盘）→ 列数刷盘提交点（`flush_commit_point` 一并发布两变更，单发布点纪律——约束节更新严格先于提交点）→ 窗口 → 活布局换入 `checks = old.checks + 新约束`。成功后带 CHECK 列违反 INSERT 被拒（23514 点名）、NULL/满足行成功、close/reopen 约束仍生效（catalog 约束节重建）——测试实证。
+- **E（失败回退）** `compensate_column_add` 增 `restore_checks: Option<&[StoredCheck]>`：补偿序扩展为**先恢复约束节旧清单 → 再降列数 → 再移除列行**（池内、无 IO、幂等、不成为新失败源——纪律不变；`None` 时两步序列与现状逐字节一致）。三个失败点接线：列行写入失败传 `None`（约束节尚未触及）；约束节更新失败与列数刷盘失败传 `Some(&old.checks)`。配套 `src/storage/catalog.rs::rollback_abandoned_add_column`（接收端已关闭窗口退出）增 `restore_checks: Option<Vec<StoredCheck>>`：先恢复约束节（`update_field_in_chain` 既有模式池内写）→ 降列数 → 移除列行，恢复页随回退一并刷盘（提交点已把新约束发布到盘——不恢复则崩溃重开留下引用不存在列的陈旧约束，砖化面）。
+- **测试**：`tests/alter_table_test.rs` 新增 4 用例 + `expect_check_violation` helper（消息点名 + SQLSTATE 23514 断言）：`add_column_check_validates_existing_rows`（First test / A12 违反点名 + 新列违反值 + 23514 + 零副作用）、`add_column_check_satisfied_passes_and_enforces`（A12 满足路径 + 后续 INSERT 违反拒/NULL 成功 + close/reopen 仍拒）、`add_column_check_empty_table_succeeds_and_enforces`（A12 空表）、`add_column_check_compile_rejections_are_plan_time`（A13 NOW / 子查询计划期点名能力名 + 零副作用）。`tests/ddl_layout_publication_test.rs` 新增 `failed_add_column_with_check_leaks_no_constraint`（A14：`arm_io_failure(IoFailPoint::DataWrite)` 真实写盘失败 → close/reopen → 列缺席 + 无 `m` 的合法写入照常成功 = 陈旧约束未泄漏行为判定）。
+
 ### 与计划的偏差
+
+1. **`build_alter_table(&self)` → `&mut self`**：Investigation Facts 已明示「编译新约束前必须把 `self.tables` 条目扩展为现有列名 + 新列名」——注册条目扩展需要可变借用，签名调整为该要求的直接机械后果；唯一调用点 `mod.rs::587`（`build_plan(&mut self)` 分派臂）无需改动。非实质。
+2. **`rollback_abandoned_add_column` 扩展（catalog.rs，Targets 未单列）**：Task Targets 只列 `alter_add_column + compensate_column_add`；接收端已关闭窗口退出是「任一步失败沿补偿通道回退」（T7 序）与 A14「任一步失败零目录面泄漏」的必要后果——提交点 `flush_commit_point` 先刷全部脏页（`flush_all_except`）再刷提交页，故刷盘成功时新约束**已落盘**，该退出路径不恢复约束节则下一次崩溃重开即砖化（ISS28 同理）。池内写 + 显式刷盘，无 CHECK 路径 `None` 逐字节不变。计划范围内必要后果，非扩大范围。
+3. **求值门参数化取「签名拆参」而非「扩列 meta 构造」**：Plan Context Risks 明示两种容器形态均为非实质局部选择——拆参改动面 4 个机械调用点 + 渲染函数签名，避免执行器重建 `TableMeta` 全字段（data_page_tail Mutex、index_manager 等）的重量级形态；三态实现单点零复制不变。
+4. **probe `schema_col.data_type.clone()`**：CHECK 编译趟仍消费该字段（新列清单位），probe 处克隆让出所有权——机械借用调整，行为不变。
+5. **补偿用例场景自纠**：初稿 `ADD COLUMN m INT DEFAULT 0 CHECK (m > 0)` 会让 30 行存量行（m = 0）在校验门零副作用拒绝、注入从未被消费、`close()` 时引爆（先行 RED 实测 `WalError("injected io failure")` at close）——改为无 DEFAULT 形态（存量行 m = NULL → Unknown 放行），语句推进到提交点消费注入。测试自身场景错误，产品代码未动；先观察 RED 后修正再 GREEN，非为通过而弱化断言（失败注入 + close/reopen + 行为判定三要素全保留）。
 
 ### 阻塞交接
 
+无。
+
 ### 阻塞恢复
+
+无。
 
 ### 自检
 
+Gate 3 逐项执行（GREEN 后全量 diff 独立复读），无 Critical/Important 问题；1 项 Minor 已就地修复：
+
+- A：提取趟只收集无失败路径，编译趟严格置于全部既有门之后（「CHECK 趟最末」保持）；UNIQUE/PK/FK/DialectSpecific 拒绝臂 diff 无文本变化；`taken_names` 种子取 builder 既有清单，自动名撞既有名时 `_2` 消歧（D1）。
+- B：两清单同一循环序推进（同源同序）；derive 一致；`plan_format` `..` 模式不受影响。
+- C：校验严格 spawn 前（违反时未 spawn、未写页）；初值不 coerce 与读回覆盖形态一致；只求值新约束；渲染新宽列位实测覆盖（First test 断言 `c = 0` 出现在 detail——传旧 meta 该值会被 filter_map 丢弃）；窄化在途拒绝面由 `ensure_readable` 既有机制承载，未新增等待前置。
+- D/E：约束节更新在列行写入后、列数刷盘前（提交点仍最后发布）；补偿先恢复约束节（陈旧约束砖化面）→ 降列数 → 移除列行；abandoned 退出同序恢复并刷盘；无 CHECK 路径（`checks_changed = false`）不触发约束节更新、补偿传 `None`、换入 `target_checks` ≡ `old.checks.clone()`——逐字节不变由 ddl_catalog_transactional_test 3、ddl_layout_publication_test 既有 11、planner_test 122、alter_table_test 既有 16、--lib 581 全绿承载。
+- Preserve/Forbidden 逐项核对：DROP COLUMN 臂与 `apply_column_drop` 未动；`create_table_sql` 未动；UNIQUE/PK/FK 无新执行语义；`evaluate_check_gate` 三态逻辑未复制（单实现，签名参数化）；列数刷盘提交点纪律、`wait_out_same_table_narrowing`、布防 API、既有校验门次序、D13 显式事务拒绝、`reject_attached_write` 未动；无新增 SQLSTATE 分类分支或错误变体。
+- M21 层向：`alter_add_column` 只持 `&[StoredCheck]` 文本；`CompiledCheck` 只活节点字段与执行器局部，无跨层环边。
+- Minor（已修复）：`compensate_column_add` 函数级文档仍描述旧两步补偿序，与扩展后三步序不一致——补一段 MS63 Iter002 说明（先恢复约束节、None 时与现状一致），纯注释无行为变化。
+- 无新增警告（`cargo build` 0 代码警告）；diff 无计划外修改；无身份证明机制与判定层（验证全走真实 SQL 入口 / 真实 IO 注入 / close-reopen）。
+
 ### 验证
+
+串行 `--test-threads=1`；档位 = Iteration Plan 默认档受影响回归集。全部 GREEN 结论来自最终代码状态当次实跑（2026-12-03）：
+
+- **先行测试轨迹（RED）**：`cargo test --test alter_table_test add_column_check`（4 用例）全失败——消息 `Plan error: Unsupported constraint: CHECK in ADD COLUMN`（0A000），不含 `t_c_check`、非 23514（与 Plan Context RED 形态预言一致）；`--test ddl_layout_publication_test failed_add_column_with_check_leaks_no_constraint` 失败——注入未被 ALTER 消费、`close()` 处引爆 `WalError("injected io failure (write_page)")`。
+- **GREEN 后收尾**：
+  - `cargo build`：0 代码 warning。
+  - `cargo test --test alter_table_test -- --test-threads=1`：20 passed（既有 16 + 新增 4）——S11 违反点名/零副作用/满足路径/持久化重开/空表 + A13 编译拒绝 + A15 无 CHECK 回归面。
+  - `cargo test --test ddl_layout_publication_test -- --test-threads=1`：12 passed（既有 11 + 新增 1）——A14 补偿零泄漏经真实 IO 失败注入 + close/reopen；既有 ISS28 两用例（补偿/成功对照）不受扰。
+  - `cargo test --test ddl_catalog_transactional_test -- --test-threads=1`：3 passed（目录窗口共享机制回归）。
+  - `cargo test --test planner_test -- --test-threads=1`：122 passed（计划臂回归；最终树当次实跑）。
+  - `cargo test --test constraint_enforcement_test -- --test-threads=1`：28 passed（求值门/错误面共享实现回归；渲染参数化后 DML 面行为逐字节等价的直接见证；最终树当次实跑）。
+  - `cargo test --lib -- --test-threads=1`：581 passed + 1 ignored（全量；含 update/insert/upsert 单测目标——求值门签名适配回归）。
+- 编译失败路径（D12，SQL 层不可达）：按 Iteration Plan 不设专项 SQL 用例——ADD 臂对 `compile_check` Err 为机械上抛，行为由 000 编译单元既有单测与建表臂同型路径承载。
+- A15（无 CHECK 表逐字节不变）：上列 5 目标 + --lib 全部 GREEN（000/001 结论沿用 + 本 Cycle 新补基线 + 本次当次实跑）。
 
 ### Persisted Evidence
 
+未创建（Plan 设 none；Act Response 足以承载，无白名单情形命中）。
+
 ### Experience Candidates
 
+None。
+
 ### 未解决问题
+
+无。
 
 ## Plan Review
 
