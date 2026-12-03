@@ -80,13 +80,19 @@ planner DropColumn 臂按 D2 计算存活约束 → `AlterTableOp::DropColumn` �
 
 `create_table_sql`（schema/dump/.schema 渲染单点）追加：每条约束渲染 `CONSTRAINT "<name>" CHECK (<expr 原文>)`（名字经 `quote_ident`）。restore 经既有 plan_stage 重放，约束随 DDL 重建（S10）。列级声明渲染为表级（proposal 附带语义决定；dump→restore→dump 幂等）。
 
+### D13 DROP COLUMN 连带的恢复通道（D10 的必要机制）
+
+窄化发布有三条通道共享同一目录收尾：正常路径 `apply_column_drop`、WAL 重放 Step 1.5 的 `publish_column_narrowing`（recovery.rs）、checkpoint 截断前的 `publish_committed_narrowings`。后两条由 WAL `ColumnNarrowing` 意图记录驱动，记录现只携带 `removed_column_index` 与 `new_column_count`——storage/wal 层按 M21 不得反向依赖 planning，崩溃重开时**无法**从文本重算存活约束。若存活清单只活在进程内，提交后、发布前崩溃的库在重开时目录约束节仍是被删列的旧清单：`narrowed_meta` 继承旧 checks → 写路径计划期编译出 42703（表砖化，Iteration 002 补偿序处置的同型面）。
+
+因此：`ColumnNarrowing` 记录载荷尾部追加存活约束清单节——`[u16 count | count × (u16 name_len | name | u16 expr_len | expr_bytes)]`，**仅当存活清单 ≠ 原清单**时写出（无 CHECK 表、以及未删到任何约束的 DROP，WAL 字节面与现状逐字节一致，S13）；解码端读完全部既有字段后剩余 ≥2 字节才解析该节，帧本身有校验和，节存在但解析失败按 `IncompleteRecord` 显式失败（静默读空会丢失存活清单——重开后砖化或静默丢约束，两者都比响亮失败差；与 catalog 尾段「读空」的宽容取向不同，WAL 帧有完整性校验，响亮失败不引入误拒面）。`CommittedNarrowing` 登记与 `narrowed_meta` 同步携带该清单；`publish_column_narrowing`（重放与 checkpoint 两通道汇合点）在 `publish_narrowed_table_row`（列数刷盘提交点，flush_all_except 先刷全部脏页）之前以 `update_table_checks` 应用清单节——列数刷盘把约束节页一并发布，单发布点纪律不变。被替代方案：(a) 新增兄弟 WAL 记录类型——重放需按 tx_id+表名配对两条记录，配对复杂度高于可选尾段；(b) 恢复期在 storage 层重解析文本过滤——M21 新增跨层环边，禁止；(c) 清单只登记进程内——崩溃窗口砖化（上文）。
+
 ### D12 破坏文本与升级
 
 损坏文本仅可能由 sqlparser 升级引入（DDL 期编译通过才持久化）。行为见 D4：写入计划期点名拒绝，库可打开、读不受影响、dump 渲染原文（restore 重建该表时 DDL 阶段定位到语句拒绝）。升级演练语料不在本 change 范围（分析文档后续工作）。
 
 ## 需要修改的责任边界
 
-- 修改：`src/parser/planner/ddl_dml.rs`（三拒绝臂改提取；build_insert/build_update 装配；ALTER 两臂）、planner 新增 CHECK 编译单元、`src/parser/error.rs`（新变体）、`src/executor/plan.rs`（节点扩展）、`src/executor/{create_table,insert,update,upsert,alter_table}.rs`（透传与求值门）、`src/storage/catalog.rs`（尾段）、`src/storage/data/table_manager.rs`（TableMeta/create/alter/apply/open）、`src/pipeline.rs`（通道、两处装配、SQLSTATE 单点）、`src/storage/error.rs`（新变体）、`src/cli/lifecycle.rs`（渲染）。
+- 修改：`src/parser/planner/ddl_dml.rs`（三拒绝臂改提取；build_insert/build_update 装配；ALTER 两臂）、planner 新增 CHECK 编译单元、`src/parser/error.rs`（新变体）、`src/executor/plan.rs`（节点扩展）、`src/executor/{create_table,insert,update,upsert,alter_table}.rs`（透传与求值门）、`src/storage/catalog.rs`（尾段）、`src/storage/data/table_manager.rs`（TableMeta/create/alter/apply/open）、`src/pipeline.rs`（通道、两处装配、SQLSTATE 单点）、`src/storage/error.rs`（新变体）、`src/cli/lifecycle.rs`（渲染）、`src/wal/record.rs` + `src/wal/recovery.rs`（D13：ColumnNarrowing 意图记录携带存活清单，Iteration 003 补记——D10 的恢复通道必要机制）。
 - 保持：既有门序与错误文本（NOT NULL/键位/UNIQUE/类型门逐字节不变，CHECK 门在其后）；无 CHECK 表的全部行为（S13）；视图/CALL/组提交/备份机制。
 - 禁止修改：plan cache 失效协议、占位符编号机制、事务/WAL/恢复路径、`storage_error_sqlstate` 的既有映射（只追加）。
 

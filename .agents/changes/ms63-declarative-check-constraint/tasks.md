@@ -57,7 +57,7 @@
 ### T9: DROP COLUMN 连带删除约束
 
 - 内容: planner DropColumn 臂按 AST 引用集合计算存活约束（D2：损坏文本按文本判定同规则）；`AlterTableOp::DropColumn` 增 `surviving_checks`；`alter_drop_column` 窄化布局携带存活清单；`apply_column_drop` 提交后窗口增表行约束节目录更新（D10）。
-- Targets: `src/parser/planner/ddl_dml.rs`、`src/executor/plan.rs`、`src/executor/alter_table.rs`、`src/storage/data/table_manager.rs`
+- Targets: `src/parser/planner/ddl_dml.rs`、`src/parser/planner/check.rs`（parse-only 降级收集）、`src/executor/plan.rs`、`src/executor/plan_format.rs`、`src/executor/alter_table.rs`、`src/storage/data/table_manager.rs`、`src/wal/record.rs` + `src/wal/recovery.rs`（D13 恢复通道，003 展开时补记）
 - Iteration: 003
 
 ### T10: 收尾验证
@@ -100,7 +100,7 @@
 - Tasks: T8, T9, T10
 - Depends on: Iteration 000（存储布局）、Iteration 002（ALTER 臂形态定型）
 - Stable result: schema/dump 渲染约束、restore 重建后约束生效、往返幂等（S10）；DROP COLUMN 连带删除被引用约束、其余保留（S12）；change 收尾验证完成。
-- Verification boundary: 默认档受影响回归集（新增用例 + cli_test、schema_persistence_test、alter_table_test、catalog_durability_test GREEN）+ **收尾验证预算全量套件分批**——触发理由：catalog 表行尾段追加属数据格式公共面（公共规则 › 验证 三情形之一）；按 M19 配方分批（目标名字典序、8–12 目标/批、批间与批内全串行 `--test-threads=1`），全量 Gate = 全部批次 0 failed。
+- Verification boundary: 默认档受影响回归集（新增用例 + **受影响目标 GREEN**——003 展开时按调查补全枚举：T8 渲染面 = cli_test、cli_session_test、schema_persistence_test、legacy_compat_test（旧 dump 文本合同 = 无 CHECK 渲染逐字节不变的直接见证）、alter_table_test（既有 dump 断言）；T9 面 = planner_test、alter_table_test、drop_persistence_test、ddl_crash_recovery_test、ddl_rewrite_consistency_test、ddl_catalog_transactional_test、ddl_layout_publication_test、statement_cancellation_test、wal_record_test（D13 记录编解码）、catalog_durability_test；共享机制面 = schema_persistence_test、constraint_enforcement_test、--lib；基线 a8687e7 同口径全绿 + 000/001/002 交付后全绿结论沿用）+ 端到端纳入完成判据——S10 本质跨接口（CLI 文本 → 引擎 → catalog → 重开 → 求值），单测无法证明往返，经真实二进制入口（`CARGO_BIN_EXE_rtsql` 的 schema/dump/restore）判定，成本可承受（alter_table_test 既有同型先例）+ **收尾验证预算全量套件分批**——触发理由：catalog 表行尾段（T3）与 WAL `ColumnNarrowing` 记录载荷扩展（T9/D13）均属数据格式公共面（公共规则 › 验证 三情形之一，两处独立成立）；按 M19 配方分批（`--lib --bins` 首批、tests/*.rs 文件名字典序、8–12 目标/批、批间与批内全串行 `--test-threads=1`），全量 Gate = 全部批次 0 failed。
 - Diagnostic boundary: 失败排查范围为渲染函数、DROP 存活计算、apply_column_drop 目录窗口；全量批次失败按批定位后回到对应模块诊断，不重跑无关批。
 - Non-goals: 升级演练语料；`__tables`/`__columns` 暴露约束清单。
 
