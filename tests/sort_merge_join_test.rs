@@ -561,6 +561,7 @@ async fn string_pk_equijoin_stays_hash() {
                     "id",
                     false,
                     false,
+                    Vec::new(),
                 )
                 .await
                 .unwrap();

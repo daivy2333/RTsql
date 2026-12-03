@@ -222,3 +222,129 @@ fn test_tx_id_method() {
     };
     assert_eq!(checkpoint.tx_id(), 0);
 }
+
+// ===========================================================================
+// MS63 Iter003（T9 / D13）：ColumnNarrowing 载荷可选存活清单节
+// ===========================================================================
+
+use rtsql::storage::catalog::StoredCheck;
+
+/// 无节往返：存活清单 `None`（无 CHECK 表 / 未删到约束的 DROP）时载荷即
+/// 既有四字段形态——字节面逐字节不变（S13 见证：body = 8B tx_id + u16 len
+/// + name + 4B + 4B；Display 保持既有形态）。
+#[test]
+fn column_narrowing_without_surviving_section_roundtrip() {
+    let record = WalRecord::ColumnNarrowing {
+        tx_id: 7,
+        table_name: "t".to_string(),
+        removed_column_index: 2,
+        new_column_count: 2,
+        surviving_checks: None,
+    };
+    let serialized = record.serialize();
+    // 帧 = [type:1B][len:4B][body][无 CRC]；body 长度逐字段计。
+    let expected_body = 8 + 2 + "t".len() + 4 + 4;
+    assert_eq!(
+        serialized.len(),
+        5 + expected_body,
+        "no-section payload must match the pre-D13 byte face: {:?}",
+        serialized
+    );
+    let (deserialized, consumed) = WalRecord::deserialize(&serialized).unwrap();
+    assert_eq!(consumed, serialized.len());
+    assert_eq!(record, deserialized);
+    assert!(
+        !deserialized.to_string().contains("surviving_checks"),
+        "no-section Display keeps the pre-D13 form: {}",
+        deserialized
+    );
+}
+
+/// 有节往返：存活清单经载荷尾段还原（条目顺序、名字与表达式文本逐一相等）。
+#[test]
+fn column_narrowing_with_surviving_section_roundtrip() {
+    let checks = vec![
+        StoredCheck {
+            name: "keep_chk".to_string(),
+            expr: "v > 100".to_string(),
+        },
+        StoredCheck {
+            name: "other_chk".to_string(),
+            expr: "s IN ('x', 'y')".to_string(),
+        },
+    ];
+    let record = WalRecord::ColumnNarrowing {
+        tx_id: 9,
+        table_name: "m".to_string(),
+        removed_column_index: 1,
+        new_column_count: 2,
+        surviving_checks: Some(checks),
+    };
+    let serialized = record.serialize();
+    let (deserialized, consumed) = WalRecord::deserialize(&serialized).unwrap();
+    assert_eq!(consumed, serialized.len());
+    assert_eq!(
+        record, deserialized,
+        "surviving checks must round-trip entry by entry"
+    );
+    assert!(
+        deserialized.to_string().contains("surviving_checks=2"),
+        "Display must carry the section count: {}",
+        deserialized
+    );
+}
+
+/// 空清单节往返：全部约束被连带移除时 `Some(vec![])`——节存在（count=0），
+/// 与 `None`（清单未变化）可区分。
+#[test]
+fn column_narrowing_empty_surviving_section_roundtrip() {
+    let record = WalRecord::ColumnNarrowing {
+        tx_id: 11,
+        table_name: "t".to_string(),
+        removed_column_index: 0,
+        new_column_count: 1,
+        surviving_checks: Some(Vec::new()),
+    };
+    let serialized = record.serialize();
+    // count=0 节占 2 字节：比无节形态恰好多 2。
+    let no_section = WalRecord::ColumnNarrowing {
+        tx_id: 11,
+        table_name: "t".to_string(),
+        removed_column_index: 0,
+        new_column_count: 1,
+        surviving_checks: None,
+    };
+    assert_eq!(
+        serialized.len(),
+        no_section.serialize().len() + 2,
+        "empty section adds exactly the u16 count: {:?}",
+        serialized
+    );
+    let (deserialized, consumed) = WalRecord::deserialize(&serialized).unwrap();
+    assert_eq!(consumed, serialized.len());
+    assert_eq!(record, deserialized);
+}
+
+/// 节解析失败显式报 `IncompleteRecord`（帧长度自洽但清单条目截断——静默
+/// 读空会丢存活清单，重开后砖化或静默丢约束）。
+#[test]
+fn column_narrowing_truncated_section_is_incomplete() {
+    // 手工构造帧：[type=0x0A][len:4B][body = 既有四字段 + u16 count=1（无条目）]。
+    let mut body = Vec::new();
+    body.extend_from_slice(&7u64.to_le_bytes());
+    // 表名 "t"：[u16 len][bytes]（serialize_string 同形，手工展开避免为测试
+    // 扩导出面）。
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(b"t");
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    let mut frame = vec![0x0A];
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    let result = WalRecord::deserialize(&frame);
+    assert!(
+        matches!(result, Err(WalError::IncompleteRecord)),
+        "truncated section must fail loudly, got {result:?}"
+    );
+}

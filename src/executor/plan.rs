@@ -277,6 +277,10 @@ pub struct InsertNode {
     /// 值位参数槽（MS31 Iteration 001）：待插值位上的参数占位——计划期该位
     /// 置 `Value::Null` 占位，执行期由 pipeline 按参数物化真实值。
     pub param_slots: Vec<ValueParamSlot>,
+    /// MS63（D6/D7）：目标表 CHECK 约束编译产物。执行器对全宽行逐条
+    /// `evaluate_ternary` 三值求值（Unknown 满足）；空清单 = 无 CHECK 表，
+    /// 执行路径零开销、行为不变。
+    pub checks: Vec<CompiledCheck>,
 }
 
 /// 值位参数槽（MS31 Iteration 001 / design D5）。
@@ -293,6 +297,21 @@ pub struct ValueParamSlot {
     pub col: usize,
     /// 参数序号（`__param_{i}` 的 `i`）。
     pub param_index: usize,
+}
+
+/// MS63：一条编译完成的 CHECK 约束。编译产物只活在 plan 节点（design D6
+/// ——存储层只持有 `StoredCheck` 文本，planning → execution 方向编译，不
+/// 新增跨层环边）。执行器写路径对每行消费 `predicate.evaluate_ternary` 三态
+/// （True 继续 / Unknown 满足 / False 拒绝）；`referenced_columns`（升序、
+/// 去重后的表列位）供违反值渲染。
+#[derive(Debug, Clone)]
+pub struct CompiledCheck {
+    /// 约束名（用户名或 D1 自动名，建表期已消歧）。
+    pub name: String,
+    /// 约束表达式引用的表列位（升序去重）。
+    pub referenced_columns: Vec<usize>,
+    /// 三值求值内核（WHERE 谓词编译同源产物）。
+    pub predicate: PredicateRef,
 }
 
 /// 冲突仲裁目标（MS24 Iter001 design D4）
@@ -352,6 +371,10 @@ pub struct UpsertNode {
     pub arbiter: ConflictArbiter,
     /// 冲突动作
     pub action: ConflictAction,
+    /// MS63（D6/D7）：目标表 CHECK 约束编译产物——插入臂（`InsertExecutor`
+    /// 同位门序）与 DO UPDATE 合并行既有预检之后、写之前求值；DO NOTHING
+    /// 不求值不写。空清单 = 无 CHECK 表，行为不变。
+    pub checks: Vec<CompiledCheck>,
 }
 
 /// `INSERT ... SELECT` 节点（MS20-T02 Iter001 design D4）
@@ -420,6 +443,10 @@ pub struct UpdateNode {
     pub key: Option<Key>,
     /// 赋值清单（语句序）
     pub assignments: Vec<UpdateAssignment>,
+    /// MS63（D6/D7）：目标表 CHECK 约束编译产物。执行器对赋值落位、coerce
+    /// 后的全宽行逐条 `evaluate_ternary` 三值求值（Unknown 满足）；空清单
+    /// ＝ 无 CHECK 表，执行路径零开销、行为不变。
+    pub checks: Vec<CompiledCheck>,
 }
 
 /// 删除节点（T6：`key` 为 `None` 时为无 WHERE 全表形态）
@@ -533,6 +560,10 @@ pub struct CreateTableNode {
     /// 保证 `Some` 值等于 `primary_key`；执行器侧再校验一次属内部一致性
     /// 防御（不等时 `StorageError::Internal`）。
     pub auto_increment_column: Option<String>,
+    /// MS63（design D8）：建表声明提取的具名 CHECK 约束文本清单（声明序，
+    /// 建表计划期已逐条编译验证）。执行器透传 `create_table_with_constraints`
+    /// → `TableMeta.checks`。plan 节点只携带文本，不携带编译产物。
+    pub checks: Vec<crate::storage::catalog::StoredCheck>,
 }
 
 /// CTAS 节点（MS20 T4）：`CREATE TABLE <name> AS <SELECT>` 物化到主库
@@ -583,9 +614,22 @@ pub enum AlterTableOp {
         column_type: ColumnType,
         not_null: bool,
         default_value: Option<Value>,
+        /// MS63 Iter002（R8/D9）：ADD COLUMN 声明的 CHECK 约束——文本清单
+        /// 随列持久化（存储只持文本），编译产物清单供执行器对存量行求值；
+        /// 与文本清单同源同序，无 CHECK 时两清单为空（既有路径行为不变）。
+        checks: Vec<crate::storage::catalog::StoredCheck>,
+        compiled_checks: Vec<CompiledCheck>,
     },
     /// `DROP COLUMN <col>`（单隐式事务逐行重写）
-    DropColumn { column_name: String },
+    DropColumn {
+        column_name: String,
+        /// MS63 Iter003（R10/S12/D13）：DROP 后存活的 CHECK 约束清单（声明
+        /// 序，纯文本——DROP 不求值，无编译产物字段，与 AddColumn 的双清单
+        /// 形态是有意差异）。执行器经 [`PendingColumnDrop`] 随窄化布局携带，
+        /// 并入 WAL 意图记录（清单变化时）与目录约束节更新；无 CHECK 表为
+        /// 空清单（全链行为与字节面不变）。
+        surviving_checks: Vec<crate::storage::catalog::StoredCheck>,
+    },
 }
 
 /// ALTER TABLE 节点（MS21 Iter003 T3-b/c）

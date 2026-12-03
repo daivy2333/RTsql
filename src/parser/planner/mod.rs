@@ -12,6 +12,7 @@
 
 mod aggregate;
 mod binding;
+mod check;
 mod ddl_dml;
 mod expression;
 mod query;
@@ -22,6 +23,7 @@ use crate::parser::ast::unsupported_statement_name;
 use crate::parser::error::PlanError;
 use crate::parser::placeholder::{is_placeholder_value, placeholder_index};
 use crate::parser::value::value_from_sqlparser;
+use crate::storage::catalog::StoredCheck;
 use crate::storage::page_format::ColumnType;
 use crate::table_stats::ColumnStat;
 use sqlparser::ast::Expr;
@@ -261,6 +263,11 @@ pub struct PlanBuilder {
     /// 计划期名字/arity 检查（未注册/不符 42883）。加性通道：无注入（空表）
     /// 时其余语句面行为逐字节不变。
     pub(crate) operations: HashMap<String, usize>,
+    /// MS63（D6）：表名（小写归一）→ CHECK 约束文本清单（声明序）。由
+    /// `register_table_schema` 注入（schema 注入单点）；写臂 `build_insert`
+    /// 据此编译装配进 `InsertNode`/`UpsertNode`，只读臂不消费。加性通道：
+    /// 无注入时写语句装配空清单，行为逐字节不变。
+    pub(crate) table_checks: HashMap<String, Vec<StoredCheck>>,
 }
 
 /// MS21 Iter005 (T5-b/D12)：一个已注册的持久化视图定义。列名清单 = 显式
@@ -313,6 +320,7 @@ impl PlanBuilder {
             table_stats: BTreeMap::new(),
             join_order: None,
             operations: HashMap::new(),
+            table_checks: HashMap::new(),
         }
     }
 
@@ -417,6 +425,14 @@ impl PlanBuilder {
     /// key lowercase like `set_table_column_types`).
     pub fn set_table_not_null(&mut self, name: &str, not_null: Vec<bool>) {
         self.table_not_null.insert(name.to_lowercase(), not_null);
+    }
+
+    /// MS63（D6）: Register the table's CHECK constraint texts in declaration
+    /// order (additive channel — key lowercase like `set_table_defaults`).
+    /// Consumed by `build_insert` to compile-checks into the write plan;
+    /// read arms never touch it.
+    pub fn set_table_checks(&mut self, name: &str, checks: Vec<StoredCheck>) {
+        self.table_checks.insert(name.to_lowercase(), checks);
     }
 
     /// MS21 Iter002 (T2-c/T2-f/D14): Inject the library-wide secondary index

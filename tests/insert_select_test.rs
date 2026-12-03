@@ -543,6 +543,115 @@ fn insert_select_late_constraint_error_rolls_back_target() {
 }
 
 // ---------------------------------------------------------------------------
+// MS63 Iteration 001 — INSERT SELECT 归一两臂的 CHECK 求值门（R6/S8b）
+// ---------------------------------------------------------------------------
+
+/// R6/S8b（归一 Insert 臂）：带 CHECK 目标表，源含违反行 → 整语句拒绝
+/// （点名约束名 + SQLSTATE 23514）、目标零净变化；合法源行照常插入。
+#[test]
+fn insert_select_check_violation_rejects_and_keeps_target() {
+    let dir = is_fixture();
+    run_cli_ok(
+        dir.path(),
+        "app",
+        "CREATE TABLE ctgt (id INT PRIMARY KEY, age INT CHECK (age > 0)); \
+         INSERT INTO ctgt VALUES (1, 5); \
+         CREATE TABLE csrc (id INT PRIMARY KEY, age INT); \
+         INSERT INTO csrc VALUES (10, -7); \
+         INSERT INTO csrc VALUES (11, 9)",
+        "seed CHECK target and source",
+    );
+
+    let out = run_cli(dir.path(), &["app", "INSERT INTO ctgt SELECT id, age FROM csrc"]);
+    assert_failure(
+        &out,
+        3,
+        "ctgt_age_check",
+        "violating source row must fail the statement",
+    );
+    assert!(
+        out.stderr.contains("23514") && out.stderr.contains("-7"),
+        "stderr must carry SQLSTATE 23514 and the violating value: {:?}",
+        out.stderr
+    );
+    // 目标零净变化：违反行未落、既有行保持。
+    let tgt = run_cli(dir.path(), &["app", "SELECT * FROM ctgt ORDER BY id"]);
+    assert_rows(&tgt, r#""rows":[[1,5]]"#, "target unchanged after rejection");
+
+    // 合法源行照常插入。
+    let ok = run_cli(
+        dir.path(),
+        &["app", "INSERT INTO ctgt SELECT id, age FROM csrc WHERE age > 0"],
+    );
+    assert_eq!(ok.code, Some(0), "legal source: {}", ok.stderr);
+    let tgt2 = run_cli(dir.path(), &["app", "SELECT * FROM ctgt ORDER BY id"]);
+    assert_rows(
+        &tgt2,
+        r#""rows":[[1,5],[11,9]]"#,
+        "legal source row inserted",
+    );
+}
+
+/// R6/S8b（归一 Upsert 臂）：INSERT … SELECT … ON CONFLICT DO UPDATE 的
+/// 合并行违反表级 CHECK → 拒绝、冲突原行保持。
+#[test]
+fn insert_select_on_conflict_check_violation_rejects_and_keeps_row() {
+    let dir = is_fixture();
+    run_cli_ok(
+        dir.path(),
+        "app",
+        "CREATE TABLE ut (id INT PRIMARY KEY, v INT, CHECK (v > 0)); \
+         INSERT INTO ut VALUES (1, 10); \
+         CREATE TABLE us (id INT PRIMARY KEY, v INT); \
+         INSERT INTO us VALUES (1, -5)",
+        "seed upsert target and source",
+    );
+
+    let out = run_cli(
+        dir.path(),
+        &[
+            "app",
+            "INSERT INTO ut SELECT id, v FROM us ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+        ],
+    );
+    assert_failure(
+        &out,
+        3,
+        "ut_check",
+        "merged-row violation must fail the DO UPDATE statement",
+    );
+    assert!(
+        out.stderr.contains("23514") && out.stderr.contains("-5"),
+        "stderr must carry SQLSTATE 23514 and the merged violating value: {:?}",
+        out.stderr
+    );
+    // 冲突原行保持。
+    let tgt = run_cli(dir.path(), &["app", "SELECT * FROM ut ORDER BY id"]);
+    assert_rows(
+        &tgt,
+        r#""rows":[[1,10]]"#,
+        "conflicting original row must be preserved",
+    );
+
+    // 合法合并行照常 DO UPDATE。
+    run_cli_ok(dir.path(), "app", "UPDATE us SET v = 6 WHERE id = 1", "legal source");
+    let ok = run_cli(
+        dir.path(),
+        &[
+            "app",
+            "INSERT INTO ut SELECT id, v FROM us ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+        ],
+    );
+    assert_eq!(ok.code, Some(0), "legal DO UPDATE: {}", ok.stderr);
+    let tgt2 = run_cli(dir.path(), &["app", "SELECT * FROM ut ORDER BY id"]);
+    assert_rows(
+        &tgt2,
+        r#""rows":[[1,6]]"#,
+        "legal DO UPDATE rewrites the row",
+    );
+}
+
+// ---------------------------------------------------------------------------
 // R4/R3 — write-guard coverage for the InsertSelect shape
 // ---------------------------------------------------------------------------
 

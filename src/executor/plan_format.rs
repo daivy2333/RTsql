@@ -273,7 +273,7 @@ fn describe(plan: &PhysicalPlan) -> String {
                 "AlterTable {} (ADD COLUMN {} {:?})",
                 node.table_name, column_name, column_type
             ),
-            AlterTableOp::DropColumn { column_name } => {
+            AlterTableOp::DropColumn { column_name, .. } => {
                 format!(
                     "AlterTable {} (DROP COLUMN {})",
                     node.table_name, column_name

@@ -8,8 +8,10 @@
 //! 删除语义后接插入序列。
 
 use super::datetime::coerce_datetime_write;
+use super::insert::InsertExecutor;
 use crate::executor::{
-    ConflictAction, ConflictArbiter, ExecResult, Executor, UpsertAssignment, UpsertValueExpr, Value,
+    CompiledCheck, ConflictAction, ConflictArbiter, ExecResult, Executor, UpsertAssignment,
+    UpsertValueExpr, Value,
 };
 use crate::storage::data::TableManager;
 use crate::storage::page_format::{
@@ -67,6 +69,10 @@ pub struct UpsertExecutor {
     tx_id: u64,
     executed: bool,
     wal_buffer: Option<Arc<WALBuffer>>,
+    /// MS63（D7）：目标表 CHECK 约束编译产物——插入臂（`insert_row`）与
+    /// DO UPDATE 合并行（`apply_do_update`）既有预检之后、写之前求值；
+    /// DO NOTHING 不求值。空清单零开销直通。
+    checks: Vec<CompiledCheck>,
 }
 
 impl UpsertExecutor {
@@ -101,7 +107,15 @@ impl UpsertExecutor {
             tx_id,
             executed: false,
             wal_buffer,
+            checks: Vec::new(),
         }
+    }
+
+    /// MS63（D7）：装配目标表 CHECK 约束编译产物（pipeline 计划臂调用；
+    /// 既有构造点缺省空清单，行为不变）。
+    pub fn with_checks(mut self, checks: Vec<CompiledCheck>) -> Self {
+        self.checks = checks;
+        self
     }
 
     /// 前置门：日期族强制解析 → FLOAT 列整数值无损升格 → AUTOINCREMENT 分配
@@ -299,6 +313,15 @@ impl UpsertExecutor {
                 });
             }
         }
+
+        // MS63（D7）：CHECK 求值门——类型门之后、serialize 之前（与
+        // `InsertExecutor` 同位门序，`evaluate_check_gate` 共享实现）。
+        InsertExecutor::evaluate_check_gate(
+            &self.checks,
+            row_values,
+            self.table_meta.name.as_str(),
+            &self.table_meta.columns,
+        )?;
 
         let size = compute_tuple_size(row_values, &self.schema);
         let mut buf = vec![0u8; size];
@@ -502,6 +525,16 @@ impl UpsertExecutor {
                 }
             }
         }
+
+        // MS63（D7）：CHECK 求值门——DO UPDATE 合并行既有预检（NOT NULL/
+        // 键位 rekey/UNIQUE 碰撞/类型门）之后、写之前，对合并后全行求值
+        //（`evaluate_check_gate` 共享实现）。
+        InsertExecutor::evaluate_check_gate(
+            &self.checks,
+            &values,
+            self.table_meta.name.as_str(),
+            &self.table_meta.columns,
+        )?;
 
         let size = compute_tuple_size(&values, &self.schema);
         let mut buf = vec![0u8; size];

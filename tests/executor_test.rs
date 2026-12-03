@@ -750,6 +750,8 @@ async fn test_create_table_executor_success() -> Result<()> {
         primary_key: Some("id".to_string()),
         // MS61 Iteration 001：非自增表夹具。
         auto_increment_column: None,
+        // MS63：无 CHECK 声明夹具。
+        checks: Vec::new(),
     });
 
     let mut executor = CreateTableExecutor::new(plan, database);
@@ -787,6 +789,8 @@ async fn test_create_table_executor_already_exists() -> Result<()> {
         primary_key: Some("id".to_string()),
         // MS61 Iteration 001：非自增表夹具。
         auto_increment_column: None,
+        // MS63：无 CHECK 声明夹具。
+        checks: Vec::new(),
     });
 
     let mut executor = CreateTableExecutor::new(plan, database);

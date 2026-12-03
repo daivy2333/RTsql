@@ -314,6 +314,77 @@ async fn committed_narrowing_is_published_after_crash() {
     assert_narrowed(&after, "after the crash + reopen");
 }
 
+/// MS63 Iter003（T9 / A17 恢复通道 / D13）：带 CHECK 表 DROP 被引用列，语句
+/// 停在「提交完成 → 目录应用」窗口内被放弃后崩溃——重开后恢复发布必须把
+/// 存活清单写入目录与布局：被删约束消失、存活约束继续拒绝违反写入、写路径
+/// 无 42703 砖化（陈旧约束若驻留，任何写入都计划期点名失败）。
+#[tokio::test]
+async fn committed_narrowing_publishes_surviving_checks_after_crash() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let db = Database::open(&path).await.unwrap();
+    db.execute_sql(
+        "CREATE TABLE t (id INT PRIMARY KEY, age INT, v INT, \
+         CONSTRAINT t_age_check CHECK (age > 0), \
+         CONSTRAINT t_keep_check CHECK (v > 100))",
+    )
+    .await
+    .unwrap();
+    for id in 1..=5 {
+        db.execute_sql(&format!("INSERT INTO t VALUES ({id}, {id}, 150)"))
+            .await
+            .unwrap();
+    }
+
+    // DROP 被引用列，停窗、放弃、崩溃（不 close ⇒ WAL 意图记录未截断）。
+    let gate = arm_ddl_commit_window(&path);
+    let mut statement = Box::pin(db.execute_sql("ALTER TABLE t DROP COLUMN age"));
+    park_at_commit_window(&mut statement, &gate).await;
+    drop(statement);
+    crash(db).await;
+
+    // 重开 ⇒ 恢复发布实走（重放 Step 1.5）。
+    let db = Database::open(&path).await.unwrap();
+
+    // 目录约束节 == 存活清单：被删约束不在目录。
+    let row = db
+        .table_manager
+        .catalog()
+        .scan_tables()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.table_name == "t")
+        .expect("the table must have a catalog row");
+    assert_eq!(
+        row.checks.len(),
+        1,
+        "catalog must carry only the surviving checks, got {:?}",
+        row.checks
+    );
+    assert_eq!(row.checks[0].name, "t_keep_check");
+    assert_eq!(row.checks[0].expr, "v > 100");
+
+    // 活布局同态。
+    let meta = db.get_table("t").await.unwrap();
+    assert_eq!(meta.checks.len(), 1, "layout must match the catalog checks");
+    assert_eq!(meta.checks[0].name, "t_keep_check");
+
+    // 写路径无砖化：合法行成功（陈旧 t_age_check 若驻留，此写入计划期 42703）。
+    db.execute_sql("INSERT INTO t VALUES (9, 200)").await.unwrap();
+    // 存活约束继续生效。
+    match to_response(db.execute_sql("INSERT INTO t VALUES (10, 50)").await) {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("t_keep_check"),
+                "the surviving check must keep enforcing: {message}"
+            );
+            assert_eq!(sqlstate.as_deref(), Some("23514"));
+        }
+        other => panic!("expected surviving-check violation, got {other:?}"),
+    }
+}
+
 /// T6 / A21：未提交的窄化意图**不被发布**——目录列数仍为 3、读值与语句执行前
 /// 一致。
 ///
@@ -478,6 +549,53 @@ async fn successful_add_column_still_adds_the_column() {
         after.columns.contains(&"m".to_string()),
         "the successful ADD COLUMN must keep column 'm': {after:?}"
     );
+}
+
+/// MS63 Iter002 / A14（ISS28 纪律扩展面）：带 CHECK 的 ADD COLUMN 在提交点
+/// 失败（真实写盘失败）⇒ 重开后**列与约束均不泄漏**——约束节回退先于列数
+/// 降级；引用不存在列 `m` 的陈旧约束若驻留表行，对 `t` 的任何写入都会计划期
+/// 42703 失败（砖化面）⇒ 此处以「不带 `m` 的合法写入照常成功」为不泄漏的
+/// 行为判定。
+#[tokio::test]
+async fn failed_add_column_with_check_leaks_no_constraint() {
+    let dir = TempDir::new().unwrap();
+    let db = setup(&dir).await;
+    let before = observe(&db, "t").await;
+    assert_unchanged(&before, "before the DDL");
+
+    // 真实写盘失败（既有注入点）⇒ 带 CHECK 的 ADD COLUMN 在提交点失败。
+    // 无 DEFAULT：存量行新列为 NULL（Unknown 满足）⇒ 校验门放行，语句推进
+    // 到提交点消费注入（带 DEFAULT 0 + `m > 0` 会在存量行校验门零副作用
+    // 失败、注入不被消费）。
+    db.arm_io_failure(IoFailPoint::DataWrite);
+    let outcome = db
+        .execute_sql("ALTER TABLE t ADD COLUMN m INT CHECK (m > 0)")
+        .await;
+    assert!(
+        outcome.is_err(),
+        "the ADD COLUMN must fail when the commit-point write fails: {outcome:?}"
+    );
+
+    // 其后一次成功刷盘（close ⇒ checkpoint ⇒ flush）——失败语句留下的目录面
+    // 变更（列行 / 列数 / 约束节）若未被补偿，此刻就会落盘。
+    db.close().await.unwrap();
+    drop(db);
+
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    let after = observe(&db, "t").await;
+    assert_eq!(
+        after.column_count, before.column_count,
+        "the failed ADD COLUMN must not leave a raised column count: {after:?}"
+    );
+    assert!(
+        !after.columns.contains(&"m".to_string()),
+        "the failed ADD COLUMN must not leave column 'm' behind: {after:?}"
+    );
+    // 约束未泄漏：不带 `m` 的合法写入照常成功（陈旧约束驻留时会计划期点名
+    // 失败——砖化面）。
+    db.execute_sql("INSERT INTO t VALUES (99, 'v99', 'w99')")
+        .await
+        .unwrap();
 }
 
 /// T7 / A25：窄化 DDL 在**提交前**被放弃 ⇒ 不留任何目录面变更（重开后列数与

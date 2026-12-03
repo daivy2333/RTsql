@@ -7,8 +7,8 @@ use tokio::sync::{oneshot, RwLock};
 use crate::executor::Value;
 use crate::storage::btree::{CatalogRootSlot, IndexManager, LEAF_NODE};
 use crate::storage::catalog::{
-    Catalog, CatalogColumnRow, CatalogKind, CatalogRow, CatalogSecondaryIndex, COLUMNS_PAGE_ID,
-    COLUMNS_SYSTEM_NAME, TABLES_PAGE_ID, TABLES_SYSTEM_NAME,
+    Catalog, CatalogColumnRow, CatalogKind, CatalogRow, CatalogSecondaryIndex, StoredCheck,
+    COLUMNS_PAGE_ID, COLUMNS_SYSTEM_NAME, TABLES_PAGE_ID, TABLES_SYSTEM_NAME,
 };
 use crate::storage::data_page::{
     corrupted_data_page_slot_count_error, corrupted_data_page_slot_error,
@@ -310,7 +310,10 @@ impl Drop for NarrowingGuard {
 /// `data_page_tail` 取调用时刻的活尾部——改写路径在改写**之后**另行同步
 /// （改写期间活尾部会前进）；恢复期发布在改写已落盘之后调用，取到的即是
 /// 真实链尾。
-fn narrowed_meta(old: &Arc<TableMeta>, removed: usize) -> Arc<TableMeta> {
+/// `checks` 参数（MS63 Iter003 / D13）：窄化后布局携带的 CHECK 约束清单——
+/// 正常路径传计划臂算出的存活清单，恢复期发布传意图记录携带的清单（未
+/// 携带时传旧布局清单保持原样）。清单由调用方全链同步，本函数只装入。
+fn narrowed_meta(old: &Arc<TableMeta>, removed: usize, checks: Vec<StoredCheck>) -> Arc<TableMeta> {
     let new_columns: Vec<(String, ColumnType)> = old
         .columns
         .iter()
@@ -381,6 +384,9 @@ fn narrowed_meta(old: &Arc<TableMeta>, removed: usize) -> Arc<TableMeta> {
         // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
         auto_increment: old.auto_increment,
         auto_increment_counter: old.auto_increment_counter.clone(),
+        // MS63：窄化布局的 CHECK 约束文本清单由调用方传入——正常路径为
+        // 存活清单（被引用约束已连带移除，R10），恢复期发布为意图携带清单。
+        checks,
     })
 }
 
@@ -452,6 +458,10 @@ pub struct TableMeta {
     /// 表的所有活布局版本共享同一单元（narrowing 先例同型）；新建路径
     /// （create / open_or_init）给全新未推导单元。
     pub auto_increment_counter: Arc<Mutex<AutoIncrementCounter>>,
+    /// MS63（design D5/D6）：声明式 CHECK 约束文本清单（声明序）。纯数据
+    /// （M21 层向：编译产物只活在 plan 节点）；catalog 尾段持久，open 重建；
+    /// 无约束表与旧行读空。
+    pub checks: Vec<StoredCheck>,
 }
 
 impl TableMeta {
@@ -830,6 +840,10 @@ pub struct CommittedNarrowing {
     pub removed_column_index: u32,
     /// 窄化**后**的列数。
     pub new_column_count: u32,
+    /// MS63 Iter003（D13）：DROP 后存活的 CHECK 约束清单（声明序，纯文本）
+    /// ——发布时经 `update_table_checks` 写入目录约束节（清单未变化时与
+    /// 目录相等，调用门不触发写）。
+    pub surviving_checks: Vec<StoredCheck>,
 }
 
 impl TableManager {
@@ -1044,6 +1058,9 @@ impl TableManager {
                 // 单元——首次分配时惰性推导。
                 auto_increment: row.auto_increment,
                 auto_increment_counter: Arc::new(Mutex::new(AutoIncrementCounter::Unseeded)),
+                // MS63（D5）：CHECK 约束文本自 catalog 表行约束节读回（声明
+                // 序）；旧行（缺节）读空——flag-only 语义，直接打开旧文件可用。
+                checks: row.checks.clone(),
             });
             tables.insert(row.table_name, table_meta);
         }
@@ -1068,7 +1085,8 @@ impl TableManager {
             .into_iter()
             .map(|(col_name, col_type)| (col_name, col_type, false, false, None))
             .collect();
-        self.create_table_with_constraints(name, columns, pk, false, false).await
+        self.create_table_with_constraints(name, columns, pk, false, false, Vec::new())
+            .await
     }
 
     /// Register a new table, persisting per-column NOT NULL / UNIQUE flags to
@@ -1086,6 +1104,11 @@ impl TableManager {
     /// catalog column row's DEFAULT tail section and carried into
     /// `TableMeta.defaults`.
     ///
+    /// MS63 Iteration 000 (D8): the signature gains a trailing `checks`
+    /// argument — the CREATE statement's extracted CHECK constraint texts,
+    /// carried into `TableMeta.checks`（catalog 尾段持久化与 open 重建见
+    /// MS63 T3）. `create_table` 及其余既有调用点传空清单，可观察行为不变。
+    ///
     /// # Errors
     /// Same as [`TableManager::create_table`].
     pub async fn create_table_with_constraints(
@@ -1097,6 +1120,8 @@ impl TableManager {
         // MS61 Iteration 001（T5-b）：AUTOINCREMENT 主键标记（参数序在
         // `explicit_primary_key` 之后）。
         auto_increment: bool,
+        // MS63（D8）：建表声明的 CHECK 约束文本清单（声明序）。
+        checks: Vec<StoredCheck>,
     ) -> Result<()> {
         // --- reserved name guard (BEFORE duplicate check) ---
         if name == TABLES_SYSTEM_NAME || name == COLUMNS_SYSTEM_NAME {
@@ -1217,6 +1242,8 @@ impl TableManager {
             // 未推导单元。
             auto_increment,
             auto_increment_counter: Arc::new(Mutex::new(AutoIncrementCounter::Unseeded)),
+            // MS63（D8）：建表声明的 CHECK 约束文本清单（声明序）。
+            checks: checks.clone(),
         });
 
         // --- atomically insert under write lock (TOCTOU-safe double-check) ---
@@ -1251,6 +1278,9 @@ impl TableManager {
             // MS61 Iteration 001（T5-b）：自增标记随 catalog 尾段持久（仅
             // true 写行末字节）。
             auto_increment,
+            // MS63（D5）：建表声明的 CHECK 约束清单随表行约束节持久（仅非空
+            // 写出；无约束表字节面不变）。
+            checks: checks.clone(),
         };
         let catalog_cols: Vec<CatalogColumnRow> = columns
             .iter()
@@ -1332,6 +1362,7 @@ impl TableManager {
         column_type: ColumnType,
         not_null: bool,
         default_value: Option<Value>,
+        new_checks: &[StoredCheck],
         db_path: &Path,
         outcome: oneshot::Sender<Result<()>>,
     ) -> Result<()> {
@@ -1359,6 +1390,12 @@ impl TableManager {
                 .ok_or_else(|| StorageError::TableNotFound(table.to_string()))?;
 
             let count_before = old.columns.len() as u32;
+            // MS63 Iter002（D9）：带 CHECK 时的约束追加面——目标清单 = 既有 +
+            // 新增（声明序）。无 CHECK 时 `checks_changed` 为假，约束节更新、
+            // 补偿恢复与活布局扩展全部不触发（路径与现状逐字节一致）。
+            let checks_changed = !new_checks.is_empty();
+            let mut target_checks = old.checks.clone();
+            target_checks.extend(new_checks.iter().cloned());
             let col_row = CatalogColumnRow {
                 table_name: old.name.clone(),
                 column_index: count_before,
@@ -1370,14 +1407,39 @@ impl TableManager {
             };
             // change 2026-10-25-ms37-defect-ledger-closure
             // Iteration 006 / Cycle 000（T7 / ISS28）：列行写入失败 ⇒ 同样补偿
-            // （行可能已部分写入；补偿是幂等的——找不到该行即无操作）。
+            // （行可能已部分写入；补偿是幂等的——找不到该行即无操作）。此刻
+            // 约束节尚未被本语句触及，无需恢复（MS63 Iter002）。
             if let Err(e) = self.catalog.insert_column_row(&col_row).await {
-                self.compensate_column_add(table, col_row.column_index, count_before)
+                self.compensate_column_add(table, col_row.column_index, count_before, None)
                     .await;
                 if !outcome.is_closed() {
                     let _ = outcome.send(Err(e));
                 }
                 return Ok(());
+            }
+            // MS63 Iter002（D9/T7 序）：约束节更新置于列行写入之后、列数刷盘
+            // 提交点之前——提交点 `flush_commit_point` 一并发布两变更（单发布
+            // 点纪律）。纯缓冲池页变更、不刷盘。
+            if checks_changed {
+                if let Err(e) = self
+                    .catalog
+                    .update_table_checks(table, target_checks.clone())
+                    .await
+                {
+                    // 约束节写入可能部分生效 ⇒ 补偿先恢复旧清单，再沿既有序
+                    // 回退列数与列行。
+                    self.compensate_column_add(
+                        table,
+                        col_row.column_index,
+                        count_before,
+                        Some(&old.checks),
+                    )
+                    .await;
+                    if !outcome.is_closed() {
+                        let _ = outcome.send(Err(e));
+                    }
+                    return Ok(());
+                }
             }
             // change 2026-10-13 T3 (D4): the column-count rewrite is the ALTER
             // ADD COLUMN commit point — flushed last so a reopened catalog never
@@ -1394,8 +1456,13 @@ impl TableManager {
                 .update_table_column_count_ddl(table, count_before + 1)
                 .await
             {
-                self.compensate_column_add(table, col_row.column_index, count_before)
-                    .await;
+                self.compensate_column_add(
+                    table,
+                    col_row.column_index,
+                    count_before,
+                    checks_changed.then_some(&old.checks),
+                )
+                .await;
                 if !outcome.is_closed() {
                     let _ = outcome.send(Err(e));
                 }
@@ -1410,9 +1477,16 @@ impl TableManager {
 
             if outcome.is_closed() {
                 // 接收端已关闭：不换入活布局，不交回成功。回退刷盘失败时也不再补偿。
+                // MS63 Iter002：提交点已把新约束随列数一并发布到盘 ⇒ 回退同样
+                // 先恢复约束节旧清单（None 时回退面与现状逐字节一致）。
                 let _ = self
                     .catalog
-                    .rollback_abandoned_add_column(table, col_row.column_index, count_before)
+                    .rollback_abandoned_add_column(
+                        table,
+                        col_row.column_index,
+                        count_before,
+                        checks_changed.then(|| old.checks.clone()),
+                    )
                     .await;
                 return Ok(());
             }
@@ -1442,6 +1516,9 @@ impl TableManager {
                 // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
                 auto_increment: old.auto_increment,
                 auto_increment_counter: old.auto_increment_counter.clone(),
+                // MS63 Iter002：换入布局的 CHECK 清单 = 既有 + 新增（声明序）；
+                // 无 CHECK 时 `target_checks` 即既有清单克隆（行为与现状一致）。
+                checks: target_checks,
 
             });
             tables.insert(table.to_string(), meta);
@@ -1485,10 +1562,34 @@ impl TableManager {
     /// 先降列数 ⇒ 中途崩溃留下的孤儿列行不可见（`open_or_init` 按列数截断列
     /// 定义），与「ADD COLUMN 的提交点顺序」相反。
     ///
+    /// MS63 Iter002（D9）：带 CHECK 时追加**先恢复约束节旧清单**为第一步——
+    /// 陈旧约束驻留表行与列数无关、重开即生效（砖化面），先恢复 ⇒ 恢复完成
+    /// 后只剩上述 ISS28 已处置的列可见性窗口；`restore_checks` 为 `None` 时
+    /// 补偿序列与现状逐字节一致。
+    ///
     /// 回退**不做存储 IO**（只改缓冲池页）⇒ 在存储正在失败时也能完成 ⇒ 补偿
     /// 本身不成为新的失败源：补偿失败时**保留**语句的原始失败（不把补偿失败
     /// 变成新的失败源）。
-    async fn compensate_column_add(&self, table: &str, column_index: u32, count_before: u32) {
+    async fn compensate_column_add(
+        &self,
+        table: &str,
+        column_index: u32,
+        count_before: u32,
+        restore_checks: Option<&[StoredCheck]>,
+    ) {
+        // MS63 Iter002（D9/T7 序）：补偿序扩展——**先**恢复约束节旧清单、
+        // **再**降列数、**再**移除列行。陈旧约束驻留表行与列数无关、重开即
+        // 生效，引用不存在列的约束使该表写入计划期 42703 点名失败（砖化面）
+        // ——与 ISS28 同理（失败语句目录面变更不得随下一次成功刷盘泄漏）；
+        // 先恢复约束节 ⇒ 恢复完成后只剩既有 ISS28 已处置的列可见性窗口。
+        // 恢复仍只改缓冲池页、无存储 IO、幂等、不成为新失败源（纪律不变）。
+        // `None` 时跳过（无 CHECK 路径补偿序列与现状逐字节一致）。
+        if let Some(old_checks) = restore_checks {
+            let _ = self
+                .catalog
+                .update_table_checks(table, old_checks.to_vec())
+                .await;
+        }
         if self
             .catalog
             .restore_table_column_count_no_flush(table, count_before)
@@ -1527,6 +1628,9 @@ impl TableManager {
         tx_id: u64,
         tx_manager: Arc<crate::transaction::TransactionManager>,
         wal: Option<Arc<crate::wal::WALBuffer>>,
+        // MS63 Iter003（R10/D13）：DROP 后存活的 CHECK 约束清单（计划臂按
+        // 持久化文本的列引用集合算出，声明序）。
+        surviving_checks: &[StoredCheck],
     ) -> Result<PendingColumnDrop> {
         let old = self.get_table(table).await?;
 
@@ -1605,7 +1709,9 @@ impl TableManager {
         // 2. The narrowed in-memory layout — the rewrite writes the narrowed
         // tuples and their index keys against it. The live table mapping is
         // switched only at the commit point (`apply_column_drop`).
-        let new_meta = narrowed_meta(&old, removed);
+        // MS63 Iter003（D13）：窄化布局携带存活清单，提交点安装与 WAL 意图
+        // 记录同源。
+        let new_meta = narrowed_meta(&old, removed, surviving_checks.to_vec());
 
         // 3. Implicit-transaction row rewrite: every live (chain-tail,
         // non-tombstone) row is deleted (tombstone + index cleanup + WAL)
@@ -1845,12 +1951,22 @@ impl TableManager {
         // ⇒ 不出现「意图已持久但数据面未提交」或「数据面已提交但意图不存在」。
         //
         // 改写失败 / 语句中止 ⇒ 本行不可达 ⇒ **不产生**意图记录。
+        //
+        // MS63 Iter003（D13）：存活清单 ≠ 原清单（子集关系下长度相等即内容
+        // 相等）时载荷尾段携带存活清单；相等（无 CHECK 表、未删到任何约束
+        // 的 DROP）不写——WAL 字节面与现状逐字节一致（S13）。
         if let Some(wal) = &wal {
+            let checks_changed = surviving_checks.len() != old.checks.len();
             wal.append(crate::wal::WalRecord::ColumnNarrowing {
                 tx_id,
                 table_name: old.name.clone(),
                 removed_column_index: removed as u32,
                 new_column_count,
+                surviving_checks: if checks_changed {
+                    Some(surviving_checks.to_vec())
+                } else {
+                    None
+                },
             })
             .await;
         }
@@ -1904,6 +2020,31 @@ impl TableManager {
                 pending.keep_narrowing();
                 return Ok(());
             }
+            // MS63 Iter003（D13）：约束节更新置于列数刷盘**之前**——列数刷盘
+            // 的 flush_all_except 把约束节页一并落盘（单发布点纪律不变）。调用
+            // 门 = 目录行现清单 ≠ 存活清单（相等不调——无 CHECK 表与未删到
+            // 约束的 DROP 对 catalog 零触碰）。
+            match self.catalog_table_checks(&pending.table).await {
+                Ok(current) if current != pending.narrowed_layout.checks => {
+                    if self
+                        .catalog
+                        .update_table_checks(
+                            &pending.table,
+                            pending.narrowed_layout.checks.clone(),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        pending.keep_narrowing();
+                        return Ok(());
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    pending.keep_narrowing();
+                    return Ok(());
+                }
+            }
             if self
                 .catalog
                 .publish_narrowed_table_row(
@@ -1943,11 +2084,16 @@ impl TableManager {
     ///
     /// 在途窄化状态的**清除**由令牌持有者完成（见 [`NarrowingGuard`]）——本入口
     /// 不持有令牌，不代为清除。
+    /// MS63 Iter003 / D13：`surviving_checks` = 意图携带的存活 CHECK 清单。
+    /// `Some` = 载荷尾段携带的清单——在列数刷盘**之前**经 `update_table_checks`
+    /// 应用（目录行现清单 ≠ 存活清单时才调用，相等不调）；`None` = 清单未
+    /// 变化——不触碰目录约束节，布局继承旧清单。
     pub async fn publish_column_narrowing(
         &self,
         table: &str,
         removed_column_index: u32,
         new_column_count: u32,
+        surviving_checks: Option<&[StoredCheck]>,
     ) -> Result<()> {
         // 幂等判据：目录行广告的列数。
         let current_count = self.catalog_column_count(table).await?;
@@ -1955,22 +2101,46 @@ impl TableManager {
             // 已发布 ⇒ 不改任何页。
             return Ok(());
         }
-        // 未发布 ⇒ 改写列行 → 下调列数（ADD COLUMN 的提交点顺序：列定义先、
-        // 广告列数后）。
+        // 未发布 ⇒ 改写列行 → 约束节更新（MS63 D13，先于列数刷盘）→ 下调列数
+        //（ADD COLUMN 的提交点顺序：列定义先、广告列数后；列数刷盘提交点把
+        // 约束节页一并发布——单发布点纪律不变）。
         self.catalog
             .rewrite_column_rows_drop(table, removed_column_index)
             .await?;
+        if let Some(surviving) = surviving_checks {
+            let current = self.catalog_table_checks(table).await?;
+            if current != surviving {
+                self.catalog
+                    .update_table_checks(table, surviving.to_vec())
+                    .await?;
+            }
+        }
         self.catalog
             .publish_narrowed_table_row(table, removed_column_index, new_column_count)
             .await?;
-        // 活布局切换：目录已广告窄化布局 ⇒ 读者按窄化后的列定义解码。
+        // 活布局切换：目录已广告窄化布局 ⇒ 读者按窄化后的列定义解码。布局
+        // 清单取意图携带值（Some）；未携带（None）继承旧清单。
         let old = self.get_table(table).await?;
-        let new_meta = narrowed_meta(&old, removed_column_index as usize);
+        let layout_checks = surviving_checks
+            .map(|checks| checks.to_vec())
+            .unwrap_or_else(|| old.checks.clone());
+        let new_meta = narrowed_meta(&old, removed_column_index as usize, layout_checks);
         self.tables
             .write()
             .await
             .insert(table.to_string(), new_meta);
         Ok(())
+    }
+
+    /// MS63 Iter003（D13）：目录行当前的 CHECK 约束清单（约束节更新调用门的
+    /// 读取面；该表无目录行时为空清单——调用方此前已定位表行）。
+    async fn catalog_table_checks(&self, table: &str) -> Result<Vec<StoredCheck>> {
+        let rows = self.catalog.scan_tables().await?;
+        Ok(rows
+            .into_iter()
+            .find(|row| row.table_name == table)
+            .map(|row| row.checks)
+            .unwrap_or_default())
     }
 
     /// 目录行广告的列数（列数的唯一权威）——`None` = 该表没有目录行。
@@ -1995,6 +2165,9 @@ impl TableManager {
                 table: pending.table.clone(),
                 removed_column_index: pending.removed_column.column_index,
                 new_column_count: pending.new_column_count,
+                // MS63 Iter003（D13）：存活清单取窄化布局携带的清单——与
+                // WAL 意图记录同源。
+                surviving_checks: pending.narrowed_layout.checks.clone(),
             },
         );
     }
@@ -2024,6 +2197,9 @@ impl TableManager {
                 &intent.table,
                 intent.removed_column_index,
                 intent.new_column_count,
+                // MS63 Iter003（D13）：登记携带的存活清单——清单未变化时与
+                // 目录相等，调用门不触发写。
+                Some(&intent.surviving_checks),
             )
             .await?;
             self.forget_committed_narrowing(&intent.table);
@@ -2185,6 +2361,9 @@ impl TableManager {
             // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
             auto_increment: old.auto_increment,
             auto_increment_counter: old.auto_increment_counter.clone(),
+            // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
+            // DROP COLUMN 连带处置属 Iteration 003 范围）。
+            checks: old.checks.clone(),
 
         });
         tables.insert(name.to_string(), meta);
@@ -2237,6 +2416,9 @@ impl TableManager {
             // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
             auto_increment: old.auto_increment,
             auto_increment_counter: old.auto_increment_counter.clone(),
+            // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
+            // DROP COLUMN 连带处置属 Iteration 003 范围）。
+            checks: old.checks.clone(),
 
         });
         tables.insert(name.to_string(), meta);
@@ -2315,6 +2497,9 @@ impl TableManager {
             // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
             auto_increment: old.auto_increment,
             auto_increment_counter: old.auto_increment_counter.clone(),
+            // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
+            // DROP COLUMN 连带处置属 Iteration 003 范围）。
+            checks: old.checks.clone(),
 
         });
         tables.insert(table.to_string(), meta);
@@ -2382,6 +2567,9 @@ impl TableManager {
             // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
             auto_increment: old.auto_increment,
             auto_increment_counter: old.auto_increment_counter.clone(),
+            // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
+            // DROP COLUMN 连带处置属 Iteration 003 范围）。
+            checks: old.checks.clone(),
 
         });
         tables.insert(table.clone(), meta.clone());
@@ -3156,7 +3344,8 @@ mod tests {
         let pool = Arc::new(BufferPool::new(10, storage.clone()).unwrap());
         let tm = TableManager::new(pool, storage).await.unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3171,6 +3360,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3196,6 +3386,48 @@ mod tests {
         );
     }
 
+    /// MS63 T2（D8 / R4 前半）：建表声明的 CHECK 约束文本清单经
+    /// `create_table_with_constraints` 第六参数抵达 `TableMeta.checks`——
+    /// 非空且文本往返等价（本 Iteration 同会话内存面；catalog 尾段持久化与
+    /// open 重建属 T3）。空清单路径（旧签名委托）维持空 `checks`。
+    #[tokio::test]
+    async fn create_table_carries_checks_into_table_meta() {
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(FileStorage::open(&dir.path().join("test.db")).unwrap());
+        let pool = Arc::new(BufferPool::new(10, storage.clone()).unwrap());
+        let tm = TableManager::new(pool, storage).await.unwrap();
+
+        let declared = vec![StoredCheck {
+            name: "t_age_check".to_string(),
+            expr: "age > 0".to_string(),
+        }];
+        tm.create_table_with_constraints(
+            "t",
+            vec![("age".to_string(), ColumnType::Int, false, false, None)],
+            "age",
+            false,
+            false,
+            declared.clone(),
+        )
+        .await
+        .unwrap();
+
+        let meta = tm.get_table("t").await.unwrap();
+        assert_eq!(
+            meta.checks, declared,
+            "checks must round-trip into TableMeta"
+        );
+
+        tm.create_table("plain", vec![("a".to_string(), ColumnType::Int)], "a")
+            .await
+            .unwrap();
+        let plain = tm.get_table("plain").await.unwrap();
+        assert!(
+            plain.checks.is_empty(),
+            "checkless table must carry empty checks"
+        );
+    }
+
     /// MS23-T02 (1.3): NOT NULL 标志经 TableMeta 抵达运行时——create 面直接
     /// 携带，open_or_init 面自 catalog 读回，两构造路径标志一致。
     #[tokio::test]
@@ -3207,7 +3439,8 @@ mod tests {
             .await
             .unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3222,6 +3455,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3257,7 +3491,8 @@ mod tests {
         let pool = Arc::new(BufferPool::new(10, storage.clone()).unwrap());
         let tm = TableManager::new(pool, storage).await.unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3273,6 +3508,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3292,7 +3528,8 @@ mod tests {
             "unique index must bind to column ordinal 1 ('code')"
         );
         // PK 列即便声明 unique 也不建第二索引（D6 消费裁定）
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "pk_unique",
             vec![
                 ("id".to_string(), ColumnType::Int, false, true, None),
@@ -3301,6 +3538,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3322,7 +3560,8 @@ mod tests {
             .await
             .unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3331,6 +3570,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3364,7 +3604,8 @@ mod tests {
             .await
             .unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3379,6 +3620,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3426,6 +3668,7 @@ mod tests {
             view_sql: None,
             explicit_primary_key: false,
             auto_increment: false,
+            checks: Vec::new(),
         };
         let cols = vec![
             CatalogColumnRow {
@@ -3460,6 +3703,63 @@ mod tests {
                 .map(|(i, _)| i)
                 .collect::<Vec<_>>()
         );
+        // MS63（R11）：旧行缺约束节读空。
+        assert!(
+            meta.checks.is_empty(),
+            "legacy row must open with empty checks"
+        );
+    }
+
+    /// MS63 T3（D5 / R4-S6）：`open_or_init` 自 catalog 行约束节重建
+    /// `TableMeta.checks`（直构 catalog 行先例同型）——文本逐条复原。
+    #[tokio::test]
+    async fn open_or_init_rebuilds_checks_from_catalog_row() {
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(FileStorage::open(&dir.path().join("test.db")).unwrap());
+        let pool = Arc::new(BufferPool::new(10, storage.clone()).unwrap());
+        let tm = TableManager::new(pool.clone(), storage.clone())
+            .await
+            .unwrap();
+
+        // 直构含约束 catalog 行 + 列行（既有直构先例同面）。
+        let head = pool.storage().allocate_page().await.unwrap();
+        let declared = vec![StoredCheck {
+            name: "t_age_check".to_string(),
+            expr: "age > 0".to_string(),
+        }];
+        let row = CatalogRow {
+            table_name: "t".to_string(),
+            data_page_head: head.0 as u32,
+            index_root_page_id: 0,
+            pk_index: 0,
+            pk_column: "age".to_string(),
+            column_count: 1,
+            data_page_tail: head.0 as u32,
+            unique_roots: Vec::new(),
+            secondary_indexes: Vec::new(),
+            kind: CatalogKind::Table,
+            view_sql: None,
+            explicit_primary_key: false,
+            auto_increment: false,
+            checks: declared.clone(),
+        };
+        let cols = vec![CatalogColumnRow {
+            table_name: "t".to_string(),
+            column_index: 0,
+            column_name: "age".to_string(),
+            column_type: ColumnType::Int,
+            not_null: false,
+            unique: false,
+            default_value: None,
+        }];
+        tm.catalog().insert_table(&row, &cols).await.unwrap();
+
+        tm.open_or_init().await.unwrap();
+        let meta = tm.get_table("t").await.unwrap();
+        assert_eq!(
+            meta.checks, declared,
+            "checks must be rebuilt from the catalog row tail section"
+        );
     }
 
     // ===========================================================================
@@ -3478,7 +3778,8 @@ mod tests {
             .await
             .unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3500,6 +3801,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();

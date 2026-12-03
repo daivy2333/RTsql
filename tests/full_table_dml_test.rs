@@ -353,6 +353,44 @@ async fn s24_full_table_rekey_mid_statement_rollback_all_written() {
     );
 }
 
+/// MS63 Iteration 001（R5/S7）：无 WHERE 全表 UPDATE 逐行同 CHECK 门——
+/// 首行合法写入、后行违反 → 整语句失败、全部行（含首行已写）保持原值。
+#[tokio::test]
+async fn s23_full_table_update_check_violation_rolls_back_all() {
+    let (db, _dir) = open_db().await;
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT CHECK (v > 0))").await;
+    exec(&db, "INSERT INTO t VALUES (1, 20)").await;
+    exec(&db, "INSERT INTO t VALUES (2, 10)").await;
+    exec(&db, "INSERT INTO t VALUES (3, 30)").await;
+
+    // 键升序处理：id=1 → 20-15=5 合法已写；id=2 → 10-15=-5 违反 → 语句失败。
+    let msg = error_msg(exec(&db, "UPDATE t SET v = v - 15").await);
+    assert!(
+        msg.contains("t_v_check") && msg.contains("-5"),
+        "full-table CHECK violation must name constraint and value: {msg}"
+    );
+    assert_ids(
+        &db,
+        "SELECT id FROM t ORDER BY id",
+        &[1, 2, 3],
+        "rows intact",
+    )
+    .await;
+    let r = rows(exec(&db, "SELECT v FROM t ORDER BY id").await);
+    let got: Vec<i64> = r.iter().map(|row| row[0].as_i64().unwrap()).collect();
+    assert_eq!(
+        got,
+        vec![20, 10, 30],
+        "first written row must roll back with the statement"
+    );
+
+    // 全表合法 UPDATE 照常生效。
+    exec(&db, "UPDATE t SET v = v + 1").await;
+    let r = rows(exec(&db, "SELECT v FROM t ORDER BY id").await);
+    let got: Vec<i64> = r.iter().map(|row| row[0].as_i64().unwrap()).collect();
+    assert_eq!(got, vec![21, 11, 31], "legal full-table update applies");
+}
+
 // === S25: attached-database target ===
 
 /// S25：附加库目标全表 DML 经 `routed_db` 同语义——写入/删除落在附加库

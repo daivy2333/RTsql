@@ -1118,6 +1118,43 @@ fn schema_prints_ddl_for_main_attached_and_one_table() {
     assert_eq!(out.stderr, "", "stderr: {:?}", out.stderr);
 }
 
+/// MS63 Iter003（T8 / A16 渲染面）：交互 `.schema` 渲染 CHECK 约束——无参与
+/// 带单表参数两形态输出与 `rtsql schema` 同一渲染函数，含
+/// `CONSTRAINT "<name>" CHECK (<expr>)` 段。
+#[test]
+fn schema_dot_command_renders_check_constraints() {
+    let dir = fixture();
+    let out = run_cli(dir.path(), &["new", "app"]);
+    assert_eq!(out.code, Some(0), "new failed: {:?}", out.stderr);
+
+    let input = "CREATE TABLE t (id INT PRIMARY KEY, age INT CHECK (age > 0), v INT);\n.schema\n.schema t\n";
+    let out = run_cli_stdin(dir.path(), &["app"], input);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout: {:?} stderr: {:?}",
+        out.stdout,
+        out.stderr
+    );
+    let lines: Vec<String> = out
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("CREATE TABLE \"t\" "))
+        .map(|line| line.to_string())
+        .collect();
+    assert_eq!(lines.len(), 2, "both .schema forms print the table: {:?}", out.stdout);
+    assert_eq!(
+        lines[0], lines[1],
+        "no-arg and one-table .schema must render the identical DDL line"
+    );
+    assert!(
+        lines[0].contains("CONSTRAINT \"t_age_check\" CHECK (age > 0)"),
+        ".schema must render the check constraint: {:?}",
+        out.stdout
+    );
+    assert_eq!(out.stderr, "", "stderr: {:?}", out.stderr);
+}
+
 /// S14：`.schema` 表或别名不存在按 General 处理。
 #[test]
 fn schema_unknown_table_errors() {

@@ -8,15 +8,17 @@
 use super::PlanBuilder;
 use crate::executor::datetime::coerce_datetime_write;
 use crate::executor::{
-    AlterTableNode, AlterTableOp, ColumnConstraint, ColumnDef, ColumnType, ConflictAction,
-    ConflictArbiter, CreateIndexNode, CreateTableAsSelectNode, CreateTableNode, CreateViewNode,
-    DeleteNode, DropIndexNode, DropTableNode, DropViewNode, InsertNode, InsertSelectNode,
-    JoinCondition, ParameterExpression, PhysicalPlan, TruncateNode, UpdateAssignment, UpdateNode,
-    UpdateValue, UpsertAssignment, UpsertNode, UpsertValueExpr, Value, ValueParamSlot,
+    AlterTableNode, AlterTableOp, ColumnConstraint, ColumnDef, ColumnType, CompiledCheck,
+    ConflictAction, ConflictArbiter, CreateIndexNode, CreateTableAsSelectNode, CreateTableNode,
+    CreateViewNode, DeleteNode, DropIndexNode, DropTableNode, DropViewNode, InsertNode,
+    InsertSelectNode, JoinCondition, ParameterExpression, PhysicalPlan, TruncateNode,
+    UpdateAssignment, UpdateNode, UpdateValue, UpsertAssignment, UpsertNode, UpsertValueExpr,
+    Value, ValueParamSlot,
 };
 use crate::parser::ast::*;
 use crate::parser::error::PlanError;
 use crate::parser::value::value_from_sqlparser;
+use crate::storage::catalog::StoredCheck;
 use sqlparser::ast::{
     Assignment, BinaryOperator, ConflictTarget, Expr, OnConflictAction, OnInsert,
 };
@@ -27,6 +29,25 @@ use std::sync::Arc;
 /// 拒绝（不达 `add_slot` 的执行期 PageFull）。具体边界值为非实质实现细节，
 /// 契约是「超长 → 计划期拒绝零副作用」。
 const MAX_VIEW_SQL_BYTES: usize = 3000;
+
+/// MS63（design D1）：CHECK 约束自动命名——底名可用即采纳，已占用则追加
+/// `_2`、`_3` 起递增消歧。`taken` 按分配序累计全部已占用名（自动名 + 用户
+/// 名），同语句内后续分配据此判撞。
+fn allocate_check_name(base: &str, taken: &mut Vec<String>) -> String {
+    if !taken.iter().any(|name| name == base) {
+        taken.push(base.to_string());
+        return base.to_string();
+    }
+    let mut suffix = 2u64;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !taken.iter().any(|name| *name == candidate) {
+            taken.push(candidate.clone());
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
 
 fn decimal_column_type(info: sqlparser::ast::ExactNumberInfo) -> Result<ColumnType, PlanError> {
     use sqlparser::ast::ExactNumberInfo;
@@ -401,6 +422,11 @@ impl PlanBuilder {
         // the reordered value).
         let (values, param_slots) = self.map_insert_values(&table_name_str, &columns, values)?;
 
+        // MS63（D6/D7）：目标表 CHECK 约束编译装配（INSERT 与 UPSERT 声明
+        // 流程共用单点）。无 CHECK 表装配空清单，节点与执行路径行为不变；
+        // 编译失败 = 语句计划期点名拒绝（零副作用）。
+        let checks = self.compile_table_checks(&table_name_str.to_lowercase())?;
+
         match self.build_upsert_action(&table_name_str, on, replace_into)? {
             Some((arbiter, action)) => Ok(PhysicalPlan::Upsert(UpsertNode {
                 table_name: table_name_str,
@@ -408,12 +434,14 @@ impl PlanBuilder {
                 param_slots,
                 arbiter,
                 action,
+                checks,
             })),
             None => Ok(PhysicalPlan::Insert(InsertNode {
                 table_name: table_name_str,
                 columns,
                 values,
                 param_slots,
+                checks,
             })),
         }
     }
@@ -1151,11 +1179,12 @@ impl PlanBuilder {
                     let value = self.extract_default_value(expr)?;
                     constraints.push(ColumnConstraint::DefaultValue(value));
                 }
-                // MS23-T02: CHECK/FOREIGN KEY/方言项点名拒绝——执行器不消费这些
-                // 约束，静默接受即「建表成功但约束永不生效」。
-                sqlparser::ast::ColumnOption::Check(_) => {
-                    return Err(PlanError::UnsupportedConstraint("CHECK"));
-                }
+                // MS63（design D8）：列级 CHECK 改由 `build_create_table` 的
+                // CHECK 提取趟消费（`PrimaryKey` 由 `extract_primary_key`
+                // 单独提取的同型先例——约束文本、命名与建表期编译验证需要全
+                // 列清单上下文，不在逐列约束提取通道处理）。本通道维持既有
+                // NotNull/Unique/DEFAULT/AUTOINCREMENT 面。
+                sqlparser::ast::ColumnOption::Check(_) => {}
                 sqlparser::ast::ColumnOption::ForeignKey { .. } => {
                     return Err(PlanError::UnsupportedConstraint("FOREIGN KEY"));
                 }
@@ -1493,13 +1522,73 @@ impl PlanBuilder {
             }
         }
 
-        // MS23-T02: 表级 CHECK/FOREIGN KEY/Index 类点名拒绝——PRIMARY KEY 继续
-        // 由 extract_primary_key 消费，表级 UNIQUE 属 MS23 Iteration 001。
+        // MS63（design D8 / proposal 裁定 1、3）：CHECK 声明提取趟——列级在前、
+        // 表级在后（提取序即持久化与渲染序）。命名按 D1：用户名采纳（小写
+        // 归一）；列级自动名 `<table>_<col>_check`、表级未命名自动名
+        // `<table>_check`，已占用追加 `_2`、`_3` 消歧；重复约束名（用户名互
+        // 重或与既有名相撞）计划期点名拒绝（S15）。提取完成后逐条建表期编译
+        // 验证（guidance #4：新表列名清单先注册进 `self.tables`——builder 为
+        // 语句级临时对象，无跨语句泄漏；编译失败 = 建表点名拒绝，零副作用：
+        // 此前无任何执行器动作）。既有校验门（重复列/DEFAULT/容量预检/PK/
+        // AUTOINCREMENT/UNIQUE）全部先于本趟触发，相对次序不变。
+        let mut checks: Vec<StoredCheck> = Vec::new();
+        let mut taken_names: Vec<String> = Vec::new();
+        for col in columns {
+            for option in &col.options {
+                if let sqlparser::ast::ColumnOption::Check(expr) = &option.option {
+                    let col_name = col.name.value.to_lowercase();
+                    let base = format!("{table_name}_{col_name}_check");
+                    let name = allocate_check_name(&base, &mut taken_names);
+                    checks.push(StoredCheck {
+                        name,
+                        expr: expr.to_string(),
+                    });
+                }
+            }
+        }
+        for constraint in constraints {
+            if let sqlparser::ast::TableConstraint::Check { name, expr } = constraint {
+                let resolved = match name {
+                    Some(ident) => {
+                        let user = ident.value.to_lowercase();
+                        if taken_names.iter().any(|taken| *taken == user) {
+                            return Err(PlanError::InvalidConstraint(format!(
+                                "duplicate CHECK constraint name '{user}' on table '{table_name}'"
+                            )));
+                        }
+                        taken_names.push(user.clone());
+                        user
+                    }
+                    None => allocate_check_name(&format!("{table_name}_check"), &mut taken_names),
+                };
+                checks.push(StoredCheck {
+                    name: resolved,
+                    expr: expr.to_string(),
+                });
+            }
+        }
+        if !checks.is_empty() {
+            let column_names: Vec<String> = column_defs.iter().map(|c| c.name.clone()).collect();
+            // 列类型经 `to_schema_column` 既有转换取得（executor → storage
+            // ColumnType 同源，编译面按 storage 类型签名收参）。
+            let column_types: Vec<(String, crate::storage::page_format::ColumnType)> = column_defs
+                .iter()
+                .map(|c| {
+                    let schema_col = c.to_schema_column();
+                    (c.name.clone(), schema_col.data_type)
+                })
+                .collect();
+            self.tables.insert(table_name.clone(), column_names);
+            for check in &checks {
+                self.compile_check(&table_name, &column_types[..], &check.name, &check.expr)?;
+            }
+        }
+
+        // MS23-T02 / MS63：表级约束分派——CHECK 由上方提取趟消费（design D8），
+        // PRIMARY KEY 继续由 extract_primary_key 消费，表级 UNIQUE 属 MS23
+        // Iteration 001，FOREIGN KEY/Index 类维持点名拒绝。
         for constraint in constraints {
             match constraint {
-                sqlparser::ast::TableConstraint::Check { .. } => {
-                    return Err(PlanError::UnsupportedConstraint("CHECK"));
-                }
                 sqlparser::ast::TableConstraint::ForeignKey { .. } => {
                     return Err(PlanError::UnsupportedConstraint("FOREIGN KEY"));
                 }
@@ -1573,6 +1662,7 @@ impl PlanBuilder {
             columns: column_defs,
             primary_key,
             auto_increment_column,
+            checks,
         }))
     }
 
@@ -1615,7 +1705,7 @@ impl PlanBuilder {
     /// 先行——缺失即 42P01）；附加库目标点名拒绝；ADD 的约束声明 / NOT NULL
     /// × 非空 × 无 DEFAULT 计划期校验，列重复名拒绝。
     pub(crate) fn build_alter_table(
-        &self,
+        &mut self,
         stmt: &sqlparser::ast::Statement,
     ) -> Result<PhysicalPlan, PlanError> {
         let sqlparser::ast::Statement::AlterTable {
@@ -1650,11 +1740,13 @@ impl PlanBuilder {
         self.reject_attached_write(&table_name)?;
 
         // 表存在性（pipeline 通道下缺失在 register_table 即被点名拒绝，
-        // 此处为直呼构造的防御臂）
-        let column_list = self
+        // 此处为直呼构造的防御臂）。MS63 Iter002：取拥有版——ADD COLUMN 带
+        // CHECK 时编译趟要把新列名追加进注册条目（`self.tables.insert`）。
+        let mut column_list = self
             .tables
             .get(&table_name)
-            .ok_or_else(|| PlanError::TableNotFound(table_name.clone()))?;
+            .ok_or_else(|| PlanError::TableNotFound(table_name.clone()))?
+            .clone();
 
         let op = match &operations[0] {
             sqlparser::ast::AlterTableOperation::AddColumn {
@@ -1674,8 +1766,20 @@ impl PlanBuilder {
                         column_name, table_name
                     )));
                 }
-                // 约束声明矩阵：UNIQUE/CHECK/FK/方言项点名拒绝（MS23 复用）；
-                // PRIMARY KEY（is_primary Unique）单独点名
+                // MS63 Iter002（R8）：CHECK 提取容器——`taken_names` 种子取
+                // builder 既有约束清单（`self.table_checks`，register_table_schema
+                // 注入），命名复用建表臂同一 `allocate_check_name`（不复制
+                // helper）；提取只收集不校验，编译验证趟在全部既有校验门之后
+                // （建表臂「既有门先于 CHECK 趟、相对次序不变」先例同型）。
+                let mut taken_names: Vec<String> = self
+                    .table_checks
+                    .get(&table_name)
+                    .map(|checks| checks.iter().map(|c| c.name.clone()).collect())
+                    .unwrap_or_default();
+                let mut new_checks: Vec<StoredCheck> = Vec::new();
+                // 约束声明矩阵：UNIQUE/CHECK/FK/方言项——UNIQUE/FK/方言项点名
+                // 拒绝（MS23 复用），PRIMARY KEY（is_primary Unique）单独点名；
+                // CHECK 改收集（MS63 Iter002，R8）
                 for option in &column_def.options {
                     match &option.option {
                         sqlparser::ast::ColumnOption::Unique {
@@ -1690,8 +1794,13 @@ impl PlanBuilder {
                         } => {
                             return Err(PlanError::UnsupportedConstraint("UNIQUE in ADD COLUMN"));
                         }
-                        sqlparser::ast::ColumnOption::Check(_) => {
-                            return Err(PlanError::UnsupportedConstraint("CHECK in ADD COLUMN"));
+                        sqlparser::ast::ColumnOption::Check(expr) => {
+                            let base = format!("{table_name}_{column_name}_check");
+                            let name = allocate_check_name(&base, &mut taken_names);
+                            new_checks.push(StoredCheck {
+                                name,
+                                expr: expr.to_string(),
+                            });
                         }
                         sqlparser::ast::ColumnOption::ForeignKey { .. } => {
                             return Err(PlanError::UnsupportedConstraint(
@@ -1748,7 +1857,9 @@ impl PlanBuilder {
                     table_name: table_name.clone(),
                     column_index: column_list.len() as u32,
                     column_name: schema_col.name.clone(),
-                    column_type: schema_col.data_type,
+                    // MS63 Iter002：克隆——storage 类型在下方 CHECK 编译趟仍被
+                    // 消费（新列清单位），行为不变。
+                    column_type: schema_col.data_type.clone(),
                     not_null: schema_col.not_null,
                     unique: schema_col.unique,
                     default_value: schema_col.default_value,
@@ -1773,11 +1884,50 @@ impl PlanBuilder {
                         )));
                     }
                 }
+                // MS63 Iter002（R7/R12/D8 同型）：CHECK 编译验证趟——按「现有
+                // 列 + 新列」宽度逐条编译。列引用经 `self.tables` 注册清单解析
+                // ⇒ 先把条目扩展为新宽度（builder 为语句级临时对象，无跨语句
+                // 泄漏）；列类型清单 = 既有 storage 类型（`self.table_column_types`
+                // 注入通道）+ 新列声明类型。编译失败（语法域四类点名拒绝 /
+                // 未知列 42703）= 计划期点名拒绝零副作用。编译产物与文本清单
+                // 同源同序，执行器对存量行求值消费。
+                let mut compiled_checks: Vec<CompiledCheck> = Vec::new();
+                if !new_checks.is_empty() {
+                    let mut compile_columns: Vec<(String, crate::storage::page_format::ColumnType)> =
+                        column_list
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                (
+                                    name.clone(),
+                                    self.table_column_types
+                                        .get(&table_name)
+                                        .and_then(|types| types.get(i).cloned())
+                                        .unwrap_or(crate::storage::page_format::ColumnType::String(
+                                            255,
+                                        )),
+                                )
+                            })
+                            .collect();
+                    compile_columns.push((column_name.clone(), schema_col.data_type));
+                    column_list.push(column_name.clone());
+                    self.tables.insert(table_name.clone(), column_list);
+                    for check in &new_checks {
+                        compiled_checks.push(self.compile_check(
+                            &table_name,
+                            &compile_columns[..],
+                            &check.name,
+                            &check.expr,
+                        )?);
+                    }
+                }
                 AlterTableOp::AddColumn {
                     column_name,
                     column_type,
                     not_null,
                     default_value,
+                    checks: new_checks,
+                    compiled_checks,
                 }
             }
             sqlparser::ast::AlterTableOperation::DropColumn {
@@ -1808,10 +1958,66 @@ impl PlanBuilder {
                             .into(),
                     ));
                 }
+                // MS63 Iter003（R10/S12，proposal 裁定 2 CASCADE 语义的连带
+                // 删除面）：存活判定——对持久化约束文本逐条按当前列清单编译，
+                // 引用集合含被删列位 ⇒ 连带移除；不引用的保留并随节点全链
+                // （窄化布局 / 目录约束节 / WAL 意图记录）携带。编译 Err（损坏
+                // 文本，SQL 层不可达，D12）降级 parse-only 名字收集按名判定；
+                // 连解析都失败 ⇒ 视同引用移除（不可解析文本永不再可编译）。
+                // 存活清单保持声明序；无 CHECK 表为空清单，行为不变。
+                let stored_checks = self
+                    .table_checks
+                    .get(&table_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut surviving_checks: Vec<StoredCheck> =
+                    Vec::with_capacity(stored_checks.len());
+                if !stored_checks.is_empty() {
+                    let compile_columns: Vec<(String, crate::storage::page_format::ColumnType)> =
+                        column_list
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                (
+                                    name.clone(),
+                                    self.table_column_types
+                                        .get(&table_name)
+                                        .and_then(|types| types.get(i).cloned())
+                                        .unwrap_or(crate::storage::page_format::ColumnType::String(
+                                            255,
+                                        )),
+                                )
+                            })
+                            .collect();
+                    for check in &stored_checks {
+                        let references_dropped = match self.compile_check(
+                            &table_name,
+                            &compile_columns,
+                            &check.name,
+                            &check.expr,
+                        ) {
+                            Ok(compiled) => compiled.referenced_columns.contains(&col_index),
+                            Err(_) => match super::check::parse_only_check_column_names(
+                                &table_name,
+                                &check.expr,
+                            ) {
+                                Some(names) => names.iter().any(|name| *name == column_name),
+                                // 不可解析 ⇒ 视同引用（defensive-unreachable，D12）。
+                                None => true,
+                            },
+                        };
+                        if !references_dropped {
+                            surviving_checks.push(check.clone());
+                        }
+                    }
+                }
                 // PK 列：经 builder 注册的 PK 类型通道在 T3-c 消费；此处仅列
                 // 存在性校验，守卫臂由 build 层的独立通道判定（见 T3-c）。
                 let _ = col_index;
-                AlterTableOp::DropColumn { column_name }
+                AlterTableOp::DropColumn {
+                    column_name,
+                    surviving_checks,
+                }
             }
             other => {
                 return Err(PlanError::UnsupportedStatement(format!(
@@ -2428,10 +2634,16 @@ impl PlanBuilder {
             parsed_assignments.push(UpdateAssignment { column, value });
         }
 
+        // MS63（D6/D7）：目标表 CHECK 约束编译装配（与 build_insert 单点形态
+        // 同源）。无 CHECK 表装配空清单，节点与执行路径行为不变；编译失败
+        // ＝ 语句计划期点名拒绝（零副作用）。
+        let checks = self.compile_table_checks(&table_name.to_lowercase())?;
+
         Ok(PhysicalPlan::Update(UpdateNode {
             table_name,
             key,
             assignments: parsed_assignments,
+            checks,
         }))
     }
 

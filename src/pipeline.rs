@@ -6,16 +6,17 @@ use crate::diagnostics::{
 use crate::executor::query_budget::{row_bytes, QueryBudget, SharedBudget};
 use crate::executor::{
     inject_correlated_values, AggregateExecutor, AggregateNode, AlterTableExecutor, AnalyzeNode,
-    AntiJoinExecutor, ConflictAction, CreateIndexExecutor, CreateTableAsSelectNode,
-    CreateTableExecutor, CreateViewExecutor, DataScanExecutor, DataScanNode, DeleteExecutor,
-    DerivedScanExecutor, DistinctExecutor, DropIndexExecutor, DropTableExecutor, DropViewExecutor,
-    ExecResult, Executor, ExplainExecutor, FilterExecutor, HavingExecutor, IndexRangeScanExecutor,
-    IndexScanAllExecutor, IndexScanExecutor, InsertExecutor, InsertNode, InsertSelectNode,
-    JoinConfig, JoinExecutor, JoinRelatedConfig, LimitExecutor, NestedLoopJoinExecutor,
-    OutputColumn, PhysicalPlan, ProjectionExecutor, ScalarSubqueryFilterExecutor, ScanExecutor,
-    SemiJoinExecutorV2, SetOperationExecutor, SingleRowExecutor, SortExecutor,
-    SortMergeJoinExecutor, SubqueryEvalExecutor, SystemScanExecutor, TruncateExecutor,
-    UpdateExecutor, UpsertExecutor, UpsertNode, UpsertValueExpr, Value, ValueParamSlot,
+    AntiJoinExecutor, CompiledCheck, ConflictAction, CreateIndexExecutor,
+    CreateTableAsSelectNode, CreateTableExecutor, CreateViewExecutor, DataScanExecutor,
+    DataScanNode, DeleteExecutor, DerivedScanExecutor, DistinctExecutor, DropIndexExecutor,
+    DropTableExecutor, DropViewExecutor, ExecResult, Executor, ExplainExecutor, FilterExecutor,
+    HavingExecutor, IndexRangeScanExecutor, IndexScanAllExecutor, IndexScanExecutor,
+    InsertExecutor, InsertNode, InsertSelectNode, JoinConfig, JoinExecutor, JoinRelatedConfig,
+    LimitExecutor, NestedLoopJoinExecutor, OutputColumn, PhysicalPlan, ProjectionExecutor,
+    ScalarSubqueryFilterExecutor, ScanExecutor, SemiJoinExecutorV2, SetOperationExecutor,
+    SingleRowExecutor, SortExecutor, SortMergeJoinExecutor, SubqueryEvalExecutor,
+    SystemScanExecutor, TruncateExecutor, UpdateExecutor, UpsertExecutor, UpsertNode,
+    UpsertValueExpr, Value, ValueParamSlot,
 };
 use crate::parser::placeholder::{assign_placeholder_indices, count_placeholders, PARAM_PREFIX};
 use crate::parser::planner::ViewDef;
@@ -624,7 +625,15 @@ async fn execute_stage_routed_gated(
                 Ok(rows) => rows,
                 Err(e) => return Err(executor_creation_error(e)),
             };
-            let normalized = match normalize_insert_select(node, rows) {
+            // MS63（D6/D7）：目标表 CHECK 编译装配（构造点归属——计划臂
+            // `build_insert_select` 不装配）。空清单直通；编译失败经本臂错误
+            // 面携带 `sqlstate()` 点名拒绝语句（损坏文本 0A000，与行宽门
+            // String 形态同通道）。
+            let checks = match compile_pipeline_checks(routed, database, &node.table_name).await {
+                Ok(checks) => checks,
+                Err(e) => return Err(e),
+            };
+            let normalized = match normalize_insert_select(node, rows, checks) {
                 Ok(plan) => plan,
                 Err(message) => {
                     return Err(SqlError {
@@ -1076,10 +1085,13 @@ async fn materialize_insert_select_source(
 /// MS20-T02 Iter001（design D4）：物化行按预编译位置拼装全宽目标行，并把
 /// 计划归一为既有 `Insert`/`Upsert`——类型/NOT NULL/PK/UNIQUE/二级索引/
 /// 冲突动作语义全部沿用既有写面，不复制提交/回滚逻辑。运行期行宽不符点名
-/// 错误，不静默 zip 截断。
+/// 错误，不静默 zip 截断。MS63（D6/D7）：CHECK 编译产物由调用臂装配后
+/// 传入（本函数保持纯函数），归一 `Insert`/`Upsert` 节点携带产物进既有
+/// 求值门。
 fn normalize_insert_select(
     node: &InsertSelectNode,
     rows: Vec<Vec<Value>>,
+    checks: Vec<CompiledCheck>,
 ) -> std::result::Result<PhysicalPlan, String> {
     let mut values: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1104,12 +1116,14 @@ fn normalize_insert_select(
             param_slots: Vec::new(),
             arbiter: arbiter.clone(),
             action: action.clone(),
+            checks,
         })),
         None => Ok(PhysicalPlan::Insert(InsertNode {
             table_name: node.table_name.clone(),
             columns: node.columns.clone(),
             values,
             param_slots: Vec::new(),
+            checks,
         })),
     }
 }
@@ -1227,8 +1241,9 @@ async fn execute_ctas_routed(
     if let Err(e) = database
         .table_manager
         // MS61 Iteration 001：CTAS 无 AUTOINCREMENT 声明面（列清单 + query
-        // 混合形态已计划期拒绝）——恒 false。
-        .create_table_with_constraints(&node.table_name, columns, &pk, false, false)
+        // 混合形态已计划期拒绝）——恒 false。MS63：CTAS 表约束维持既有
+        // 拒绝（design D8），无 CHECK 声明面——空清单。
+        .create_table_with_constraints(&node.table_name, columns, &pk, false, false, Vec::new())
         .await
     {
         return Err(SqlError {
@@ -1671,7 +1686,14 @@ async fn execute_stage_in_tx_routed_gated(
                 Ok(rows) => rows,
                 Err(e) => return Err(executor_creation_error(e)),
             };
-            let normalized = match normalize_insert_select(node, rows) {
+            // MS63（D6/D7）：目标表 CHECK 编译装配（auto-commit 臂同型）——
+            // 空清单直通；编译失败携带 `sqlstate()` 点名拒绝语句，事务保持
+            // 活跃（错误经本臂返回，不另开提交点）。
+            let checks = match compile_pipeline_checks(routed, database, &node.table_name).await {
+                Ok(checks) => checks,
+                Err(e) => return Err(e),
+            };
+            let normalized = match normalize_insert_select(node, rows, checks) {
                 Ok(plan) => plan,
                 Err(message) => {
                     return Err(SqlError {
@@ -2132,10 +2154,12 @@ fn materialize_value_slots(values: &mut [Vec<Value>], slots: &[ValueParamSlot], 
 }
 
 /// MS32 Iter003（design D4）：执行错误的 SQLSTATE 分类——查询内存超限
-/// 53200，其余错误维持无分类（`sqlstate: None`）既有面。
+/// 53200，CHECK 约束违反 23514（integrity_constraint_violation，MS63 D4
+/// 单点追加），其余错误维持无分类（`sqlstate: None`）既有面。
 fn storage_error_sqlstate(e: &StorageError) -> Option<String> {
     match e {
         StorageError::QueryMemoryExceeded { .. } => Some("53200".to_string()),
+        StorageError::CheckViolation { .. } => Some("23514".to_string()),
         _ => None,
     }
 }
@@ -2153,6 +2177,21 @@ fn executor_creation_error(e: StorageError) -> SqlError {
             message: e.to_string(),
             sqlstate: None,
         },
+    }
+}
+
+/// MS63（D4/D7 Review follow-up）：write_row 执行循环错误映射——仅 CHECK
+/// 违反经 `storage_error_sqlstate` 单点分类 23514（裸文案为 CALL 写面既有
+/// 约定；SQL DML 臂为 `Execution error: ` 前缀 + 23514，`execute_executor`
+/// 同面）。其余全部错误原样经 `executor_creation_error`（QueryMemoryExceeded
+/// 保持既有前缀 + 53200，其余裸文案无分类），既有错误合同逐字节不变。
+fn write_row_execution_error(e: StorageError) -> SqlError {
+    match &e {
+        StorageError::CheckViolation { .. } => SqlError {
+            message: e.to_string(),
+            sqlstate: storage_error_sqlstate(&e),
+        },
+        _ => executor_creation_error(e),
     }
 }
 
@@ -2983,11 +3022,20 @@ impl OperationContext {
             routed.insert(routed_key.clone(), entry);
             participant_tx_id
         };
+        // MS63（D6/D7）：目标表 CHECK 编译装配（构造点归属，normalize 调用
+        // 臂同一路径；`table_meta` 已在作用域，不重复取表）。空清单直通；
+        // 编译失败携带 `sqlstate()` 点名拒绝语句（与下方
+        // `executor_creation_error` 映射同型）。
+        let checks = compile_checks_from_meta(&table_meta, &routed_key).map_err(|e| SqlError {
+            message: e.to_string(),
+            sqlstate: Some(e.sqlstate().to_string()),
+        })?;
         let plan = PhysicalPlan::Insert(InsertNode {
             table_name: routed_key,
             columns: Vec::new(),
             values: vec![row],
             param_slots: Vec::new(),
+            checks,
         });
         let mut executor = create_executor_from_plan(
             plan,
@@ -3005,7 +3053,7 @@ impl OperationContext {
                 Ok(Some(ExecResult::AffectedRows(count))) => written += count,
                 Ok(Some(_)) => {}
                 Ok(None) => break,
-                Err(e) => return Err(executor_creation_error(e)),
+                Err(e) => return Err(write_row_execution_error(e)),
             }
         }
         self.write_count.fetch_add(written, Ordering::SeqCst);
@@ -3083,6 +3131,52 @@ async fn load_table_meta(
 ) -> crate::storage::Result<std::sync::Arc<crate::storage::data::TableMeta>> {
     let (db, local_name) = routed_db(routed, database, table_name);
     db.table_manager.get_table(local_name).await
+}
+
+/// MS63（D6/D7）：从目标 `TableMeta` 编译 CHECK 约束产物——pipeline 直构
+/// 计划点（normalize 调用臂与 `write_row`）共用的装配路径：空清单直通空
+/// 产物（零 builder 构造、无 CHECK 表行为不变）；非空经临时 `PlanBuilder`
+/// + `register_table_schema` 注入 + `compile_table_checks` 编译（与写臂
+/// 执行器消费通道同源，walker/编译逻辑零复制）。编译失败 = 语句计划期
+/// 点名拒绝（`PlanError`；损坏文本 `CheckConstraintBroken` 0A000）。
+fn compile_checks_from_meta(
+    table_meta: &crate::storage::data::TableMeta,
+    key: &str,
+) -> std::result::Result<Vec<CompiledCheck>, PlanError> {
+    if table_meta.checks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut builder = PlanBuilder::new();
+    register_table_schema(&mut builder, key, table_meta);
+    builder.compile_table_checks(key)
+}
+
+/// MS63（D6/D7）：normalize 调用臂的装配入口——按路由取目标 `TableMeta`
+/// 后走 `compile_checks_from_meta` 同一路径（routed 感知，与执行器臂取
+/// meta 同一 helper）。取表失败镜像 `write_row` 既有 42P01 形态；编译失败
+/// 携带 `PlanError::sqlstate()`。
+async fn compile_pipeline_checks(
+    routed: &RoutedTables,
+    database: &Database,
+    table_name: &str,
+) -> std::result::Result<Vec<CompiledCheck>, SqlError> {
+    let table_meta = match load_table_meta(routed, database, table_name).await {
+        Ok(meta) => meta,
+        Err(_) => {
+            return Err(SqlError {
+                message: format!("Table '{}' not found", table_name),
+                sqlstate: Some(
+                    PlanError::TableNotFound(table_name.to_string())
+                        .sqlstate()
+                        .to_string(),
+                ),
+            })
+        }
+    };
+    compile_checks_from_meta(&table_meta, table_name).map_err(|e| SqlError {
+        message: e.to_string(),
+        sqlstate: Some(e.sqlstate().to_string()),
+    })
 }
 
 /// Create executor from physical plan (recursive for Filter)
@@ -3279,46 +3373,58 @@ pub(crate) fn create_executor_from_plan<'a>(
             PhysicalPlan::Insert(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
-                Ok(Box::new(InsertExecutor::with_table_manager(
-                    table_meta,
-                    Some(db.table_manager.clone()),
-                    db.buffer_pool.clone(),
-                    db.transaction_manager.clone(),
-                    node.values,
-                    tx_id.expect("DML Insert requires a transaction id"),
-                    db.wal_buffer.clone(),
-                )) as Box<dyn Executor + Send>)
+                Ok(Box::new(
+                    InsertExecutor::with_table_manager(
+                        table_meta,
+                        Some(db.table_manager.clone()),
+                        db.buffer_pool.clone(),
+                        db.transaction_manager.clone(),
+                        node.values,
+                        tx_id.expect("DML Insert requires a transaction id"),
+                        db.wal_buffer.clone(),
+                    )
+                    // MS63（D7）：计划期编译的 CHECK 约束产物装配进求值门。
+                    .with_checks(node.checks),
+                ) as Box<dyn Executor + Send>)
             }
 
             PhysicalPlan::Upsert(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
-                Ok(Box::new(UpsertExecutor::with_table_manager(
-                    table_meta,
-                    Some(db.table_manager.clone()),
-                    db.buffer_pool.clone(),
-                    db.transaction_manager.clone(),
-                    node.arbiter.clone(),
-                    node.action.clone(),
-                    node.values,
-                    tx_id.expect("DML Upsert requires a transaction id"),
-                    db.wal_buffer.clone(),
-                )) as Box<dyn Executor + Send>)
+                Ok(Box::new(
+                    UpsertExecutor::with_table_manager(
+                        table_meta,
+                        Some(db.table_manager.clone()),
+                        db.buffer_pool.clone(),
+                        db.transaction_manager.clone(),
+                        node.arbiter.clone(),
+                        node.action.clone(),
+                        node.values,
+                        tx_id.expect("DML Upsert requires a transaction id"),
+                        db.wal_buffer.clone(),
+                    )
+                    // MS63（D7）：计划期编译的 CHECK 约束产物装配进两臂求值门。
+                    .with_checks(node.checks),
+                ) as Box<dyn Executor + Send>)
             }
 
             PhysicalPlan::Update(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
-                Ok(Box::new(UpdateExecutor::new(
-                    table_meta,
-                    db.buffer_pool.clone(),
-                    db.transaction_manager.clone(),
-                    // T6：`None` ＝ 无 WHERE 全表形态。
-                    node.key.as_ref().map(|k| k.as_bytes().to_vec()),
-                    node.assignments,
-                    tx_id.expect("DML Update requires a transaction id"),
-                    db.wal_buffer.clone(),
-                )) as Box<dyn Executor + Send>)
+                Ok(Box::new(
+                    UpdateExecutor::new(
+                        table_meta,
+                        db.buffer_pool.clone(),
+                        db.transaction_manager.clone(),
+                        // T6：`None` ＝ 无 WHERE 全表形态。
+                        node.key.as_ref().map(|k| k.as_bytes().to_vec()),
+                        node.assignments,
+                        tx_id.expect("DML Update requires a transaction id"),
+                        db.wal_buffer.clone(),
+                    )
+                    // MS63（D7）：计划期编译的 CHECK 约束产物装配进求值门。
+                    .with_checks(node.checks),
+                ) as Box<dyn Executor + Send>)
             }
 
             PhysicalPlan::Delete(node) => {
@@ -4562,6 +4668,9 @@ fn register_table_schema(
     // I080 一期（T02-C1）：传递逐列 NOT NULL 标志，绑定作用域段登记时
     // 经 `table_binding_meta` 消费。
     builder.set_table_not_null(key, table_meta.not_null.clone());
+    // MS63（D6）：传递 CHECK 约束文本清单（声明序），写臂计划期编译装配；
+    // 只读臂不消费（零行为变化）。
+    builder.set_table_checks(key, table_meta.checks.clone());
     builder.set_table_secondary_indexes(
         key,
         table_meta
@@ -5289,5 +5398,42 @@ mod tests {
             resp
         );
         db.commit(tx).await.unwrap();
+    }
+
+    // ---- write_row 执行循环错误映射（MS63 Review follow-up）----
+
+    /// write_row 执行循环错误合同：仅 CHECK 违反分类 23514（裸文案，CALL
+    /// 写面既有约定；SQL DML 臂为前缀 + 23514，`execute_executor` 同面）；
+    /// QueryMemoryExceeded 保持 `executor_creation_error` 既有
+    /// `Execution error: ` 前缀 + 53200；其余错误裸文案无分类。
+    #[test]
+    fn write_row_execution_error_preserves_existing_contract() {
+        // CHECK 违反：裸文案 + 23514。
+        let err = write_row_execution_error(StorageError::CheckViolation {
+            table: "t".to_string(),
+            constraint: "t_v_nonneg".to_string(),
+            detail: "v = -1".to_string(),
+        });
+        assert_eq!(
+            err.message,
+            "CHECK constraint 't_v_nonneg' violated for table 't': v = -1",
+            "CHECK 违反 SHALL 保持裸文案"
+        );
+        assert_eq!(err.sqlstate.as_deref(), Some("23514"), "CHECK 违反 SHALL 23514");
+
+        // QueryMemoryExceeded：`Execution error: ` 前缀 + 53200（既有错误
+        // 合同，`executor_creation_error` 同面；改前丢失前缀，本断言锁恢复面）。
+        let err = write_row_execution_error(StorageError::QueryMemoryExceeded { limit: 100 });
+        assert_eq!(
+            err.message,
+            "Execution error: query memory limit exceeded (limit 100 bytes)",
+            "超限 SHALL 保持既有前缀"
+        );
+        assert_eq!(err.sqlstate.as_deref(), Some("53200"), "超限 SHALL 53200");
+
+        // 其余错误：裸文案 + 无分类（`executor_creation_error` 既有面）。
+        let err = write_row_execution_error(StorageError::TableNotFound("t".to_string()));
+        assert_eq!(err.message, "table not found: t", "其余错误 SHALL 裸文案");
+        assert_eq!(err.sqlstate, None, "其余错误 SHALL 无分类");
     }
 }

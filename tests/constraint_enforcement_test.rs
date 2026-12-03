@@ -819,7 +819,8 @@ async fn legacy_non_integer_pk_table_still_usable() {
                 ],
                 "name",
                 false,
-                false
+                false,
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -839,5 +840,75 @@ async fn legacy_non_integer_pk_table_still_usable() {
     }
     to_response(db.execute_sql("DROP TABLE s").await);
     expect_error(&db, "SELECT COUNT(*) FROM s", "not found").await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+// ===========================================================================
+// MS63 Iteration 000 — 声明式 CHECK 约束写路径求值门（R2/R3/R6 插入臂）
+// ===========================================================================
+
+/// R2/S3：INSERT 违反行 → 点名约束名 + 表名 + 引用列违反值 + SQLSTATE
+/// 23514；批量 INSERT 部分行已写时整语句零副作用回滚（A2）。
+#[tokio::test]
+async fn check_violation_insert_rejected_named() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    to_response(db.execute_sql("CREATE TABLE t (age INT CHECK (age > 0))").await);
+
+    // 单行违反：错误三要素齐备（约束名、表名、违反值）。
+    match to_response(db.execute_sql("INSERT INTO t VALUES (-5)").await) {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("t_age_check") && message.contains("'t'") && message.contains("-5"),
+                "violation error must name constraint, table and value: {message}"
+            );
+            assert_eq!(sqlstate.as_deref(), Some("23514"), "SQLSTATE SHALL 23514");
+        }
+        other => panic!("Expected Error, got {:?}", other),
+    }
+    expect_count(&db, "t", 0).await;
+
+    // 批量 INSERT：第二行违反 → 整语句回滚全无（已写首行一并回滚）。
+    expect_error(
+        &db,
+        "INSERT INTO t VALUES (1), (-2), (3)",
+        "CHECK constraint 't_age_check' violated for table 't'",
+    )
+    .await;
+    expect_count(&db, "t", 0).await;
+
+    // 合法行照常写入。
+    expect_affected(&db, "INSERT INTO t VALUES (7)", 1).await;
+    expect_count(&db, "t", 1).await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// R3/S4：UNKNOWN 满足——NULL 插入成功（milestone 语义，NOT NULL 声明在
+/// 场时 NOT NULL 门先行）。
+#[tokio::test]
+async fn check_null_operand_satisfies() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    to_response(
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, age INT CHECK (age > 0))")
+            .await,
+    );
+
+    // NULL 不满足亦不违反——Unknown 满足。
+    expect_affected(&db, "INSERT INTO t VALUES (1, NULL)", 1).await;
+    expect_count(&db, "t", 1).await;
+
+    // NOT NULL + CHECK 并存：NOT NULL 门先行（既有错误面不变）。
+    to_response(
+        db.execute_sql("CREATE TABLE u (age INT NOT NULL CHECK (age > 0))").await,
+    );
+    expect_error(
+        &db,
+        "INSERT INTO u VALUES (NULL)",
+        "NOT NULL constraint violation: column 'age'",
+    )
+    .await;
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }
