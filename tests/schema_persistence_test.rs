@@ -240,3 +240,36 @@ async fn test_data_page_tail_persists() {
         tail_before.1, tail_after
     );
 }
+
+/// MS63 T4（R4/S6，A5）：CHECK 约束随 catalog 持久化——建表（带 CHECK）→
+/// 关闭 → 重开 → INSERT 违反行仍被点名拒绝（约束文本自 catalog 表行约束
+/// 节恢复，真实 open/close 通道）。
+#[tokio::test]
+async fn check_constraint_survives_reopen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    {
+        let db = Database::open(&path).await.unwrap();
+        to_response(db.execute_sql("CREATE TABLE t (age INT CHECK (age > 0))").await);
+        db.close().await.unwrap();
+    }
+    {
+        let db = Database::open(&path).await.unwrap();
+        let meta = db.get_table("t").await.unwrap();
+        assert_eq!(meta.checks.len(), 1, "constraint text restored from catalog");
+        assert_eq!(meta.checks[0].name, "t_age_check");
+        assert_eq!(meta.checks[0].expr, "age > 0");
+
+        match to_response(db.execute_sql("INSERT INTO t VALUES (-1)").await) {
+            rtsql::network::protocol::Response::Error { message, sqlstate } => {
+                assert!(
+                    message.contains("t_age_check"),
+                    "violation after reopen must name the restored constraint: {message}"
+                );
+                assert_eq!(sqlstate.as_deref(), Some("23514"));
+            }
+            other => panic!("Expected Error, got {:?}", other),
+        }
+        db.close().await.unwrap();
+    }
+}

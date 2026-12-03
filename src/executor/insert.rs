@@ -1,7 +1,7 @@
 //! Insert executor - MVCC-aware row insert
 
 use super::datetime::coerce_datetime_write;
-use crate::executor::{ExecResult, Executor, Value};
+use crate::executor::{CompiledCheck, ExecResult, Executor, Ternary, Value};
 use crate::storage::data::TableManager;
 use crate::storage::page_format::{compute_tuple_size, serialize_tuple, ColumnType};
 use crate::storage::{
@@ -59,6 +59,9 @@ pub struct InsertExecutor {
     tx_id: u64,
     executed: bool,
     wal_buffer: Option<Arc<WALBuffer>>,
+    /// MS63（D7）：目标表 CHECK 约束编译产物。空清单（无 CHECK 表/直呼
+    /// 构造）求值门零开销直通，行为不变。
+    checks: Vec<CompiledCheck>,
 }
 
 impl InsertExecutor {
@@ -109,8 +112,73 @@ impl InsertExecutor {
             tx_id,
             executed: false,
             wal_buffer,
+            checks: Vec::new(),
         }
     }
+
+    /// MS63（D7）：装配目标表 CHECK 约束编译产物（pipeline 计划臂调用；
+    /// 既有构造点缺省空清单，行为不变）。
+    pub fn with_checks(mut self, checks: Vec<CompiledCheck>) -> Self {
+        self.checks = checks;
+        self
+    }
+
+    /// MS63（design D7/D4）：CHECK 求值门（`UpsertExecutor` 两臂共用）。
+    /// 逐条约束对类型完整、coerce 后的全宽行求值 `evaluate_ternary` 三态：
+    /// `True` 继续、`Unknown` 满足（milestone 语义——不得经 `fold` 折为
+    /// 二值）、`False` → `CheckViolation`（detail = 引用列违反值渲染）、
+    /// 求值 `Err` → `CheckViolation`（detail = 求值失败原因，不静默放行）。
+    /// 空清单零开销直通。调用方（InsertExecutor 一般类型门之后、
+    /// UpsertExecutor 两臂既有预检之后）保证本门先于任何写入——违反经既有
+    /// DML 事务臂回滚整语句（零副作用）。
+    pub(crate) fn evaluate_check_gate(
+        checks: &[CompiledCheck],
+        row: &[Value],
+        table_meta: &TableMeta,
+    ) -> Result<()> {
+        for check in checks {
+            match check.predicate.evaluate_ternary(row) {
+                Ok(Ternary::True) | Ok(Ternary::Unknown) => {}
+                Ok(Ternary::False) => {
+                    return Err(StorageError::CheckViolation {
+                        table: table_meta.name.clone(),
+                        constraint: check.name.clone(),
+                        detail: render_check_violation_values(check, row, table_meta),
+                    });
+                }
+                Err(e) => {
+                    return Err(StorageError::CheckViolation {
+                        table: table_meta.name.clone(),
+                        constraint: check.name.clone(),
+                        detail: format!("evaluation failed: {e}"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// MS63（D4）：违反值渲染——约束引用列逐列 `name = value`（Value Display
+/// 原样渲染），逗号连接；零引用约束（常量谓词）退化为固定说明。
+fn render_check_violation_values(
+    check: &CompiledCheck,
+    row: &[Value],
+    table_meta: &TableMeta,
+) -> String {
+    if check.referenced_columns.is_empty() {
+        return "check evaluated to false".to_string();
+    }
+    check
+        .referenced_columns
+        .iter()
+        .filter_map(|&idx| table_meta.columns.get(idx).map(|(name, _)| (idx, name)))
+        .map(|(idx, name)| {
+            let value = row.get(idx).map(Value::to_string).unwrap_or_default();
+            format!("{name} = {value}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[async_trait::async_trait]
@@ -262,6 +330,11 @@ impl Executor for InsertExecutor {
                     });
                 }
             }
+
+            // MS63（D7）：CHECK 求值门——一般类型门之后、serialize 之前，
+            // 逐行对全宽行求值（Unknown 满足；违反零副作用拒绝，批量行经
+            // 既有事务臂回滚全无）。空清单零开销直通。
+            Self::evaluate_check_gate(&self.checks, &coerced, &self.table_meta)?;
 
             let row_values = &coerced;
             let size = compute_tuple_size(row_values, &self.schema);

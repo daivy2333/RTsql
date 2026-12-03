@@ -72,6 +72,11 @@ pub enum PlanError {
     /// arity 检查）。载荷是 `Plan error:` 前缀之后的全文，SQLSTATE 42883
     ///（undefined_object——PG 未定义对象同族）。
     UndefinedOperation(String),
+    /// CHECK 约束持久化文本损坏（MS63 D4）：重解析/绑定失败的写入语句计划期
+    /// 点名拒绝。SQL 层不可达（DDL 期编译通过才持久化），损坏只可能来自
+    /// sqlparser 升级。载荷是 `Plan error:` 前缀之后的全文（表、约束、原因），
+    /// SQLSTATE 0A000——库保持可打开，读不受影响。
+    CheckConstraintBroken(String),
 }
 
 impl fmt::Display for PlanError {
@@ -141,6 +146,7 @@ impl fmt::Display for PlanError {
             PlanError::AttachStatement(msg) => write!(f, "{}", msg),
             PlanError::AnalyzeStatement(msg) => write!(f, "{}", msg),
             PlanError::UndefinedOperation(msg) => write!(f, "{}", msg),
+            PlanError::CheckConstraintBroken(msg) => write!(f, "{}", msg),
         }
     }
 }
@@ -162,7 +168,8 @@ impl PlanError {
             | PlanError::InSubqueryJoinUnsupported
             | PlanError::TransactionStatement(_)
             | PlanError::AttachStatement(_)
-            | PlanError::AnalyzeStatement(_) => "0A000",
+            | PlanError::AnalyzeStatement(_)
+            | PlanError::CheckConstraintBroken(_) => "0A000",
             PlanError::TableNotFound(_) => "42P01",
             PlanError::ColumnNotFound(_) | PlanError::GroupByColumnNotFound(_) => "42703",
             PlanError::AmbiguousColumn(_) => "42702",
@@ -222,6 +229,12 @@ mod tests {
             (PlanError::SubqueryReturnsEmpty, "58000"),
             (PlanError::CorrelatedParamError("e".into()), "58000"),
             (PlanError::NotInWithNull, "58000"),
+            (
+                PlanError::CheckConstraintBroken(
+                    "CHECK constraint 'chk' on table 't': broken definition".into(),
+                ),
+                "0A000",
+            ),
         ];
 
         for (err, expected) in cases {

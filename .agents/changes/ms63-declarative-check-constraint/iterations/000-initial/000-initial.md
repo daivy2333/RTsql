@@ -145,25 +145,89 @@ PASS——Step 5 审查全部通过（TBD 无、无未批准裁剪、tasks/desig
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
-（Act 填写）
+**T1（planner CHECK 编译单元与错误变体）——完成。**
+
+- `src/parser/planner/check.rs`（新文件，挂载于 `planner/mod.rs` `mod check;`）：`PlanBuilder::compile_check(&self, table_name, columns: &[(String, ColumnType)], name, expr_text) -> Result<CompiledCheck, PlanError>`——`SELECT <expr>` 重解析（`crate::parser::ast::parse_sql`，视图先例同源）→ 语法域 walker（`walk_check_expr`，覆盖全部携带子表达式的 `Expr` 变体）→ `build_where` 谓词编译。四类点名拒绝：子查询三形态+数组子查询 → `UnsupportedExpression("CHECK SUBQUERY")`、函数名 NOW（含嵌套）→ `"CHECK NONDETERMINISTIC FUNCTION NOW"`、占位符全部形态（含 IN 列表项内）→ `"CHECK PLACEHOLDER"`、非目标表限定引用 → `"CHECK FOREIGN TABLE REFERENCE"`（既有 `UnsupportedExpression` 能力名通道，0A000）；目标表限定引用 `t.col` 降为裸列名；引用列位升序去重收集；未知列走既有 `ColumnNotFound`（42703）；损坏文本 → `CheckConstraintBroken` 点名约束与表。`compile_table_checks(&self, table_key)` 为 T4 写路径装配单点（无注入/空清单 → 空产物）。
+- `src/parser/error.rs`：追加 `CheckConstraintBroken(String)` 变体（Display 全文式，同 `AnalyzeStatement` 形）、`sqlstate()` 0A000 组追加、sqlstate 映射表测试追加该变体用例（只追加，既有变体与映射逐字节不变）。
+- `src/executor/plan.rs`：新增 `CompiledCheck { name, referenced_columns: Vec<usize>, predicate: PredicateRef }`（Debug+Clone），`executor/mod.rs` 再导出列表追加。
+- 先行测试：`check.rs` `#[cfg(test)]` 11 用例（三值求值/列位去重/目标表限定改写/四类拒绝/损坏文本/IN 列表占位符）。RED = E0599（`compile_check` 不存在）；GREEN = 11 passed。
+
+**T2（CREATE TABLE 声明臂与持久化透传）——完成。**
+
+- `src/parser/planner/ddl_dml.rs`：`extract_column_constraints` 列级 `ColumnOption::Check` 臂拒绝改 no-op（`PrimaryKey` 单独提取先例）；`build_create_table` 新增 CHECK 提取趟（列级在前、表级在后）：`Expr::to_string()` 取文本、命名按 D1（用户名小写采纳；自动名 `<table>_<col>_check`/`<table>_check`，`allocate_check_name` 以 `_2` 起消歧）、重复名 `InvalidConstraint` 点名拒绝（S15）、逐条建表期编译验证（新表列清单语句级注册进 `self.tables` 后调 `compile_check`，失败零副作用点名）；表级约束分派循环移除 Check 拒绝臂；`CreateTableNode` 构造携带 `checks`。
+- `src/executor/plan.rs`：`CreateTableNode` 增 `checks: Vec<StoredCheck>`。
+- `src/storage/catalog.rs`：新增 `pub struct StoredCheck { name, expr }`（纯文本数据单元，Debug/Clone/PartialEq/Eq）。
+- `src/storage/data/table_manager.rs`：`create_table_with_constraints` 增第 6 参 `checks: Vec<StoredCheck>` → `TableMeta.checks`（新字段）；`create_table` 委托与 CTAS（`pipeline.rs`）传空清单。
+- `src/executor/create_table.rs`：`node.checks.clone()` 透传。
+- 测试：`tests/planner_test.rs` 新增 9 用例（列级/表级接受与命名、自动名消歧、混合声明序、重复名拒绝、四类语法域 SQL 级拒绝）并翻转 2 处 MS23 拒绝见证为新合同；`tests/executor_test.rs` 夹具补 `checks: Vec::new()`；`table_manager.rs` 新增 `create_table_carries_checks_into_table_meta`（TableMeta 非空且文本往返等价 + 无约束表空清单）。RED = E0609/E0432（字段/类型不存在）；GREEN = planner_test 122、alter_table_test 16、executor_test 39、lib 全绿。
+
+**T3（catalog 约束节持久化与 open 重建）——完成。**
+
+- `src/storage/catalog.rs`：`CatalogRow.checks: Vec<StoredCheck>`；序列化按 D5（`u32 count | count × (u16 name_len | name | u16 expr_len | expr_bytes)`，仅非空写出，世代尾段之后、自增标记之前，`total` 长度计入 `checks_bytes`）；读取链（`parse_check_section`）：世代尾段消费后剩余 ≥4 字节判约束节（条目越界/非法 UTF-8 整节读空、消费全部剩余——自增标记不误读；count 不预分配容量），随后恰 1 字节读自增标记，恰 1 字节无节形态为旧自增标记，0 字节两者皆无；`Catalog::update_table_checks`（deserialize→mutate→serialize 先例形态，T7/T9 复用）；视图行构造补空 `checks`。
+- `src/storage/data/table_manager.rs`：create 路径 `CatalogRow` 携带 `checks.clone()`；`open_or_init` 重建 `TableMeta.checks = row.checks.clone()`（缺节读空）；窄化/加列/换根等继承型构造点 `old.checks.clone()`。
+- 测试：`catalog_row_check_section_roundtrip`（往返等值 + 五形态矩阵 + 世代尾段组合形态 + 仅非空写出字节面 + 截断读空）；`open_or_init_rebuilds_checks_from_catalog_row`（直构 catalog 行重建）。RED = E0609（CatalogRow 无 checks）；GREEN = lib 580 全绿。
+
+**T4（元数据通道、Insert/Upsert 求值门与错误面）——完成。**
+
+- `src/storage/error.rs`：追加 `CheckViolation { table, constraint, detail }`（Display：`CHECK constraint '{constraint}' violated for table '{table}': {detail}`，三要素齐备）。
+- `src/parser/planner/mod.rs`：`table_checks: HashMap<String, Vec<StoredCheck>>` 加性通道 + `set_table_checks`。
+- `src/pipeline.rs`：`register_table_schema` 注入 `set_table_checks(key, table_meta.checks.clone())`；`storage_error_sqlstate` 追加 `CheckViolation → "23514"`（既有映射不变只追加）；`normalize_insert_select` 与 `write_row` 两处直构计划点补显式 `checks: Vec::new()`（T6/001 装配的计划内中间态）；`create_executor_from_plan` Insert/Upsert 臂 `.with_checks(node.checks)` 装配。
+- `src/executor/plan.rs`：`InsertNode`/`UpsertNode` 增 `checks: Vec<CompiledCheck>`。
+- `src/executor/insert.rs`：`checks` 字段（构造缺省空）+ `with_checks` builder + `evaluate_check_gate`（共享实现：`evaluate_ternary` 三态——True/Unknown 通过、False → `CheckViolation`（detail = 引用列 `name = value` 渲染）、Err → `CheckViolation`（detail = 求值失败原因）；空清单零开销直通）+ 门置于一般类型门之后、serialize 之前。
+- `src/executor/upsert.rs`：`checks` 字段 + `with_checks`；`insert_row` 类型门后同位门；`apply_do_update` 合并行既有预检（NOT NULL/键位 rekey/UNIQUE 碰撞/类型门）后、写前同门；DO NOTHING 不求值（冲突臂 `continue` 先于任何求值）。
+- 测试：`constraint_enforcement_test` 新增 `check_violation_insert_rejected_named`（三要素 + 23514 + 批量部分行回滚全无 + 合法行照常）、`check_null_operand_satisfies`（Unknown 满足 + NOT NULL 门先行）；`schema_persistence_test` 新增 `check_constraint_survives_reopen`（真实 open/close，重开后违反拒绝 + 约束文本复原）；`upsert_test` 新增插入臂违反、DO UPDATE 臂违反（原行保持/合法赋值生效）、DO NOTHING 冲突跳过不求值。RED = 三文件 4 用例 FAILED（建表成功但写路径无门）；GREEN = 28/9/36 全绿。
 
 ### 与计划的偏差
 
+1. **`compile_check` 编译终点为 `build_where`（T1 文本写「经 `build_expression` 编译」）**：`CompiledCheck.predicate: PredicateRef` 的三值求值合同（T4 消费 `evaluate_ternary`、Unknown 满足）要求谓词内核，而 `build_expression` 只产 `ExpressionRef` 且其 BinaryOp 臂本就只处理四则算术（比较/AND/OR/IN/BETWEEN/LIKE/IS NULL 由 `build_where` 处理，操作数经 `comparison_operand` 委托 `build_expression` 编译）。等价实现路径，既有错误合同（42703、UnsupportedExpression 能力名）不变。
+2. **CHECK 提取趟位于既有全部建表校验门之后**（原表级 CHECK 拒绝臂位置，UNIQUE 门之后）：既有门（重复列/DEFAULT/容量预检/PK/AUTOINCREMENT/UNIQUE）之间相对次序逐字节不变；变化仅在双错语句的报错先后——列级 CHECK 的拒绝从「先于重复列名门」（旧拒绝臂在列提取内）变为「后于全部既有门」。Preserve 条款「CHECK 提取不影响既有门的触发优先级」按既有门之间次序理解；单错语句的可见行为与 Acceptance 无差。
+3. **列级 CHECK 不经 `extract_column_constraints` 返回**，改由 `build_create_table` 专趟统一提取（列级+表级同一处命名/消歧/编译验证）——Task「两臂改提取」的等价机制（`PrimaryKey` 由 `extract_primary_key` 单独提取的既有先例同型）。
+4. **计划 Evidence 少列一处见证**：Current-State Evidence 只列 `planner_test.rs:838`/`:958` 两处 CHECK 见证；实际 `explicit_rejection_messages_unchanged` 矩阵内嵌第三处列级 CHECK 拒绝行，已按新合同移除该行（FK/BEGIN 行文案保留），CHECK 拒绝面由新增 S9 用例承载。
+5. **签名扩展调用面**：`create_table_with_constraints` 增参波及 5 个测试文件 8 处直呼（constraint_enforcement 1、datetime_type 1、cli 4、keyless_eq_routing 1、sort_merge_join 1），机械补 `Vec::new()`——签名扩展的直接必要后果，非行为修改。
+6. **Executor 装配形态**：以 `with_checks` builder 方法装配（`with_table_manager` 签名不变、缺省空清单），既有全部直呼构造点零改动——Task 未规定构造形态，等价局部实现。
+7. **中断恢复**：ZCode 运行时进程异常退出（环境故障）打断 Gate 3 收口扫描；按恢复指令对最后编辑之后的全部验证重跑——本 Response 验证记录全部来自重跑当次运行，中断前的旧 GREEN 结论未沿用。
+
 ### 阻塞交接
+
+None required（无 Gate 5 命中；三次失败未发生）。
 
 ### 自检
 
+- Gate 3 逐任务执行（每任务 GREEN 后需求符合 + code quality 两类检查）；Plan Review 承担表面问题终审。
+- 全量 diff Review 发现并修复 2 处编辑工具造成的现场缺陷：`table_manager.rs` 测试区 7 处 `create_table_with_constraints` 调用被批量替换命令误伤（`tm.create_table_with_constraints(` 被改写为 `tm,`），已全部复原并补第 6 参；`catalog.rs` `CatalogRow` 结构体声明行格式破坏，已修复。两处修复后均重跑验证。
+- 计划外修改：无。`AGENTS.md`、SNAPSHOT、全局文档、主仓库未触碰。
+- 新增警告：无（`cargo build` 0 warning）。
+- 身份证明机制/判定层：无（公共规则 › 行为约束 扫描通过）。
+- 无 CHECK 表路径：plan/exec/catalog 字节面与既有行为逐字节不变（S13 既有回归集全绿为证）。
+
 ### 验证
+
+全部命令 `--test-threads=1` 串行（M19）；以下为最后一次编辑之后的当次重跑结果（2026-12-03，本分支工作区）：
+
+- `cargo build`：0 error / 0 warning。
+- `cargo test --lib -- --test-threads=1`：580 passed / 0 failed / 1 ignored（基线 566 + 新增 14：check 单测 11、TableMeta 携带 1、catalog 往返 1、open 重建 1）。
+- `cargo test --test planner_test -- --test-threads=1`：122 passed / 0 failed（基线 113 + 翻转 2 + 新增 9 - 矩阵行内嵌用例不变）。
+- `--test alter_table_test`：16 passed；`--test constraint_enforcement_test`：28 passed（+2）；`--test schema_persistence_test`：9 passed（+1）；`--test upsert_test`：36 passed（+3）；`--test subset_insert_test`：6、`--test insert_column_list_test`：7、`--test update_expression_test`：14、`--test insert_select_test`：10（均与基线持平）。
+- `--test executor_test`：39 passed；`--test datetime_type_test`：16、`--test keyless_eq_routing_test`：14、`--test sort_merge_join_test`：15（签名改动波及面全绿）。
+- `--test cli_test`：162 passed / 0 failed / 2 ignored。
+- 合计 1054 passed / 0 failed（基线 b52871a 同口径 960 + 新增净 30 用例）。
+- 重开端到端（`check_constraint_survives_reopen`）走真实 open/close 通道（tempfile 库文件）；SQLSTATE 断言经 lib `Response::Error.sqlstate` 通道（23514），CLI 渲染抽样无需重复（Iteration Verification 交叉验证条款）。
 
 ### Persisted Evidence
 
+（Plan 设定 `none`，无 `required` 项——按公共规则省略，未创建 Evidence 目录。）
+
 ### Experience Candidates
 
+None（无当前 change 范围外、有证据的实质缺陷；批量编辑命令误伤现场为执行过程失误，已当场修复并复验，不构成 Issue 候选）。
+
 ### 未解决问题
+
+无阻塞。计划内中间态（非缺口）：`write_row`/`normalize_insert_select` 显式空 `checks` 待 T6/001 装配；`UpdateExecutor` 求值门属 T5/001；ADD COLUMN 臂拒绝维持待 T7/002；渲染与 DROP 连带属 T8/T9/003。窄化/加列继承点暂按 `old.checks.clone()` 携带约束文本，DROP COLUMN 连带删除在 T9/003 收口（迭代边界内的计划内状态）。
 
 ## Plan Review
 

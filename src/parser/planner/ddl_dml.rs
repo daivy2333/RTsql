@@ -17,6 +17,7 @@ use crate::executor::{
 use crate::parser::ast::*;
 use crate::parser::error::PlanError;
 use crate::parser::value::value_from_sqlparser;
+use crate::storage::catalog::StoredCheck;
 use sqlparser::ast::{
     Assignment, BinaryOperator, ConflictTarget, Expr, OnConflictAction, OnInsert,
 };
@@ -27,6 +28,25 @@ use std::sync::Arc;
 /// 拒绝（不达 `add_slot` 的执行期 PageFull）。具体边界值为非实质实现细节，
 /// 契约是「超长 → 计划期拒绝零副作用」。
 const MAX_VIEW_SQL_BYTES: usize = 3000;
+
+/// MS63（design D1）：CHECK 约束自动命名——底名可用即采纳，已占用则追加
+/// `_2`、`_3` 起递增消歧。`taken` 按分配序累计全部已占用名（自动名 + 用户
+/// 名），同语句内后续分配据此判撞。
+fn allocate_check_name(base: &str, taken: &mut Vec<String>) -> String {
+    if !taken.iter().any(|name| name == base) {
+        taken.push(base.to_string());
+        return base.to_string();
+    }
+    let mut suffix = 2u64;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !taken.iter().any(|name| *name == candidate) {
+            taken.push(candidate.clone());
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
 
 fn decimal_column_type(info: sqlparser::ast::ExactNumberInfo) -> Result<ColumnType, PlanError> {
     use sqlparser::ast::ExactNumberInfo;
@@ -401,6 +421,11 @@ impl PlanBuilder {
         // the reordered value).
         let (values, param_slots) = self.map_insert_values(&table_name_str, &columns, values)?;
 
+        // MS63（D6/D7）：目标表 CHECK 约束编译装配（INSERT 与 UPSERT 声明
+        // 流程共用单点）。无 CHECK 表装配空清单，节点与执行路径行为不变；
+        // 编译失败 = 语句计划期点名拒绝（零副作用）。
+        let checks = self.compile_table_checks(&table_name_str.to_lowercase())?;
+
         match self.build_upsert_action(&table_name_str, on, replace_into)? {
             Some((arbiter, action)) => Ok(PhysicalPlan::Upsert(UpsertNode {
                 table_name: table_name_str,
@@ -408,12 +433,14 @@ impl PlanBuilder {
                 param_slots,
                 arbiter,
                 action,
+                checks,
             })),
             None => Ok(PhysicalPlan::Insert(InsertNode {
                 table_name: table_name_str,
                 columns,
                 values,
                 param_slots,
+                checks,
             })),
         }
     }
@@ -1151,11 +1178,12 @@ impl PlanBuilder {
                     let value = self.extract_default_value(expr)?;
                     constraints.push(ColumnConstraint::DefaultValue(value));
                 }
-                // MS23-T02: CHECK/FOREIGN KEY/方言项点名拒绝——执行器不消费这些
-                // 约束，静默接受即「建表成功但约束永不生效」。
-                sqlparser::ast::ColumnOption::Check(_) => {
-                    return Err(PlanError::UnsupportedConstraint("CHECK"));
-                }
+                // MS63（design D8）：列级 CHECK 改由 `build_create_table` 的
+                // CHECK 提取趟消费（`PrimaryKey` 由 `extract_primary_key`
+                // 单独提取的同型先例——约束文本、命名与建表期编译验证需要全
+                // 列清单上下文，不在逐列约束提取通道处理）。本通道维持既有
+                // NotNull/Unique/DEFAULT/AUTOINCREMENT 面。
+                sqlparser::ast::ColumnOption::Check(_) => {}
                 sqlparser::ast::ColumnOption::ForeignKey { .. } => {
                     return Err(PlanError::UnsupportedConstraint("FOREIGN KEY"));
                 }
@@ -1493,13 +1521,73 @@ impl PlanBuilder {
             }
         }
 
-        // MS23-T02: 表级 CHECK/FOREIGN KEY/Index 类点名拒绝——PRIMARY KEY 继续
-        // 由 extract_primary_key 消费，表级 UNIQUE 属 MS23 Iteration 001。
+        // MS63（design D8 / proposal 裁定 1、3）：CHECK 声明提取趟——列级在前、
+        // 表级在后（提取序即持久化与渲染序）。命名按 D1：用户名采纳（小写
+        // 归一）；列级自动名 `<table>_<col>_check`、表级未命名自动名
+        // `<table>_check`，已占用追加 `_2`、`_3` 消歧；重复约束名（用户名互
+        // 重或与既有名相撞）计划期点名拒绝（S15）。提取完成后逐条建表期编译
+        // 验证（guidance #4：新表列名清单先注册进 `self.tables`——builder 为
+        // 语句级临时对象，无跨语句泄漏；编译失败 = 建表点名拒绝，零副作用：
+        // 此前无任何执行器动作）。既有校验门（重复列/DEFAULT/容量预检/PK/
+        // AUTOINCREMENT/UNIQUE）全部先于本趟触发，相对次序不变。
+        let mut checks: Vec<StoredCheck> = Vec::new();
+        let mut taken_names: Vec<String> = Vec::new();
+        for col in columns {
+            for option in &col.options {
+                if let sqlparser::ast::ColumnOption::Check(expr) = &option.option {
+                    let col_name = col.name.value.to_lowercase();
+                    let base = format!("{table_name}_{col_name}_check");
+                    let name = allocate_check_name(&base, &mut taken_names);
+                    checks.push(StoredCheck {
+                        name,
+                        expr: expr.to_string(),
+                    });
+                }
+            }
+        }
+        for constraint in constraints {
+            if let sqlparser::ast::TableConstraint::Check { name, expr } = constraint {
+                let resolved = match name {
+                    Some(ident) => {
+                        let user = ident.value.to_lowercase();
+                        if taken_names.iter().any(|taken| *taken == user) {
+                            return Err(PlanError::InvalidConstraint(format!(
+                                "duplicate CHECK constraint name '{user}' on table '{table_name}'"
+                            )));
+                        }
+                        taken_names.push(user.clone());
+                        user
+                    }
+                    None => allocate_check_name(&format!("{table_name}_check"), &mut taken_names),
+                };
+                checks.push(StoredCheck {
+                    name: resolved,
+                    expr: expr.to_string(),
+                });
+            }
+        }
+        if !checks.is_empty() {
+            let column_names: Vec<String> = column_defs.iter().map(|c| c.name.clone()).collect();
+            // 列类型经 `to_schema_column` 既有转换取得（executor → storage
+            // ColumnType 同源，编译面按 storage 类型签名收参）。
+            let column_types: Vec<(String, crate::storage::page_format::ColumnType)> = column_defs
+                .iter()
+                .map(|c| {
+                    let schema_col = c.to_schema_column();
+                    (c.name.clone(), schema_col.data_type)
+                })
+                .collect();
+            self.tables.insert(table_name.clone(), column_names);
+            for check in &checks {
+                self.compile_check(&table_name, &column_types[..], &check.name, &check.expr)?;
+            }
+        }
+
+        // MS23-T02 / MS63：表级约束分派——CHECK 由上方提取趟消费（design D8），
+        // PRIMARY KEY 继续由 extract_primary_key 消费，表级 UNIQUE 属 MS23
+        // Iteration 001，FOREIGN KEY/Index 类维持点名拒绝。
         for constraint in constraints {
             match constraint {
-                sqlparser::ast::TableConstraint::Check { .. } => {
-                    return Err(PlanError::UnsupportedConstraint("CHECK"));
-                }
                 sqlparser::ast::TableConstraint::ForeignKey { .. } => {
                     return Err(PlanError::UnsupportedConstraint("FOREIGN KEY"));
                 }
@@ -1573,6 +1661,7 @@ impl PlanBuilder {
             columns: column_defs,
             primary_key,
             auto_increment_column,
+            checks,
         }))
     }
 

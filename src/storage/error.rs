@@ -110,6 +110,17 @@ pub enum StorageError {
     #[error("NOT NULL constraint violation: column '{column}'")]
     NullConstraintViolation { column: String },
 
+    /// MS63（D4）：CHECK 约束违反——`constraint` 点名约束名，`table` 点名
+    /// 表名，`detail` 渲染引用列违反值（求值 Err 时为求值失败原因，不静默
+    /// 放行）。pipeline `storage_error_sqlstate` 单点映射 SQLSTATE 23514；
+    /// 违反行所在语句经既有 DML 事务臂回滚（零副作用）。
+    #[error("CHECK constraint '{constraint}' violated for table '{table}': {detail}")]
+    CheckViolation {
+        table: String,
+        constraint: String,
+        detail: String,
+    },
+
     #[error("invalid {expected} value: '{value}'")]
     InvalidDateTime {
         value: String,

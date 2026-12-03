@@ -1104,12 +1104,17 @@ fn normalize_insert_select(
             param_slots: Vec::new(),
             arbiter: arbiter.clone(),
             action: action.clone(),
+            // MS63：INSERT SELECT 装配属 T6/001——本 Iteration 显式空清单
+            //（行为与现状相同，计划内中间态）。
+            checks: Vec::new(),
         })),
         None => Ok(PhysicalPlan::Insert(InsertNode {
             table_name: node.table_name.clone(),
             columns: node.columns.clone(),
             values,
             param_slots: Vec::new(),
+            // MS63：同上，T6/001 装配。
+            checks: Vec::new(),
         })),
     }
 }
@@ -1227,8 +1232,9 @@ async fn execute_ctas_routed(
     if let Err(e) = database
         .table_manager
         // MS61 Iteration 001：CTAS 无 AUTOINCREMENT 声明面（列清单 + query
-        // 混合形态已计划期拒绝）——恒 false。
-        .create_table_with_constraints(&node.table_name, columns, &pk, false, false)
+        // 混合形态已计划期拒绝）——恒 false。MS63：CTAS 表约束维持既有
+        // 拒绝（design D8），无 CHECK 声明面——空清单。
+        .create_table_with_constraints(&node.table_name, columns, &pk, false, false, Vec::new())
         .await
     {
         return Err(SqlError {
@@ -2132,10 +2138,12 @@ fn materialize_value_slots(values: &mut [Vec<Value>], slots: &[ValueParamSlot], 
 }
 
 /// MS32 Iter003（design D4）：执行错误的 SQLSTATE 分类——查询内存超限
-/// 53200，其余错误维持无分类（`sqlstate: None`）既有面。
+/// 53200，CHECK 约束违反 23514（integrity_constraint_violation，MS63 D4
+/// 单点追加），其余错误维持无分类（`sqlstate: None`）既有面。
 fn storage_error_sqlstate(e: &StorageError) -> Option<String> {
     match e {
         StorageError::QueryMemoryExceeded { .. } => Some("53200".to_string()),
+        StorageError::CheckViolation { .. } => Some("23514".to_string()),
         _ => None,
     }
 }
@@ -2988,6 +2996,9 @@ impl OperationContext {
             columns: Vec::new(),
             values: vec![row],
             param_slots: Vec::new(),
+            // MS63：CALL write_row 装配属 T6/001——本 Iteration 显式空清单
+            //（行为与现状相同，计划内中间态）。
+            checks: Vec::new(),
         });
         let mut executor = create_executor_from_plan(
             plan,
@@ -3279,31 +3290,39 @@ pub(crate) fn create_executor_from_plan<'a>(
             PhysicalPlan::Insert(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
-                Ok(Box::new(InsertExecutor::with_table_manager(
-                    table_meta,
-                    Some(db.table_manager.clone()),
-                    db.buffer_pool.clone(),
-                    db.transaction_manager.clone(),
-                    node.values,
-                    tx_id.expect("DML Insert requires a transaction id"),
-                    db.wal_buffer.clone(),
-                )) as Box<dyn Executor + Send>)
+                Ok(Box::new(
+                    InsertExecutor::with_table_manager(
+                        table_meta,
+                        Some(db.table_manager.clone()),
+                        db.buffer_pool.clone(),
+                        db.transaction_manager.clone(),
+                        node.values,
+                        tx_id.expect("DML Insert requires a transaction id"),
+                        db.wal_buffer.clone(),
+                    )
+                    // MS63（D7）：计划期编译的 CHECK 约束产物装配进求值门。
+                    .with_checks(node.checks),
+                ) as Box<dyn Executor + Send>)
             }
 
             PhysicalPlan::Upsert(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
-                Ok(Box::new(UpsertExecutor::with_table_manager(
-                    table_meta,
-                    Some(db.table_manager.clone()),
-                    db.buffer_pool.clone(),
-                    db.transaction_manager.clone(),
-                    node.arbiter.clone(),
-                    node.action.clone(),
-                    node.values,
-                    tx_id.expect("DML Upsert requires a transaction id"),
-                    db.wal_buffer.clone(),
-                )) as Box<dyn Executor + Send>)
+                Ok(Box::new(
+                    UpsertExecutor::with_table_manager(
+                        table_meta,
+                        Some(db.table_manager.clone()),
+                        db.buffer_pool.clone(),
+                        db.transaction_manager.clone(),
+                        node.arbiter.clone(),
+                        node.action.clone(),
+                        node.values,
+                        tx_id.expect("DML Upsert requires a transaction id"),
+                        db.wal_buffer.clone(),
+                    )
+                    // MS63（D7）：计划期编译的 CHECK 约束产物装配进两臂求值门。
+                    .with_checks(node.checks),
+                ) as Box<dyn Executor + Send>)
             }
 
             PhysicalPlan::Update(node) => {
@@ -4562,6 +4581,9 @@ fn register_table_schema(
     // I080 一期（T02-C1）：传递逐列 NOT NULL 标志，绑定作用域段登记时
     // 经 `table_binding_meta` 消费。
     builder.set_table_not_null(key, table_meta.not_null.clone());
+    // MS63（D6）：传递 CHECK 约束文本清单（声明序），写臂计划期编译装配；
+    // 只读臂不消费（零行为变化）。
+    builder.set_table_checks(key, table_meta.checks.clone());
     builder.set_table_secondary_indexes(
         key,
         table_meta

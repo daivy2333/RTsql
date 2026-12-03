@@ -3,6 +3,7 @@
 //! Tests for PlanBuilder converting SQL AST to PhysicalPlan
 
 use rtsql::{parse_sql, ColumnConstraint, ColumnType, PhysicalPlan, PlanBuilder};
+use rtsql::storage::catalog::StoredCheck;
 
 fn setup_builder() -> PlanBuilder {
     let mut builder = PlanBuilder::new();
@@ -835,20 +836,107 @@ fn test_insert_non_literal_negation_rejected() {
 // MS23 Iteration 000 — 约束诚实化（R2）
 // ===========================================================================
 
-/// MS23 1.1（R2-S1）：列级 CHECK 建表计划期点名拒绝（不再静默丢弃）
+/// MS63 T2（R1-S1）：列级 CHECK 声明接受——建表计划成功，约束按 D1 自动
+/// 命名 `<table>_<col>_check`，表达式文本随计划携带（翻转 MS23 拒绝见证）。
 #[test]
-fn test_create_table_column_check_rejected() {
+fn test_create_table_column_check_accepted() {
     let sql = "CREATE TABLE t (a INT CHECK (a > 0))";
+    let stmts = parse_sql(sql).unwrap();
+    let mut builder = PlanBuilder::new();
+    let plan = builder.build_plan(&stmts[0]).unwrap();
+
+    match plan {
+        PhysicalPlan::CreateTable(node) => {
+            assert_eq!(node.checks.len(), 1, "column CHECK must be extracted");
+            assert_eq!(node.checks[0].name, "t_a_check");
+            assert_eq!(node.checks[0].expr, "a > 0");
+        }
+        other => panic!("Expected CreateTable, got {:?}", other),
+    }
+}
+
+/// MS63 T2（R1-S9）：子查询形态 CHECK 建表计划期点名拒绝（能力名通道）。
+#[test]
+fn test_create_table_check_subquery_rejected() {
+    let sql = "CREATE TABLE t (a INT, CHECK (a IN (SELECT 1)))";
     let stmts = parse_sql(sql).unwrap();
     let mut builder = PlanBuilder::new();
     let result = builder.build_plan(&stmts[0]);
 
     match result {
         Err(e) => assert!(
-            e.to_string().contains("Unsupported constraint: CHECK"),
-            "列级 CHECK 必须点名拒绝，实际: {e}"
+            e.to_string().contains("CHECK SUBQUERY"),
+            "CHECK 子查询必须点名拒绝，实际: {e}"
         ),
-        Ok(plan) => panic!("Expected CHECK rejection, got {:?}", plan),
+        Ok(plan) => panic!("Expected CHECK SUBQUERY rejection, got {:?}", plan),
+    }
+}
+
+/// MS63 T2（R1-S9）：非确定性函数 NOW 点名拒绝。
+#[test]
+fn test_create_table_check_now_rejected() {
+    let sql = "CREATE TABLE t (a INT, CHECK (NOW() > a))";
+    let stmts = parse_sql(sql).unwrap();
+    let mut builder = PlanBuilder::new();
+    let result = builder.build_plan(&stmts[0]);
+
+    match result {
+        Err(e) => assert!(
+            e.to_string().contains("NOW"),
+            "CHECK NOW() 必须点名拒绝，实际: {e}"
+        ),
+        Ok(plan) => panic!("Expected CHECK NOW rejection, got {:?}", plan),
+    }
+}
+
+/// MS63 T2（R1-S9）：占位符点名拒绝。
+#[test]
+fn test_create_table_check_placeholder_rejected() {
+    let sql = "CREATE TABLE t (a INT, CHECK (a > ?))";
+    let stmts = parse_sql(sql).unwrap();
+    let mut builder = PlanBuilder::new();
+    let result = builder.build_plan(&stmts[0]);
+
+    match result {
+        Err(e) => assert!(
+            e.to_string().contains("CHECK PLACEHOLDER"),
+            "CHECK 占位符必须点名拒绝，实际: {e}"
+        ),
+        Ok(plan) => panic!("Expected CHECK PLACEHOLDER rejection, got {:?}", plan),
+    }
+}
+
+/// MS63 T2（R1-S9）：非目标表限定列引用点名拒绝。
+#[test]
+fn test_create_table_check_foreign_qualifier_rejected() {
+    let sql = "CREATE TABLE t (a INT, CHECK (u.a > 0))";
+    let stmts = parse_sql(sql).unwrap();
+    let mut builder = PlanBuilder::new();
+    let result = builder.build_plan(&stmts[0]);
+
+    match result {
+        Err(e) => assert!(
+            e.to_string().contains("FOREIGN TABLE REFERENCE"),
+            "CHECK 外表限定必须点名拒绝，实际: {e}"
+        ),
+        Ok(plan) => panic!("Expected foreign qualifier rejection, got {:?}", plan),
+    }
+}
+
+/// MS63 T2（R1-S15）：重复约束名建表计划期点名拒绝。
+#[test]
+fn test_create_table_duplicate_check_name_rejected() {
+    let sql = "CREATE TABLE t (a INT, CONSTRAINT chk CHECK (a > 0), CONSTRAINT chk CHECK (a < 5))";
+    let stmts = parse_sql(sql).unwrap();
+    let mut builder = PlanBuilder::new();
+    let result = builder.build_plan(&stmts[0]);
+
+    match result {
+        Err(e) => assert!(
+            e.to_string().contains("chk") && e.to_string().contains("duplicate"),
+            "重复约束名必须点名拒绝，实际: {e}"
+        ),
+        Ok(plan) => panic!("Expected duplicate constraint name rejection, got {:?}", plan),
     }
 }
 
@@ -955,20 +1043,103 @@ fn test_create_table_null_and_comment_options_still_ignored() {
     }
 }
 
-/// MS23 1.2（R2-S4）：表级 CHECK 建表计划期点名拒绝
+/// MS63 T2（R1-S5）：表级 `CONSTRAINT name CHECK` 声明接受——用户名保留
+///（翻转 MS23 拒绝见证）。
 #[test]
-fn test_create_table_table_level_check_rejected() {
+fn test_create_table_table_level_check_accepted() {
     let sql = "CREATE TABLE t (a INT, CONSTRAINT chk CHECK (a > 0))";
     let stmts = parse_sql(sql).unwrap();
     let mut builder = PlanBuilder::new();
-    let result = builder.build_plan(&stmts[0]);
+    let plan = builder.build_plan(&stmts[0]).unwrap();
 
-    match result {
-        Err(e) => assert!(
-            e.to_string().contains("Unsupported constraint: CHECK"),
-            "表级 CHECK 必须点名拒绝，实际: {e}"
-        ),
-        Ok(plan) => panic!("Expected table-level CHECK rejection, got {:?}", plan),
+    match plan {
+        PhysicalPlan::CreateTable(node) => {
+            assert_eq!(node.checks.len(), 1, "table CHECK must be extracted");
+            assert_eq!(node.checks[0].name, "chk", "user constraint name kept");
+            assert_eq!(node.checks[0].expr, "a > 0");
+        }
+        other => panic!("Expected CreateTable, got {:?}", other),
+    }
+}
+
+/// MS63 T2（R1-S5）：表级未命名 CHECK 自动命名 `<table>_check`。
+#[test]
+fn test_create_table_table_level_unnamed_check_auto_named() {
+    let sql = "CREATE TABLE t (a INT, CHECK (a > 0))";
+    let stmts = parse_sql(sql).unwrap();
+    let mut builder = PlanBuilder::new();
+    let plan = builder.build_plan(&stmts[0]).unwrap();
+
+    match plan {
+        PhysicalPlan::CreateTable(node) => {
+            assert_eq!(node.checks.len(), 1);
+            assert_eq!(node.checks[0].name, "t_check");
+            assert_eq!(node.checks[0].expr, "a > 0");
+        }
+        other => panic!("Expected CreateTable, got {:?}", other),
+    }
+}
+
+/// MS63 T2（D1）：自动名冲突以 `_2` 起消歧（两个未命名表级 CHECK）。
+#[test]
+fn test_create_table_auto_check_names_disambiguated() {
+    let sql = "CREATE TABLE t (a INT, CHECK (a > 0), CHECK (a < 5))";
+    let stmts = parse_sql(sql).unwrap();
+    let mut builder = PlanBuilder::new();
+    let plan = builder.build_plan(&stmts[0]).unwrap();
+
+    match plan {
+        PhysicalPlan::CreateTable(node) => {
+            let names: Vec<&str> = node.checks.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, vec!["t_check", "t_check_2"]);
+            assert_eq!(node.checks[0].expr, "a > 0");
+            assert_eq!(node.checks[1].expr, "a < 5");
+        }
+        other => panic!("Expected CreateTable, got {:?}", other),
+    }
+}
+
+/// MS63 T2（R1-S1，Task First test）：列级 CHECK（age 形态）返回 CreateTable
+/// 计划而非 `Unsupported constraint: CHECK`。
+#[test]
+fn create_table_column_level_check_accepted() {
+    let sql = "CREATE TABLE t (age INT CHECK (age > 0))";
+    let stmts = parse_sql(sql).unwrap();
+    let mut builder = PlanBuilder::new();
+    let plan = builder
+        .build_plan(&stmts[0])
+        .expect("column-level CHECK must plan as CreateTable");
+
+    match plan {
+        PhysicalPlan::CreateTable(node) => {
+            assert_eq!(node.table_name, "t");
+            assert_eq!(node.checks.len(), 1);
+            assert_eq!(node.checks[0].name, "t_age_check");
+            assert_eq!(node.checks[0].expr, "age > 0");
+        }
+        other => panic!("Expected CreateTable, got {:?}", other),
+    }
+}
+
+/// MS63 T2（D1）：列级与表级 CHECK 混合声明——列级自动名与表级用户名共存，
+/// 提取序为列级在前、表级在后。
+#[test]
+fn test_create_table_mixed_check_extractions() {
+    let sql = "CREATE TABLE t (a INT CHECK (a > 0), b INT, CONSTRAINT positive_b CHECK (b > 0))";
+    let stmts = parse_sql(sql).unwrap();
+    let mut builder = PlanBuilder::new();
+    let plan = builder.build_plan(&stmts[0]).unwrap();
+
+    match plan {
+        PhysicalPlan::CreateTable(node) => {
+            let extracted: Vec<StoredCheck> = node.checks.clone();
+            assert_eq!(extracted.len(), 2);
+            assert_eq!(extracted[0].name, "t_a_check");
+            assert_eq!(extracted[0].expr, "a > 0");
+            assert_eq!(extracted[1].name, "positive_b");
+            assert_eq!(extracted[1].expr, "b > 0");
+        }
+        other => panic!("Expected CreateTable, got {:?}", other),
     }
 }
 
@@ -1907,15 +2078,13 @@ fn unsupported_expression_names_capability() {
     }
 }
 
-/// R2-S3 / R4-S2：既有点名拒绝变体文案逐字节不变（CHECK/FK、IN 子查询 JOIN、
-/// 会话外事务语句）——本变更只补两个 Unsupported* 变体的能力名。
+/// R2-S3 / R4-S2：既有点名拒绝变体文案逐字节不变（FK、IN 子查询 JOIN、
+/// 会话外事务语句）——本变更只补两个 Unsupported* 变体的能力名。MS63：
+/// 列级 CHECK 已改为声明接受（见 `test_create_table_column_check_accepted`），
+/// 不再属于本拒绝文案矩阵。
 #[test]
 fn explicit_rejection_messages_unchanged() {
     for (sql, expected) in [
-        (
-            "CREATE TABLE t (a INT CHECK (a > 0))",
-            "Unsupported constraint: CHECK",
-        ),
         (
             "CREATE TABLE t (a INT REFERENCES o (x))",
             "Unsupported constraint: FOREIGN KEY",

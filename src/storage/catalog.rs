@@ -92,6 +92,17 @@ pub enum CatalogKind {
     View,
 }
 
+/// MS63（design D1/D6）：一条持久化的具名 CHECK 约束——纯文本数据单元。
+/// storage 层（`TableMeta` / `CatalogRow`）只持有文本，编译产物
+/// （`CompiledCheck`）只活在 plan 节点（M21 层向：不新增跨层环边）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCheck {
+    /// 约束名（用户名或 D1 自动名，建表期已消歧，小写归一）。
+    pub name: String,
+    /// 约束表达式原文（`Expr::to_string()`，视图先例同源）。
+    pub expr: String,
+}
+
 /// One row in the `__tables` SlottedPage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRow {
@@ -127,6 +138,10 @@ pub struct CatalogRow {
     /// explicit_primary_key 与世代尾段之间：旧行该位置是世代尾段 count 的
     /// 低位，插入会误读。
     pub auto_increment: bool,
+    /// MS63（design D5）：声明式 CHECK 约束清单（声明序）。约束节插在世代
+    /// 尾段之后、自增标记之前，仅非空写出——无约束表字节面与旧版逐字节
+    /// 一致；缺段（旧行）读空，截断/损坏条目整节读空（不 reject 行）。
+    pub checks: Vec<StoredCheck>,
 }
 
 /// One row in the `__columns` SlottedPage.
@@ -415,8 +430,9 @@ impl Catalog {
             kind: CatalogKind::View,
             view_sql: Some(sql.to_string()),
             explicit_primary_key: false,
-            // 视图行不是基表——无自增面。
+            // 视图行不是基表——无自增面、无约束面。
             auto_increment: false,
+            checks: Vec::new(),
         };
         self.insert_table(&meta, columns).await
     }
@@ -769,6 +785,36 @@ impl Catalog {
             self.flush_commit_point(&[page]).await?;
         }
         Ok(())
+    }
+
+    /// MS63（design D5）：整体替换既有表行的 CHECK 约束清单（声明序）。
+    /// ADD COLUMN 带 CHECK（Iteration 002）与 DROP COLUMN 连带删除
+    ///（Iteration 003）经此复用。deserialize→mutate→serialize 既有模式
+    /// 同型（`update_unique_index_root`）——其余字段（含兄弟尾段节）逐字
+    /// 保留。
+    ///
+    /// No-op if the table does not exist.
+    pub async fn update_table_checks(
+        &self,
+        name: &str,
+        checks: Vec<StoredCheck>,
+    ) -> Result<Option<PageId>> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.checks = checks.clone();
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
     }
 
     /// MS21 Iteration 002 (D4): remove the named secondary-index registration
@@ -1289,6 +1335,8 @@ fn collapse_newest_same_name(rows: Vec<(u16, CatalogRow)>) -> Vec<CatalogRow> {
 ///           columns: u32 count | count × (u8 generation | u16 extra_count |
 ///           extra_count × u32 column). Otherwise the row ends at
 ///           explicit_primary_key. ]
+///         [ MS63 Iter000 appended, only when checks is non-empty:
+///           u32 count | count × (u16 name_len | name | u16 expr_len | expr) ]
 pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
     let name_bytes = row.table_name.as_bytes();
     let pk_bytes = row.pk_column.as_bytes();
@@ -1300,6 +1348,16 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
     let view_bytes = match (&row.kind, &row.view_sql) {
         (CatalogKind::View, Some(sql)) => 2 + sql.len(),
         _ => 0,
+    };
+    // MS63（D5）：约束节仅非空写出——无约束表字节面与旧版逐字节一致。
+    let checks_bytes: usize = if row.checks.is_empty() {
+        0
+    } else {
+        4 + row
+            .checks
+            .iter()
+            .map(|c| 2 + c.name.len() + 2 + c.expr.len())
+            .sum::<usize>()
     };
     let total = 2
         + name_bytes.len()
@@ -1318,6 +1376,7 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
         + view_bytes
         + 1
         + secondary_generation_tail_len(&row.secondary_indexes)
+        + checks_bytes
         + usize::from(row.auto_increment);
     let mut buf = Vec::with_capacity(total);
     buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
@@ -1352,6 +1411,18 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
     }
     buf.push(if row.explicit_primary_key { 1 } else { 0 });
     write_secondary_generation_tail(&mut buf, &row.secondary_indexes);
+    // MS63（D5）：约束节在世代尾段之后、自增标记之前写出（仅非空）。
+    if !row.checks.is_empty() {
+        buf.extend_from_slice(&(row.checks.len() as u32).to_le_bytes());
+        for check in &row.checks {
+            let name_bytes = check.name.as_bytes();
+            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(name_bytes);
+            let expr_bytes = check.expr.as_bytes();
+            buf.extend_from_slice(&(expr_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(expr_bytes);
+        }
+    }
     // MS61 Iteration 001（T5-b）：自增标记在世代尾段之后行末写出——仅 true
     // 写字节（false 不写，非自增表字节面与旧版完全一致）。位置不能插在
     // explicit_primary_key 与世代尾段之间：旧行该位置是世代尾段 count 的
@@ -1433,6 +1504,47 @@ fn read_secondary_generation_tail(indexes: &mut [CatalogSecondaryIndex], tail: &
         entry.extra_column_indexes = extras;
     }
     off
+}
+
+/// MS63（D5）：约束节解析——`u32 count | count × (u16 name_len | name |
+/// u16 expr_len | expr_bytes)`。任何条目越界或非法 UTF-8 即整节判失败
+///（返回 `None`，调用方整节读空，不 reject 行）；成功返回（清单，消费
+/// 字节数）。count 不预分配容量（不可信输入，`unique_roots` 读取同纪律）。
+fn parse_check_section(data: &[u8]) -> Option<(Vec<StoredCheck>, usize)> {
+    if data.len() < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let mut off = 4usize;
+    let mut parsed = Vec::new();
+    for _ in 0..count {
+        if data.len() < off + 2 {
+            return None;
+        }
+        let name_len = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if data.len() < off + name_len + 2 {
+            return None;
+        }
+        let name = std::str::from_utf8(&data[off..off + name_len])
+            .ok()?
+            .to_string();
+        off += name_len;
+        if data.len() < off + 2 {
+            return None;
+        }
+        let expr_len = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if data.len() < off + expr_len {
+            return None;
+        }
+        let expr = std::str::from_utf8(&data[off..off + expr_len])
+            .ok()?
+            .to_string();
+        off += expr_len;
+        parsed.push(StoredCheck { name, expr });
+    }
+    Some((parsed, off))
 }
 
 pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
@@ -1600,19 +1712,35 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
     } else {
         false
     };
-    // MS61 Iteration 001（T5-b）：读取顺序 = kind → explicit_primary_key（既有）
-    // → 世代尾段（既有推断逻辑，返回消费偏移）→ 剩余恰 1 字节读为自增标记
-    // （缺失或剩余 0 读 false；字节值非 1 同样读 false）。旧行在
-    // explicit_primary_key 之后只有 0 字节或完整世代尾段两种形态，不存在
-    // 1 字节形态，推断无歧义。
+    // MS61 Iteration 001（T5-b）/ MS63（D5）：读取顺序 = kind →
+    // explicit_primary_key（既有）→ 世代尾段（既有推断逻辑，返回消费偏移）
+    // → 约束节（剩余 ≥4 字节判为约束节；条目解析失败整节读空、消费全部
+    // 剩余字节——自增标记不误读）→ 剩余恰 1 字节读为自增标记（缺失或剩余
+    // 0 读 false；字节值非 1 同样读 false）；剩余恰 1 字节且无约束节形态
+    // → 旧自增标记（旧行）；0 字节 → 两者皆无。五形态互不歧义（旧行尾段
+    // 至多 1 字节，非空约束节至少 8 字节）。
     let mut auto_increment = false;
+    let mut checks: Vec<StoredCheck> = Vec::new();
     if kind_consumed > 0 {
         let tail_start = kind_consumed + 1;
         if kind_rest.len() > tail_start {
             let tail_rest = &kind_rest[tail_start..];
             let consumed = read_secondary_generation_tail(&mut secondary_indexes, tail_rest);
             let after_tail = &tail_rest[consumed..];
-            if after_tail.len() == 1 {
+            if after_tail.len() >= 4 {
+                match parse_check_section(after_tail) {
+                    Some((parsed, section_consumed)) => {
+                        checks = parsed;
+                        let rest = &after_tail[section_consumed..];
+                        if rest.len() == 1 {
+                            auto_increment = rest[0] == 1;
+                        }
+                    }
+                    // 截断/损坏条目：整节读空，自增标记不读（R11/S13 兼容
+                    // 语义，不 reject 行）。
+                    None => {}
+                }
+            } else if after_tail.len() == 1 {
                 auto_increment = after_tail[0] == 1;
             }
         }
@@ -1631,6 +1759,7 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
         view_sql,
         explicit_primary_key,
         auto_increment,
+        checks,
     })
 }
 
@@ -2195,6 +2324,7 @@ mod tests {
             view_sql: None,
             explicit_primary_key: false,
             auto_increment: false,
+            checks: Vec::new(),
         }
     }
 
@@ -2264,6 +2394,86 @@ mod tests {
         let bytes = serialize_catalog_row(&row);
         assert!(matches_catalog_row_name(&bytes, "users"));
         assert!(!matches_catalog_row_name(&bytes, "other"));
+    }
+
+    /// MS63 T3（D5 / R4-S6、R11）：约束节序列化往返 + 五形态歧义矩阵 +
+    /// 仅非空写出（无约束表字节面与旧版逐字节一致）。
+    #[test]
+    fn catalog_row_check_section_roundtrip() {
+        // (1) 含约束行：序列化 → 反序列化逐字段等值。
+        let mut row = sample_row();
+        row.checks = vec![
+            StoredCheck {
+                name: "t_age_check".to_string(),
+                expr: "age > 0".to_string(),
+            },
+            StoredCheck {
+                name: "chk".to_string(),
+                expr: "price >= 0 AND price < 100".to_string(),
+            },
+        ];
+        let bytes = serialize_catalog_row(&row);
+        assert_eq!(deserialize_catalog_row(&bytes).unwrap(), row);
+
+        // (2) 五形态互不歧义：读取链（世代尾段 → 约束节 → 自增标记）对每
+        // 种布局各得唯一解。
+        let shape = |checks: Vec<StoredCheck>, auto: bool, gen_tail: bool| {
+            let mut r = sample_row();
+            r.checks = checks;
+            r.auto_increment = auto;
+            if gen_tail {
+                r.secondary_indexes = vec![CatalogSecondaryIndex {
+                    name: "idx".to_string(),
+                    column_index: 0,
+                    root: 11,
+                    generation: 1,
+                    extra_column_indexes: Vec::new(),
+                }];
+            }
+            deserialize_catalog_row(&serialize_catalog_row(&r)).unwrap()
+        };
+        let parsed = shape(Vec::new(), false, false);
+        assert!(parsed.checks.is_empty() && !parsed.auto_increment, "旧行");
+        let parsed = shape(Vec::new(), true, false);
+        assert!(parsed.checks.is_empty() && parsed.auto_increment, "旧行+自增");
+        let parsed = shape(Vec::new(), false, false);
+        assert!(parsed.checks.is_empty() && !parsed.auto_increment, "新行无约束");
+        let checks = vec![StoredCheck {
+            name: "t_a_check".to_string(),
+            expr: "a > 0".to_string(),
+        }];
+        let parsed = shape(checks.clone(), false, false);
+        assert_eq!(parsed.checks, checks, "新行有约束");
+        assert!(!parsed.auto_increment);
+        let parsed = shape(checks.clone(), true, false);
+        assert_eq!(parsed.checks, checks, "新行有约束+自增");
+        assert!(parsed.auto_increment);
+        // 组合形态：世代尾段在场时约束节仍插在世代尾段之后、自增标记之前。
+        let parsed = shape(checks.clone(), true, true);
+        assert_eq!(parsed.checks, checks, "世代尾段+约束+自增");
+        assert!(parsed.auto_increment);
+        assert_eq!(parsed.secondary_indexes.len(), 1);
+        assert_eq!(parsed.secondary_indexes[0].generation, 1);
+
+        // (3) 仅非空写出：无约束行不含约束节字节；有约束行恰好多出
+        // `u32 count | u16 name_len | name | u16 expr_len | expr`。
+        let plain = serialize_catalog_row(&sample_row());
+        assert!(deserialize_catalog_row(&plain).unwrap().checks.is_empty());
+        let mut one = sample_row();
+        one.checks = vec![StoredCheck {
+            name: "a".to_string(),
+            expr: "a > 0".to_string(),
+        }];
+        let with = serialize_catalog_row(&one);
+        let expected_extra = 4 + 2 + "a".len() + 2 + "a > 0".len();
+        assert_eq!(with.len(), plain.len() + expected_extra);
+
+        // (4) 缺段读空（R11）：截断的约束节不 reject 行，整节读空、自增
+        // 标记不误读。
+        let truncated = &with[..with.len() - 1];
+        let parsed = deserialize_catalog_row(truncated).unwrap();
+        assert!(parsed.checks.is_empty());
+        assert!(!parsed.auto_increment);
     }
 
     #[tokio::test]

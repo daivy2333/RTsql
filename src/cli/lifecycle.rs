@@ -1787,6 +1787,8 @@ mod tests {
             explicit_primary_key: false,
             // MS61 Iteration 001：非自增表夹具——DDL 渲染不追加 AUTOINCREMENT。
             auto_increment: false,
+            // MS63：无约束表夹具。
+            checks: Vec::new(),
         }
     }
 

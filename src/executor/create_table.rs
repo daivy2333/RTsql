@@ -93,7 +93,8 @@ impl Executor for CreateTableExecutor {
             }
         }
 
-        // 调用 TableManager::create_table_with_constraints
+        // 调用 TableManager::create_table_with_constraints。MS63（D8）：建表
+        // 声明提取的 CHECK 约束文本清单随第六参数透传 TableMeta.checks。
         self.database
             .table_manager
             .create_table_with_constraints(
@@ -102,6 +103,7 @@ impl Executor for CreateTableExecutor {
                 &pk,
                 node.primary_key.is_some(),
                 node.auto_increment_column.is_some(),
+                node.checks.clone(),
             )
             .await?;
 

@@ -7,8 +7,8 @@ use tokio::sync::{oneshot, RwLock};
 use crate::executor::Value;
 use crate::storage::btree::{CatalogRootSlot, IndexManager, LEAF_NODE};
 use crate::storage::catalog::{
-    Catalog, CatalogColumnRow, CatalogKind, CatalogRow, CatalogSecondaryIndex, COLUMNS_PAGE_ID,
-    COLUMNS_SYSTEM_NAME, TABLES_PAGE_ID, TABLES_SYSTEM_NAME,
+    Catalog, CatalogColumnRow, CatalogKind, CatalogRow, CatalogSecondaryIndex, StoredCheck,
+    COLUMNS_PAGE_ID, COLUMNS_SYSTEM_NAME, TABLES_PAGE_ID, TABLES_SYSTEM_NAME,
 };
 use crate::storage::data_page::{
     corrupted_data_page_slot_count_error, corrupted_data_page_slot_error,
@@ -381,6 +381,9 @@ fn narrowed_meta(old: &Arc<TableMeta>, removed: usize) -> Arc<TableMeta> {
         // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
         auto_increment: old.auto_increment,
         auto_increment_counter: old.auto_increment_counter.clone(),
+        // MS63：窄化副本继承原布局的 CHECK 约束文本清单（DROP COLUMN 连带
+        // 处置属 Iteration 003 范围）。
+        checks: old.checks.clone(),
     })
 }
 
@@ -452,6 +455,10 @@ pub struct TableMeta {
     /// 表的所有活布局版本共享同一单元（narrowing 先例同型）；新建路径
     /// （create / open_or_init）给全新未推导单元。
     pub auto_increment_counter: Arc<Mutex<AutoIncrementCounter>>,
+    /// MS63（design D5/D6）：声明式 CHECK 约束文本清单（声明序）。纯数据
+    /// （M21 层向：编译产物只活在 plan 节点）；catalog 尾段持久，open 重建；
+    /// 无约束表与旧行读空。
+    pub checks: Vec<StoredCheck>,
 }
 
 impl TableMeta {
@@ -1044,6 +1051,9 @@ impl TableManager {
                 // 单元——首次分配时惰性推导。
                 auto_increment: row.auto_increment,
                 auto_increment_counter: Arc::new(Mutex::new(AutoIncrementCounter::Unseeded)),
+                // MS63（D5）：CHECK 约束文本自 catalog 表行约束节读回（声明
+                // 序）；旧行（缺节）读空——flag-only 语义，直接打开旧文件可用。
+                checks: row.checks.clone(),
             });
             tables.insert(row.table_name, table_meta);
         }
@@ -1068,7 +1078,8 @@ impl TableManager {
             .into_iter()
             .map(|(col_name, col_type)| (col_name, col_type, false, false, None))
             .collect();
-        self.create_table_with_constraints(name, columns, pk, false, false).await
+        self.create_table_with_constraints(name, columns, pk, false, false, Vec::new())
+            .await
     }
 
     /// Register a new table, persisting per-column NOT NULL / UNIQUE flags to
@@ -1086,6 +1097,11 @@ impl TableManager {
     /// catalog column row's DEFAULT tail section and carried into
     /// `TableMeta.defaults`.
     ///
+    /// MS63 Iteration 000 (D8): the signature gains a trailing `checks`
+    /// argument — the CREATE statement's extracted CHECK constraint texts,
+    /// carried into `TableMeta.checks`（catalog 尾段持久化与 open 重建见
+    /// MS63 T3）. `create_table` 及其余既有调用点传空清单，可观察行为不变。
+    ///
     /// # Errors
     /// Same as [`TableManager::create_table`].
     pub async fn create_table_with_constraints(
@@ -1097,6 +1113,8 @@ impl TableManager {
         // MS61 Iteration 001（T5-b）：AUTOINCREMENT 主键标记（参数序在
         // `explicit_primary_key` 之后）。
         auto_increment: bool,
+        // MS63（D8）：建表声明的 CHECK 约束文本清单（声明序）。
+        checks: Vec<StoredCheck>,
     ) -> Result<()> {
         // --- reserved name guard (BEFORE duplicate check) ---
         if name == TABLES_SYSTEM_NAME || name == COLUMNS_SYSTEM_NAME {
@@ -1217,6 +1235,8 @@ impl TableManager {
             // 未推导单元。
             auto_increment,
             auto_increment_counter: Arc::new(Mutex::new(AutoIncrementCounter::Unseeded)),
+            // MS63（D8）：建表声明的 CHECK 约束文本清单（声明序）。
+            checks: checks.clone(),
         });
 
         // --- atomically insert under write lock (TOCTOU-safe double-check) ---
@@ -1251,6 +1271,9 @@ impl TableManager {
             // MS61 Iteration 001（T5-b）：自增标记随 catalog 尾段持久（仅
             // true 写行末字节）。
             auto_increment,
+            // MS63（D5）：建表声明的 CHECK 约束清单随表行约束节持久（仅非空
+            // 写出；无约束表字节面不变）。
+            checks: checks.clone(),
         };
         let catalog_cols: Vec<CatalogColumnRow> = columns
             .iter()
@@ -1442,6 +1465,9 @@ impl TableManager {
                 // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
                 auto_increment: old.auto_increment,
                 auto_increment_counter: old.auto_increment_counter.clone(),
+                // MS63：加列换入的活布局继承既有 CHECK 约束文本清单（ADD
+                // COLUMN 带 CHECK 属 Iteration 002 范围）。
+                checks: old.checks.clone(),
 
             });
             tables.insert(table.to_string(), meta);
@@ -2185,6 +2211,9 @@ impl TableManager {
             // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
             auto_increment: old.auto_increment,
             auto_increment_counter: old.auto_increment_counter.clone(),
+            // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
+            // DROP COLUMN 连带处置属 Iteration 003 范围）。
+            checks: old.checks.clone(),
 
         });
         tables.insert(name.to_string(), meta);
@@ -2237,6 +2266,9 @@ impl TableManager {
             // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
             auto_increment: old.auto_increment,
             auto_increment_counter: old.auto_increment_counter.clone(),
+            // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
+            // DROP COLUMN 连带处置属 Iteration 003 范围）。
+            checks: old.checks.clone(),
 
         });
         tables.insert(name.to_string(), meta);
@@ -2315,6 +2347,9 @@ impl TableManager {
             // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
             auto_increment: old.auto_increment,
             auto_increment_counter: old.auto_increment_counter.clone(),
+            // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
+            // DROP COLUMN 连带处置属 Iteration 003 范围）。
+            checks: old.checks.clone(),
 
         });
         tables.insert(table.to_string(), meta);
@@ -2382,6 +2417,9 @@ impl TableManager {
             // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
             auto_increment: old.auto_increment,
             auto_increment_counter: old.auto_increment_counter.clone(),
+            // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
+            // DROP COLUMN 连带处置属 Iteration 003 范围）。
+            checks: old.checks.clone(),
 
         });
         tables.insert(table.clone(), meta.clone());
@@ -3156,7 +3194,8 @@ mod tests {
         let pool = Arc::new(BufferPool::new(10, storage.clone()).unwrap());
         let tm = TableManager::new(pool, storage).await.unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3171,6 +3210,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3196,6 +3236,48 @@ mod tests {
         );
     }
 
+    /// MS63 T2（D8 / R4 前半）：建表声明的 CHECK 约束文本清单经
+    /// `create_table_with_constraints` 第六参数抵达 `TableMeta.checks`——
+    /// 非空且文本往返等价（本 Iteration 同会话内存面；catalog 尾段持久化与
+    /// open 重建属 T3）。空清单路径（旧签名委托）维持空 `checks`。
+    #[tokio::test]
+    async fn create_table_carries_checks_into_table_meta() {
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(FileStorage::open(&dir.path().join("test.db")).unwrap());
+        let pool = Arc::new(BufferPool::new(10, storage.clone()).unwrap());
+        let tm = TableManager::new(pool, storage).await.unwrap();
+
+        let declared = vec![StoredCheck {
+            name: "t_age_check".to_string(),
+            expr: "age > 0".to_string(),
+        }];
+        tm.create_table_with_constraints(
+            "t",
+            vec![("age".to_string(), ColumnType::Int, false, false, None)],
+            "age",
+            false,
+            false,
+            declared.clone(),
+        )
+        .await
+        .unwrap();
+
+        let meta = tm.get_table("t").await.unwrap();
+        assert_eq!(
+            meta.checks, declared,
+            "checks must round-trip into TableMeta"
+        );
+
+        tm.create_table("plain", vec![("a".to_string(), ColumnType::Int)], "a")
+            .await
+            .unwrap();
+        let plain = tm.get_table("plain").await.unwrap();
+        assert!(
+            plain.checks.is_empty(),
+            "checkless table must carry empty checks"
+        );
+    }
+
     /// MS23-T02 (1.3): NOT NULL 标志经 TableMeta 抵达运行时——create 面直接
     /// 携带，open_or_init 面自 catalog 读回，两构造路径标志一致。
     #[tokio::test]
@@ -3207,7 +3289,8 @@ mod tests {
             .await
             .unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3222,6 +3305,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3257,7 +3341,8 @@ mod tests {
         let pool = Arc::new(BufferPool::new(10, storage.clone()).unwrap());
         let tm = TableManager::new(pool, storage).await.unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3273,6 +3358,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3292,7 +3378,8 @@ mod tests {
             "unique index must bind to column ordinal 1 ('code')"
         );
         // PK 列即便声明 unique 也不建第二索引（D6 消费裁定）
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "pk_unique",
             vec![
                 ("id".to_string(), ColumnType::Int, false, true, None),
@@ -3301,6 +3388,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3322,7 +3410,8 @@ mod tests {
             .await
             .unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3331,6 +3420,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3364,7 +3454,8 @@ mod tests {
             .await
             .unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3379,6 +3470,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3426,6 +3518,7 @@ mod tests {
             view_sql: None,
             explicit_primary_key: false,
             auto_increment: false,
+            checks: Vec::new(),
         };
         let cols = vec![
             CatalogColumnRow {
@@ -3460,6 +3553,63 @@ mod tests {
                 .map(|(i, _)| i)
                 .collect::<Vec<_>>()
         );
+        // MS63（R11）：旧行缺约束节读空。
+        assert!(
+            meta.checks.is_empty(),
+            "legacy row must open with empty checks"
+        );
+    }
+
+    /// MS63 T3（D5 / R4-S6）：`open_or_init` 自 catalog 行约束节重建
+    /// `TableMeta.checks`（直构 catalog 行先例同型）——文本逐条复原。
+    #[tokio::test]
+    async fn open_or_init_rebuilds_checks_from_catalog_row() {
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(FileStorage::open(&dir.path().join("test.db")).unwrap());
+        let pool = Arc::new(BufferPool::new(10, storage.clone()).unwrap());
+        let tm = TableManager::new(pool.clone(), storage.clone())
+            .await
+            .unwrap();
+
+        // 直构含约束 catalog 行 + 列行（既有直构先例同面）。
+        let head = pool.storage().allocate_page().await.unwrap();
+        let declared = vec![StoredCheck {
+            name: "t_age_check".to_string(),
+            expr: "age > 0".to_string(),
+        }];
+        let row = CatalogRow {
+            table_name: "t".to_string(),
+            data_page_head: head.0 as u32,
+            index_root_page_id: 0,
+            pk_index: 0,
+            pk_column: "age".to_string(),
+            column_count: 1,
+            data_page_tail: head.0 as u32,
+            unique_roots: Vec::new(),
+            secondary_indexes: Vec::new(),
+            kind: CatalogKind::Table,
+            view_sql: None,
+            explicit_primary_key: false,
+            auto_increment: false,
+            checks: declared.clone(),
+        };
+        let cols = vec![CatalogColumnRow {
+            table_name: "t".to_string(),
+            column_index: 0,
+            column_name: "age".to_string(),
+            column_type: ColumnType::Int,
+            not_null: false,
+            unique: false,
+            default_value: None,
+        }];
+        tm.catalog().insert_table(&row, &cols).await.unwrap();
+
+        tm.open_or_init().await.unwrap();
+        let meta = tm.get_table("t").await.unwrap();
+        assert_eq!(
+            meta.checks, declared,
+            "checks must be rebuilt from the catalog row tail section"
+        );
     }
 
     // ===========================================================================
@@ -3478,7 +3628,8 @@ mod tests {
             .await
             .unwrap();
 
-        tm.create_table_with_constraints(
+        tm
+            .create_table_with_constraints(
             "t",
             vec![
                 ("id".to_string(), ColumnType::Int, false, false, None),
@@ -3500,6 +3651,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();

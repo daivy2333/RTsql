@@ -87,14 +87,14 @@ pub use limit::LimitExecutor;
 pub use nested_loop_join::NestedLoopJoinExecutor;
 pub use plan::{
     AggregateNode, AlterTableNode, AlterTableOp, AnalyzeNode, AntiJoinNode, CallNode,
-    CallParamSlot, ColumnConstraint, ColumnDef, ColumnRef, ConflictAction, ConflictArbiter,
-    CorrelatedParam, CreateIndexNode, CreateTableAsSelectNode, CreateTableNode, CreateViewNode,
-    DataScanNode, DeleteNode, DerivedScanNode, DistinctNode, DropIndexNode, DropTableNode,
-    DropViewNode, ExplainNode, FilterNode, HavingNode, IndexRangeScanNode, IndexScanAllNode,
-    IndexScanNode, InsertNode, InsertSelectNode, JoinCondition, JoinNode, JoinSide, LimitNode,
-    NestedLoopJoinNode, NestedLoopJoinType, OrderByColumn, OutputColumn, PhysicalPlan,
-    ProjectionItem, ProjectionNode, ScalarSubqueryBinding, ScalarSubqueryFilterNode, ScanNode,
-    SemiJoinNode, SetOpKind, SetOperationNode, SortNode, SubqueryEvalNode, TruncateNode,
+    CallParamSlot, ColumnConstraint, ColumnDef, ColumnRef, CompiledCheck, ConflictAction,
+    ConflictArbiter, CorrelatedParam, CreateIndexNode, CreateTableAsSelectNode, CreateTableNode,
+    CreateViewNode, DataScanNode, DeleteNode, DerivedScanNode, DistinctNode, DropIndexNode,
+    DropTableNode, DropViewNode, ExplainNode, FilterNode, HavingNode, IndexRangeScanNode,
+    IndexScanAllNode, IndexScanNode, InsertNode, InsertSelectNode, JoinCondition, JoinNode,
+    JoinSide, LimitNode, NestedLoopJoinNode, NestedLoopJoinType, OrderByColumn, OutputColumn,
+    PhysicalPlan, ProjectionItem, ProjectionNode, ScalarSubqueryBinding, ScalarSubqueryFilterNode,
+    ScanNode, SemiJoinNode, SetOpKind, SetOperationNode, SortNode, SubqueryEvalNode, TruncateNode,
     UpdateAssignment, UpdateNode, UpdateValue, UpsertAssignment, UpsertNode, UpsertValueExpr,
     ValueParamSlot,
 };

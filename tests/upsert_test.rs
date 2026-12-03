@@ -1289,3 +1289,81 @@ async fn upsert_null_pk_slot_allocates_before_arbitration() {
 
     db.close().await.unwrap();
 }
+
+// ===========================================================================
+// MS63 Iteration 000 — UPSERT 两臂 CHECK 求值门（R6/S8，A4）
+// ===========================================================================
+
+/// S8 插入臂：无冲突路径违反行拒绝且零副作用。
+#[tokio::test]
+async fn check_violation_upsert_insert_arm_rejected() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    to_response(
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, age INT CHECK (age > 0))")
+            .await,
+    );
+
+    expect_error(
+        &db,
+        "INSERT INTO t VALUES (1, -5) ON CONFLICT DO NOTHING",
+        "CHECK constraint 't_age_check' violated for table 't'",
+    )
+    .await;
+    expect_count(&db, "t", 0).await;
+
+    // 合法插入臂照常。
+    expect_affected(&db, "INSERT INTO t VALUES (1, 5) ON CONFLICT DO NOTHING", 1).await;
+    expect_count(&db, "t", 1).await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// S8 DO UPDATE 臂：合并后全行求值——赋值把行带入违反即拒绝，原行不变。
+#[tokio::test]
+async fn check_violation_upsert_do_update_rejected() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    to_response(
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, age INT CHECK (age > 0))")
+            .await,
+    );
+    expect_affected(&db, "INSERT INTO t VALUES (1, 5)", 1).await;
+
+    // DO UPDATE 赋值后违反 → 拒绝；原行保持旧值。
+    expect_error(
+        &db,
+        "INSERT INTO t VALUES (1, -9) ON CONFLICT DO UPDATE SET age = excluded.age",
+        "CHECK constraint 't_age_check' violated for table 't'",
+    )
+    .await;
+    expect_cell(&db, "SELECT age FROM t WHERE id = 1", 0, serde_json::json!(5)).await;
+
+    // DO UPDATE 合法赋值照常。
+    expect_affected(
+        &db,
+        "INSERT INTO t VALUES (1, 9) ON CONFLICT DO UPDATE SET age = excluded.age",
+        1,
+    )
+    .await;
+    expect_cell(&db, "SELECT age FROM t WHERE id = 1", 0, serde_json::json!(9)).await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// S8（D7）：DO NOTHING 冲突跳过不求值不写——冲突命中时待插行不作求值
+///（原行保持既有值），不产生违反；违反拒绝只发生在插入臂与 DO UPDATE 臂。
+#[tokio::test]
+async fn check_do_nothing_conflict_skips_gate() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    to_response(
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, age INT CHECK (age > 0))")
+            .await,
+    );
+    expect_affected(&db, "INSERT INTO t VALUES (1, 5)", 1).await;
+
+    // 冲突行 DO NOTHING：待插值本身违反（age = -1）但冲突跳过不求值不写。
+    expect_affected(&db, "INSERT INTO t VALUES (1, -1) ON CONFLICT DO NOTHING", 0).await;
+    expect_count(&db, "t", 1).await;
+    expect_cell(&db, "SELECT age FROM t WHERE id = 1", 0, serde_json::json!(5)).await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
