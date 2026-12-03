@@ -8,6 +8,7 @@ pub mod catalog;
 pub(crate) mod crypto;
 pub mod data;
 mod data_page;
+pub mod data_page_write_failpoint;
 mod error;
 mod file_header;
 mod file_storage;

@@ -2193,48 +2193,43 @@ pub(crate) fn matches_catalog_column_row_table_name(data: &[u8], name: &str) -> 
 // ---------------------------------------------------------------------------
 
 impl Catalog {
-    /// MS21 Iter003 (T3-c/D10): rewrite the `__columns` chain for a DROP
-    /// COLUMN — delete the removed column's row and shift every later
-    /// column's `column_index` down by one, rewriting each affected row
-    /// **in place on its page** (same-page append + delete,
-    /// `update_field_in_chain` strategy; the payload is fixed-width in
-    /// `column_index`, so the replacement is byte-equal in length). This
-    /// preserves the chain-order invariant (`scan_columns` returns rows in
-    /// chain order; `open_or_init` additionally sorts by `column_index`).
+    /// DROP COLUMN 的 `__columns` 链改写——**幂等化**本体（D2 落实，
+    /// fix-batch-call-arg-and-drop-rewrite Iter001）。
     ///
-    /// Single chain walk for the whole shift. No-op if the table has no
-    /// qualifying column rows.
-    pub async fn rewrite_column_rows_drop(&self, table: &str, removed_index: u32) -> Result<()> {
+    /// 删除目标 = 「`column_index` == `removed_index` 且（携带名时）列名 ==
+    /// 携带名」的行：携带名（V2 意图）时按名过滤，重跑对任意部分中间态
+    /// （双副本残留/序号有洞/跨页部分平移）收敛同一终态。幸存行按列名去重
+    /// 保**序号最小**副本，再按现行序号排序规范连续化 0..n-1；字节已符合
+    /// 目标的行跳过写。返回收敛列定义（归一化后的 [`CatalogColumnRow`] 集，
+    /// 按最终序号升序）——发布层以其行数作收敛门判数、以其定义推导活布局。
+    ///
+    /// `removed_column_name == None`（v1 历史意图，无名载荷）走 fallback
+    /// （D5）：干净态按位定位删除（见下），其余一切状态只去重 + 规范重排
+    /// （不删行）。
+    ///
+    /// 页内改写沿用既有形态：同页 add 新副本（按新序号升序）+ delete 旧副本
+    /// ——`column_index` 定宽，替换等长字节。干净态单次执行的落盘字节与旧
+    /// 实现逐字节一致（S2.1：删同一行、平移同批行、序号未变的行不触页）。
+    pub async fn rewrite_column_rows_drop(
+        &self,
+        table: &str,
+        removed_index: u32,
+        removed_column_name: Option<&str>,
+    ) -> Result<Vec<CatalogColumnRow>> {
         let _guard = self.lock.lock().await;
 
-        // Pass 1: delete the removed column's row (delete_from_chain shape).
-        delete_from_chain(
-            &self.buffer_pool,
-            &self.storage,
-            PageId(COLUMNS_PAGE_ID),
-            |data| {
-                matches_column_row_of_table(data, table)
-                    && matches_column_row_index(data, removed_index)
-            },
-        )
-        .await?;
-
-        // Pass 2: one walk — every row of the table with
-        // `column_index > removed_index` is rewritten with its ordinal
-        // decremented, in ascending ordinal order within the page (later
-        // ordinals first would collide; within one page we rewrite rows
-        // sorted ascending so each rewritten row is unique against the
-        // pre-pass state).
+        // 单遍收集：该表的全部列行（页、logical_id、解析结果）。解析失败
+        // 诚实报错——读侧（`scan_columns`）对同一字节同样报错，不静默跳过。
+        let mut rows: Vec<(PageId, u16, CatalogColumnRow)> = Vec::new();
         let mut current = Some(PageId(COLUMNS_PAGE_ID));
         let mut visited = std::collections::HashSet::new();
         while let Some(page_id) = current {
             if !visited.insert(page_id.0) {
                 break;
             }
-            // Locate all qualifying rows on this page (ascending ordinal).
-            let found: Vec<(u16, Vec<u8>)> = self
+            let found: Vec<(u16, CatalogColumnRow)> = self
                 .buffer_pool
-                .with_page_data(page_id, |data| -> Result<Vec<(u16, Vec<u8>)>> {
+                .with_page_data(page_id, |data| -> Result<Vec<(u16, CatalogColumnRow)>> {
                     let slotted = SlottedPageRef::new(data);
                     check_catalog_page_slot_count(&slotted, page_id.0)?;
                     let mut out = Vec::new();
@@ -2243,46 +2238,17 @@ impl Catalog {
                             continue;
                         };
                         let bytes = catalog_slot_payload(&slotted, page_id.0, i, &slot)?;
-                        if !matches_column_row_of_table(bytes, table) {
-                            continue;
+                        let row = deserialize_catalog_column_row(bytes)?;
+                        if row.table_name == table {
+                            out.push((slot.logical_id, row));
                         }
-                        let idx = column_row_index(bytes);
-                        if idx <= removed_index {
-                            continue;
-                        }
-                        let mut new_bytes = bytes.to_vec();
-                        let name_len = u16::from_le_bytes([new_bytes[0], new_bytes[1]]) as usize;
-                        let after = 2 + name_len;
-                        new_bytes[after..after + 4].copy_from_slice(&(idx - 1).to_le_bytes());
-                        out.push((slot.logical_id, new_bytes));
                     }
-                    out.sort_by_key(|(lid, bytes)| (column_row_index(bytes), *lid));
                     Ok(out)
                 })
                 .await?;
-
-            if !found.is_empty() {
-                let guard = self.buffer_pool.get_page(page_id).await?;
-                let add_error: Option<String> = guard.modify_page(|page| {
-                    let mut slotted = SlottedPage::new(page);
-                    for (_lid, new_bytes) in &found {
-                        if let Err(e) = slotted.add_slot(new_bytes) {
-                            return Some(format!("add_slot failed: {e}"));
-                        }
-                    }
-                    for (lid, _) in &found {
-                        let _ = slotted.delete_slot_by_logical_id(*lid);
-                    }
-                    None
-                });
-                if let Some(e) = add_error {
-                    let _ = self.storage;
-                    return Err(StorageError::Internal(format!(
-                        "rewrite_column_rows_drop: {e}"
-                    )));
-                }
+            for (lid, row) in found {
+                rows.push((page_id, lid, row));
             }
-
             let next = self
                 .buffer_pool
                 .with_page_data(page_id, |data| -> Result<u32> {
@@ -2296,8 +2262,150 @@ impl Catalog {
                 Some(PageId(next as u64))
             };
         }
-        Ok(())
+
+        // v1 fallback 臂（D5）：无名载荷 + 干净态（该表列行序号恰 0..n-1
+        // 连续且 removed_index < n）⇒ 序位行即被删列、按位定位删除；其余
+        // 一切状态不删行，只规范化。
+        let positional_delete = removed_column_name.is_none()
+            && rows_are_clean_for_positional_delete(&rows, removed_index);
+
+        // 删除集合 = 目标行（序号一致且（携带名一致，或无名干净态按位））
+        // ∪ 去重输家（同名列保序号最小副本）。
+        let mut to_delete: std::collections::HashSet<(u64, u16)> =
+            std::collections::HashSet::new();
+        for (page_id, lid, row) in &rows {
+            let is_target = row.column_index == removed_index
+                && match removed_column_name {
+                    Some(name) => row.column_name == name,
+                    None => positional_delete,
+                };
+            if is_target {
+                to_delete.insert((page_id.0, *lid));
+            }
+        }
+        let survivors: Vec<&(PageId, u16, CatalogColumnRow)> = rows
+            .iter()
+            .filter(|(page_id, lid, _)| !to_delete.contains(&(page_id.0, *lid)))
+            .collect();
+        let mut min_index_by_name: std::collections::HashMap<&str, u32> =
+            std::collections::HashMap::new();
+        for (_, _, row) in &survivors {
+            let entry = min_index_by_name.entry(row.column_name.as_str());
+            entry
+                .and_modify(|current| *current = (*current).min(row.column_index))
+                .or_insert(row.column_index);
+        }
+        let mut dedup_losers: Vec<(u64, u16)> = Vec::new();
+        for (page_id, lid, row) in &survivors {
+            if min_index_by_name.get(row.column_name.as_str()).copied()
+                != Some(row.column_index)
+            {
+                dedup_losers.push((page_id.0, *lid));
+            }
+        }
+        for loser in dedup_losers {
+            to_delete.insert(loser);
+        }
+
+        // 规范化终态：幸存行按现行序号排序（同序号按列名定序），序号规范
+        // 连续化 0..n-1。
+        let mut final_rows: Vec<(PageId, u16, CatalogColumnRow)> = rows
+            .iter()
+            .filter(|(page_id, lid, _)| !to_delete.contains(&(page_id.0, *lid)))
+            .cloned()
+            .collect();
+        final_rows.sort_by(|a, b| {
+            (a.2.column_index, a.2.column_name.as_str()).cmp(&(
+                b.2.column_index,
+                b.2.column_name.as_str(),
+            ))
+        });
+        let mut converged: Vec<CatalogColumnRow> = Vec::with_capacity(final_rows.len());
+        for (position, (_, _, row)) in final_rows.iter().enumerate() {
+            let mut normalized = row.clone();
+            normalized.column_index = position as u32;
+            converged.push(normalized);
+        }
+
+        // 页面执行计划（链序）：第一步删除目标行与去重输家（对齐旧实现
+        // Pass 1 的整链删除序）；第二步逐页 add 需改序号的行的新副本（按
+        // 新序号升序）+ delete 旧副本——序号已符合目标的行跳过写（S2.1：
+        // 干净态下被删列之前的行不触页）。
+        let mut deletes_by_page: Vec<(PageId, Vec<u16>)> = Vec::new();
+        for (page_id, lid, _) in rows.iter().filter(|(p, l, _)| to_delete.contains(&(p.0, *l))) {
+            match deletes_by_page.iter_mut().find(|(p, _)| p == page_id) {
+                Some((_, lids)) => lids.push(*lid),
+                None => deletes_by_page.push((*page_id, vec![*lid])),
+            }
+        }
+        // 需要改写序号的行（新序号 ≠ 现行序号），按页分组、页内按新序号
+        // 升序——对齐旧实现 Pass 2 的页内操作序。
+        let mut rewrites_by_page: Vec<(PageId, Vec<(u16, Vec<u8>)>)> = Vec::new();
+        for (position, (page_id, lid, row)) in final_rows.iter().enumerate() {
+            if row.column_index == position as u32 {
+                continue;
+            }
+            let mut normalized = row.clone();
+            normalized.column_index = position as u32;
+            let bytes = serialize_catalog_column_row(&normalized);
+            match rewrites_by_page.iter_mut().find(|(p, _)| p == page_id) {
+                Some((_, entries)) => entries.push((*lid, bytes)),
+                None => rewrites_by_page.push((*page_id, vec![(*lid, bytes)])),
+            }
+        }
+        for entries in rewrites_by_page.iter_mut() {
+            entries.1.sort_by_key(|(lid, bytes)| {
+                (column_row_index(bytes), *lid)
+            });
+        }
+
+        // 第一步：删除（目标行 + 去重输家）。
+        for (page_id, lids) in deletes_by_page {
+            let guard = self.buffer_pool.get_page(page_id).await?;
+            guard.modify_page(|page| {
+                let mut slotted = SlottedPage::new(page);
+                for lid in &lids {
+                    let _ = slotted.delete_slot_by_logical_id(*lid);
+                }
+            });
+        }
+        // 第二步：序号改写（同页 add 新副本 + delete 旧副本）。
+        for (page_id, entries) in rewrites_by_page {
+            let guard = self.buffer_pool.get_page(page_id).await?;
+            let add_error: Option<String> = guard.modify_page(|page| {
+                let mut slotted = SlottedPage::new(page);
+                for (_lid, new_bytes) in &entries {
+                    if let Err(e) = slotted.add_slot(new_bytes) {
+                        return Some(format!("add_slot failed: {e}"));
+                    }
+                }
+                for (lid, _) in &entries {
+                    let _ = slotted.delete_slot_by_logical_id(*lid);
+                }
+                None
+            });
+            if let Some(e) = add_error {
+                let _ = self.storage;
+                return Err(StorageError::Internal(format!(
+                    "rewrite_column_rows_drop: {e}"
+                )));
+            }
+        }
+        Ok(converged)
     }
+}
+
+/// v1 fallback 的干净态判定：该表列行序号恰为 0..n-1 连续且 `removed_index`
+/// 落在行集内——此时序位行即被删列，按位定位删除安全；其余一切状态（有洞/
+/// 有双副本/序号越界）不满足，按位删除会误删（无名不可分辨），只规范化。
+fn rows_are_clean_for_positional_delete(
+    rows: &[(PageId, u16, CatalogColumnRow)],
+    removed_index: u32,
+) -> bool {
+    let mut indexes: Vec<u32> = rows.iter().map(|(_, _, row)| row.column_index).collect();
+    indexes.sort_unstable();
+    indexes.iter().enumerate().all(|(position, index)| position as u32 == *index)
+        && (removed_index as usize) < indexes.len()
 }
 
 /// MS21 Iter003 (T3-c): whether the bytes encode a `__columns` row of the
@@ -3550,6 +3658,333 @@ mod tests {
         assert!(
             err.to_string().contains("utf8"),
             "bad utf8 long default must be named, got {err}"
+        );
+    }
+
+    // ===========================================================================
+    // fix-batch-call-arg-and-drop-rewrite Iter001（T4 / S2.5）：改写本体
+    // 对部分中间态的重跑收敛。目标行为 = 幸存列全部在位、去重保最小序号、
+    // 序号规范连续、重跑收敛同一终态、他表行不受影响。现状按序号盲删的
+    // 形态以 RED 落点记录（Act Response 逐例归档）。
+    // ===========================================================================
+
+    /// `t` 表的列行（INT、无约束，测试夹具用）。
+    fn t_col(name: &str, idx: u32) -> CatalogColumnRow {
+        CatalogColumnRow {
+            table_name: "t".to_string(),
+            column_index: idx,
+            column_name: name.to_string(),
+            column_type: ColumnType::Int,
+            not_null: false,
+            unique: false,
+            default_value: None,
+        }
+    }
+
+    /// `t` 的列状态快照（按 `column_index` 排序的 `(列名, 序号)`）。
+    async fn column_state(cat: &Catalog, table: &str) -> Vec<(String, u32)> {
+        let mut cols = cat.scan_columns(table).await.unwrap();
+        cols.sort_by_key(|c| c.column_index);
+        cols.into_iter()
+            .map(|c| (c.column_name, c.column_index))
+            .collect()
+    }
+
+    /// 用填充列行灌满 `__columns` 链首页（后续 append 由此溢出到新页）。
+    async fn suffocate_columns_page(bp: &BufferPool) {
+        let bytes = serialize_catalog_column_row(&CatalogColumnRow {
+            table_name: "col_filler".to_string(),
+            column_index: 0,
+            column_name: "pad".to_string(),
+            column_type: ColumnType::Int,
+            not_null: false,
+            unique: false,
+            default_value: None,
+        });
+        let guard = bp.get_page(PageId(COLUMNS_PAGE_ID)).await.unwrap();
+        guard.modify_page(|p| {
+            let mut slotted = SlottedPage::new(p);
+            while slotted.free_space() >= Slot::SIZE + bytes.len() {
+                slotted.add_slot(&bytes).unwrap();
+            }
+        });
+    }
+
+    async fn bootstrap_catalog() -> (tempfile::TempDir, Arc<BufferPool>, Arc<Catalog>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("rewrite_partial.db");
+        let storage = Arc::new(FileStorage::open(&path).unwrap());
+        let bp = Arc::new(BufferPool::new(10, storage.clone()).unwrap());
+        let cat = Catalog::bootstrap(bp.clone(), storage.clone()).await.unwrap();
+        (dir, bp, cat)
+    }
+
+    /// 形态 a——页内双副本残留：平移副本已加、旧副本未删。目标：去重保
+    /// 最小序号、重跑收敛同一终态、他表行不受影响。
+    #[tokio::test]
+    async fn rewrite_converges_duplicate_copies_and_stays_stable_on_rerun() {
+        let (_dir, bp, cat) = bootstrap_catalog().await;
+        for (name, idx) in [("id", 0u32), ("v", 1), ("w", 2)] {
+            cat.insert_column_row(&t_col(name, idx)).await.unwrap();
+        }
+        // 手工加 `w@1` 平移副本（旧 `w@2` 保留）——页满早退的页内残留形态。
+        // 他表行先行在位，断言改写不波及。
+        cat.insert_column_row(&CatalogColumnRow {
+            table_name: "other".to_string(),
+            ..t_col("keep", 0)
+        })
+        .await
+        .unwrap();
+        let shifted = serialize_catalog_column_row(&t_col("w", 1));
+        {
+            let guard = bp.get_page(PageId(COLUMNS_PAGE_ID)).await.unwrap();
+            guard.modify_page(|p| {
+                let mut slotted = SlottedPage::new(p);
+                slotted.add_slot(&shifted).unwrap();
+            });
+        }
+        assert_eq!(
+            sort_by_index(column_state(&cat, "t").await),
+            vec![
+                ("id".to_string(), 0),
+                ("v".to_string(), 1),
+                ("w".to_string(), 1),
+                ("w".to_string(), 2),
+            ],
+            "fixture must hold the double-copy residue"
+        );
+
+        cat.rewrite_column_rows_drop("t", 1, Some("v")).await.unwrap();
+        let after_first = sort_by_index(column_state(&cat, "t").await);
+        assert_eq!(
+            after_first,
+            vec![("id".to_string(), 0), ("w".to_string(), 1)],
+            "the rerun must converge to one minimal-ordinal copy per survivor, got {after_first:?}"
+        );
+        assert_eq!(
+            sort_by_index(column_state(&cat, "other").await),
+            vec![("keep".to_string(), 0)],
+            "the rewrite must not touch another table's column rows"
+        );
+
+        cat.rewrite_column_rows_drop("t", 1, Some("v")).await.unwrap();
+        let after_rerun = sort_by_index(column_state(&cat, "t").await);
+        assert_eq!(
+            after_rerun, after_first,
+            "the rerun must converge to the same terminal state, got {after_rerun:?}"
+        );
+    }
+
+    /// 形态 b——序号有洞（被删列行已删、幸存列未平移）。目标：规范连续化
+    /// 后收敛同一终态。
+    #[tokio::test]
+    async fn rewrite_converges_ordinal_hole_and_stays_stable_on_rerun() {
+        let (_dir, _bp, cat) = bootstrap_catalog().await;
+        // v 的行已被第一次尝试删除，平移未发生：id(0)、w(2)。
+        for (name, idx) in [("id", 0u32), ("w", 2)] {
+            cat.insert_column_row(&t_col(name, idx)).await.unwrap();
+        }
+
+        cat.rewrite_column_rows_drop("t", 1, Some("v")).await.unwrap();
+        let after_first = sort_by_index(column_state(&cat, "t").await);
+        assert_eq!(
+            after_first,
+            vec![("id".to_string(), 0), ("w".to_string(), 1)],
+            "the hole must be normalized to consecutive ordinals, got {after_first:?}"
+        );
+
+        cat.rewrite_column_rows_drop("t", 1, Some("v")).await.unwrap();
+        let after_rerun = sort_by_index(column_state(&cat, "t").await);
+        assert_eq!(
+            after_rerun, after_first,
+            "the rerun must converge to the same terminal state, got {after_rerun:?}"
+        );
+    }
+
+    /// 形态 c——跨页部分平移：链首页已平移（c2 行已删、c3 移到 2），溢出页
+    /// 未平移（c4@4、c5@5）。现状按序号盲删把平移到位的幸存列 c3 误删
+    /// （RED 现场）；目标：幸存列全部在位、序号规范连续、重跑稳定。
+    #[tokio::test]
+    async fn rewrite_cross_page_partial_shift_converges_without_losing_survivors() {
+        let (_dir, bp, cat) = bootstrap_catalog().await;
+        for (name, idx) in [("c0", 0u32), ("c1", 1), ("c2", 2), ("c3", 3)] {
+            cat.insert_column_row(&t_col(name, idx)).await.unwrap();
+        }
+        suffocate_columns_page(&bp).await;
+        // 链首页已满 ⇒ c4、c5 落到溢出页。
+        cat.insert_column_row(&t_col("c4", 4)).await.unwrap();
+        cat.insert_column_row(&t_col("c5", 5)).await.unwrap();
+
+        // 构造部分态：链首页删除 c2、把 c3 平移到序位 2；溢出页不动。
+        let (c2_lid, c3_lid) = bp
+            .with_page_data(PageId(COLUMNS_PAGE_ID), |data| {
+                let slotted = SlottedPageRef::new(data);
+                let mut c2 = None;
+                let mut c3 = None;
+                for i in 0..slotted.slot_count() {
+                    let Some(slot) = slotted.get_slot(i) else {
+                        continue;
+                    };
+                    let bytes = slotted.get_slot_data_checked(&slot).unwrap();
+                    let row = deserialize_catalog_column_row(bytes).unwrap();
+                    if row.table_name != "t" {
+                        continue;
+                    }
+                    match row.column_name.as_str() {
+                        "c2" => c2 = Some(slot.logical_id),
+                        "c3" => c3 = Some(slot.logical_id),
+                        _ => {}
+                    }
+                }
+                Ok((c2.expect("c2 row must be on the chain head page"), c3.expect("c3 row must be on the chain head page")))
+            })
+            .await
+            .unwrap();
+        let shifted_c3 = serialize_catalog_column_row(&t_col("c3", 2));
+        {
+            let guard = bp.get_page(PageId(COLUMNS_PAGE_ID)).await.unwrap();
+            guard.modify_page(|p| {
+                let mut slotted = SlottedPage::new(p);
+                slotted.delete_slot_by_logical_id(c2_lid).unwrap();
+                slotted.delete_slot_by_logical_id(c3_lid).unwrap();
+                slotted.add_slot(&shifted_c3).unwrap();
+            });
+        }
+
+        cat.rewrite_column_rows_drop("t", 2, Some("c2")).await.unwrap();
+        let after_first = sort_by_index(column_state(&cat, "t").await);
+        assert_eq!(
+            after_first,
+            vec![
+                ("c0".to_string(), 0),
+                ("c1".to_string(), 1),
+                ("c3".to_string(), 2),
+                ("c4".to_string(), 3),
+                ("c5".to_string(), 4),
+            ],
+            "every survivor must survive the partial-shift rerun with normalized ordinals, got {after_first:?}"
+        );
+
+        cat.rewrite_column_rows_drop("t", 2, Some("c2")).await.unwrap();
+        let after_rerun = sort_by_index(column_state(&cat, "t").await);
+        assert_eq!(
+            after_rerun, after_first,
+            "the rerun must converge to the same terminal state, got {after_rerun:?}"
+        );
+    }
+
+    /// 干净态单次执行：删除被删列行、平移其余列、终态即目标态；单调用
+    /// 即完成（现状与目标同型——S2.1 的行为锚，重跑稳定性由形态 a–c
+    /// 用例承载）。
+    #[tokio::test]
+    async fn rewrite_clean_state_single_pass_lands_the_expected_terminal_state() {
+        let (_dir, _bp, cat) = bootstrap_catalog().await;
+        for (name, idx) in [("id", 0u32), ("v", 1), ("w", 2)] {
+            cat.insert_column_row(&t_col(name, idx)).await.unwrap();
+        }
+
+        cat.rewrite_column_rows_drop("t", 1, Some("v")).await.unwrap();
+        let state = sort_by_index(column_state(&cat, "t").await);
+        assert_eq!(
+            state,
+            vec![("id".to_string(), 0), ("w".to_string(), 1)],
+            "the clean-state single pass must delete v and shift w, got {state:?}"
+        );
+    }
+
+    /// 按序号排序的列状态（等值断言前归一化比较序）。
+    fn sort_by_index(mut state: Vec<(String, u32)>) -> Vec<(String, u32)> {
+        state.sort_by_key(|(_, idx)| *idx);
+        state
+    }
+
+    // ===========================================================================
+    // fix-batch-call-arg-and-drop-rewrite Iter001（T5 slice 4 / S2.8 / D5）：
+    // v1 fallback（`removed_column_name: None`）双分支 publish 层单元见证。
+    // 分支一（干净态按位定位删除）承载旧行为的保持——旧签名对干净态本就
+    // 按位删除，本分支是其在新签名下的保形锚；分支二（部分态不删只收敛）
+    // 是行为变更，其 RED 现场由上节 T4 单元组承载（旧实现重跑误删幸存列）。
+    // ===========================================================================
+
+    /// 分支一——干净态定位删除：无名载荷 + 序号 0..n-1 连续 ⇒ 序位行即被删
+    /// 列，删除并把幸存列规范平移（与旧按位实现同效）。
+    #[tokio::test]
+    async fn fallback_none_clean_state_locates_by_position_and_deletes() {
+        let (_dir, _bp, cat) = bootstrap_catalog().await;
+        for (name, idx) in [("id", 0u32), ("v", 1), ("w", 2)] {
+            cat.insert_column_row(&t_col(name, idx)).await.unwrap();
+        }
+
+        let converged = cat
+            .rewrite_column_rows_drop("t", 1, None)
+            .await
+            .unwrap();
+        let names: Vec<&str> = converged.iter().map(|c| c.column_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["id", "w"],
+            "the clean-state fallback must delete the position row"
+        );
+        assert_eq!(
+            sort_by_index(column_state(&cat, "t").await),
+            vec![("id".to_string(), 0), ("w".to_string(), 1)],
+            "the clean-state fallback must shift the survivors"
+        );
+    }
+
+    /// 分支二——部分态不删只收敛：无名载荷 + 序号有洞/双副本 ⇒ 不删任何
+    /// 行，只去重 + 规范重排（按位误删会删掉幸存列——T4 单元组 RED 现场）。
+    #[tokio::test]
+    async fn fallback_none_partial_state_normalizes_without_deleting() {
+        let (_dir, _bp, cat) = bootstrap_catalog().await;
+        // 洞形态：v 的行已删、平移未发生（id(0)、w(2)）⇒ 不删行、w 归位 1。
+        for (name, idx) in [("id", 0u32), ("w", 2)] {
+            cat.insert_column_row(&t_col(name, idx)).await.unwrap();
+        }
+        let converged = cat
+            .rewrite_column_rows_drop("t", 1, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            sort_by_index(column_state(&cat, "t").await),
+            vec![("id".to_string(), 0), ("w".to_string(), 1)],
+            "the hole must be normalized without deleting a survivor"
+        );
+        let hole_names: Vec<&str> = converged.iter().map(|c| c.column_name.as_str()).collect();
+        assert_eq!(hole_names, vec!["id", "w"]);
+
+        // 双副本形态：平移副本 + 旧副本 + 未删的被删列行——无名不可分辨，
+        // 被删列行必须保留（不删行），双副本去重保最小序号。
+        let (_dir2, bp2, cat2) = bootstrap_catalog().await;
+        for (name, idx) in [("id", 0u32), ("v", 1), ("w", 2)] {
+            cat2.insert_column_row(&t_col(name, idx)).await.unwrap();
+        }
+        let shifted = serialize_catalog_column_row(&t_col("w", 1));
+        {
+            let guard = bp2.get_page(PageId(COLUMNS_PAGE_ID)).await.unwrap();
+            guard.modify_page(|p| {
+                let mut slotted = SlottedPage::new(p);
+                slotted.add_slot(&shifted).unwrap();
+            });
+        }
+        let converged = cat2
+            .rewrite_column_rows_drop("t", 1, None)
+            .await
+            .unwrap();
+        let names: Vec<&str> = converged.iter().map(|c| c.column_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["id", "v", "w"],
+            "the unnamed fallback must not delete the possibly-dropped column row"
+        );
+        assert_eq!(
+            sort_by_index(column_state(&cat2, "t").await),
+            vec![
+                ("id".to_string(), 0),
+                ("v".to_string(), 1),
+                ("w".to_string(), 2),
+            ],
+            "the duplicate w copies must collapse to one with normalized ordinals"
         );
     }
 }

@@ -348,3 +348,93 @@ fn column_narrowing_truncated_section_is_incomplete() {
         "truncated section must fail loudly, got {result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// fix-batch-call-arg-and-drop-rewrite Iter001（T5 / D3）：ColumnNarrowingV2
+// （0x0E）——载荷 = tx_id | table | removed_index | new_count |
+// dropped_column_name | [可选存活 CHECK 尾段（形状同 0x0A）]。0x0A 的编码、
+// 解码、语义零改动（上节用例保持全绿即见证）。
+// ---------------------------------------------------------------------------
+
+/// V2 无节往返：载荷携带被删列名；Display 点名 dropped_column。
+#[test]
+fn column_narrowing_v2_without_surviving_section_roundtrip() {
+    let record = WalRecord::ColumnNarrowingV2 {
+        tx_id: 7,
+        table_name: "t".to_string(),
+        removed_column_index: 1,
+        new_column_count: 2,
+        dropped_column_name: "v".to_string(),
+        surviving_checks: None,
+    };
+    let serialized = record.serialize();
+    // body = 8B tx + u16 len + table + 4B + 4B + u16 len + name。
+    let expected_body = 8 + 2 + "t".len() + 4 + 4 + 2 + "v".len();
+    assert_eq!(
+        serialized.len(),
+        5 + expected_body,
+        "V2 no-section payload must be tx|table|index|count|name: {:?}",
+        serialized
+    );
+    assert_eq!(serialized[0], 0x0E, "V2 frame type byte must be 0x0E");
+    let (deserialized, consumed) = WalRecord::deserialize(&serialized).unwrap();
+    assert_eq!(consumed, serialized.len());
+    assert_eq!(record, deserialized);
+    assert!(
+        deserialized.to_string().contains("dropped_column=v"),
+        "V2 Display must name the dropped column: {}",
+        deserialized
+    );
+}
+
+/// V2 有节往返：存活清单尾段（形状同 0x0A）逐条还原。
+#[test]
+fn column_narrowing_v2_with_surviving_section_roundtrip() {
+    let checks = vec![StoredCheck {
+        name: "keep_chk".to_string(),
+        expr: "w > 100".to_string(),
+    }];
+    let record = WalRecord::ColumnNarrowingV2 {
+        tx_id: 9,
+        table_name: "m".to_string(),
+        removed_column_index: 1,
+        new_column_count: 2,
+        dropped_column_name: "v".to_string(),
+        surviving_checks: Some(checks),
+    };
+    let serialized = record.serialize();
+    let (deserialized, consumed) = WalRecord::deserialize(&serialized).unwrap();
+    assert_eq!(consumed, serialized.len());
+    assert_eq!(
+        record, deserialized,
+        "V2 surviving checks must round-trip entry by entry"
+    );
+    assert!(
+        deserialized.to_string().contains("surviving_checks=1"),
+        "V2 Display must carry the section count: {}",
+        deserialized
+    );
+}
+
+/// V2 节解析失败显式报 `IncompleteRecord`（与 0x0A 同纪律）。
+#[test]
+fn column_narrowing_v2_truncated_section_is_incomplete() {
+    // 手工构造帧：[type=0x0E][len:4B][body = 五字段 + u16 count=1（无条目）]。
+    let mut body = Vec::new();
+    body.extend_from_slice(&7u64.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(b"t");
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(b"v");
+    body.extend_from_slice(&1u16.to_le_bytes());
+    let mut frame = vec![0x0E];
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    let result = WalRecord::deserialize(&frame);
+    assert!(
+        matches!(result, Err(WalError::IncompleteRecord)),
+        "V2 truncated section must fail loudly, got {result:?}"
+    );
+}

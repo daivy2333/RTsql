@@ -164,11 +164,121 @@ Gate 2 通过：plan Step 5 审查 11 项逐项通过——无 TBD/未批准裁�
 
 ## Act Response
 
-- Status:
+- Status: reported
 
 ### 实际改动
 
+产品代码（全部在 Invariants 空间边界内；executor 面零改动）：
+
+- `src/storage/data_page_write_failpoint.rs`（新模块，T3/R3/D6）：静态 `Mutex<Option<HashMap<PathBuf, u32>>>`（路径→剩余阈值）；`arm_data_page_write_failpoint(path, nth)` 布防；`consume_data_page_write_failpoint`（pub(crate)）每次数据页写尝试调用一次计 1，第 N 次在系统调用前失败并自清除；`INJECTED_DATA_PAGE_WRITE_MARKER = "injected io failure"`；未布防/已消费/其他路径恒零影响；句柄只携带路径与阈值，无运行身份。含 4 个单元测试（默认不生效/路径限定/N−1 放行+第 N 次失败/一次自清除）。
+- `src/storage/mod.rs`：`pub mod data_page_write_failpoint` 注册。
+- `src/storage/file_storage.rs`（T3）：`FileStorage` 增自身 `path: PathBuf` 字段（三个构造点 `open_with_lock_io_failpoint` / `open_readonly_with_lock` / `open_with_secret` 打开期定格）；`write_page` 与 `write_page_run` 的既有 `consume_io_failpoint` 旁各接一个写序消费点——`write_page` 一次调用计 1、`write_page_run` 一次调用计 1（失败整段失败，脏位按既有 `flush_claimed` 段纪律交还，无部分段成功语义）；既有 `IoFailPoint` 槽结构/消费语义/错误标记逐字节未动；`mark_write_failed` 记账语义未动。
+- `src/storage/catalog.rs`（T5 slice 1，D2/D5）：`rewrite_column_rows_drop` 幂等化——签名增 `removed_column_name: Option<&str>`、返回收敛列定义 `Vec<CatalogColumnRow>`（按最终序号升序）；单遍收集解析该表列行（解析失败诚实报错，与读侧 `scan_columns` 同面）；删除目标 = 序号一致 ∧（携带名一致 ∨ 无名干净态按位）；同名去重保序号最小副本；幸存行按现行序号排序规范连续化 0..n-1；字节已符合目标的行跳过写；页内操作序对齐旧实现（先删目标行与去重输家，再逐页 add 新副本按新序号升序 + delete 旧副本）⇒ 干净态单次执行落盘字节与旧实现一致（S2.1）；新增 `rows_are_clean_for_positional_delete`（v1 fallback 干净态判定）。测试模块新增改写单元组 4 用例（双副本/有洞/跨页部分平移/干净态）+ fallback 双分支见证 2 用例；既有测试零改动（6 处调用点机械补名参数）。
+- `src/storage/data/table_manager.rs`（T5 slice 2/3，D4/D3）：`publish_column_narrowing` 落实 D4 决策序——①列数相等门（现行）→ ②按名幂等改写 → ③收敛门（幸存列行数 ≠ 目标 ⇒ `Ok(())`，不下调列数、不动约束节、不换布局、不触 `get_table`；判数以改写返回值为准）→ ④约束节更新（现行门与序）→ ⑤列数下调刷盘（现行）→ ⑥活布局一律从收敛列定义推导；新增 `converged_meta`（columns/not_null/defaults 取收敛定义、pk 按名定位、unique/secondary 按名重算序位并保持升序/创建序、身份资源从既有 meta 携带；干净态与 `narrowed_meta` 逐字段一致）；`apply_column_drop` 结构不变、改写调用切换按名入口；`alter_drop_column` 意图写入切发 `ColumnNarrowingV2`（携 `removed_column.column_name`；0x0A 写入点退役）；`CommittedNarrowing` 增 `dropped_column: CatalogColumnRow` 字段，`register_committed_narrowing` / `publish_committed_narrowings` 同步穿线。
+- `src/wal/record.rs`（T5 slice 3，D3）：`WalRecordType::ColumnNarrowingV2 = 0x0E`（枚举 + `TryFrom`）；`WalRecord::ColumnNarrowingV2` 变体（载荷 `tx_id(8)|table(str)|removed_index(4)|new_count(4)|dropped_column_name(str)|[可选存活 CHECK 尾段，形状同 0x0A：rest≥2 才解析、严格满消费]`）；encode/decode/`record_type`/`tx_id`/Display 臂；**0x0A 编码、解码、语义零改动**；既有 `test_group_record_type_slots` 的「0x0E 未分配」断言随本类型追加按纪律移至 0x0F（0x0B/0x0C/0x0D 先例同型）。
+- `src/wal/recovery.rs`（T5 slice 3）：意图分类加 V2 **显式**收集臂（不依赖 `_ => {}` 兜底；W3b RED→GREEN 即本臂功能见证）；Step 1.5 双变体 match——V2 携 `dropped_column_name` 名义发布、V1 传 `None` 走 fallback 臂；失败面/错误文案零改动。
+- `src/wal/reader.rs`：:63 值域注释 `(0x01-0x0C)` → `(0x01-0x0E)` 同步（0x0D 先例同型补记）。
+
+测试：
+
+- `tests/ddl_layout_publication_test.rs`（T4）：五组新用例——W3b（`w3b_nth_write_failure_rerun_converges_to_target_state`）、W2（`w2_constraint_section_alloc_failure_converges_via_checkpoint_rerun`）、ISS62 形态（`stale_intent_after_catalog_advance_keeps_published_columns`）、ISS63 形态（`stale_intent_over_dropped_table_does_not_block_reopen`）、v1 兼容锚（`v1_intent_replay_publishes_on_clean_catalog`）+ 夹具助手（`tables_chain_tail_free` 链尾页探测、长 PK 名表、牺牲表供空闲页）；既有 13 用例逐字未动。
+- `tests/wal_record_test.rs`（T5 slice 3）：V2 编解码 3 用例（无节往返字节面/有节逐条往返/节截断 IncompleteRecord）；既有 0x0A 四用例零改动。
+
+### 与计划的偏差
+
+1. **W3b 的 N 钉住 = 2**（计划授权 Act 实跑钉住）。固定夹具（`t(id PK, v INT, w INT UNIQUE)` + 30 行、close 后布防）下写序 = 第 1 次调用为连续段 `write_page_run([1..4])`（列行页+数据页+索引页升序）、第 2 次为列数页（页 0，排除集后单独 `flush_pages`）。N=1：第 1 次失败 ⇒ 磁盘全旧 ⇒ 重开重跑自愈（会话 3/4 断言全过，实测）；**N=2：第 2 次失败 ⇒ 列行新、列数旧 ⇒ 重跑删错行**（损坏现场，双跑形态一致，钉住）；N=3：语句 2 次写后照常发布，未消费的布防按路径驻留静态表、在会话 3 的 redo 写时触发（开库 Err，形态与 N=2 不同——布防跨崩溃驻留是静态表语义的既定面，钉住值 N=2 下第 N 次写消费自清除、无跨会话残留）。落点写：页 0（列数页，`flush_pages` 单页调用）。
+2. **W2 夹具补牺牲表**（计划前提的落点修正，语义不变）。实证发现 `allocate_page` 的**新页**路径只 `set_len` 扩展、不经 `write_page` 写零（file_storage.rs :1346-1372）；「分配页写零」只发生在**空闲页复用**路径（:1309-1319）。计划 W2 前提「约束节 append 分配页写零 = 首次数据页写」只在会话存在空闲页时成立。修正：会话 1 增建牺牲表（建+插 1 行+DROP，随 close 的 checkpoint 持久化删除）⇒ 会话 2 重开时其页由重建归入自由列表 ⇒ 约束节 append 弹出空闲页 → `write_page` 写零 → 注入落点恰为计划指定位置。填充表数实测钉住 **87**（88 张溢出换页、夹具锚显式校验尾页剩余 < 64 字节）；t 表用长 PK 名（`W2_PK`）抬高其更新副本所需（~70 字节 > 尾页剩余），使「尾页放不下任何目录行副本」不依赖字节算术巧合。修正后 RED 现场与登记机理精确一致（见验证节）。
+3. **ISS63 夹具取空表 t**。带行形态会把「已删表的已提交改写记录的 redo 重放」引入 GREEN 路径——`redo_record` 的 Insert/Delete 臂对缺失表 `get_table` → `RedoFailed`（recovery.rs :1133-1142，K05「不跳过不丢弃」纪律，既有设计行为），该 redo 容忍度不在本 change 空间边界（recovery.rs 改动限分类臂 + Step 1.5）。空表使 RED（Step 1.5 对已消失表 publish 失败拒开）与 GREEN（收敛门在 `get_table` 之前返回）都精确落在 ISS63 机理上；RED 断言形态与计划一致（开库 Err，消息含 publish committed column narrowing / table not found）。
+4. **v1 兼容锚夹具 = 真实 DDL + 直添 0x0A 陈旧意图**。计划字面夹具（仅直添 v1 意图）下 WAL 无数据面记录、磁盘行保持三宽而目录已窄，行读解码错位（首跑实测 `row 0 got [1, 2]`）——夹具残缺而非重放语义。真实 DDL 给出历史 v1 WAL 的实际形状（改写记录 + 0x0A 意图）；直添意图在其后（目录已收敛 ⇒ 列数门幂等早退），0x0A 解码/分类/Step 1.5 臂均被真实执行。
+5. **slice 4 的 fallback 分支随 slice 1 一并实现**（等价实现路径）。D5 语义（无名臂）是改写本体签名的组成部分，与 Some 臂同体落地；「先写先 RED」的两半归属——部分态不删分支的行为变更 RED 已由 T4 单元组承载（旧实现重跑误删，实测 3 例 RED），干净态按位删除分支是旧行为的保形（旧签名本就按位删），其见证为 GREEN 锚（同 S2.8 WAL 层锚的「变更前 GREEN」性质）。双分支见证用例在实现后补写并全绿。
+6. **单元测试调用点机械适配**：T4 单元组 6 处调用点在 slice 1 签名变更时补名参数（`Some("v")` / `Some("c2")`），断言内容零改动。
+7. **W3b 会话 4 断言笔误修正**（自检发现）：N 探针期发现会话 4 插入写成 3 值（收敛后表为 2 列，42601）——改为 `VALUES (1000, 9999)`。该修正只影响 N=1/N=3 探针观察，不影响钉住的 N=2 RED 现场定位。
+
+### 自检发现、已修复与遗留 Minor
+
+- 已修复：上列偏差 7；W2 首版夹具注入落点错位（落在发布刷盘 = W3a 自愈形态，测试意外 GREEN）——诊断定位后按偏差 2 修正，修正后 RED 落回登记机理。
+- 诊断期间的临时插桩（file_storage.rs eprintln）全部撤除；其间一次 `git checkout` 误撤 T3 对 file_storage.rs 的接线，已按原实现逐字重建（最终 diff 与首次实现一致，重建后 T3 全部验证重跑通过）。
+- 收敛门「掩盖不该跳过的发布」关注点（design 风险段）复核：门只在改写返回幸存数 ≠ 目标时跳过；正常发布路径（干净态单次）幸存数恒等于目标——受影响回归集与全量分批全绿佐证。非阻塞。
+- 遗留 Minor（记录不处理）：①v1 fallback 干净态判定未含「列行数 == 广告列数」分量——广告列数不在改写本体读取面内；差异只影响「行集连续但与广告列数不符」的预存损坏态下无名臂的归属，两臂均保持「列数不得领先于列行」不变量，v1 只服务历史 WAL。②已接受的 legacy 残余（陈旧 v1 意图 × 目录已前进的干净态仍按位误删）维持计划裁定（Risks 节，不劣于现状）。
+- Issue 候选：None（redo 对已删表已提交记录 RedoFailed 为 K05 文档化设计行为；W2 的「新页分配不写零」为 allocate_page 既有设计语义，均非缺陷）。
+
 ### 验证
+
+全部串行 `--test-threads=1`；完成声明基于当次实跑。
+
+**T3（GREEN）**：`cargo test --lib data_page_write_failpoint -- --test-threads=1` → 4 passed 0 failed；`cargo test --lib -- --test-threads=1` → 585 passed 0 failed 1 ignored；`cargo test --test drop_persistence_test -- --test-threads=1` → 11 passed 0 failed；`cargo check --all-features` 无新代码警告（仅环境 cargo config 弃用提示）。
+
+**T4（RED 基线，均为当次实跑观察）**：
+
+- W3b（N=2）：`cargo test --test ddl_layout_publication_test w3b_nth -- --test-threads=1` → FAIL：`session 3 (after the rerun): the catalog columns must converge to [id, w], got Shape { columns: ["id"], column_count: 2, rows: [] }`——重跑删掉平移列 w、count 错调 2。双跑形态一致（写序稳定）。
+- W2（87 张填充表）：FAIL 于会话 3 重开：`the reopen after the checkpoint rerun must succeed: Internal("table 't': catalog row has 1 unique roots but 0 qualifying UNIQUE columns")`——checkpoint 通道 A 重跑删掉平移列 w，UNIQUE 根数失配整库拒开。
+- ISS62 形态：FAIL：`the stale intent must not lower the advanced column count, got Shape { columns: ["id", "x"], column_count: 2 }`——陈旧意图重放删 w、count 错调 2。
+- ISS63 形态：FAIL 于 `Database::open`：`the reopen must not be blocked by a stale intent over a dropped table: WalError("WAL redo failed: publish committed column narrowing of table 't': table not found: t")`。
+- v1 兼容锚：**变更前 GREEN**（保形锚）。
+- 单元组（`cargo test --lib catalog::tests::rewrite -- --test-threads=1`）：跨页部分平移 FAIL（`got [("c0", 0), ("c1", 1), ("c4", 3), ("c5", 4)]`——c3 被误删）；双副本形态 FAIL（重跑后 `got [("id", 0)]`）；有洞形态 FAIL（重跑后 `got [("id", 0)]`）；干净态单次 GREEN 锚。合计 1 passed / 3 failed。
+- N 与填页数钉住记录：W3B_FAIL_ON_WRITE = 2（边界探针 N=1 自愈 / N=3 会话 3 redo 触发，见偏差 1）；W2_FILLER_TABLES = 87（88 溢出；夹具锚校验尾页剩余 < 64 字节）。
+
+**T5（GREEN，slice 后当次实跑）**：单元组 + fallback 见证 `cargo test --lib catalog::tests:: -- --test-threads=1` → 47 passed 0 failed；V2 编解码 `cargo test --test wal_record_test column_narrowing -- --test-threads=1` → 7 passed 0 failed；`cargo test --test ddl_layout_publication_test -- --test-threads=1` → **18 passed 0 failed**（W3b/W2/ISS62/ISS63 RED→GREEN，v1 锚保持 GREEN，既有 13 用例保持 GREEN）。
+
+**T5 受影响回归集（GREEN condition 全清单，串行逐条实跑，全部 0 failed）**：
+
+| 目标 | 结果 |
+|---|---|
+| ddl_catalog_transactional_test | 3 passed / 0 failed |
+| ddl_layout_publication_test | 18 passed / 0 failed |
+| drop_persistence_test | 11 passed / 0 failed |
+| ddl_crash_recovery_test | 6 passed / 0 failed |
+| ddl_rewrite_consistency_test | 9 passed / 0 failed |
+| alter_table_test | 22 passed / 0 failed |
+| wal_record_test | 21 passed / 0 failed |
+| recovery_test | 3 passed / 0 failed |
+| recovery_e2e_test | 6 passed / 0 failed |
+| recovery_wal_convergence_test | 5 passed / 0 failed |
+| group_recovery_test | 5 passed / 0 failed |
+| constraint_enforcement_test | 28 passed / 0 failed |
+| check_command_test | 11 passed / 0 failed |
+| `cargo test --lib` | 591 passed / 0 failed / 1 ignored |
+
+`cargo check --all-features`：无新代码警告。lib 相对 Iter000 Act（581+1）增量 +10 = 注入模块 4 + 改写单元组 4 + fallback 见证 2；wal_record_test 18→21 = V2 编解码 3；ddl_layout_publication_test 13→18 = 五组新用例。
+
+**T6 全量分批（M19 配方，等分批次规则）**：目标 = 执行时实际 `ls tests/*.rs | sort`（186 个文件）+ `--lib --bins` ⇒ 188 个目标；文件批数 B = ceil(186/12) = 16（前 6 批各 11、后 10 批各 12，6×11+10×12=186），`--lib --bins` 单独成 B00 ⇒ **17 批**。批内 `--test-threads=1`、批间严格串行、同刻仅一批。
+
+| 批 | 目标 | 退出码 | passed/failed/ignored |
+|---|---|---|---|
+| B00 | --lib --bins | 0 | 591+0 / 0 / 1（两条 result 行：lib 591/0/1 + bins 0/0/0） |
+| B01 | aggregate_extension … btree_split（11） | 0 | 147 / 0 / 0 |
+| B02 | btree_test … checkpoint_redo_reduction（11） | 0 | 95 / 0 / 0 |
+| B03 | checkpoint_skip … cross_db_dml（11） | 0 | 300 / 0 / 2 |
+| B04 | cross_db_query … ddl_layout_publication（11） | 0 | 130 / 0 / 0 |
+| B05 | ddl_rewrite_consistency … dml_tx_id（11） | 0 | 109 / 0 / 0 |
+| B06 | drop_persistence … free_page_lifecycle（11） | 0 | 183 / 0 / 0 |
+| B07 | full_table_dml … index_page_ownership_stack_overflow（12） | 0 | 93 / 0 / 0 |
+| B08 | index_page_ownership … keyless_eq_routing（12） | 0 | 110 / 0 / 0 |
+| B09 | keyless_row … network_protocol（12） | 0 | 79 / 0 / 0 |
+| B10 | network_server … recovery_bounded_read（12） | 0 | 151 / 0 / 0 |
+| B11 | plan_cache_test … recovery_bounded_read（12） | 0 | 244 / 0 / 0 |
+| B12 | recovery_e2e_test … scalar_subquery_comparison（12） | 0 | 102 / 0 / 0 |
+| B13 | schema_persistence … sql_differential（12） | 0 | 154 / 0 / 0 |
+| B14 | statement_cancellation … table_alias_resolution（12） | 0 | 166 / 0 / 0 |
+| B15 | table_manager_test … view_test（12） | 0 | 169 / 0 / 0 |
+| B16 | visibility_test … write_type_conformance（12） | 0 | 93 / 0 / 0 |
+
+合计 **2916 passed / 0 failed / 3 ignored**（lib 1 个长期 ignored + B03 `cli_test` 的 2 个长期 `#[ignore]` 校准/诊断用例，与既有基线口径一致）。两口径：目标数 188（186 文件 + lib + bins）= `test result:` 行数 188（B00 两条 + 186 文件各一条）。
+
+三项对账：批次表与执行时实际文件集合逐项比对（执行后重新生成）⇒ **missing 0 / extra 0 / duplicate 0**（186 个文件各出现恰好一次）。
+
+**ISS62/ISS63 见证核对输入（供 Review 核对登记处置栏「顺带覆盖」兑现）**：
+
+- ISS62：RED = 陈旧意图（目标 2）× 目录已前进（[id, w, x] count 3）重放删掉序位 1 的 w、count 错调 2（`Shape { columns: ["id", "x"], column_count: 2 }`）；GREEN = 重放不改写、不降列数：目录 [id, w, x] count 3、行 [id, id×10, NULL] × 30、integrity clean。
+- ISS63：RED = 陈旧意图 × 整表 DROP（经 checkpoint WalFsync 故障到达「脏页已刷、WAL 未截断」前置态）⇒ `Database::open` Err `RedoFailed: publish committed column narrowing of table 't': table not found: t`；GREEN = 收敛门在 `get_table` 之前返回：开库成功、t 不存在、对照表完好、integrity clean。
+
+**change 结构自检输入（供 Plan Review）**：tasks.md T1–T6 与两 Iteration 实际完成一致（T1/T2 = Iteration 000 accepted `0be2469`；T3–T6 = 本 Cycle）；design D1–D6 与已实现行为一致（D4 step 5 按 Plan Context 方案选择 3 的记录替代执行——活布局一律从收敛列定义推导；D5 干净态判定的分量简化记为遗留 Minor ①）；`iterations/000-initial/`、`iterations/001-drop-republish-idempotency/000-initial.md` 文件齐全，Iteration 000 Review Result `accepted`，本 Cycle Act Response `reported`、Plan Review `pending`。
+
+Persisted Evidence：Mode none（无 required 项；全部验证可低成本重跑，未创建 evidence 目录）。
+
+Experience Candidates：None（W3b/W2 构造方法已自文档化固化在测试注释内；M19 执行与既有 runbook 一致，无新流程；无当前 change 范围外的实质缺陷发现）。
+
+未解决问题：None（遗留 Minor 两项见自检节，均不阻塞 Acceptance）。
 
 ## Plan Review
 

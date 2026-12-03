@@ -82,6 +82,12 @@ pub enum WalRecordType {
     /// `rewrite_truncate` 头部写入。新类型**追加**，既有 `0x01`–`0x0C` 的
     /// 编码与语义零改动。恢复/assert 把它与 `Checkpoint` 同视为非事务记录。
     DbIdentity = 0x0D,
+    /// change fix-batch-call-arg-and-drop-rewrite Iteration 001 / Cycle 000
+    /// （T5 / D3）：窄化意图记录 V2——在 0x0A 之上增加 `dropped_column_name`
+    /// 载荷字段。新类型**追加**，既有 `0x01`–`0x0D` 的编码与语义零改动
+    /// （0x0A 的编码、解码、语义零改动，既有单元保持全绿）。恢复期据此按
+    /// 名发布（部分中间态重跑幂等收敛——D2/D4）。
+    ColumnNarrowingV2 = 0x0E,
 }
 
 impl TryFrom<u8> for WalRecordType {
@@ -102,6 +108,7 @@ impl TryFrom<u8> for WalRecordType {
             0x0B => Ok(WalRecordType::GroupPrepare),
             0x0C => Ok(WalRecordType::GroupDecision),
             0x0D => Ok(WalRecordType::DbIdentity),
+            0x0E => Ok(WalRecordType::ColumnNarrowingV2),
             _ => Err(WalError::InvalidRecordType(value)),
         }
     }
@@ -194,6 +201,28 @@ pub enum WalRecord {
     /// 无数据语义：恢复不重放、不计入事务记录判定；打开期校验「首帧身份
     /// 锚 == 头盐」拒绝外来/孤立 WAL。v1 库不写帧、不校验。
     DbIdentity { pair_id: [u8; 32] },
+    /// change fix-batch-call-arg-and-drop-rewrite Iteration 001 / Cycle 000
+    /// （T5 / D3）：**窄化意图 V2**——0x0A 之上增加 `dropped_column_name`。
+    ///
+    /// 事务作用域与 0x0A 相同（与数据面改写记录、`CommitTxn` 同一次持久化
+    /// 落地）。载荷 = `tx_id(8)|table(str)|removed_index(4)|new_count(4)|
+    /// dropped_column_name(str)|[可选存活 CHECK 尾段（形状同 0x0A）]`。
+    /// 恢复期按名发布：部分中间态重跑幂等收敛（D2/D4）；0x0A 记录继续由
+    /// v1 fallback 臂承载（D5）。
+    ColumnNarrowingV2 {
+        tx_id: u64,
+        /// 被窄化的表。
+        table_name: String,
+        /// 被删列的序号（窄化**前**的布局序位）。
+        removed_column_index: u32,
+        /// 窄化**后**的列数。
+        new_column_count: u32,
+        /// 被删列名——按名删除/去重/收敛门的判定输入。
+        dropped_column_name: String,
+        /// MS63 Iter003（D13）同形：DROP 后存活的 CHECK 约束清单——仅清单
+        /// 变化时 `Some` 并在载荷尾部写出。
+        surviving_checks: Option<Vec<StoredCheck>>,
+    },
 }
 
 impl WalRecord {
@@ -213,6 +242,7 @@ impl WalRecord {
             WalRecord::GroupPrepare { .. } => WalRecordType::GroupPrepare,
             WalRecord::GroupDecision { .. } => WalRecordType::GroupDecision,
             WalRecord::DbIdentity { .. } => WalRecordType::DbIdentity,
+            WalRecord::ColumnNarrowingV2 { .. } => WalRecordType::ColumnNarrowingV2,
         }
     }
 
@@ -229,6 +259,7 @@ impl WalRecord {
             WalRecord::CommitTxn { tx_id, .. } => *tx_id,
             WalRecord::AbortTxn { tx_id } => *tx_id,
             WalRecord::ColumnNarrowing { tx_id, .. } => *tx_id,
+            WalRecord::ColumnNarrowingV2 { tx_id, .. } => *tx_id,
             WalRecord::GroupPrepare { tx_id, .. } => *tx_id,
             // 非事务生命周期记录：`Checkpoint` 先例。
             WalRecord::GroupDecision { .. } => 0,
@@ -443,6 +474,30 @@ impl WalRecord {
                 data.extend_from_slice(&tx_id.to_le_bytes());
                 serialize_string(&mut data, primary_path);
             }
+            WalRecord::ColumnNarrowingV2 {
+                tx_id,
+                table_name,
+                removed_column_index,
+                new_column_count,
+                dropped_column_name,
+                surviving_checks,
+            } => {
+                // 载荷 = tx_id | table | removed_index | new_count |
+                // dropped_column_name | [可选存活 CHECK 尾段（形状同 0x0A，
+                // MS63 D13：清单未变化 None 不写出）]。
+                data.extend_from_slice(&tx_id.to_le_bytes());
+                serialize_string(&mut data, table_name);
+                data.extend_from_slice(&removed_column_index.to_le_bytes());
+                data.extend_from_slice(&new_column_count.to_le_bytes());
+                serialize_string(&mut data, dropped_column_name);
+                if let Some(checks) = surviving_checks {
+                    data.extend_from_slice(&(checks.len() as u16).to_le_bytes());
+                    for check in checks {
+                        serialize_string(&mut data, &check.name);
+                        serialize_string(&mut data, &check.expr);
+                    }
+                }
+            }
             WalRecord::GroupDecision {
                 group_id,
                 verdict,
@@ -639,6 +694,65 @@ impl WalRecord {
                     surviving_checks,
                 })
             }
+            WalRecordType::ColumnNarrowingV2 => {
+                // body: tx_id(8B) + table(str) + removed_index(4B) +
+                // new_count(4B) + dropped_column_name(str) + [CHECK 尾段]。
+                // 读毕既有字段后剩余 ≥2 字节才解析存活清单节；节存在但解析
+                // 失败按 `IncompleteRecord` 显式失败（与 0x0A 同纪律）。
+                if buf.len() < 8 {
+                    return Err(WalError::IncompleteRecord);
+                }
+                let tx_id = u64::from_le_bytes([
+                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                ]);
+                let (table_name, consumed1) = read_string(&buf[8..])?;
+                let mut offset = 8 + consumed1;
+                if buf.len() < offset + 8 {
+                    return Err(WalError::IncompleteRecord);
+                }
+                let removed_column_index = u32::from_le_bytes([
+                    buf[offset],
+                    buf[offset + 1],
+                    buf[offset + 2],
+                    buf[offset + 3],
+                ]);
+                let new_column_count = u32::from_le_bytes([
+                    buf[offset + 4],
+                    buf[offset + 5],
+                    buf[offset + 6],
+                    buf[offset + 7],
+                ]);
+                offset += 8;
+                let (dropped_column_name, consumed2) = read_string(&buf[offset..])?;
+                offset += consumed2;
+                let rest = &buf[offset..];
+                let surviving_checks = if rest.len() >= 2 {
+                    let count = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+                    let mut cursor = 2;
+                    let mut checks = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let (name, consumed) = read_string(&rest[cursor..])?;
+                        cursor += consumed;
+                        let (expr, consumed) = read_string(&rest[cursor..])?;
+                        cursor += consumed;
+                        checks.push(StoredCheck { name, expr });
+                    }
+                    if cursor != rest.len() {
+                        return Err(WalError::IncompleteRecord);
+                    }
+                    Some(checks)
+                } else {
+                    None
+                };
+                Ok(WalRecord::ColumnNarrowingV2 {
+                    tx_id,
+                    table_name,
+                    removed_column_index,
+                    new_column_count,
+                    dropped_column_name,
+                    surviving_checks,
+                })
+            }
             WalRecordType::GroupPrepare => {
                 // body: group_id(8B) + tx_id(8B) + primary_path_len(2B) + path
                 if buf.len() < 16 {
@@ -794,6 +908,24 @@ impl fmt::Display for WalRecord {
                 )?;
                 // MS63 Iter003（D13）：存活清单节存在时补充计数；None 保持
                 // 既有 Display 形态逐字节不变。
+                if let Some(checks) = surviving_checks {
+                    write!(f, ", surviving_checks={}", checks.len())?;
+                }
+                write!(f, ")")
+            }
+            WalRecord::ColumnNarrowingV2 {
+                tx_id,
+                table_name,
+                removed_column_index,
+                new_column_count,
+                dropped_column_name,
+                surviving_checks,
+            } => {
+                write!(
+                    f,
+                    "ColumnNarrowingV2(tx={}, table={}, removed_index={}, new_count={}, dropped_column={}",
+                    tx_id, table_name, removed_column_index, new_column_count, dropped_column_name
+                )?;
                 if let Some(checks) = surviving_checks {
                     write!(f, ", surviving_checks={}", checks.len())?;
                 }
@@ -1111,8 +1243,14 @@ mod tests {
             WalRecordType::try_from(0x0C).unwrap(),
             WalRecordType::GroupDecision
         );
-        // 版本门槛语义：0x0E+ 仍显式拒绝（0x0D 自 MS62 T2 起为 DbIdentity）。
-        assert!(WalRecordType::try_from(0x0E).is_err());
+        // 版本门槛语义：0x0F+ 仍显式拒绝（0x0D 自 MS62 T2 起为 DbIdentity；
+        // 0x0E 自 fix-batch-call-arg-and-drop-rewrite Iter001 起为
+        // ColumnNarrowingV2——追加纪律逐次抬门）。
+        assert_eq!(
+            WalRecordType::try_from(0x0E).unwrap(),
+            WalRecordType::ColumnNarrowingV2
+        );
+        assert!(WalRecordType::try_from(0x0F).is_err());
     }
 
     /// change ms62-quiesced-backup-and-single-writer-guard Iteration 000 /

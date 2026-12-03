@@ -390,6 +390,95 @@ fn narrowed_meta(old: &Arc<TableMeta>, removed: usize, checks: Vec<StoredCheck>)
     })
 }
 
+/// fix-batch-call-arg-and-drop-rewrite Iter001（D4 活布局推导）：从改写返回
+/// 的**收敛列定义**推导窄化后的 `TableMeta`——重跑入口
+/// （`publish_column_narrowing`）的统一安装臂。
+///
+/// columns/not_null/defaults 取收敛定义（`converged` 按最终序号升序，改写
+/// 保证）；pk 按列名在收敛定义中定位；UNIQUE / 二级索引序位以列名重算
+/// （列已不在收敛定义中的条目按 [`narrowed_meta`] 的「引用被删列即剔除」
+/// 同型剔除）；树/根/页链/narrowing/自增等身份资源从既有 meta 携带。
+///
+/// 干净态下推导结果与 `narrowed_meta(old, removed, checks)` 逐字段一致
+/// （列向量/序位同位、身份资源同一批 Arc）⇒ 既有恢复回归可观察行为不变；
+/// 部分中间态（跨页部分平移、洞/重复序位）下本臂以收敛定义为准——
+/// `open_or_init` 重建的按位布局不可信（D4 step 5 自己的推导理由），统一
+/// 推导是该理由的最小完备落实。
+fn converged_meta(
+    old: &Arc<TableMeta>,
+    converged: &[CatalogColumnRow],
+    checks: Vec<StoredCheck>,
+) -> Arc<TableMeta> {
+    let position_of = |name: &str| {
+        converged
+            .iter()
+            .position(|c| c.column_name == name)
+    };
+    let columns: Vec<(String, ColumnType)> = converged
+        .iter()
+        .map(|c| (c.column_name.clone(), c.column_type.clone()))
+        .collect();
+    let not_null: Vec<bool> = converged.iter().map(|c| c.not_null).collect();
+    let defaults: Vec<Option<Value>> = converged.iter().map(|c| c.default_value.clone()).collect();
+    // pk 按列名定位；名字意外缺失（陈旧意图收敛的防御臂，收敛门通过时
+    // 不可达）保持旧序位界内截断，不 panic。
+    let pk_index = position_of(&old.pk_column).unwrap_or_else(|| {
+        old.pk_index.min(columns.len().saturating_sub(1))
+    });
+    // UNIQUE：按列名重算序位，升序重排（与 catalog 行 unique_roots 的
+    // 「升序合格列」序一致）。
+    let mut unique_indexes: Vec<(usize, Arc<IndexManager>)> = old
+        .unique_indexes
+        .iter()
+        .filter_map(|(idx, im)| {
+            let name = old.columns.get(*idx)?.0.clone();
+            let new_idx = position_of(&name)?;
+            Some((new_idx, im.clone()))
+        })
+        .collect();
+    unique_indexes.sort_by_key(|(idx, _)| *idx);
+    // 二级索引：保持创建序，主列与额外列序位按名重算；引用了已不在收敛
+    // 定义中的列的条目剔除（narrowed_meta 同型）。
+    let secondary_indexes: Vec<SecondaryIndexMeta> = old
+        .secondary_indexes
+        .iter()
+        .filter_map(|s| {
+            let column_index = position_of(&old.columns.get(s.column_index)?.0)?;
+            let mut extra_column_indexes = Vec::with_capacity(s.extra_column_indexes.len());
+            for &index in &s.extra_column_indexes {
+                extra_column_indexes.push(position_of(&old.columns.get(index)?.0)?);
+            }
+            Some(SecondaryIndexMeta {
+                name: s.name.clone(),
+                column_index,
+                generation: s.generation,
+                extra_column_indexes,
+                index: s.index.clone(),
+            })
+        })
+        .collect();
+    Arc::new(TableMeta {
+        name: old.name.clone(),
+        columns,
+        not_null,
+        defaults,
+        pk_column: old.pk_column.clone(),
+        pk_index,
+        explicit_primary_key: old.explicit_primary_key,
+        index_manager: old.index_manager.clone(),
+        unique_indexes,
+        secondary_indexes,
+        data_page_head: old.data_page_head,
+        data_page_tail: Mutex::new(*old.data_page_tail.lock().unwrap()),
+        // 迭代 003（D7）：同一张表的活布局版本共享同一状态单元。
+        narrowing: old.narrowing.clone(),
+        // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
+        auto_increment: old.auto_increment,
+        auto_increment_counter: old.auto_increment_counter.clone(),
+        checks,
+    })
+}
+
 /// MS61 Iteration 001（T5-c/D7）：AUTOINCREMENT 计数器状态。计数器不写入
 /// 任何持久结构（D7）——重启后从已提交表内容惰性推导（首次分配/推进时）。
 #[derive(Debug, Clone, Copy)]
@@ -844,6 +933,10 @@ pub struct CommittedNarrowing {
     /// ——发布时经 `update_table_checks` 写入目录约束节（清单未变化时与
     /// 目录相等，调用门不触发写）。
     pub surviving_checks: Vec<StoredCheck>,
+    /// fix-batch-call-arg-and-drop-rewrite Iter001（D2/D4）：被删列的完整
+    /// 目录定义（含原始序位）——登记携带列名，发布按名改写（与 WAL V2
+    /// 意图同源：`PendingColumnDrop.removed_column`）。
+    pub dropped_column: CatalogColumnRow,
 }
 
 impl TableManager {
@@ -1957,11 +2050,15 @@ impl TableManager {
         // 的 DROP）不写——WAL 字节面与现状逐字节一致（S13）。
         if let Some(wal) = &wal {
             let checks_changed = surviving_checks.len() != old.checks.len();
-            wal.append(crate::wal::WalRecord::ColumnNarrowing {
+            // fix-batch-call-arg-and-drop-rewrite Iter001（D3）：意图写入改发
+            // V2（0x0E）——载荷携带被删列名，恢复期按名发布；0x0A 写入点
+            // 退役（既有记录仍由 v1 fallback 臂承载）。
+            wal.append(crate::wal::WalRecord::ColumnNarrowingV2 {
                 tx_id,
                 table_name: old.name.clone(),
                 removed_column_index: removed as u32,
                 new_column_count,
+                dropped_column_name: removed_column.column_name.clone(),
                 surviving_checks: if checks_changed {
                     Some(surviving_checks.to_vec())
                 } else {
@@ -2011,9 +2108,16 @@ impl TableManager {
             }
         };
         if install {
+            // 按名入口（fix-batch-call-arg-and-drop-rewrite Iter001）：语句
+            // 提交点的目录是干净状态，按名删除与按位删除同效；携带名使任何
+            // 意外部分态重入同样收敛。
             if self
                 .catalog
-                .rewrite_column_rows_drop(&pending.table, pending.removed_column.column_index)
+                .rewrite_column_rows_drop(
+                    &pending.table,
+                    pending.removed_column.column_index,
+                    Some(&pending.removed_column.column_name),
+                )
                 .await
                 .is_err()
             {
@@ -2073,14 +2177,22 @@ impl TableManager {
     /// change 2026-10-25-ms37-defect-ledger-closure
     /// Iteration 006 / Cycle 000（T6）：**幂等**的窄化发布入口。
     ///
-    /// 判据 = `__tables` 行广告的 `column_count`（列数的**唯一权威**）：已等于
-    /// `new_column_count` ⇒ **直接返回成功且不改任何页**。判据必须在改写列行
-    /// **之前**——`rewrite_column_rows_drop` **非幂等**（第二次执行会删错行），
-    /// 幂等性由**本调用方**保证，不改它本身。
+    /// fix-batch-call-arg-and-drop-rewrite Iter001（D4 决策序落实）：
     ///
-    /// 否则执行「改写列行 → 下调列数 → 切换内存活布局」。重复调用得到**相同
-    /// 结果**：正常路径发布一次 + 恢复期再发布一次 ⇒ 目录列数与列定义与只发布
-    /// 一次**相同**。
+    /// ① 列数相等门——`__tables` 行广告的 `column_count`（列数的**唯一权威**）
+    ///   已等于 `new_column_count` ⇒ 直接返回成功且不改任何页（S2.4 早退）。
+    /// ② 按名幂等改写——`rewrite_column_rows_drop` 携带被删列名（V2 意图），
+    ///   对任意部分中间态收敛；`dropped_column_name == None`（v1 历史意图）
+    ///   由改写本体的 fallback 臂承载。
+    /// ③ **收敛门**——改写返回的幸存列行数 ≠ 目标列数 ⇒ 直接 `Ok(())`：不下调
+    ///   列数、不动约束节、不换活布局、不触 `get_table`（陈旧意图 × 目录已
+    ///   前进 / × 整表 DROP 两形态在此收敛——ISS62/ISS63）。判数以改写返回值
+    ///   为准，不二次扫描。
+    /// ④–⑥ 约束节更新（MS63 D13，先于列数刷盘）→ 列数下调刷盘 → 活布局
+    ///   **从收敛列定义推导**（方案选择：不按 design D4 step 5 字面的
+    ///   「本次是否删行」二分——通道 B 的部分态下按位推导会从含洞/重复序位
+    ///   的布局得错误布局；干净态下推导结果与 `narrowed_meta` 逐字段一致，
+    ///   既有恢复回归可观察行为不变）。
     ///
     /// 在途窄化状态的**清除**由令牌持有者完成（见 [`NarrowingGuard`]）——本入口
     /// 不持有令牌，不代为清除。
@@ -2094,19 +2206,25 @@ impl TableManager {
         removed_column_index: u32,
         new_column_count: u32,
         surviving_checks: Option<&[StoredCheck]>,
+        dropped_column_name: Option<&str>,
     ) -> Result<()> {
-        // 幂等判据：目录行广告的列数。
+        // ① 幂等判据：目录行广告的列数。
         let current_count = self.catalog_column_count(table).await?;
         if current_count == Some(new_column_count) {
             // 已发布 ⇒ 不改任何页。
             return Ok(());
         }
-        // 未发布 ⇒ 改写列行 → 约束节更新（MS63 D13，先于列数刷盘）→ 下调列数
-        //（ADD COLUMN 的提交点顺序：列定义先、广告列数后；列数刷盘提交点把
-        // 约束节页一并发布——单发布点纪律不变）。
-        self.catalog
-            .rewrite_column_rows_drop(table, removed_column_index)
+        // ② 按名幂等改写（收敛列定义随改写返回）。
+        let converged = self
+            .catalog
+            .rewrite_column_rows_drop(table, removed_column_index, dropped_column_name)
             .await?;
+        // ③ 收敛门：幸存列行数 ≠ 目标列数 ⇒ 目录已前进或表已消失——不改写、
+        // 不降列数、不触 `get_table`（陈旧意图收敛）。
+        if converged.len() as u32 != new_column_count {
+            return Ok(());
+        }
+        // ④ 约束节更新（MS63 D13，先于列数刷盘）。
         if let Some(surviving) = surviving_checks {
             let current = self.catalog_table_checks(table).await?;
             if current != surviving {
@@ -2115,16 +2233,17 @@ impl TableManager {
                     .await?;
             }
         }
+        // ⑤ 列数下调 + 刷盘（ADD COLUMN 的提交点顺序：列定义先、广告列数后）。
         self.catalog
             .publish_narrowed_table_row(table, removed_column_index, new_column_count)
             .await?;
-        // 活布局切换：目录已广告窄化布局 ⇒ 读者按窄化后的列定义解码。布局
-        // 清单取意图携带值（Some）；未携带（None）继承旧清单。
+        // ⑥ 活布局切换：一律从收敛列定义推导（身份资源从既有 meta 携带）。
+        // 布局清单取意图携带值（Some）；未携带（None）继承旧清单。
         let old = self.get_table(table).await?;
         let layout_checks = surviving_checks
             .map(|checks| checks.to_vec())
             .unwrap_or_else(|| old.checks.clone());
-        let new_meta = narrowed_meta(&old, removed_column_index as usize, layout_checks);
+        let new_meta = converged_meta(&old, &converged, layout_checks);
         self.tables
             .write()
             .await
@@ -2168,6 +2287,9 @@ impl TableManager {
                 // MS63 Iter003（D13）：存活清单取窄化布局携带的清单——与
                 // WAL 意图记录同源。
                 surviving_checks: pending.narrowed_layout.checks.clone(),
+                // fix-batch-call-arg-and-drop-rewrite Iter001（D2/D4）：被删
+                // 列定义与 WAL V2 意图同源（语句期读得的目录定义）。
+                dropped_column: pending.removed_column.clone(),
             },
         );
     }
@@ -2200,6 +2322,9 @@ impl TableManager {
                 // MS63 Iter003（D13）：登记携带的存活清单——清单未变化时与
                 // 目录相等，调用门不触发写。
                 Some(&intent.surviving_checks),
+                // fix-batch-call-arg-and-drop-rewrite Iter001（D2/D4）：登记
+                // 携带被删列名——发布按名改写。
+                Some(&intent.dropped_column.column_name),
             )
             .await?;
             self.forget_committed_narrowing(&intent.table);
