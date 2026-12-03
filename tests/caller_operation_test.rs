@@ -56,6 +56,13 @@ fn write_two_args_handler(table: &'static str) -> OperationHandler {
     })
 }
 
+/// 写行 handler：把单个实参写进 `table` 单列。
+fn write_one_arg_handler(table: &'static str) -> OperationHandler {
+    Arc::new(move |ctx: OperationContext, args: Vec<Value>| {
+        Box::pin(async move { ctx.write_row(table, vec![args[0].clone()]).await })
+    })
+}
+
 /// 运行 rtsql 二进制并等待退出（tests/cli_test.rs `run_cli` 先例形态）。
 fn run_cli(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rtsql"))
@@ -232,6 +239,95 @@ async fn placeholder_arguments_flow_through_param_channel() {
     assert_eq!(
         rows(&db, "SELECT id, v FROM t").await,
         vec![vec![Value::Int(3), Value::String("p".to_string())]]
+    );
+}
+
+/// R1/S1.1、S1.2（ISS60）：负数字面量实参计划期折叠——sqlparser 不折叠前缀
+/// 负号，`CALL op(-1)` / `CALL op(-1.5)` 须由 build_call 折叠后直传 handler
+/// （`Value::Int(-1)` / `Value::Float(-1.5)`），语句成功落行。
+#[tokio::test]
+async fn negative_literal_arguments_fold_and_reach_handler() {
+    let db = Database::open_in_memory().await.unwrap();
+    ok(&db, "CREATE TABLE ti (v INT)").await;
+    ok(&db, "CREATE TABLE tf (v FLOAT)").await;
+    db.register_operation("neg_int", 1, write_one_arg_handler("ti"))
+        .expect("register");
+    db.register_operation("neg_float", 1, write_one_arg_handler("tf"))
+        .expect("register");
+    match db.execute_sql("CALL neg_int(-1)").await {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 1, "one write_row = one row"),
+        other => panic!("CALL neg_int(-1) must succeed, got {other:?}"),
+    }
+    assert_eq!(
+        rows(&db, "SELECT v FROM ti").await,
+        vec![vec![Value::Int(-1)]],
+        "handler must receive Value::Int(-1)"
+    );
+    match db.execute_sql("CALL neg_float(-1.5)").await {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 1, "one write_row = one row"),
+        other => panic!("CALL neg_float(-1.5) must succeed, got {other:?}"),
+    }
+    assert_eq!(
+        rows(&db, "SELECT v FROM tf").await,
+        vec![vec![Value::Float(-1.5)]],
+        "handler must receive Value::Float(-1.5)"
+    );
+}
+
+/// R1/S1.3–S1.5：负号边界拒绝面——非数值操作数（`-'a'`）、占位符操作数
+/// （`-?`，walker 编号后形态仍在计划拒绝臂；入口参数个数校验（MS31）先于
+/// 计划期拒绝，故经参数通道按数供给）、一元加（`+1`）维持 0A000
+/// `CALL ARGUMENT`（折叠白名单只收 Minus×数值字面量），拒绝零副作用。
+#[tokio::test]
+async fn negative_unary_boundary_forms_stay_rejected_0a000() {
+    let db = Database::open_in_memory().await.unwrap();
+    ok(&db, "CREATE TABLE t (id INT PRIMARY KEY)").await;
+    db.register_operation("op", 1, write_two_args_handler("t"))
+        .expect("register");
+    for sql in ["CALL op(-'a')", "CALL op(+1)"] {
+        let message = expect_sqlstate(db.execute_sql(sql).await.unwrap_err(), "0A000");
+        assert!(
+            message.to_lowercase().contains("argument"),
+            "must name the capability: {message}"
+        );
+    }
+    // `-?`：walker 已对 UnaryOp 内层占位符编号计数，入口按数供给参数后，
+    // 形态拒绝仍在计划臂（0A000，参数不被消费）。
+    let message = expect_sqlstate(
+        db.execute_with_params("CALL op(-?)", &[Value::Int(1)])
+            .await
+            .unwrap_err(),
+        "0A000",
+    );
+    assert!(
+        message.to_lowercase().contains("argument"),
+        "must name the capability: {message}"
+    );
+    // 拒绝零副作用：t 仍为空。
+    assert_eq!(
+        rows(&db, "SELECT id FROM t").await,
+        Vec::<Vec<Value>>::new()
+    );
+}
+
+/// R1/S1.7：折叠与占位符槽位并存——`CALL add_row(-1, ?)` 同句混用，编号
+/// walker 计数不受折叠影响，handler 收到 `[Int(-1), Int(3)]`。
+#[tokio::test]
+async fn folded_negative_literal_coexists_with_placeholder_slot() {
+    let db = Database::open_in_memory().await.unwrap();
+    ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
+    db.register_operation("add_row", 2, write_two_args_handler("t"))
+        .expect("register");
+    match db
+        .execute_with_params("CALL add_row(-1, ?)", &[Value::Int(3)])
+        .await
+    {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 1),
+        other => panic!("parameterized CALL with folded literal must run, got {other:?}"),
+    }
+    assert_eq!(
+        rows(&db, "SELECT id, v FROM t").await,
+        vec![vec![Value::Int(-1), Value::Int(3)]]
     );
 }
 

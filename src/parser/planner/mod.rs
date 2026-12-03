@@ -716,6 +716,10 @@ impl PlanBuilder {
     ///   `value_from_sqlparser`。列引用 / 子查询 / 命名参 / wildcard 等
     ///   其余形态 → `UnsupportedStatement` 能力名点名 0A000（`reject_attached_write`
     ///   同型先例）。
+    /// - 前缀负号：sqlparser 不折叠，`UnaryOp{Minus, 数值字面量}` 在此
+    ///   计划期折叠取负直传（ISS60，与 `build_expression` /
+    ///   `extract_insert_values` 的 Minus 折叠先例同构）；其余 `UnaryOp`
+    ///   形态（非数值 / 占位符操作数、Plus）维持 0A000 拒绝。
     fn build_call(&mut self, function: &Function) -> Result<PhysicalPlan, PlanError> {
         let name = crate::parser::ast::object_name_to_table_name(&function.name);
         let arity = self.operations.get(&name).copied().ok_or_else(|| {
@@ -756,6 +760,31 @@ impl PlanBuilder {
                     args.push(Value::Null);
                 }
                 Expr::Value(value) => args.push(value_from_sqlparser(value)?),
+                // ISS60：前缀负号不折叠进 AST，数值字面量在此计划期折叠取负
+                // 直传（与 build_expression / extract_insert_values 的
+                // UnaryOp::Minus 折叠先例同构）；先 i64 后 f64 与
+                // `value_from_sqlparser` 同序，取负在数值域完成。其余
+                // UnaryOp 形态维持下方 CALL ARGUMENT 拒绝。
+                Expr::UnaryOp {
+                    op: sqlparser::ast::UnaryOperator::Minus,
+                    expr: inner,
+                } => {
+                    match inner.as_ref() {
+                        Expr::Value(SqlValue::Number(n, _)) => {
+                            if let Ok(num) = n.parse::<i64>() {
+                                args.push(Value::Int(-num));
+                            } else if let Ok(num) = n.parse::<f64>() {
+                                args.push(Value::Float(-num));
+                            } else {
+                                return Err(PlanError::ParseError(format!("Invalid number: {n}")));
+                            }
+                        }
+                        _ => return Err(PlanError::UnsupportedStatement(
+                            "CALL ARGUMENT (only literal values and placeholders are supported)"
+                                .into(),
+                        )),
+                    }
+                }
                 _ => {
                     return Err(PlanError::UnsupportedStatement(
                         "CALL ARGUMENT (only literal values and placeholders are supported)".into(),

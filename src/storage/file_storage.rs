@@ -3,7 +3,7 @@ use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 #[cfg(not(feature = "io-uring"))]
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -55,6 +55,10 @@ fn header_rejection(err: HeaderError, path: &Path) -> StorageError {
 
 pub struct FileStorage {
     file: Arc<std::fs::File>,
+    /// fix-batch-call-arg-and-drop-rewrite Iter001（T3，R3）：自身打开路径
+    /// ——路径限定的写序注入（`data_page_write_failpoint`）的消费键。打开期
+    /// 定格，不携带任何运行身份。
+    path: PathBuf,
     /// 逻辑页大小（恒 4096，加密不改变页格式）
     page_size: usize,
     /// 单页磁盘记录长度：明文库 = page_size，加密库 = 4124
@@ -276,6 +280,7 @@ impl FileStorage {
 
             Ok(Self {
                 file: Arc::new(file),
+                path: path.to_path_buf(),
                 page_size,
                 record_size,
                 header_salt,
@@ -371,6 +376,7 @@ impl FileStorage {
 
             Ok(Self {
                 file: Arc::new(file),
+                path: path.to_path_buf(),
                 page_size: Page::PAGE_SIZE,
                 record_size,
                 header_salt,
@@ -466,6 +472,7 @@ impl FileStorage {
 
         Ok(Self {
             file: Arc::new(file),
+            path: path.to_path_buf(),
             page_size,
             record_size,
             header_salt,
@@ -1194,6 +1201,14 @@ impl AsyncStorage for FileStorage {
                 "injected io failure (write_page)",
             )));
         }
+        // fix-batch-call-arg-and-drop-rewrite Iter001（T3，R3）：路径限定的
+        // 第 N 次写序注入——同样在任何字节落盘之前失败，一次消费自清除。
+        if super::data_page_write_failpoint::consume_data_page_write_failpoint(&self.path) {
+            self.mark_write_failed(page_id);
+            return Err(StorageError::Io(std::io::Error::other(
+                super::data_page_write_failpoint::INJECTED_DATA_PAGE_WRITE_MARKER,
+            )));
+        }
         let file = self.file.clone();
         let record_size = self.record_size;
         let data = page.data.clone();
@@ -1253,6 +1268,17 @@ impl AsyncStorage for FileStorage {
             }
             return Err(StorageError::Io(std::io::Error::other(
                 "injected io failure (write_page)",
+            )));
+        }
+        // fix-batch-call-arg-and-drop-rewrite Iter001（T3，R3）：写序注入的
+        // run 消费点——一次 run 调用计 1，失败时整段失败、脏位按既有
+        // `flush_claimed` 段纪律交还（不引入部分段成功语义）。
+        if super::data_page_write_failpoint::consume_data_page_write_failpoint(&self.path) {
+            for page in &pages {
+                self.mark_write_failed(page.id);
+            }
+            return Err(StorageError::Io(std::io::Error::other(
+                super::data_page_write_failpoint::INJECTED_DATA_PAGE_WRITE_MARKER,
             )));
         }
 

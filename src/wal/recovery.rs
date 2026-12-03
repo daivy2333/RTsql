@@ -859,6 +859,13 @@ impl RecoveryManager {
                 WalRecord::ColumnNarrowing { .. } => {
                     narrowing_intents.push(record);
                 }
+                // fix-batch-call-arg-and-drop-rewrite Iter001（D3）：V2 意图
+                // 的**显式**收集臂——分类 match 有 `_ => {}` 兜底，漏加此臂
+                // 会静默丢意图且编译不报错；W3b 的 RED→GREEN 即本臂的功能
+                // 见证（无臂时重跑永不发生，损坏现场消失为假收敛）。
+                WalRecord::ColumnNarrowingV2 { .. } => {
+                    narrowing_intents.push(record);
+                }
                 WalRecord::GroupPrepare {
                     tx_id,
                     group_id,
@@ -945,16 +952,35 @@ impl RecoveryManager {
         //
         // 本阶段是**新增的前置阶段**——既有阶段序（W1 → 重放 → W4 → W3）不变。
         for record in &narrowing_intents {
-            let WalRecord::ColumnNarrowing {
-                tx_id,
-                table_name,
-                removed_column_index,
-                new_column_count,
-                surviving_checks,
-            } = record
-            else {
-                continue;
-            };
+            // fix-batch-call-arg-and-drop-rewrite Iter001（D3）：Step 1.5
+            // **双变体**——V2（0x0E）携带被删列名，名义发布；V1（0x0A）
+            // 无名，`None` 交由改写本体的 v1 fallback 臂（D5）。
+            let (tx_id, table_name, removed_column_index, new_column_count, surviving_checks, dropped_column_name) =
+                match record {
+                    WalRecord::ColumnNarrowingV2 {
+                        tx_id,
+                        table_name,
+                        removed_column_index,
+                        new_column_count,
+                        dropped_column_name,
+                        surviving_checks,
+                    } => (
+                        tx_id,
+                        table_name,
+                        removed_column_index,
+                        new_column_count,
+                        surviving_checks,
+                        Some(dropped_column_name.as_str()),
+                    ),
+                    WalRecord::ColumnNarrowing {
+                        tx_id,
+                        table_name,
+                        removed_column_index,
+                        new_column_count,
+                        surviving_checks,
+                    } => (tx_id, table_name, removed_column_index, new_column_count, surviving_checks, None),
+                    _ => continue,
+                };
             if !committed_tx_ids.contains(tx_id) {
                 continue;
             }
@@ -967,6 +993,7 @@ impl RecoveryManager {
                     *removed_column_index,
                     *new_column_count,
                     surviving_checks.as_deref(),
+                    dropped_column_name,
                 )
                 .await
                 .map_err(|e| {

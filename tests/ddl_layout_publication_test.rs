@@ -41,7 +41,11 @@ use rtsql::storage::add_column_count_flush_window::{
 use rtsql::storage::add_column_narrowing_wait::{
     arm_add_column_narrowing_wait, disarm_add_column_narrowing_wait, AddColumnNarrowingWaitGate,
 };
-use rtsql::storage::IoFailPoint;
+use rtsql::storage::data_page_write_failpoint::arm_data_page_write_failpoint;
+use rtsql::storage::integrity::{check_integrity, FindingSeverity};
+use rtsql::storage::page_format::{Slot, SlottedPageRef};
+use rtsql::storage::{IoFailPoint, Page, PageId, TABLES_PAGE_ID};
+use rtsql::wal::WalRecord;
 use serde_json::json;
 use std::future::Future;
 use std::path::PathBuf;
@@ -1001,4 +1005,461 @@ async fn add_column_waits_out_inflight_narrowing_and_reopen_matches() {
         sort_rows_by_id(restored.rows),
         "in-process rows and reopened rows must match"
     );
+}
+
+// ---------------------------------------------------------------------------
+// fix-batch-call-arg-and-drop-rewrite Iter001（T4，ISS61）：DROP COLUMN 目录
+// 发布重跑幂等收敛 + ISS62/ISS63 防呆 RED + v1 兼容锚。
+//
+// W3b 用新注入点 `arm_data_page_write_failpoint`（第 N 次数据页写失败）确定性
+// 构造「先落盘后失败」窗；W2 用既有一次性 `IoFailPoint::DataWrite` 落在约束节
+// append 的分配页写零；ISS63 用既有 `IoFailPoint::WalFsync` 夹具形态到达
+// checkpoint「刷脏完成、fsync 未完成」窗（该窗自身是 proposal 明确不做项，
+// 这里只作到达 ISS63 前置态的测试工具）。全部断言目标行为——实现前为 RED。
+// ---------------------------------------------------------------------------
+
+/// W3b 布防阈值：第 N 次数据页写失败（固定夹具下的实测常量，钉住程序见
+/// Act Response——从 1 起逐次上调实跑取「重开重跑产生损坏」的确定 N）。
+const W3B_FAIL_ON_WRITE: u32 = 2;
+
+/// W2 会话 1 灌 `__tables` 链的填充表数（固定夹具下的实测常量，同 N 纪律
+/// 钉住：含牺牲表槽位回吐后的页 0 算术，88 张溢出换页、87 张时尾页剩余
+/// 落进 [0,64) 窗口——夹具锚显式校验）。t 的更新副本所需由长 PK 名抬高到
+/// ~70 字节。
+const W2_FILLER_TABLES: usize = 87;
+
+/// W2 夹具表的长 PK 列名——抬高 t 行（含约束节更新副本）的序列化长度，
+/// 使「填充行步长 < t 副本所需」成立：链尾页剩余空间 < 36 < t 副本所需
+/// ⇒ 约束节 append 必走「分配新页 + 写零」。
+const W2_PK: &str = "primary_key_column_with_long_name";
+
+/// `check_integrity` error 级发现为零。
+async fn assert_integrity_clean(db: &Database, where_: &str) {
+    let report = check_integrity(&db.buffer_pool, &db.table_manager)
+        .await
+        .expect("check_integrity must complete");
+    assert_eq!(
+        report.error_count(),
+        0,
+        "{where_}: integrity must be clean, got {:?}",
+        report
+            .findings
+            .iter()
+            .filter(|f| f.severity == FindingSeverity::Error)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// W3b/ISS62 共用的提交态现场：`t(id INT PRIMARY KEY, v INT, w INT UNIQUE)`
+/// + 30 行（v = id*2、w = id*10），close 让行落盘、WAL 截断。30 行沿用本
+/// 文件夹具约定——数据面改写全程留在同一数据页内。
+async fn unique_table_committed(dir: &TempDir) {
+    let db = Database::open(&db_path(dir)).await.unwrap();
+    db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT UNIQUE)")
+        .await
+        .unwrap();
+    for id in 1..=SOURCE_ROWS {
+        db.execute_sql(&format!(
+            "INSERT INTO t VALUES ({id}, {}, {})",
+            id * 2,
+            id * 10
+        ))
+        .await
+        .unwrap();
+    }
+    db.close().await.unwrap();
+    drop(db);
+}
+
+/// W3b 目标终态：目录 [id, w] count 2、30 行 [id, id*10]、幸存 UNIQUE 仍
+/// 强制、integrity 无 error。
+async fn assert_w3b_converged(db: &Database, where_: &str) {
+    let shape = catalog_shape(db, "t").await;
+    assert_eq!(
+        shape.column_count, 2,
+        "{where_}: the catalog column count must converge to the narrowed count, got {shape:?}"
+    );
+    assert_eq!(
+        shape.columns,
+        vec!["id".to_string(), "w".to_string()],
+        "{where_}: the catalog columns must converge to [id, w], got {shape:?}"
+    );
+    let rows = sort_rows_by_id(read_rows(db, "t").await);
+    assert_eq!(
+        rows.len(),
+        SOURCE_ROWS as usize,
+        "{where_}: the rerun must not lose rows, got {rows:?}"
+    );
+    for (idx, row) in rows.iter().enumerate() {
+        let id = idx as i64 + 1;
+        assert_eq!(
+            row,
+            &vec![json!(id), json!(id * 10)],
+            "{where_}: row {idx} must be [id, w] with its committed values, got {row:?}"
+        );
+    }
+    // 幸存 UNIQUE 仍强制：重复 w 值拒绝（零副作用——行集不变）。
+    match to_response(db.execute_sql("INSERT INTO t VALUES (999, 100)").await) {
+        Response::Error { message, .. } => {
+            assert!(
+                message.contains("Duplicate key"),
+                "{where_}: the surviving UNIQUE on w must keep enforcing, got: {message}"
+            );
+        }
+        other => panic!(
+            "{where_}: a duplicate w value must be rejected after convergence, got {other:?}"
+        ),
+    }
+    assert_integrity_clean(db, where_).await;
+}
+
+/// `__tables` 链尾页与其剩余空闲字节（W2 夹具锚：尾页须放不下任何新目录行，
+/// 约束节更新的变长副本才必走「分配新页 + 写零」路径）。
+async fn tables_chain_tail_free(db: &Database) -> (u64, usize) {
+    let mut current = TABLES_PAGE_ID as u64;
+    loop {
+        let next = db
+            .buffer_pool
+            .with_page_data(PageId(current), |data| {
+                Ok(SlottedPageRef::new(data).header().next_page_id)
+            })
+            .await
+            .unwrap();
+        if next == 0 {
+            let free = db
+                .buffer_pool
+                .with_page_data(PageId(current), |data| {
+                    let slotted = SlottedPageRef::new(data);
+                    let header = slotted.header();
+                    Ok(
+                        Page::PAGE_SIZE
+                            - header.slot_count as usize * Slot::SIZE
+                            - header.free_space_offset as usize,
+                    )
+                })
+                .await
+                .unwrap();
+            return (current, free);
+        }
+        current = next as u64;
+    }
+}
+
+/// S2.2（W3b）：第 N 次数据页写失败把 DROP COLUMN 的安装刷盘打断（语句仍
+/// 成功，S2.9 keep_narrowing）→ 崩溃 → 重开重跑必须收敛目标终态。
+#[tokio::test]
+async fn w3b_nth_write_failure_rerun_converges_to_target_state() {
+    let dir = TempDir::new().unwrap();
+    unique_table_committed(&dir).await;
+
+    // 会话 2：布防第 N 次写失败 → DROP 中途失败（语句成功返回）→ 崩溃。
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    arm_data_page_write_failpoint(&db_path(&dir), W3B_FAIL_ON_WRITE);
+    db.execute_sql("ALTER TABLE t DROP COLUMN v")
+        .await
+        .expect("the DROP must return success under keep_narrowing semantics");
+    crash(db).await;
+
+    // 会话 3：重开 = Step 1.5 重跑（现状 RED：损坏/开库失败；GREEN：收敛）。
+    let db = Database::open(&db_path(&dir))
+        .await
+        .expect("the reopen after the rerun must succeed");
+    assert_w3b_converged(&db, "session 3 (after the rerun)").await;
+    db.close().await.unwrap();
+    drop(db);
+
+    // 会话 4：终态持久，且布局可写（不同 w 值插入成功）。
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    assert_w3b_converged(&db, "session 4 (terminal state)").await;
+    db.execute_sql("INSERT INTO t VALUES (1000, 9999)")
+        .await
+        .expect("a distinct-value insert must succeed on the converged layout");
+    db.close().await.unwrap();
+}
+
+/// S2.3（W2）：CHECK 表的约束节更新走变长 append——链尾页满时
+/// `allocate_page` 弹出**空闲页**并经 `write_page` 写零（新页路径只
+/// `set_len` 不写；空闲页来自牺牲表 DROP 后的重开重建自由列表）——一次性
+/// `DataWrite` 确定性落在此处 → 语句成功（keep_narrowing，目录表行未前进）
+/// → checkpoint 通道 A 重跑必须收敛（约束节、列行、列数一致，integrity
+/// clean）。现状 RED：重跑按序号盲删平移列 ⇒ 重开时 UNIQUE 根数与合格列数
+/// 失配整库拒开。
+#[tokio::test]
+async fn w2_constraint_section_alloc_failure_converges_via_checkpoint_rerun() {
+    let dir = TempDir::new().unwrap();
+    // 会话 1：CHECK 表（约束引用被删列 ⇒ 存活清单变化）+ 短名填充表灌满
+    // `__tables` 链尾页（87 张，实测钉住）+ 牺牲表 DROP（供给空闲页）。
+    {
+        let db = Database::open(&db_path(&dir)).await.unwrap();
+        db.execute_sql(&format!(
+            "CREATE TABLE t ({W2_PK} INT PRIMARY KEY, v INT, w INT UNIQUE, \
+             CONSTRAINT t_v_check CHECK (v > 0))",
+        ))
+        .await
+        .unwrap();
+        for id in 1..=SOURCE_ROWS {
+            db.execute_sql(&format!(
+                "INSERT INTO t VALUES ({id}, {}, {})",
+                id * 2,
+                id * 10
+            ))
+            .await
+            .unwrap();
+        }
+        for i in 0..W2_FILLER_TABLES {
+            db.execute_sql(&format!("CREATE TABLE f{i} (id INT PRIMARY KEY)"))
+                .await
+                .unwrap();
+        }
+        // 牺牲表：建、插一行、DROP——随本次 close 的 checkpoint 持久化删除。
+        // 自由列表不持久（MS07-T02）：其数据/树页在会话 2 重开时由重建归入
+        // 空闲页。`allocate_page` 只有**空闲页复用**路径经 `write_page` 写零
+        //（新页路径只 `set_len` 扩展）——约束节 append 弹出空闲页的写零正是
+        // 一次性 DataWrite 的落点。
+        db.execute_sql("CREATE TABLE sacrificial (id INT PRIMARY KEY, payload TEXT)")
+            .await
+            .unwrap();
+        db.execute_sql("INSERT INTO sacrificial VALUES (1, 'pad')")
+            .await
+            .unwrap();
+        db.execute_sql("DROP TABLE sacrificial")
+            .await
+            .unwrap();
+        // 夹具锚：链尾页剩余放不下任何目录行副本（t 的约束节更新副本所需
+        // 由长 PK 名抬高到 ~70 字节 > 尾页剩余 < 45 字节 ⇒ append 必分配页）。
+        let (tail_page, free) = tables_chain_tail_free(&db).await;
+        assert!(
+            free < 64,
+            "the fixture must leave the __tables tail page {tail_page} unable to take \
+             another catalog row copy (free = {free} bytes)"
+        );
+        db.close().await.unwrap();
+    }
+
+    // 会话 2：一次性 DataWrite 落在约束节 append 的分配页写零 → 语句成功；
+    // checkpoint 通道 A 重跑。
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    db.arm_io_failure(IoFailPoint::DataWrite);
+    db.execute_sql("ALTER TABLE t DROP COLUMN v")
+        .await
+        .expect("the DROP must return success when the constraint-section write fails");
+    db.checkpoint()
+        .await
+        .expect("the checkpoint rerun must succeed (GREEN: converged; RED: corrupt success)");
+    crash(db).await;
+
+    // 会话 3：重开断言收敛——列行、列数、约束节一致，无陈旧约束砖化。
+    let db = Database::open(&db_path(&dir))
+        .await
+        .expect("the reopen after the checkpoint rerun must succeed");
+    let shape = catalog_shape(&db, "t").await;
+    assert_eq!(
+        shape.column_count, 2,
+        "the rerun must converge the column count, got {shape:?}"
+    );
+    assert_eq!(
+        shape.columns,
+        vec![W2_PK.to_string(), "w".to_string()],
+        "the rerun must converge the column rows to [pk, w], got {shape:?}"
+    );
+    let table_row = db
+        .table_manager
+        .catalog()
+        .scan_tables()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.table_name == "t")
+        .expect("the table must have a catalog row");
+    assert!(
+        table_row.checks.is_empty(),
+        "the dropped check must be gone from the catalog checks, got {:?}",
+        table_row.checks
+    );
+    let rows = sort_rows_by_id(read_rows(&db, "t").await);
+    assert_eq!(rows.len(), SOURCE_ROWS as usize, "rows must survive, got {rows:?}");
+    for (idx, row) in rows.iter().enumerate() {
+        let id = idx as i64 + 1;
+        assert_eq!(
+            row,
+            &vec![json!(id), json!(id * 10)],
+            "row {idx} must keep its committed values, got {row:?}"
+        );
+    }
+    // 无陈旧约束砖化：合法写入照常成功（陈旧 t_v_check 若驻留，此写入计划期
+    // 42703 失败）。
+    db.execute_sql("INSERT INTO t VALUES (500, 5000)")
+        .await
+        .expect("a legal insert must succeed (no stale check bricking)");
+    assert_integrity_clean(&db, "session 3 (after the checkpoint rerun)").await;
+    db.close().await.unwrap();
+}
+
+/// S2.7（ISS62 形态）：陈旧意图 × 目录已前进（发布后再 ADD COLUMN、无
+/// checkpoint 崩溃）——重放不得改写、不得降列数，目录保持 [id, w, x]
+/// count 3。现状 RED：按序号重放删掉序位 1 的 w、把 count 错调到 2。
+#[tokio::test]
+async fn stale_intent_after_catalog_advance_keeps_published_columns() {
+    let dir = TempDir::new().unwrap();
+    unique_table_committed(&dir).await;
+
+    // 会话 2：DROP v 完整发布 → ADD x（提交点刷盘持久）→ 无 checkpoint 崩溃
+    //（v1/v2 意图仍在 WAL）。
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    db.execute_sql("ALTER TABLE t DROP COLUMN v")
+        .await
+        .expect("the published DROP must succeed");
+    db.execute_sql("ALTER TABLE t ADD COLUMN x INT")
+        .await
+        .expect("the ADD COLUMN must succeed");
+    crash(db).await;
+
+    // 会话 3：陈旧意图重放不得覆盖已前进的目录。
+    let db = Database::open(&db_path(&dir))
+        .await
+        .expect("the reopen must succeed");
+    let shape = catalog_shape(&db, "t").await;
+    assert_eq!(
+        shape.column_count, 3,
+        "the stale intent must not lower the advanced column count, got {shape:?}"
+    );
+    assert_eq!(
+        shape.columns,
+        vec!["id".to_string(), "w".to_string(), "x".to_string()],
+        "the stale intent must not delete a published column, got {shape:?}"
+    );
+    let rows = sort_rows_by_id(read_rows(&db, "t").await);
+    assert_eq!(
+        rows.len(),
+        SOURCE_ROWS as usize,
+        "rows must survive the stale-intent replay, got {rows:?}"
+    );
+    for (idx, row) in rows.iter().enumerate() {
+        let id = idx as i64 + 1;
+        assert_eq!(
+            row,
+            &vec![json!(id), json!(id * 10), serde_json::Value::Null],
+            "row {idx} must read as [id, w, x=NULL] after the advance, got {row:?}"
+        );
+    }
+    assert_integrity_clean(&db, "session 3 (after the stale replay)").await;
+    db.close().await.unwrap();
+}
+
+/// S2.7（ISS63 形态）：陈旧意图 × 整表 DROP（经 checkpoint fsync 故障到达
+/// 「脏页已刷、WAL 未截断」前置态）——重开不得被已消失表的意图阻塞。现状
+/// RED：Step 1.5 对已消失表走 `get_table` → `TableNotFound` → `RedoFailed`
+/// 拒开；GREEN：收敛门在触 `get_table` 之前返回，开库成功、表不存在。
+///
+/// 夹具取空表 `t`：DROP COLUMN 的机制见证不需要行；带行形态会把「已删表的
+/// 已提交改写记录的 redo 重放」这一既有独立失败机制引入见证（redo 容忍度
+/// 不在本 change 范围），空表让 RED/GREEN 都精确落在 ISS63 的机理上。
+#[tokio::test]
+async fn stale_intent_over_dropped_table_does_not_block_reopen() {
+    let dir = TempDir::new().unwrap();
+    // 会话 1：空表 t + 对照表 other（close：行落盘、WAL 截断）。
+    {
+        let db = Database::open(&db_path(&dir)).await.unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT UNIQUE)")
+            .await
+            .unwrap();
+        db.execute_sql("CREATE TABLE other (id INT PRIMARY KEY, s TEXT)")
+            .await
+            .unwrap();
+        db.execute_sql("INSERT INTO other VALUES (1, 'keep')")
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+    }
+
+    // 会话 2：DROP v 完整发布 → DROP TABLE t（目录删除只在池内）→ checkpoint
+    // 在 fsync 步失败（脏页含目录删除已刷、WAL 未截断 → 陈旧意图仍在）。
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    db.execute_sql("ALTER TABLE t DROP COLUMN v")
+        .await
+        .expect("the published DROP must succeed");
+    db.execute_sql("DROP TABLE t")
+        .await
+        .expect("the DROP TABLE must succeed");
+    db.arm_io_failure(IoFailPoint::WalFsync);
+    let err = db
+        .checkpoint()
+        .await
+        .expect_err("the fsync fault must fail the checkpoint");
+    assert!(
+        err.to_string().contains("injected io failure (wal fsync)"),
+        "the checkpoint must fail at the injected fsync, got: {err}"
+    );
+    crash(db).await;
+
+    // 会话 3：重开成功、t 不存在、对照表完好、integrity clean。
+    let db = Database::open(&db_path(&dir))
+        .await
+        .expect("the reopen must not be blocked by a stale intent over a dropped table");
+    let names: Vec<String> = db
+        .table_manager
+        .catalog()
+        .scan_tables()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.table_name)
+        .collect();
+    assert!(
+        !names.contains(&"t".to_string()),
+        "the dropped table must stay dropped, got {names:?}"
+    );
+    match to_response(db.execute_sql("SELECT * FROM t").await) {
+        Response::Error { .. } => {}
+        other => panic!("the dropped table must not be queryable, got {other:?}"),
+    }
+    assert_eq!(
+        read_rows(&db, "other").await,
+        vec![vec![json!(1), json!("keep")]],
+        "the untouched table must stay intact"
+    );
+    assert_integrity_clean(&db, "session 3 (after the dropped-table replay)").await;
+    db.close().await.unwrap();
+}
+
+/// S2.8（v1 兼容锚，变更前 GREEN）：真实 DDL 走完窄化（数据面已窄、目录已
+/// 发布）后，直添的 v1（0x0A）陈旧意图帧 + 已提交事务标记（wal/record.rs
+/// 手拼帧先例）随崩溃保留在 WAL——重开必须照常处理 0x0A（目录已收敛 ⇒
+/// 列数门幂等早退，终态不变）。v1 直添形态若不配真实 DDL，WAL 就没有数据
+/// 面记录，磁盘行保持三宽而目录已窄——行读解码错位是夹具残缺，不是重放
+/// 语义；真实 DDL 给出的正是历史 v1 WAL 的实际形状（改写记录 + 0x0A 意图）。
+#[tokio::test]
+async fn v1_intent_replay_publishes_on_clean_catalog() {
+    let dir = TempDir::new().unwrap();
+    unique_table_committed(&dir).await;
+
+    // 会话 2：真实 DDL 完成窄化发布（T4 时点其自身意图即 v1）→ 再直添一条
+    // v1 陈旧意图（tx 取新造的已提交事务标记）→ 崩溃（WAL 未截断）。
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    db.execute_sql("ALTER TABLE t DROP COLUMN v")
+        .await
+        .expect("the real DROP COLUMN must succeed");
+    let wal = db.wal_buffer.as_ref().unwrap();
+    wal.append(WalRecord::CommitTxn {
+        tx_id: 4242,
+        timestamp: 1,
+    })
+    .await;
+    wal.append(WalRecord::ColumnNarrowing {
+        tx_id: 4242,
+        table_name: "t".to_string(),
+        removed_column_index: 1,
+        new_column_count: 2,
+        surviving_checks: None,
+    })
+    .await;
+    crash(db).await;
+
+    // 会话 3：0x0A 帧照常被接受并处理——目录已收敛 ⇒ 重放幂等早退，终态
+    // 不变（T5 后保持 GREEN：v2 写入面 + v1 fallback 并存，0x0A 兼容不回退）。
+    let db = Database::open(&db_path(&dir))
+        .await
+        .expect("the v1 intent replay must handle the legacy frame");
+    assert_w3b_converged(&db, "v1 replay (clean state)").await;
+    db.close().await.unwrap();
 }
