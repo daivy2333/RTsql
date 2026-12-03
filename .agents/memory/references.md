@@ -42,7 +42,7 @@
 
 - **类型**：source-index
 - **路径或 URL**：`src/`（符号与文件对照见速查表）
-- **版本或日期**：2026-11-18（自 project-model M11 迁入）
+- **版本或日期**：2026-12-03（自 project-model M11 迁入；行号锚点按当前源码校准）
 - **用途**：公共 API 与关键符号的文件定位速查；符号语义以源码为准
 - **状态**：active
 
@@ -67,9 +67,9 @@
 | FileStorage.free_pages | src/storage/file_storage.rs | Mutex<Vec<u64>> free-list |
 | Server::new | src/network/server.rs | 创建服务器（addr, db, max_connections） |
 | Server::shutdown_token | src/network/server.rs | 获取 CancellationToken 用于优雅关闭 |
-| TableMeta.data_page_head | src/storage/data/table_manager.rs:56 | 数据页链表头 |
-| SlottedPageHeader.next_page_id | src/storage/page_format/slotted_page.rs:21 | 数据页链表指针 |
-| IndexManager.scan_all | src/storage/btree/index_manager.rs:269 | BTree 全遍历 |
+| TableMeta.data_page_head | src/storage/data/table_manager.rs:534 | 数据页链表头 |
+| SlottedPageHeader.next_page_id | src/storage/page_format/slotted_page.rs:112 | 数据页链表指针 |
+| IndexManager.scan_all | src/storage/btree/index_manager.rs:580 | BTree 全遍历 |
 | PageVisibilityInfo | src/storage/page_visibility.rs | 页面级可见性摘要 |
 | BufferPool::get_visibility | src/storage/buffer_pool.rs | 查询 visibility map |
 | BufferPool::update_visibility_on_insert | src/storage/buffer_pool.rs | INSERT 后更新可见性 |
@@ -81,7 +81,7 @@
 
 - **类型**：source-index
 - **路径或 URL**：`src/`（文件与职责对照见速查表）
-- **版本或日期**：2026-11-18（自 project-model M12 迁入）
+- **版本或日期**：2026-12-03（自 project-model M12 迁入；planner 模块数与 check、binding 同步）
 - **用途**：关键源文件与测试支撑模块的职责定位速查；职责描述以源码为准
 - **状态**：active
 
@@ -99,7 +99,7 @@
 | subquery_eval.rs | src/executor/subquery_eval.rs | SubqueryEvalExecutor |
 | correlated.rs | src/executor/correlated.rs | inject_correlated_values |
 | predicate.rs | src/executor/predicate.rs | Predicate/Expression + ParameterExpression |
-| planner/ | src/parser/planner/ | PlanBuilder 六模块（mod/query/expression/aggregate/subquery/ddl_dml，MS07-T03） |
+| planner/ | src/parser/planner/ | PlanBuilder 八模块（mod/query/expression/aggregate/subquery/ddl_dml/check/binding） |
 | data_page.rs | src/storage/data_page.rs | 数据页读写 + VersionHeader |
 | table_manager.rs | src/storage/data/table_manager.rs | TableMeta（data_page_head/tail） |
 | page_visibility.rs | src/storage/page_visibility.rs | PageVisibilityInfo（页面级 MVCC 摘要） |
@@ -110,7 +110,7 @@
 
 - **类型**：source-index
 - **路径或 URL**：仓库目录布局（对照见速查表）
-- **版本或日期**：2026-11-18（自 project-model M14 迁入）
+- **版本或日期**：2026-12-03（自 project-model M14 迁入；planner 模块数同步为八模块）
 - **用途**：源码、测试与基准的目录定位速查；组织约束见 project-model M21
 - **状态**：active
 
@@ -119,7 +119,7 @@
 | `src/` | 源码 |
 | `src/storage/` | 存储层（buffer_pool、btree、page_format、file_storage、data） |
 | `src/executor/` | 执行器（每个执行器独立文件） |
-| `src/parser/` | 解析与计划层（`planner/` 七模块、ast） |
+| `src/parser/` | 解析与计划层（`planner/` 八模块、ast） |
 | `tests/` | 集成测试 |
 | 各源文件内 `#[cfg(test)]` | 单元测试 |
 | `benches/` | 基准测试（criterion） |
