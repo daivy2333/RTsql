@@ -82,7 +82,7 @@
 - Tasks: T5, T6
 - Depends on: Iteration 000
 - Stable result: UPDATE（含无 WHERE 全表）、INSERT … SELECT、CALL `write_row` 全部执行约束并同错误面；「所有经引擎写路径的写入执行约束」达成。
-- Verification boundary: 默认档——新增用例 + update_expression_test、insert_select_test、full_table_dml_test、group_tx_session_test（CALL 面既有见证）GREEN。
+- Verification boundary: 默认档——新增用例 + update_expression_test、insert_select_test、full_table_dml_test、caller_operation_test、caller_operation_tx_test、single_writer_guard_test、group_tx_session_test（CALL/参与面共享路径，T6 触及 write_row）+ planner_test、lib（T5 触及 build_update/UpdateNode）GREEN。（001 展开时按调查补全枚举；基线 b52871a 同口径全绿 + 000 交付后全绿结论沿用。）
 - Diagnostic boundary: 失败排查范围为 UpdateExecutor 门序、pipeline 两处装配点；不涉及 DDL/持久化（000 已稳定）。
 - Non-goals: ADD COLUMN（002）、渲染与 DROP 连带（003）。
 
