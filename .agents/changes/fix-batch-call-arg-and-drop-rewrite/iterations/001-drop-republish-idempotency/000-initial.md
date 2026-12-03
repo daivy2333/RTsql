@@ -282,4 +282,44 @@ Experience Candidates：None（W3b/W2 构造方法已自文档化固化在测试
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查（完整阅读 Iteration 001 范围 diff `0be2469` → `06c6b12`、逐符号核对最终代码、核对 Act Response 声明与代码一致、沿用 Act 当次实跑验证结论）完成，既有 Acceptance 全部满足；发现均为非阻塞 Minor finding：
+
+1. **七项 Act 偏差逐项独立核实——全部非阻塞**。
+   - 偏差 1（W3b N=2 钉住）：计划授权程序内执行；落点写（第 1 次 = 连续段 `write_page_run([1..4])`、第 2 次 = 页 0 经 `flush_pages` 单页调用最后落盘）与 `flush_commit_point`（`flush_all_except(提交页)` → `flush_pages(提交页)`）及页号刷盘序事实一致；N=1 自愈 / N=3 跨会话驻留触发的边界探针记录完整且与布防静态表语义自洽。计划内授权执行，非偏差。
+   - 偏差 2（W2 夹具补牺牲表）：**Plan 遗漏**——计划前提「分配页写零」未区分 `allocate_page` 两路径（空闲页复用经 `write_page` 写零，`file_storage.rs` :1315-1340；新页仅 `set_len` 扩展 :1355-1371，加密新页另路）。Act 修正与代码事实精确一致，注入落点语义与计划指定位置不变，夹具锚（尾页剩余 < 64 字节 + 长 PK 名抬高副本所需）使落点确定性成立。非阻塞。
+   - 偏差 3（ISS63 夹具取空表）：夹具形态选择，隔离 ISS63 自身机理（带行形态会把已删表 redo 重放的 K05 既有失败机制引入见证），理由成立且 RED/GREEN 断言形态与计划一致。非实质。
+   - 偏差 4（v1 锚夹具 = 真实 DDL + 直添 0x0A）：**Plan 遗漏**——计划字面夹具（仅直添意图）下 WAL 无数据面记录，磁盘行宽与已窄目录错位是夹具残缺而非重放语义（Act 首跑实测 `row 0 got [1, 2]` 的归因经代码核对成立）。Act 修正保留 S2.8 见证语义且覆盖更完整（0x0A 解码/分类/Step 1.5 臂经真实路径执行）。非阻塞。
+   - 偏差 5（slice 4 fallback 并入 slice 1）：等价实现路径。行为变更部分的先行 RED 由 T4 单元组承载（实现前实测 3 failed——跨页部分平移/双副本/有洞重跑误删现场）；fallback 双分支见证在档全绿。Cycle 级 TDD 先行测试要求满足（T4 全组 RED 基准先于 T5 实施），slice 内部顺序属非实质执行细节。
+   - 偏差 6（6 处单元调用点机械补名参数）：diff 核对 removed 行无任何既有断言变更，断言内容零改动。非实质。
+   - 偏差 7（会话 4 插入笔误修正）：自检发现并修复，仅影响 N=1/N=3 探针观察，不影响钉住的 N=2 RED 现场定位。非实质。
+   - 误 checkout 重建事件：最终 diff 含 T3 全部接线（三构造点 `path: PathBuf` 字段、`write_page`/`write_page_run` 两消费点、run 整段失败 + 脏位交还语义），与首次实现声明一致，重建后 T3 验证重跑结论在档。
+2. **Plan 遗漏（新发现，非阻塞）：Invariants 空间边界与 T5 Verification 自相矛盾**。空间边界写「测试改动限于 ddl_layout_publication_test.rs、catalog.rs 测试模块」，但同 Cycle T5 的 Verification 已要求「含 0x0A/0x0E 编解码单元」（wal_record_test 面）。Act 增补 `tests/wal_record_test.rs` 3 用例 + 既有类型门槛断言按 0x0B/0x0C/0x0D 先例移门（0x0E → 0x0F）是 Verification 映射的必要落实且已在 Act Response 申报。责任在 Plan，非 Act 偏离。
+3. **Act 偏离 design D5 字面（遗留 Minor ①，非阻塞，Review 复核维持）**：`rows_are_clean_for_positional_delete` 未含「行数 == 广告列数」分量（D5 干净态定义的字面成分之一）。差异只在「序号连续但与广告列数不符」的预存损坏态 × 无名（v1）意图组合下显形（如旧二进制在 W3b 窗遗留的部分态：行 [id,w] 连续、广告 3、v1 意图重放——design 版本幸存 [id,w] == 目标 2 门过收敛，实现版按位删 w 后幸存 1 ≠ 2 门拦，w 丢失但列数不降）。非 Acceptance 项（S2.5 单元组走携名路径、S2.8 锚走干净态）；仅历史 WAL（无新写入方）；存量损坏恢复是 proposal 明确不做；行为不劣于现状（现状 v1 重放同态同样丢列且额外错调列数使目录自洽性地掩盖丢失）。Act 已如实记录，design D5 的完备性论证句（「其余一切状态……落『只规范化』臂后由收敛门兜底」）相对实现有一处过强，以本 Finding 为权威记录（Plan Context 冻结不改写）。
+4. **三项重点核实面结论（派发指令指定）**：
+   - **(a) ISS61 登记面覆盖——确认**。机制面（「列数相等判据对『改写已发生、列数未下调』盲」+「改写本体非幂等」）由 D2 幂等化 + D4 收敛门直接关闭（代码核对：删除目标 = 序号 ∧ 名匹配；同名去重保最小序号；规范连续化；收敛门判数取改写返回值且置于约束节/列数/布局/`get_table` 之前）；真实 IO 可达面 W3b/W2 各有确定性 RED→GREEN（RED 形态与登记后果逐字对应：W3b 删错列 `Shape { columns: ["id"], column_count: 2 }`、W2 `1 unique roots but 0 qualifying UNIQUE columns` 整库拒开）；W1 的重入状态面由部分态单元组承载（双副本/有洞/跨页部分平移重跑收敛同一终态，与通道 A 重跑同代码路径）；登记 U1「全链条未运行实证」由本 Cycle RED 观测补实；U2（checkpoint 九步窗）维持 proposal 明确不做，边界未被扩大（WalFsync 夹具仅作测试工具）。
+   - **(b) ISS62/ISS63 顺带覆盖见证——真实兑现**。ISS62：RED（陈旧意图重放删 w 错调 `Shape { columns: ["id", "x"], column_count: 2 }`）与 GREEN（[id, w, x] count 3、行 [id, id×10, NULL] × 30、integrity clean）与条目缺陷形态/触发序逐点一致；ISS63：RED（`Database::open` Err `RedoFailed: publish committed column narrowing of table 't': table not found`——失败点 `get_table`，与登记「空转无早退点、失败点确在 get_table」的核实一致）与 GREEN（收敛门在 `get_table` 之前返回：开库成功、t 不存在、对照表完好、integrity clean）与条目机理一致。两用例即为条目处置栏「待实施验证」的兑现见证；两处登记面更新（open → fixed）归 docs-maintainer。ISS63 前置态收窄（普通 DROP TABLE 无语句边界刷盘 ⇒ 可达形态 = checkpoint WalFsync 窗）按计划 Risks 预记录执行，属调查补证而非需求变化。
+   - **(c) 正常路径字节承诺——成立**。代码核对：干净态单次发布的删除集（v@1 单行）与旧 `delete_from_chain` 页内操作同形（collect lids → `modify_page` → `delete_slot_by_logical_id`，:1083-1143）；改写集（w@2→@1）页内 add 新副本 + delete 旧副本、页内按（新序号, logical_id）升序与旧 Pass 2 同序同排；序号已符合目标的行跳过写（干净态被删列之前各行不触页，与旧行为一致）⇒ 触页集合与页内字节序与旧实现一致。0x0A 编码/解码臂零改动（diff 核实仅增 V2 臂）+ 既有 0x0A 四用例零改动全绿；v1 锚 GREEN 保持。受影响回归集与全量分批（Act 当次实跑，合计 2916 passed / 0 failed / 3 ignored，对账 missing/extra/duplicate = 0）佐证正常路径终态与既有回归面无差异。
+5. **表面检查（Gate 3 遗留面）**：无死代码、无调试残留（Act 申报诊断期 eprintln 插桩已撤除，diff 无残留）、注释命名与文件内先例一致（`converged_meta` 镜像 `narrowed_meta` 形态、注入模块注释沿 `free_page_rebuild`/`add_column_count_flush_window` 先例纪律）。收敛门「掩盖不该跳过的发布」关注点（design 风险段）复核：门仅以改写返回幸存数 ≠ 目标触发，正常发布路径幸存数恒等于目标（删恰一目标行）；`apply_column_drop` 安装路径不经该门（语句自身新鲜 DDL、目录干净、结构未变）——非阻塞。
+6. **Issue 候选：None**。Act 自检两项（K05 redo 对已删表已提交记录拒开、`allocate_page` 新页路径不写零）经代码核对均为文档化设计行为，非缺陷；Finding 3 的 v1 残余在 change 产物内已有权威记录且属存量损坏边界，不另立条目。
+
+**Evidence**
+
+- 独立阅读 diff（`0be2469` → `06c6b12`，Iteration 001 代码范围 `049228c` → `06c6b12`）：11 文件 1650+/102-，与 Invariants 空间边界的差异仅 Finding 2 所述 wal_record_test（Plan 自身 Verification 所要求）；executor 面零改动经 diff 核实。关键符号独立核对：`src/storage/data_page_write_failpoint.rs` 全文（静态表/布防/消费/自清除/无运行身份/4 单元形态）；`src/storage/file_storage.rs`（三构造点 path 字段、两消费点位于既有 `consume_io_failpoint` 旁、run 整段失败、`allocate_page` 两路径）；`src/storage/catalog.rs`（`rewrite_column_rows_drop` 幂等化全文、`rows_are_clean_for_positional_delete`、旧 `delete_from_chain` 对照、改写单元组 4 + fallback 双分支 2 用例）；`src/storage/data/table_manager.rs`（`converged_meta`、`publish_column_narrowing` D4 六步序、`apply_column_drop` 按名入口结构未变、`alter_drop_column` V2 写入、`CommittedNarrowing.dropped_column` 与两通道穿线）；`src/wal/record.rs`（0x0E 枚举/TryFrom/变体/编解码/Display/tx_id 臂，0x0A 臂零改动）；`src/wal/recovery.rs`（V2 显式收集臂不依赖 `_ => {}` 兜底、Step 1.5 双变体、失败面零改动）；`src/wal/reader.rs` :63 值域注释；五组集成用例与夹具锚。
+- 验证结论沿用 Act Response（当次实跑、串行 `--test-threads=1`，最终代码状态即结论基线）：T3（模块 4 passed、`--lib` 585、drop_persistence 11）；T4 RED 基准（W3b/W2/ISS62/ISS63 RED 现场与单元组 1 passed/3 failed、N=2 与填页 87 钉住记录）；T5 GREEN（单元组 47、V2 编解码 7、publication 18、受影响回归集 14 目标全 0 failed，含 `--lib` 591/0/1）；T6 全量分批 17 批逐批 exit 0、合计 2916/0/3、三项对账 0/0/0。数字对账自洽（lib 581→591 = +4 注入 +4 改写 +2 fallback；wal_record 18→21 = +3；publication 13→18 = +5）。核对公共规则 › 验证 定向审计触发条件：结论与代码/diff 无矛盾、被覆盖代码在结论产生后未变化（HEAD `06c6b12` 即结论基线，工作区干净）、无可疑输出——均不成立，未重复运行。
+- ISS61 登记面对照：主仓库 `.agents/issues/ISS61-apply-column-drop-republish-non-idempotent-rewrite.md`（缺陷面 W3b/W1/W2、后果形态、U1/U2）逐点核对见 Finding 4(a)。ISS62/ISS63 条目（`ISS62-stale-narrowing-intent-vs-later-ddl-replay-corrupts-catalog.md`、`ISS63-stale-narrowing-intent-vs-dropped-table-reopen-fails.md`）缺陷形态与两用例 RED/GREEN 逐点对照见 Finding 4(b)。
+
+**Follow-up Decision**
+
+接受（accepted）。既有 Acceptance（S2.1–S2.9、R3 注入纪律与确定性复现、T6 收尾分级验证）全部满足：核心机制（D2 幂等改写、D4 决策序与收敛门、D3 V2 穿线、D5 fallback、D6 注入点）经独立代码核对与 Act 当次实跑佐证；Act 报告的七项偏差、自检两项与误 checkout 事件逐项独立核实，全部非阻塞；两项 Plan 遗漏（Finding 2/3 的前提部分）与一处 D5 字面偏离（Finding 3）已在本 Review 记录权威结论，无当前 Cycle 修复项，无 rework/replan 事由。本 Iteration 为 change 最后一个 Iteration，无后继展开项。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None
