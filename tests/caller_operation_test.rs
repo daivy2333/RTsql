@@ -260,6 +260,45 @@ async fn engine_gates_surface_unchanged_inside_operations() {
     );
 }
 
+/// MS63 Iteration 001（R6/S8c）：CALL handler 经 `write_row` 写违反行 →
+/// `SqlError` 点名约束名 + SQLSTATE 23514、行未写入（与 SQL INSERT 同门）；
+/// 写合法行成功落行。
+#[tokio::test]
+async fn call_write_row_check_violation_rejected_named() {
+    let db = Database::open_in_memory().await.unwrap();
+    ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, age INT CHECK (age > 0))").await;
+    db.register_operation("add_row", 2, write_two_args_handler("t"))
+        .expect("register");
+
+    // 违反行：点名约束名、表名、违反值，SQLSTATE 23514。（CALL 实参白名单
+    // 只收裸字面量——负号是一元运算形态，既有能力边界；违反值取 0。）
+    let message = expect_sqlstate(
+        db.execute_sql("CALL add_row(1, 0)").await.unwrap_err(),
+        "23514",
+    );
+    assert!(
+        message.contains("t_age_check") && message.contains("'t'") && message.contains("age = 0"),
+        "must name constraint, table and value: {message}"
+    );
+    // 行未写入。
+    assert_eq!(
+        rows(&db, "SELECT id, age FROM t").await,
+        Vec::<Vec<Value>>::new(),
+        "violating row must be absent"
+    );
+
+    // 合法行照常落行。
+    match db.execute_sql("CALL add_row(2, 8)").await {
+        Ok(SqlOutcome::AffectedRows(count)) => assert_eq!(count, 1, "one write_row = one row"),
+        other => panic!("legal CALL must succeed, got {other:?}"),
+    }
+    assert_eq!(
+        rows(&db, "SELECT id, age FROM t ORDER BY id").await,
+        vec![vec![Value::Int(2), Value::Int(8)]],
+        "legal row must land"
+    );
+}
+
 /// 操作体最小工具集读行：`read_rows` 按语句快照读（RR = 最新可见状态），
 /// handler 读 → 写派生行全链成立。
 #[tokio::test]

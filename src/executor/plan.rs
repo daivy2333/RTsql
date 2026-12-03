@@ -443,6 +443,10 @@ pub struct UpdateNode {
     pub key: Option<Key>,
     /// 赋值清单（语句序）
     pub assignments: Vec<UpdateAssignment>,
+    /// MS63（D6/D7）：目标表 CHECK 约束编译产物。执行器对赋值落位、coerce
+    /// 后的全宽行逐条 `evaluate_ternary` 三值求值（Unknown 满足）；空清单
+    /// ＝ 无 CHECK 表，执行路径零开销、行为不变。
+    pub checks: Vec<CompiledCheck>,
 }
 
 /// 删除节点（T6：`key` 为 `None` 时为无 WHERE 全表形态）

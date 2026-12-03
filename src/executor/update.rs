@@ -1,6 +1,7 @@
 //! Update executor - MVCC-aware row update
 
-use crate::executor::{ExecResult, Executor, UpdateAssignment, UpdateValue, Value};
+use super::insert::InsertExecutor;
+use crate::executor::{CompiledCheck, ExecResult, Executor, UpdateAssignment, UpdateValue, Value};
 use crate::storage::page_format::{
     compute_tuple_size, deserialize_row, serialize_tuple, ColumnType,
 };
@@ -58,6 +59,9 @@ pub struct UpdateExecutor {
     schema: Vec<ColumnType>,
     executed: bool,
     wal_buffer: Option<Arc<WALBuffer>>,
+    /// MS63（D7）：目标表 CHECK 约束编译产物。空清单（无 CHECK 表/直呼
+    /// 构造）求值门零开销直通，行为不变。
+    checks: Vec<CompiledCheck>,
 }
 
 impl UpdateExecutor {
@@ -86,7 +90,15 @@ impl UpdateExecutor {
             schema,
             executed: false,
             wal_buffer,
+            checks: Vec::new(),
         }
+    }
+
+    /// MS63（D7）：装配目标表 CHECK 约束编译产物（pipeline 计划臂调用；
+    /// 既有构造点缺省空清单，行为不变）。
+    pub fn with_checks(mut self, checks: Vec<CompiledCheck>) -> Self {
+        self.checks = checks;
+        self
     }
 }
 
@@ -312,6 +324,14 @@ impl UpdateExecutor {
                 }
             }
         }
+
+        // MS63（D7）：CHECK 求值门——此刻 `values` 即「赋值落位、coerce、
+        // FLOAT 升格后」的类型完整全宽行（D7 求值输入合同），先于 serialize
+        // 与任何写入。三态门与违反错误面复用 `InsertExecutor` 共享实现
+        // （True/Unknown 通过、False → 点名 `CheckViolation`、Err → 求值失败
+        // detail）；违反经既有 DML 事务臂回滚整语句（单行原行保持、全表形态
+        // 含语句内先行已写行一并回滚，零副作用）。空清单零开销直通。
+        InsertExecutor::evaluate_check_gate(&self.checks, &values, &self.table_meta)?;
 
         // Step 4: Serialize new tuple
         let size = compute_tuple_size(&values, &self.schema);

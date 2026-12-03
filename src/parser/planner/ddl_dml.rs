@@ -2517,10 +2517,16 @@ impl PlanBuilder {
             parsed_assignments.push(UpdateAssignment { column, value });
         }
 
+        // MS63（D6/D7）：目标表 CHECK 约束编译装配（与 build_insert 单点形态
+        // 同源）。无 CHECK 表装配空清单，节点与执行路径行为不变；编译失败
+        // ＝ 语句计划期点名拒绝（零副作用）。
+        let checks = self.compile_table_checks(&table_name.to_lowercase())?;
+
         Ok(PhysicalPlan::Update(UpdateNode {
             table_name,
             key,
             assignments: parsed_assignments,
+            checks,
         }))
     }
 

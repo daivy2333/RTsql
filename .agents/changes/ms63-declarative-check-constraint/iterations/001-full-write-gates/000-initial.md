@@ -117,25 +117,72 @@ PASS——Step 5 审查全部通过（无 TBD/TODO；无未批准需求裁剪；
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
+T5（UPDATE 求值门）与 T6（INSERT SELECT 归一装配 + CALL write_row 装配）全部交付，Task Definition 各项 Required behavior 达成：
+
+- `src/executor/plan.rs::UpdateNode`：新增 `checks: Vec<CompiledCheck>` 字段（MS63 D6/D7 注释；测试面 `UpdateNode { assignments, .. }` 模式兼容）。
+- `src/parser/planner/ddl_dml.rs::build_update`：构造节点前 `compile_table_checks(&table_name.to_lowercase())?` 单点装配（镜像 build_insert:427 形态）；节点携带产物。
+- `src/executor/update.rs::UpdateExecutor`：私有 `checks` 字段（`new` 缺省空清单）+ `pub fn with_checks` builder（insert.rs:121 先例同型）；`update_row` 在赋值列类型门循环（FLOAT 升格）之后、serialize 之前调用 `InsertExecutor::evaluate_check_gate(&self.checks, &values, &self.table_meta)?`——共享三态门零复制，既有门序相对位置不变；单行与无 WHERE 全表形态（`scan_all` 逐行 `update_row`）自动同门。
+- `src/pipeline.rs::create_executor_from_plan` Update 臂：`.with_checks(node.checks)` 追加（Insert/Upsert 臂先例同型）。
+- `src/pipeline.rs::normalize_insert_select`：签名增第三参 `checks: Vec<CompiledCheck>`（保持纯函数），归一 `UpsertNode`/`InsertNode` 携带产物；两处计划内中间态注释移除。
+- `src/pipeline.rs` 两调用臂装配：`execute_stage_routed_gated` InsertSelect 臂与 `execute_stage_in_tx_routed_gated` InsertSelect 臂在源物化之后、normalize 之前经 `compile_pipeline_checks` 装配；编译失败经既有 SqlError 通道携带 `sqlstate()` 点名拒绝（事务语义不变，无新提交点）。
+- `src/pipeline.rs::OperationContext::write_row`：`InsertNode` 构造点经 `compile_checks_from_meta(&table_meta, &routed_key)` 就地装配（作用域内 meta，不重复取表）；中间态注释移除。
+- `src/pipeline.rs` 新增两个装配 helper（load_table_meta 旁）：`compile_checks_from_meta`（空清单直通空产物零 builder 构造；非空经临时 `PlanBuilder::new()` + `register_table_schema` + `compile_table_checks`，与执行器消费通道同源，walker/编译零复制）与 `compile_pipeline_checks`（routed 感知取表 + 编译，直接返回 SqlError）。
+- `src/pipeline.rs::write_row` 执行循环：`executor.next()` 错误先经既有 `storage_error_sqlstate` 单点分类（`CheckViolation` → 23514，与 SQL DML 臂同面），未命中分类的其余错误维持 `executor_creation_error` 既有映射逐字节不变。
+- 测试：`tests/update_expression_test.rs` 新增 3 用例（单行违反点名/23514/行保持、表级 CHECK 合并行求值拒绝 + 合法赋值成功、NULL 满足）；`tests/full_table_dml_test.rs` 新增 `s23_full_table_update_check_violation_rolls_back_all`（全表 SET 表达式使后行违反，首行已写随整语句回滚、全部行保持原值，全表合法 UPDATE 照常生效）；`tests/insert_select_test.rs` 新增 2 用例（归一 Insert 臂违反整语句拒绝点名+23514+目标零净变化+合法源行照常插入、归一 Upsert 臂 ON CONFLICT DO UPDATE 合并行违反拒绝+原行保持+合法 DO UPDATE 生效）；`tests/caller_operation_test.rs` 新增 S8c 用例（CALL 写违反行 SqlError 点名+23514+行缺席、合法行落行）。
+
 ### 与计划的偏差
+
+1. **write_row 执行循环错误映射补全**（T6 Required behavior 等价局部补全）：Plan Investigation Facts 记载了编译失败的 SqlError 通道（`PlanError::sqlstate()`），未记载执行错误通道——write_row 的 `executor.next()` 循环此前只走 `executor_creation_error`（CheckViolation 落 `sqlstate: None`），S8c 的 23514 要求不可达。修复消费既有 `storage_error_sqlstate` 单点（不复制不改写），非 CheckViolation 错误经 `executor_creation_error` 面逐字节不变（含 QueryMemoryExceeded 前缀与 53200）。既有唯一 CALL 错误断言用例（UNIQUE 违反）只断言消息文本，不受影响（caller_operation_test 全绿承载）。
+2. **compile_pipeline_checks 直接返回 SqlError**：`load_table_meta` 返回 `storage::Result`（StorageError 无 `From → PlanError`），取表失败按 write_row 既有 42P01 形态显式映射（`Table '{}' not found`）——Investigation Facts 已预留「SqlError 构造形态为非实质局部选择」，取全局最优即与同函数既有映射同型。
+3. **normalize 调用臂装配位置**：置于源物化之后、normalize 之前——既有只读（25006）/源求值错误门优先级不变，CHECK 编译为归一前最后一道计划期门；Task Definition 未固定该顺序，两位置可观察结果相同。
+4. **S8c 测试违反值取 `0` 而非负值**：CALL 实参白名单只收裸 `Expr::Value` 字面量，`-3` 解析为 UnaryOp 形态被既有 0A000 点名拒绝（既有能力边界，非本 change 范围）——测试取值适配，产品代码未动。
 
 ### 阻塞交接
 
+无。
+
 ### 阻塞恢复
+
+无。
 
 ### 自检
 
+Gate 3 逐任务执行，无 Critical/Important 问题，无遗留 Minor：
+
+- T5：diff 与 Task Definition Targets 逐项一致；`update_row` 既有门序（NOT NULL → 键列门/rekey 预检 → coerce → UNIQUE 预检 → 类型门 FLOAT 升格）位置与文本未动（diff 仅追加 CHECK 门调用）；Step 7 三分支/UNIQUE/二级索引维护、`scan_all` 枚举与行数汇总未动；`UpdateExecutor::new` 7 参签名不变；DELETE/Insert/Upsert 执行器/`evaluate_check_gate` 三态实现/`CheckViolation` Display 未动。先行测试 RED（`Expected Error, got AffectedRows { count: 1 }`）→ 实现后 GREEN，证明目标行为。
+- T6：`normalize_insert_select` 物化拼装、行宽门与 String 错误文本未动；两调用臂事务语义不变（auto-commit gated / 显式事务内不另开提交点）；`write_row` 参与事务开启、写闸门、预算、行宽门次序不变（装配为纯编译、无副作用、在既有门之后）；`build_insert_select` 计划臂未动；`register_table_schema` 本体只消费；CTAS/组提交/守卫机制未动。三用例先行 RED（CLI 两用例 exit 0 违实行落盘、CALL 用例 `Ok(AffectedRows(1))`）→ 实现后 GREEN。
+- 无新增警告（`cargo build` 干净）；diff 无计划外修改；无身份证明机制与判定层。
+
 ### 验证
+
+全部当次实跑（收尾档位 = Iteration Plan 默认档受影响回归集，最终代码状态全量重跑，串行 `--test-threads=1`）：
+
+- `cargo build`：0 warning。
+- `--lib`：580 passed + 1 ignored（基线口径一致）。
+- `--test update_expression_test`：17 passed（既有 14 + 新增 3）。
+- `--test full_table_dml_test`：12 passed（既有 11 + 新增 1）。
+- `--test insert_select_test`：12 passed（既有 10 + 新增 2）。
+- `--test caller_operation_test`：12 passed（既有 11 + 新增 1）。
+- `--test caller_operation_tx_test`：7 passed；`--test single_writer_guard_test`：18 passed；`--test group_tx_session_test`：8 passed（write_row 共享路径与 CALL 会话面既有见证）。
+- `--test planner_test`：122 passed（build_update 计划面回归）。
+- 编译失败路径（D12，SQL 层不可达）：按 Iteration Plan 不设专项 SQL 用例——装配点对 Err 为机械上抛（`compile_table_checks` → SqlError 携带 sqlstate），行为由 000 编译单元既有单测与 build_insert 同型路径承载。
+- A11（无 CHECK 表逐字节不变）：上列全部目标 GREEN 承载（空清单直通路径无新行为）。
 
 ### Persisted Evidence
 
+未创建（Plan 设 none；Act Response 足以承载，无白名单情形命中）。
+
 ### Experience Candidates
 
+- Issue 候选（当前 change 范围外，只报告不登记）：CALL 实参白名单不接受负数字面量——`CALL op(-1)` 被计划期以 0A000「CALL ARGUMENT (only literal values and placeholders are supported)」点名拒绝（`src/parser/planner/mod.rs::build_call` 只收 `Expr::Value`；`-1` 解析为 UnaryOp 形态），而 SQL INSERT VALUES/UPDATE SET 同值合法。本 Cycle S8c 用例撰写时实证（`tests/caller_operation_test.rs` 先以 `CALL add_row(1, -3)` 撰写被拒，改用 `0`）。是否属缺陷由用户裁定后经 experience-recorder 登记。
+
 ### 未解决问题
+
+无。
 
 ## Plan Review
 

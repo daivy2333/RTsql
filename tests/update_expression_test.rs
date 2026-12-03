@@ -378,6 +378,100 @@ async fn secondary_index_maintained_on_expression_update() {
 }
 
 // ===========================================================================
+// MS63 Iteration 001 — UPDATE 求值门（R5/S7：单行违反、表级合并行、NULL 满足）
+// ===========================================================================
+
+/// R5/S7：带 CHECK 表的 UPDATE 违反行 → 点名约束名 + 违反值 + SQLSTATE
+/// 23514，原行保持（整语句回滚零副作用）。
+#[tokio::test]
+async fn check_violation_update_rejected() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    exec_ok(
+        &db,
+        "CREATE TABLE t (id INT PRIMARY KEY, age INT CHECK (age > 0))",
+    )
+    .await;
+    exec_ok(&db, "INSERT INTO t VALUES (1, 10)").await;
+
+    match to_response(db.execute_sql("UPDATE t SET age = -1 WHERE id = 1").await) {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("t_age_check") && message.contains("'t'") && message.contains("-1"),
+                "violation error must name constraint, table and value: {message}"
+            );
+            assert_eq!(sqlstate.as_deref(), Some("23514"), "SQLSTATE SHALL 23514");
+        }
+        other => panic!("Expected Error, got {other:?}"),
+    }
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT age FROM t WHERE id = 1").await,
+    ));
+    assert_eq!(rows, vec![vec![json!(10)]], "violating update must not persist");
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// R5/S7：表级 CHECK（多列引用）对合并行求值——只 SET 其中一列使合并行
+/// 违反同样拒绝，零副作用。
+#[tokio::test]
+async fn check_table_level_check_evaluated_on_merged_row() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    exec_ok(
+        &db,
+        "CREATE TABLE t2 (id INT PRIMARY KEY, a INT, b INT, CHECK (a > b))",
+    )
+    .await;
+    exec_ok(&db, "INSERT INTO t2 VALUES (1, 10, 5)").await;
+
+    match to_response(db.execute_sql("UPDATE t2 SET b = 20 WHERE id = 1").await) {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("t2_check") && message.contains("'t2'"),
+                "table-level CHECK violation must be named: {message}"
+            );
+            assert_eq!(sqlstate.as_deref(), Some("23514"), "SQLSTATE SHALL 23514");
+        }
+        other => panic!("Expected Error, got {other:?}"),
+    }
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT a, b FROM t2 WHERE id = 1").await,
+    ));
+    assert_eq!(
+        rows,
+        vec![vec![json!(10), json!(5)]],
+        "merged-row violation must keep the original row"
+    );
+
+    // 合法赋值照常成功（合并行满足约束）。
+    exec_ok(&db, "UPDATE t2 SET b = 8 WHERE id = 1").await;
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT a, b FROM t2 WHERE id = 1").await,
+    ));
+    assert_eq!(rows, vec![vec![json!(10), json!(8)]]);
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// R5/S7（R3 面）：`UPDATE SET col = NULL`（列无 NOT NULL）→ Unknown 满足
+/// 照常成功。
+#[tokio::test]
+async fn check_null_update_satisfies() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    exec_ok(
+        &db,
+        "CREATE TABLE n (id INT PRIMARY KEY, x INT CHECK (x > 0))",
+    )
+    .await;
+    exec_ok(&db, "INSERT INTO n VALUES (1, 5)").await;
+
+    exec_ok(&db, "UPDATE n SET x = NULL WHERE id = 1").await;
+    let rows = query_rows(to_response(db.execute_sql("SELECT x FROM n WHERE id = 1").await));
+    assert_eq!(rows, vec![vec![json!(null)]], "NULL must satisfy (Unknown)");
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+// ===========================================================================
 // 持久两态
 // ===========================================================================
 
