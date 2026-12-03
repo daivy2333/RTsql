@@ -1,6 +1,6 @@
 # 陈旧窄化意图 × 整表已 DROP × 崩溃重开——重开 Step 1.5 对已消失表发布窄化，TableNotFound→RedoFailed 使库拒绝打开（机制 Confirmed：代码序推演；爆发未实证）
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-03
 - Source: fix-batch change 规划阶段 Issue 候选（调查新发现，候选载体：change 分支 design.md D4 收敛门顺带效果句明示「或表已被整表 DROP」形态；立项提交 15672ba；与 ISS62 同批同机制姊妹候选）+ 登记时代码序逐点核对（master `e3180f7`）；登记依据用户裁定（2026-12-03）原话：「可以合做一个change然后规划解决掉吧」（批准 ISS60/ISS61 合入 fix-batch change 解决；本条为该 change 规划期连带新发现，经 autopilot 按状态路由派发登记）
 - Environment: Linux x86_64（WSL2）。证据代码 revision：master `e3180f7`（登记时 HEAD；产品代码自 ISS60/ISS61 登记基点 `b51d6b9` 起未变化——`git diff b51d6b9 HEAD -- src/ tests/` 为空，登记时复核）
@@ -30,6 +30,8 @@ None。缺陷为 fix-batch change 规划阶段代码序推演发现（ms34/ms37 
 已由 fix-batch change Iteration 001 D4 收敛门顺带覆盖（待实施验证）。design D4 收敛门顺带效果句明示「或表已被整表 DROP」形态——收敛门（改写后幸存列行数 ≠ 意图目标列数 ⇒ 直接返回成功，不下调列数、不换活布局）在该形态下于 `get_table` 之前返回，TableNotFound 不再可达（D4 机制推演，待实施验证）；change tasks.md Iteration 001 stable result 含「陈旧意图不再改目录」。change 收尾后随 ISS60/ISS61/ISS62 一并更新本栏。
 
 change 引用：`fix-batch-call-arg-and-drop-rewrite`（分支 `changes/fix-batch-call-arg-and-drop-rewrite`；立项提交 15672ba = proposal/design/tasks，计划提交 4b455ac = Iteration 000 Cycle 000-initial）。change 目录随收尾退出主分支——收尾合并后取回方式 `git show <merge>^2:.agents/changes/fix-batch-call-arg-and-drop-rewrite/<文件>`（第二父），分支存在期间 `git show changes/fix-batch-call-arg-and-drop-rewrite:<路径>`。
+
+验证兑现并关闭（2026-12-03）：处置栏「待实施验证」已验证——D4 收敛门顺带覆盖见证真实兑现；见证前置态经 checkpoint WalFsync 故障夹具窗到达（调查补证：普通 DROP TABLE 目录删除无语句边界刷盘，登记时按 DDL 提交点刷盘序推演的可达性前提据此收窄为「checkpoint 窗内故障到达」，夹具窗说明按登记保留）；RED 开库失败实测 `Database::open` Err `WalError("WAL redo failed: publish committed column narrowing of table 't': table not found: t")`——失败点 `get_table`，与本条「空转无早退点、失败点确在 get_table」核实一致 → GREEN 收敛门在 `get_table` 之前返回：开库成功、t 不存在、对照表完好、integrity clean（用例 `stale_intent_over_dropped_table_does_not_block_reopen`，`tests/ddl_layout_publication_test.rs`；act `06c6b12`）；Iteration 001 Review Result accepted `d7eda31` 核实兑现。登记未确认项「全链条未运行实证」由本 RED→GREEN 补实，其余按登记保留。处置指针：fixed → fix-batch-call-arg-and-drop-rewrite。change 已收尾合回主分支（merge `86fc6d6`），change 目录退出主分支、分支已删除，全文在 merge 第二父血统——上方「`git show <merge>^2:<文件>`」取回式按实际谱系修正：第二父为收尾删除提交 `6b9cc33`，文件在其父（`86fc6d6^2^` = `d7eda31`）。Status: open → closed（2026-12-03，用户 goal 指令，autopilot 派发 experience-recorder 执行；登记与修复授权同源——原话「可以合做一个change然后规划解决掉吧」）。
 
 ## 证据
 

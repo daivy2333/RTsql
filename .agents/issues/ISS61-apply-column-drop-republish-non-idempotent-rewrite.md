@@ -1,6 +1,6 @@
 # apply_column_drop 安装块中途失败后重跑非幂等 rewrite_column_rows_drop——列数幂等判据对「改写已发生、列数未下调」盲，目录列定义损坏风险（重开 42703/错位读/UNIQUE 形态整库拒开；机制 Confirmed，损坏形态未实证）
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-03
 - Source: ms63 change Iteration 003 计划阶段 Issue 候选（候选原文：`git show 8822fbb^2^:.agents/changes/ms63-declarative-check-constraint/iterations/003-render-drop-closeout/000-initial.md` Risks 段与「未解决问题」段；报告方声明为 ms34/ms37 既有机制、非 MS63 引入、「失败原子性与重试真实可达性未实测」）+ 独立微观调查 `.agents/analysis/2026-12-03-apply-column-drop-rewrite-idempotency.md`；登记依据用户裁定（2026-12-03）原话：「可以合做一个change然后规划解决掉吧」——两项确证缺陷并入一个 fix-batch change
 - Environment: Linux x86_64（WSL2）。证据代码 revision：master `b51d6b9`（登记时 HEAD；产品代码自 ms63 收尾合并 `8822fbb` 起未变化——`git diff 8822fbb HEAD -- src/ tests/` 为空，登记时复核）
@@ -28,6 +28,8 @@ None。缺陷为 ms63 Iteration 003 计划阶段调查发现（ms34/ms37 既有�
 ## 处置
 
 scheduled → 已批准并入 fix-batch change（待规划）（用户裁定 2026-12-03 原话：「可以合做一个change然后规划解决掉吧」；与 ISS60 同批）。分析文档给出四个处置选项供规划裁定（按推荐序：1 改写幂等化——按列名过滤重排、任意部分中间状态收敛，需重新审视 ms37 冻结决定并做全量 DROP 回归；2 调用方判据补强——最小改动，覆盖 W2/完整改写后重跑，不覆盖 W1；3 失败原子化——不推荐；4 失败检测点前移——可与 1/2 组合缩小窗口）。最终方案由 fix-batch change 规划裁定；change 立项并交付后由后续登记更新本栏为 fixed → change。
+
+fixed → fix-batch-call-arg-and-drop-rewrite Iteration 001 交付（2026-12-03，act `06c6b12`，最终方案取分析文档选项 1（改写幂等化）并按 design D2–D6 扩展：`rewrite_column_rows_drop` 幂等化——按名过滤、同名去重保最小序号、规范连续化、返回收敛列定义，任意部分中间态重跑收敛同一终态；`publish_column_narrowing` 落 D4 决策序含收敛门——幸存列行数 ≠ 目标 ⇒ 不下调列数、不动约束节、不换布局、不触 `get_table`；WAL 意图新增 `ColumnNarrowingV2` 0x0E 携被删列名（0x0A 编码/解码/语义零改动）；recovery V2 显式收集臂 + Step 1.5 双变体；登记携被删列定义穿线两通道。Iteration 001 Review Result accepted `d7eda31`，登记面覆盖确认——机制面（「列数相等判据对『改写已发生、列数未下调』盲」+「改写本体非幂等」）由幂等化与收敛门直接关闭；真实 IO 可达面 W3b（注入第 2 次数据页写失败后崩溃重开，RED 删错列 `Shape { columns: ["id"], column_count: 2 }` → GREEN 收敛 [id, w] count 2、unique 强制保持、integrity 无 error）与 W2（约束节分配页写零失败 + checkpoint 通道重跑，RED `1 unique roots but 0 qualifying UNIQUE columns` 整库拒开 → GREEN 收敛 integrity clean）确定性 RED→GREEN，RED 形态与登记后果逐字对应；W1 重入状态面由部分态单元组承载（双副本/有洞/跨页部分平移重跑收敛同一终态）。登记未确认项 U1「全链条未运行实证」由 W3b/W2 确定性 RED→GREEN 补实；验证受影响回归集 14 目标 + 全量分批 17 批串行合计 2916 passed / 0 failed / 3 ignored）。change 已收尾合回主分支（merge `86fc6d6`），change 目录退出主分支、全文在 merge 第二父血统（`86fc6d6^2^` = `d7eda31`）。Status: open → closed（2026-12-03，用户 goal 指令，autopilot 派发 experience-recorder 执行；登记与修复授权同源——原话「可以合做一个change然后规划解决掉吧」）。未确认项按登记保留：U2（checkpoint 九步内部「刷脏页成功后 WAL 截断前再失败」窗口）属 change proposal 明确不做清单（本 change 仅以既有 WalFsync 故障夹具作测试工具到达 ISS63 前置态，不修复该窗口自身），关闭针对登记缺陷面，不拔高为已解决。
 
 ## 证据
 

@@ -1,6 +1,6 @@
 # CALL 实参白名单不接受负数字面量——build_call 只收裸 Expr::Value，UnaryOp{Minus, Value} 落 0A000 点名拒绝臂，与 MS60 A9「字面量」合同及四处折叠先例不一致（lib 注册操作 CALL 面可达，低严重度）
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-03
 - Source: ms63 change Iteration 001 Act Response Issue 候选（候选原文：`git show 8822fbb^2^:.agents/changes/ms63-declarative-check-constraint/iterations/001-full-write-gates/000-initial.md` :194/:221，act 按「只报告不登记」规则报告）+ 定向微观调查 `.agents/analysis/2026-12-03-call-negative-literal-argument.md`；登记依据用户裁定（2026-12-03）原话：「可以合做一个change然后规划解决掉吧」——两项确证缺陷并入一个 fix-batch change
 - Environment: Linux x86_64（WSL2）。证据代码 revision：master `b51d6b9`（登记时 HEAD；产品代码自 ms63 收尾合并 `8822fbb` 起未变化——`git diff 8822fbb HEAD -- src/ tests/` 为空，登记时复核）；sqlparser 0.44.0
@@ -26,6 +26,8 @@ None。缺陷在 ms63 Iteration 001 实施中被发现拦截（S8c 用例撰写�
 ## 处置
 
 scheduled → 已批准并入 fix-batch change（待规划）（用户裁定 2026-12-03 原话：「可以合做一个change然后规划解决掉吧」；与 ISS61 同批）。分析文档处置建议：最小修复为 `build_call` 拒绝臂前增 `UnaryOp{Minus, 数值 Value}` 折叠臂（四先例同形，非数值/`-?`/`+1` 形态维持拒绝），单文件单符号；最终方案由 fix-batch change 规划裁定。change 立项并交付后由后续登记更新本栏为 fixed → change。
+
+fixed → fix-batch-call-arg-and-drop-rewrite Iteration 000 交付（2026-12-03，act `2dc6a3d`：`build_call` 拒绝臂前增 `Expr::UnaryOp{op: Minus, expr: SqlValue::Number}` 计划期折叠臂——先 i64 后 f64 转换取负直入 `CallNode.args`，非数值/`-?`/`+1` 形态维持既有 0A000 `CALL ARGUMENT` 拒绝且错误文本逐字节不变，与分析文档最小修复建议同形；Iteration 000 Review Result accepted `0be2469`，登记面覆盖核对通过——折叠臂精确覆盖登记缺陷面、单文件单符号逐项兑现；登记未确认项「`CALL op(-1)` 的 0A000 拒绝现场未独立实测」由 T1 先行测试 RED 实跑补证：两接受用例失败于 `Plan error: Unsupported statement type: CALL ARGUMENT (only literal values and placeholders are supported)`（0A000）现场；验证串行全绿：caller_operation_test 15 passed、caller_operation_tx_test 7 passed、`--lib` 581 passed / 0 failed / 1 ignored）。change 已收尾合回主分支（merge `86fc6d6`），change 目录退出主分支、全文在 merge 第二父血统（`86fc6d6^2^` = `d7eda31`）。Status: open → closed（2026-12-03，用户 goal 指令，autopilot 派发 experience-recorder 执行；登记与修复授权同源——原话「可以合做一个change然后规划解决掉吧」）。未确认项按登记保留：「`CALL op(+1)` 维持拒绝是否合意未裁定」属 change proposal 明确不做清单，关闭针对登记缺陷面，不拔高为已解决。
 
 ## 证据
 

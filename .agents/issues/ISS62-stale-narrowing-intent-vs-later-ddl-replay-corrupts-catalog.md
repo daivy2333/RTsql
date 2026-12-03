@@ -1,6 +1,6 @@
 # 陈旧窄化意图 × 发布后合法 DDL × 崩溃重开——重开 Step 1.5 重放被后续 DDL 取代的窄化意图，列数相等门方向盲致无辜列被删、列数错调（机制 Confirmed：代码序推演；爆发未实证）
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-03
 - Source: fix-batch change 规划阶段 Issue 候选（调查新发现，候选载体：change 分支 proposal.md 场景 S2.7「现状（代码序推演）……另报 Issue 候选」与 design.md D4 收敛门顺带效果句；立项提交 15672ba）+ 登记时代码序逐点核对（master `e3180f7`）；登记依据用户裁定（2026-12-03）原话：「可以合做一个change然后规划解决掉吧」（批准 ISS60/ISS61 合入 fix-batch change 解决；本条为该 change 规划期连带新发现，经 autopilot 按状态路由派发登记）
 - Environment: Linux x86_64（WSL2）。证据代码 revision：master `e3180f7`（登记时 HEAD；产品代码自 ISS60/ISS61 登记基点 `b51d6b9` 起未变化——`git diff b51d6b9 HEAD -- src/ tests/` 为空，登记时复核）
@@ -30,6 +30,8 @@ None。缺陷为 fix-batch change 规划阶段代码序推演发现（ms34/ms37 
 已由 fix-batch change Iteration 001 D4 收敛门顺带覆盖（待实施验证）。design D4 决策序第 3 步收敛门（改写后幸存列行数 ≠ 意图目标列数 ⇒ 不下调列数、不换活布局、不动约束节，直接返回成功）的顺带效果声称使「意图已被后续合法 DDL 取代」的状态（发布成功后再 ADD/再 DROP 另一列）不再被陈旧意图改坏；场景 S2.7（防呆）承载该行为的 RED→GREEN 见证，change tasks.md Iteration 001 stable result 含「陈旧意图不再改目录」。change 收尾后随 ISS60/ISS61 一并更新本栏。
 
 change 引用：`fix-batch-call-arg-and-drop-rewrite`（分支 `changes/fix-batch-call-arg-and-drop-rewrite`；立项提交 15672ba = proposal/design/tasks，计划提交 4b455ac = Iteration 000 Cycle 000-initial）。change 目录随收尾退出主分支——收尾合并后取回方式 `git show <merge>^2:.agents/changes/fix-batch-call-arg-and-drop-rewrite/<文件>`（第二父），分支存在期间 `git show changes/fix-batch-call-arg-and-drop-rewrite:<路径>`。
+
+验证兑现并关闭（2026-12-03）：处置栏「待实施验证」已验证——D4 收敛门顺带覆盖见证真实兑现：RED 陈旧意图（目标 2）× 目录已前进（[id, w, x] count 3）重放删掉序位 1 的 w、count 错调 2（实测 `Shape { columns: ["id", "x"], column_count: 2 }`）→ GREEN 重放不改写、不降列数，目录保持 [id, w, x] count 3、integrity clean（用例 `stale_intent_after_catalog_advance_keeps_published_columns`，`tests/ddl_layout_publication_test.rs`；act `06c6b12`）；Iteration 001 Review Result accepted `d7eda31` 核实 RED/GREEN 与本条缺陷形态、触发序逐点一致。登记未确认项「全链条未运行实证」由本 RED→GREEN 补实。处置指针：fixed → fix-batch-call-arg-and-drop-rewrite。change 已收尾合回主分支（merge `86fc6d6`），change 目录退出主分支、分支已删除，全文在 merge 第二父血统——上方「`git show <merge>^2:<文件>`」取回式按实际谱系修正：第二父为收尾删除提交 `6b9cc33`，文件在其父（`86fc6d6^2^` = `d7eda31`）。Status: open → closed（2026-12-03，用户 goal 指令，autopilot 派发 experience-recorder 执行；登记与修复授权同源——原话「可以合做一个change然后规划解决掉吧」）。
 
 ## 证据
 
