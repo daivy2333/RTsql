@@ -100,11 +100,40 @@ Gate 2 通过：Step 5 审查 11 项逐项通过（无 TBD/未批准裁剪；tas
 
 ## Act Response
 
-- Status:
+- Status: reported
 
 ### 实际改动
 
+- `src/parser/planner/mod.rs::build_call`（实参匹配段 + doc comment，唯一产品改动点）：
+  - 拒绝臂前新增 `Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Minus, expr: inner }` 臂：`inner` 为 `Expr::Value(SqlValue::Number(n, _))` 时按 `value_from_sqlparser` 同序转换取负（先 i64 → `Value::Int(-n)`，f64 → `Value::Float(-f)`）直入 `args`——`CallNode.args` 直传合同不变；`inner` 其余形态（字符串 / Null / Bool / 占位符）与一切其他 `UnaryOp`（含 `Plus`）落既有 `UnsupportedStatement("CALL ARGUMENT (only literal values and placeholders are supported)")` 拒绝臂，错误文本逐字节不变，不产 `UnsupportedValue`（D1 准则）。0A000 拒绝面收窄仅 `UnaryOp{Minus, 数值 Value}` 一种形态。
+  - 函数 doc comment 增补前缀负号折叠说明一条（与 `build_expression` / `extract_insert_values` 的 Minus 折叠先例同构，ISS60）。
+  - `-(i64::MIN)` 溢出面与四先例同现状：文本 `9223372036854775808` i64 解析失败落 f64 → `Float(-9.22…e18)`，本 Cycle 不处理（Plan Risks 在档）。
+- `tests/caller_operation_test.rs`：新增 `write_one_arg_handler` 助手与三用例——`negative_literal_arguments_fold_and_reach_handler`（S1.1/S1.2，断言 handler 经落表收到 `Value::Int(-1)` / `Value::Float(-1.5)`）、`negative_unary_boundary_forms_stay_rejected_0a000`（S1.3–S1.5，0A000 + 消息含 argument + 零副作用）、`folded_negative_literal_coexists_with_placeholder_slot`（S1.7，`execute_with_params("CALL add_row(-1, ?)", [Int(3)])` → handler 收到 `[Int(-1), Int(3)]`）。既有 12 用例未动；S1.6/S1.8 沿用既有见证。
+
+### 与计划的偏差
+
+1. **S1.4（`CALL op(-?)`）触发方式等价调整**（Investigation Facts F6 的顺序断言有误，实质事实成立）：计划假设「0A000 先于参数个数校验」，实测层序为 walker 编号计数 → 入口参数个数校验（`pipeline.rs::parameter_count_mismatch`，MS31，注释明言计划前，42601）→ 计划期形态拒绝（0A000）。`execute_sql` 零参数下观察结果为 42601「Parameter count mismatch: expected 1 placeholder(s), got 0 parameter(s)」。walker 遍历 UnaryOp 内层并编号计数这一 T2 依赖的实质事实与 F6 一致（上述 42601 消息即 walker 计数直接见证），T1 Stop when 的实质（walker 交互与 F6 不符 ⇒ T2 前提失效）不成立，按非实质偏差处理：边界用例改经 `execute_with_params("CALL op(-?)", &[Value::Int(1)])` 按数供给参数后到达计划拒绝臂，S1.4 验收可观察结果（0A000 + 消息含 argument + 零副作用）不变。建议 Plan Review 将 F6 / S1.4 的顺序断言按此修正（归类：Plan 错误，非阻塞 Minor finding）。
+2. **S1.7 用例归入 T1 测试组一次建立**（tasks.md 映射 S1.7→T2）：S1.7 是 T2 改动的目标行为，按 TDD 先行测试原则与 S1.1/S1.2 同组在 T2 实施前建立并实测 RED（现状 0A000），T2 后 GREEN。空间边界不变（仍只新增 `caller_operation_test.rs` 用例）。
+3. **折叠臂实现取 Guidance 第二形态**：「直接匹配 `SqlValue::Number` 文本转换取负」（先 i64 后 f64 与 `value_from_sqlparser` 同序、数值域取负），非数值操作数落 CALL ARGUMENT 拒绝臂、不产 `UnsupportedValue`——Implementation Guidance 明示留 Act 的非实质选择。
+
+### 自检发现
+
+- Gate 3（T1）：首轮边界用例 RED 原因为 42601（见偏差 1），修正触发方式后复跑，边界用例变更前 GREEN 实测成立，负数接受两用例 RED 实测成立（0A000 `CALL ARGUMENT` 现场，即 ISS60 缺陷面实证）。
+- Gate 3（T2）：折叠臂臂体 rustfmt 换行修正一次（纯格式；修正改变了 tx_test / `--lib` 结论产生后的代码状态，两命令按最终状态补跑各一次）。`rustfmt --check` 下 mod.rs 与新测试代码无漂移；crate 存量 165 处既有漂移（`key_cache.rs`、`check.rs`、测试文件 362 行既有用例等）先于本 Cycle，未触碰。
+- `cargo check --all-features` 无本改动引入的警告。
+- 遗留 Minor 问题：无。未解决问题：无。范围外实质缺陷：无（计划阶段报告的陈旧窄化意图×发布后 DDL、陈旧意图×整表 DROP 两个 Issue 候选属 Iteration 001 的 D4 范围，本 Cycle 未触碰，不重复报告）。
+
 ### 验证
+
+全部串行（`--test-threads=1`），基于最终代码状态实跑：
+
+- `cargo test --test caller_operation_test -- --test-threads=1` → **15 passed / 0 failed**（既有 12 + 新 3）。T1 阶段 RED 基准实测：`negative_literal_arguments_fold_and_reach_handler` 与 `folded_negative_literal_coexists_with_placeholder_slot` 失败于 `Plan error: Unsupported statement type: CALL ARGUMENT (only literal values and placeholders are supported)`（sqlstate 0A000），T2 后转 GREEN；边界用例变更前即 GREEN、改后保持。
+- `cargo test --test caller_operation_tx_test -- --test-threads=1` → **7 passed / 0 failed**（实参通道同源回归；`serve_call_is_named_42883` 沿用为 S1.8 serve 面见证）。
+- `cargo test --lib -- --test-threads=1` → **581 passed / 0 failed / 1 ignored**（既有忽略项；parser 单元含 error 映射与占位符计数）。
+- S1.8 空注册表 42883 由既有 `call_with_empty_registry_is_named_42883`、`cli_call_without_registration_is_named_42883` 及 tx 套件 `serve_call_is_named_42883` GREEN 沿用，本 Cycle 未触及该面。
+- Persisted Evidence：Mode none（按 Plan 设定，未创建 evidence 目录）。
+- Experience Candidates：None。
+- Issue 候选：None。
 
 ## Plan Review
 
