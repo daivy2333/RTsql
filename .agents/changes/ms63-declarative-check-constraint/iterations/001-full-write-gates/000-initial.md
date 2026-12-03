@@ -199,49 +199,36 @@ Gate 3 逐任务执行，无 Critical/Important 问题，无遗留 Minor：
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-独立检查范围：完整 diff（510ce29..c31b6df，9 文件）逐文件阅读——update.rs 门位与字段、plan.rs `UpdateNode`、ddl_dml.rs `build_update` 装配、pipeline.rs 两调用臂 / normalize 签名 / write_row 装配与执行循环 / 两 helper / `create_executor_from_plan` Update 臂、四个测试文件新增用例全文；关键符号在 HEAD 工作区（= c31b6df，工作区干净）实读核对——`evaluate_check_gate`（insert.rs:134，三态合同与 000 一致、未被改动）、`update_row` 门位（update.rs:334，赋值列类型门循环之后、serialize 之前；单行与全表形态共用 `update_row` 单点同门）、`compile_table_checks`（check.rs:91，缺/空清单直通）、`TableNotFound`（error.rs:36/:110/:173，42P01）、write_row 既有 42P01 形态（pipeline.rs:2925）、SQL DML 执行错误面 `execute_executor`（pipeline.rs:2336）、`normalize_insert_select` 全部调用面（仅 :636/:1696 两臂，均已装配）；A8–A11 逐条对照代码与测试映射；M21 层向核对（pipeline 内 `PlanBuilder::new()` 为既有先例 :265 等，`PlanError` 已导入 :23——无新跨层边）；提交范围核对（除本 Cycle 文档外恰为 8 个产品/测试文件，无越界改动）。
+复审范围（follow-up 修复复审，2026-12-03，HEAD 7121292、工作区干净）：上一轮 Review（提交 510a45d）给出阻塞 finding 1（write_row 执行循环错误映射改变既有 QueryMemoryExceeded 错误合同）与 finding 2（失实注释），Follow-up Decision 留当前 Cycle 修复；Act 修复提交 7121292 仅触及 `src/pipeline.rs` 三处（helper 新增、循环 `Err` 臂单行委托、tests 模块单测）与本 Cycle 文档。本轮独立检查面：7121292 全量 diff 逐行阅读；关键符号在 HEAD 工作区实读核对——`write_row_execution_error`（pipeline.rs:2183-2196）、`executor_creation_error`（:2170-2181，与基线 b52871a:2146-2157 逐字节一致、未被改动）、`storage_error_sqlstate`（:2159-2165，仅含 D4 设计的 CheckViolation 臂追加，上轮已审）、`execute_executor`（:2330-2360，SQL DML 面前缀 + 分类未触碰）、write_row 创建错误臂（:3049）与执行循环委托点（:3056）、基线 write_row 循环（b52871a:3001-3010）、新增单测（`write_row_execution_error_preserves_existing_contract`，:5410，`#[cfg(test)] mod tests` 内）与三个错误 Display 形态（storage/error.rs:117/:136/:171）逐字对照；QueryMemoryExceeded 产生点全库枚举（query_budget.rs:100-107 唯一产生点，`.charge`/`charge_bucket_insert` 调用点全部为驻留算子与物化路径，insert.rs 零命中）。c31b6df 交付面沿用上一轮 Review 已完成的完整 diff 核对结论（本轮经 diff 范围核对确认该面在 7121292 未变化）。
 
-阻塞 Acceptance 的 finding（1 项）：
+Follow-up Decision 修复目标逐项判定（全部满足）：
 
-1. **write_row 执行循环错误映射改变既有 QueryMemoryExceeded 错误合同，且 Act Response 偏差 1 表述与代码不符**（偏差原因：Act 偏离——实现形状引入未声明的副作用；Plan 遗漏——Investigation Facts 未记载执行循环错误通道，Act 识别该缺口本身正确且为 A10 必要）。
-   - 代码事实：新映射 `match storage_error_sqlstate(&e)`（pipeline.rs:3045）对 `QueryMemoryExceeded` 命中 `Some("53200")` 分支，产出 `SqlError { message: e.to_string(), sqlstate: 53200 }`——丢失 `executor_creation_error` 既有 QueryMemoryExceeded 臂的 `Execution error: ` 前缀（pipeline.rs:2172，`format!("Execution error: {e}")` + 53200）；旧代码该循环对全部执行错误走 `executor_creation_error`（diff 删除行 `Err(e) => return Err(executor_creation_error(e))`）。SQL DML 执行面（`execute_executor`，pipeline.rs:2336）对同错误保持前缀 + 53200——write_row 的 CALL 面成为唯一丢失该前缀的执行错误出口。
-   - 声明不符：Act Response 偏差 1「非 CheckViolation 错误经 `executor_creation_error` 面逐字节不变（含 QueryMemoryExceeded 前缀与 53200）」与代码矛盾——QueryMemoryExceeded 被 `Some` 分支拦截，不再经 `executor_creation_error`，前缀未保留。
-   - 影响面：违反本 Cycle Invariant「既有门序与错误合同逐字节不变；新增只追加」；A11「无 CHECK 表……CALL 行为逐字节不变」在该窄分支（CALL write_row 执行期内存超限）不成立。既有测试未覆盖该分支（query_memory_test:285 断言的前缀文案走 SQL DML 面，不受影响、仍绿），回归全绿不能作为该面未变的证据。
-   - 定性：影响错误语义——实质问题，阻塞 A11 的逐字节不变；A10 所需的 CheckViolation → 23514 拦截本身是 Required behavior 的机械必要后果（方向正确），仅拦截形状超出必要范围。
+1. 修复目标 1（映射收窄）——满足。`write_row_execution_error` 仅 `StorageError::CheckViolation` → 裸文案 + 23514（`storage_error_sqlstate` 单点分类），其余全部错误原样 `executor_creation_error(e)`；对照基线 b52871a:3008（循环 `Err(e) => return Err(executor_creation_error(e))`），非 CheckViolation 面逐字节恢复 MS63 前合同——QueryMemoryExceeded `Execution error: ` 前缀 + 53200、其余裸文案 + 无分类；CheckViolation 臂 message 与基线逐字相同、仅追加 sqlstate（「新增只追加」语义）；:3049 创建错误臂与基线 :3001 同型未动。
+2. 修复目标 2（表述更正）——满足。Act Response 偏差 1 重写为如实描述（首次实现宽分类、QueryMemoryExceeded 被 `Some("53200")` 臂拦截丢前缀、原表述与代码矛盾之处明确更正），与代码实况一致；helper 文档注释按面如实描述（裸文案 = CALL 面既有约定；SQL DML 面 = 前缀 + 23514），finding 2 失实注释已移除。
+3. 修复目标 3（Act Response 覆盖 + 重跑验证）——满足。Act Response 已覆盖为最新完整快照（含 follow-up 修复节）；重跑为当次实跑（串行，2026-12-03，HEAD 7121292 = 当前最终代码状态）：`cargo build` 0 warning、`--lib` 581 passed + 1 ignored、caller_operation_test 12、caller_operation_tx_test 7、single_writer_guard_test 18、group_tx_session_test 8、query_memory_test 12——超出 Decision 要求的最低重跑集，A11 CALL 面与 SQL DML 面（query_memory_test 前缀 + 53200 断言）均 GREEN。
+4. 修复目标 4（Plan 覆盖 Review 重新判断）——即本节。
 
-非阻塞 Minor finding（不要求返工）：
+偏差 2（先行测试 seam 为 helper 单测而非黑盒 CALL 用例）TDD 路径判定——合规。事实基础独立核实成立：QueryMemoryExceeded 唯一产生点为 `QueryBudget::charge`（query_budget.rs:100，Err 于 :107），write_row 执行循环内执行器为直构单行 InsertNode 的 InsertExecutor（零计费点），黑盒 CALL 入口在该窄分支不可达；构造它需给写路径新增计费 = 产品行为变更，超出修复目标不实施的取舍正确。路径语义满足公共规则 TDD：先行为保持抽取（重构分支——改前 GREEN 沿用同产品代码状态 c31b6df 的 caller_operation_test 既有结论、抽取后重跑 12 passed GREEN 保持），再在 helper seam 上以单测复现窄分支并观察真实 RED（报告的 `left: "query memory limit exceeded (limit 100 bytes)"` 与宽分类产出逐字吻合、逻辑自洽），收窄映射后 GREEN——行为变更前存在复现缺陷的先行测试，重构分支（改前/改后 GREEN）与 Bug 分支（复现 RED、修复 GREEN）组合成立。验证落点符合验证规范：窄分支黑盒不可达，seam 单测是最直接判定（单元测试自构输入为既有类别）；可观察新行为（CheckViolation 23514）由 S8c 经真实 CALL 入口双重锁定；无判定层、无身份证明机制。
 
-2. write_row 新增代码注释「与 SQL DML 臂同面」不精确——SQL DML 面为前缀 + 23514，CALL 面为裸文案 + 23514（裸文案是 CALL 面既有约定，选择本身正确）；随 finding 1 修复一并更正措辞，不单独构成修复目标。
-3. 测试计数核对：新增用例数与 Act 声明精确一致（update_expression +3、full_table_dml +1、insert_select +2、caller_operation +1；lib 无新增、580 口径与 000 一致），各目标计数算术自洽。
+新行为变化检查——无：CheckViolation 臂输出与修复前逐字节一致（S8c 继续锁定），其余全部错误恢复基线合同；无其他文件与路径触碰，Forbidden 面未动。
 
-Act 声明偏差 1–4 逐项核实：偏差 1 的方向（执行循环错误通道补全）为 A10 的机械必要后果，但其实现形状产生 finding 1 的实质偏离——部分必要后果 + 部分实质偏离；偏差 2（`compile_pipeline_checks` 直接返回 SqlError、取表失败 42P01）为等价路径——映射与 write_row 既有 42P01 形态逐字同型（`Table '{}' not found` + `PlanError::TableNotFound`），Plan 已预留「SqlError 构造形态为非实质局部选择」；偏差 3（装配位于源物化之后、normalize 之前）为等价路径——Task Definition 未固定位置，两种次序可观察结果相同（均先于任何写入的语句期拒绝，仅双错语句报错先后不同）；偏差 4（S8c 违反值取 0）为测试侧机械适配——实读 `build_call`（planner/mod.rs:719）确认实参白名单仅收 `Expr::Value`（占位符特判），`-3` 的 UnaryOp 形态落既有 0A000 拒绝臂，产品代码未动，Act 事实表述准确。
+非阻塞 Minor finding（不要求修复）：测试计数算术自洽（`--lib` 581 = 580 基线 + 新增单测 1；caller_operation_test 12 = 11 基线 + S8c 1）；除此外无新发现。上一轮 finding 1/2 随 7121292 关闭。
 
-Issue 候选核实（只报告不登记，非本 change 范围）：CALL 实参白名单不接受负数字面量——`build_call` 仅 `Expr::Value` 与占位符两臂，其余（含 UnaryOp 负号形态）报 `UnsupportedStatement("CALL ARGUMENT (only literal values and placeholders are supported)")`；SQL INSERT VALUES / UPDATE SET 经表达式编译面接受同值。Act 的事实表述与代码一致；缺陷裁定与登记由用户经 experience-recorder 处理。
-
-疑点定向排除（逐一检查，不构成缺陷）：全表 UPDATE 逐行同门经 `update_row` 单点成立（`scan_all` → `update_row`，s23 用例承载中途回滚）；InsertSelect 臂新错误路径与相邻 normalize 行宽错误路径结构同形（物化后直接返回，无额外预算释放面）；两调用臂事务语义未动（错误经本臂返回，无新提交点）；`evaluate_check_gate` 三态实现、`CheckViolation` Display、`storage_error_sqlstate` 既有映射均未改动（diff 无 insert.rs/upsert.rs/storage/error.rs 改动）；Forbidden 逐条核对成立（`build_insert_select` 计划臂、Insert/Upsert 执行器、`register_table_schema` 本体、CTAS、组提交/守卫、plan cache/占位符均未触碰）。
-
-**Acceptance Gaps**
-
-- A11（部分）：无 CHECK 表 CALL write_row 执行循环的 QueryMemoryExceeded 错误文案丢失既有 `Execution error: ` 前缀（sqlstate 53200 保留）——逐字节不变在该分支不成立；证据见 finding 1。A8、A9、A10 与 A11 其余面全部满足（代码与测试映射逐条核对成立；测试 GREEN 结论沿用 Act Response 验证节，HEAD 未变化）。
+Issue 候选（维持只报告不登记，与上轮结论一致）：CALL 实参白名单不接受负数字面量（`build_call` 仅收 `Expr::Value`，`-1` 为 UnaryOp 形态落既有 0A000 拒绝臂；SQL INSERT VALUES/UPDATE SET 同值合法）——非本 change 范围，裁定与登记由用户经 experience-recorder 处理。
 
 **Evidence**
 
-- diff 与代码：`git show c31b6df` 全量；pipeline.rs:2159（`storage_error_sqlstate` 两分类）、:2170（`executor_creation_error` 前缀臂）、:2336（`execute_executor` 执行面前缀 + 分类）、:2925（write_row 既有 42P01 形态）、:3014（write_row 装配）、:3036-3053（执行循环新映射）、:3138/:3154（两 helper）、:632/:636/:1692/:1696（两调用臂）；update.rs:59/:93/:334（字段/builder/门位）；plan.rs:449（`UpdateNode.checks`）；ddl_dml.rs:2523（`build_update` 装配）与 :427（`build_insert` 镜像）；check.rs:91（`compile_table_checks`）；error.rs:36/:110/:173；planner/mod.rs:719（`build_call`）。
-- 测试映射：update_expression_test 新增 3（单行违反点名/23514/行保持、表级合并行违反 + 合法赋值、NULL 满足）、full_table_dml_test 新增 s23（全表中途回滚、行保持、全表合法照常）、insert_select_test 新增 2（归一 Insert 臂拒绝 + 零净变化 + 合法源行、归一 Upsert 臂合并行违反 + 原行保持 + 合法 DO UPDATE）、caller_operation_test 新增 S8c（违反行 23514 点名 + 行缺席、合法行落行）——与 A8/A9/A10 逐条对应；既有 CALL 错误用例仅断言消息文本（caller_operation_test:252），与新映射无冲突。
-- 验证沿用：Act Response 验证节分目标 GREEN 结论（2026-12-03 当次实跑，HEAD c31b6df、工作区干净，覆盖未变化）直接沿用并注明来源；本 Review 定向检查为代码/diff 实读与声明核对，未重跑已通过验证。
+- diff 与代码：`git show 7121292` 全量（pipeline.rs 3 hunk + Cycle 文档）；pipeline.rs:2159-2165（`storage_error_sqlstate`）、:2170-2181（`executor_creation_error`，与 b52871a:2146-2157 逐字节一致）、:2183-2196（`write_row_execution_error` + 文档注释）、:2330-2360（`execute_executor` 前缀 + 分类）、:3049/:3056（write_row 创建/执行错误臂）、:5410（窄分支合同单测）；基线循环 b52871a:3001-3010；单测三分支断言与 error.rs:117/:136/:171 Display 逐字对照成立（`CHECK constraint '{constraint}' violated for table '{table}': {detail}`、`table not found: {0}`、`query memory limit exceeded (limit {limit} bytes)` + `executor_creation_error` 前缀臂）；query_budget.rs:100-107 与全库计费调用点枚举（insert.rs 零命中）。
+- 验证沿用：Act Response 验证节修复后当次实跑结论（2026-12-03，HEAD 7121292、工作区干净，即当前代码状态，覆盖未变化）直接沿用并注明来源（清单见修复目标 3 判定）；RED 轨迹为当次实跑记录，报告值与宽分类产出逐字吻合。本 Review 为代码/diff 实读与声明核对，未重跑已通过验证。
+- c31b6df 交付面（A8/A9/A10 与 A11 其余面）：上一轮 Review（510a45d）独立阅读完整 diff（510ce29..c31b6df）的核对结论沿用，被覆盖代码在 7121292 未变化。
 
 **Follow-up Decision**
 
-既有 Acceptance A11 在窄分支未满足，但修复完全受当前执行依据约束（T6 Required behavior 的 S8c 23514 + Preserve/Invariants 的既有错误合同逐字节不变），无需新 Current-State Evidence、无需重拆 repair item、无需重过 Gate 2——留在当前 Cycle 修复，`Review Result` 保持 `pending`，不创建后继 Cycle。修复目标（Act 恢复当前 Cycle 后执行）：
-
-1. write_row 执行循环错误映射收窄为仅 `StorageError::CheckViolation` 走 23514 分类（裸文案保持 CALL 面既有约定），其余全部错误（含 QueryMemoryExceeded）原样经 `executor_creation_error`——恢复既有错误合同逐字节不变。
-2. 同步更正 Act Response 偏差 1 表述与代码注释（finding 1 声明不符 + finding 2 措辞），按面如实描述。
-3. 覆盖 Act Response 为最新完整快照；重跑受影响验证（串行）：`cargo build`、`--test caller_operation_test`、`--test single_writer_guard_test`、`--test group_tx_session_test`（S8c 断言为 contains 形态，预期保持 GREEN）。
-4. 完成后由 Plan 覆盖本 Review 重新判断。
+A8、A9、A10、A11 全部满足，无 Acceptance Gap、无阻塞项：上轮 A11 窄分支缺口已按 Follow-up Decision 关闭（映射收窄、表述更正、重跑验证逐项落实并经本轮独立核对），偏差 2 的 TDD 路径合规且未引入新行为变化。按 iteration-planning Review 分类（Acceptance 已满足且没有阻塞项）判定 `accepted`——Iteration 001 完成；无 Minor 修复必要，不创建后继 Cycle。
 
 **Next Cycle**
 
@@ -249,4 +236,4 @@ None
 
 **Next Iteration**
 
-None
+`iterations/002-add-column-check/000-initial.md`（Iteration 002「ADD COLUMN 带 CHECK」，T7，tasks.md Map）——目录与 Cycle 文件待按 Map 展开；本次派发边界仅复审 Iteration 001，不展开 002，待后继派发或用户指令执行。
