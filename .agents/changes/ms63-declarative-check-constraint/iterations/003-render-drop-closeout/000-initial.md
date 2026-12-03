@@ -258,18 +258,54 @@ None。
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-**Acceptance Gaps**
+独立检查面：完整 diff（4bdb6e7..47c0359，产品+测试 14 文件 +943/−18 + 本 Cycle 文档）逐 hunk 独立阅读；关键符号对照当前分支实读核对（`create_table_sql`/`render_table_body`、DropColumn 计划臂全文、`compile_check`/`column_index_of` 坐标系、`parse_only_check_column_names`/`collect_check_names`、`narrowed_meta` 两调用点、`alter_drop_column` 签名与门序、`apply_column_drop` 全文、`publish_column_narrowing` 全文、`register_committed_narrowing`/`publish_committed_narrowings`、recovery.rs Step 1.5、record.rs encode/decode/Display/`read_string`、catalog.rs `update_table_checks`）；9 个新测试函数 + 1 helper 全文逐一阅读并与 Task Definition 对照；`column_name` 在计划臂 :1957 先行小写化——parse-only 名字比较大小写一致，无比较基线错位。
+
+阻塞 Acceptance 的 finding：无。
+
+非阻塞 Minor finding（4 项，均不要求修复）：
+
+1. **Act Response「13 个新用例」计数有误（实际 9）**：Act Response 测试节标题写「13 个新用例 + 1 helper」，但其自身逐一枚举与 GREEN 计数（10=9+1、47=46+1、22=20+2、13=12+1、18=14+4）均为 9 个新测试函数（schema_persistence 1、cli_session 1、alter_table 2、ddl_layout_publication 1、wal_record 4）——「13」系把 wal_record 的 4 用例在 9 之外重复累加的叙述算术错误。测试节正文枚举、GREEN 各目标计数与 diff 实际全部一致，不影响任何 Acceptance 判定。偏差原因：Act 偏离（叙述精度），非验证或代码缺陷。
+2. **decode 对「剩余恰 1 字节」静默按 None**（≥2 字节的方言不符才显式失败）：任何版本编码器产生的载荷剩余字节只可能是 0 或 ≥2（`None` 零字节、`Some` 至少 u16 count 两字节），帧校验和覆盖随机损坏——该分支不可达，仅防御形态观察。偏差原因：Plan 遗漏（Plan 只写「剩余 ≥2 字节才解析」，未规定 1 字节余量方向）。
+3. **checkpoint 发布通道的存活清单携带由共享路径覆盖**：`publish_column_narrowing` 的 `Some` 分支（含相等门与安装序）由重放通道用例实走；checkpoint 调用点 `Some(&intent.surviving_checks)` 经代码审查核实（登记源 = `pending.narrowed_layout.checks`，与 WAL 意图同源）；无 CHECK 表专项 checkpoint 用例。Iteration Verification 已把新用例限定为重放通道，两通道汇合同一入口同一安装序，wal_record 编解码用例证明载荷还原——按计划验证面无缺口。偏差原因：Plan 有意限定（非遗漏）。
+4. **执行注记叙述交叠**：阻塞恢复节「批次 0–2 直接沿用」与偏差 6「批次 1–2 重跑」表述交叠，但逐批计数可完整重建（19 个计数含 (147, 92) 两次、17 个唯一批次合计 2314 passed + 2i，与首批 `--lib --bins` 581+1i 独立；186 目标 = 16×11+10 吻合）：中断与续跑的批次构成与两次一致结果可对账。偏差原因：叙述精度，非验证缺陷。
+
+6 项 Act 计划偏差逐项核实（均非实质偏离、不阻塞）：
+
+1. **WAL 字段 `Option<Vec<StoredCheck>>`**——D13「仅清单变化时写出」的直接机械后果：尾段缺失必须与空清单节可区分，否则「带 CHECK 但未删到约束」的 DROP 崩溃重开时，decoded 空 ≠ 目录原清单会触发 `update_table_checks` 误清空。`Some`/`None` 正是「携带/未携带」编码，四种情形（无 CHECK/未删到/部分删/全删）逐一核验正确；`None` 兼容旧版本记录 ⇒ 字节面逐字节不变（S13）。分类：等价路径（Plan 正文未标 Option 属表述不完备，D13 语义本身要求可区分）。
+2. **decode「节后多余字节 → `IncompleteRecord`」**——节存在但消费不尽属载荷方言不符，响亮失败与 D13「静默读空会丢存活清单」取向及既有 `GroupVerdict` 未知判定值显式失败先例一致；帧校验和下仅手工构造可达（截断方向有测试见证）。分类：机械必要后果（同一失败语义向「方言不符」方向的自然延伸）。
+3. **`PendingColumnDrop` 复用 `narrowed_layout.checks`**——Plan Risks 预先列为非实质局部选择，实现取其中一形；WAL 意图、进程内登记、窄化布局三处同源同一清单。分类：预授权局部选择。
+4. **两处测试夹具自纠**——最终测试代码核实：二次 dump 前 `restored.close()` 释放文件锁（注释在位）；恢复通道用例内联本表语句 `DROP COLUMN age`（共享 `DROP_SQL` 常量删 `w` 列不适用本表）。产品代码未动、断言未弱化（23514 点名、目录/布局同态、幂等、字节面断言全部在位）。分类：测试机械修正，非行为偏离。
+5. **测试代码编译修正**（迭代项/容器类型）——纯测试代码，RED 观察前完成。分类：测试机械修正。
+6. **批次 1–2 重跑**——账号额度中断的机械后果：同一最终代码状态、同批次构成、两次结果一致（各 147/92 passed、exit 0）；全量 Gate 以任一次判定均成立，非验证增强性重跑。分类：执行注记，非代码或验证偏离。
+
+两项高风险面核实结论：
+
+- **(a) D13 WAL 载荷扩展三消费通道——独立核实成立。** 重放 Step 1.5（recovery.rs 解构 `surviving_checks`、`committed_tx_ids` 提交过滤不变、`as_deref` 透传，`None` 不触碰约束节——旧版本记录同面）；checkpoint 发布（`publish_committed_narrowings` 传 `Some(&intent.surviving_checks)`）；正常 apply（`apply_column_drop` 安装块：`rewrite_column_rows_drop` 之后、`publish_narrowed_table_row` 之前，调用门 = 目录现清单 ≠ `narrowed_layout.checks`，相等不调）。既有守卫/门序/幂等判据/keep_narrowing 语义零改动经 diff 逐 hunk 核实：`alter_drop_column` 仅签名增参 + `narrowed_meta` 调用 + WAL append 字段（防护士、令牌、目录行快照、数据改写、意图记录写入时机相对位置全部不变）；`apply_column_drop`/`publish_column_narrowing` 列数幂等判据前置早退不变、目录步骤序仅插入约束节更新步、失败路径全部 `keep_narrowing` + return Ok、清令牌/撤登记时机不变；单发布点纪律不变（`update_table_checks` 不刷盘，`publish_narrowed_table_row` 列数刷盘 `flush_commit_point` 仍最后发布）。`catalog.rs` 零改动实证（`git diff` 为空）；`update_table_checks` 零改动复用（绝对赋值、重放幂等）；`narrowed_meta` 两调用点同步（正常传存活、恢复传意图携带清单、未携带传旧布局清单）。
+- **(b) T8 渲染往返与 restore 重建合同——独立核实成立。** 渲染单点：唯一产品 hunk 为 `create_table_sql` 体内 join 改经 `render_table_body`；三调用点（lifecycle.rs:590/:662、session.rs:851）零改动，session.rs 不在 diff。渲染形态严格 D11：声明序逐条 `CONSTRAINT "<name>" CHECK (<expr 原文>)`、名字经既有 `quote_ident`、expr 不归一化、空清单零字符（无 CHECK 表输出逐字节不变——空循环体 + legacy_compat_test 旧 dump 文本合同 + cli_test dump 文本面共同承载）。restore 经 plan_stage 重放消费 T2 具名表级臂（ddl_dml.rs:1550 `TableConstraint::Check { name, expr }`，`name` Some → 用户名小写、重复名拒绝；渲染文本 `"keep_chk"` 为 sqlparser 引号 Ident 可消费）。具名臂消费与往返幂等由端到端用例直接见证：restore 后 23514 点名 `t_age_check`/`keep_chk`/`in_chk`、NULL/满足行成功、`rtsql schema` 与 dump CREATE 行逐字节相同、二次 dump CREATE 行逐字节幂等（二元比较/AND/IN 列表/自限定引用四种代表形态）。
+
+验证声明核对：HEAD 即被测提交 47c0359、工作区干净——被覆盖代码在结论产生后未变化（只读 git 检查）；diff 与代码审查未发现与验证结论矛盾或可疑输出。按公共规则 › 验证 沿用 Act 全部 GREEN 结论并注明来源（Act Response 验证节，2026-12-03 当次实跑）：受影响回归集各目标计数与基线 + 新增用例数逐一吻合（schema_persistence 9→10、cli_session 46→47、alter_table 20→22、ddl_layout_publication 12→13、wal_record 14→18，其余持平），RED 轨迹与 Plan 定义的 RED 形态一致，全部不重跑。全量分批对账成立（Minor 4）。
 
 **Evidence**
 
+- diff：`git diff 4bdb6e7..47c0359`——产品+测试 14 文件 +943/−18（与 Act 声明一致）；`git diff 4bdb6e7..47c0359 -- src/storage/catalog.rs` 为空（零改动实证）。
+- 关键实读：`src/cli/lifecycle.rs`::`render_table_body` 与三调用点；`src/parser/planner/ddl_dml.rs` DropColumn 臂全文（含 :1550 T2 具名臂、:1957 小写化）；`src/parser/planner/check.rs`::`compile_check`/`parse_only_check_column_names`/`collect_check_names`/`column_index_of`（referenced_columns 按入参列清单定位，与 `col_index` 同一坐标系；降级收集器与 `walk_check_expr` 无共享逻辑）；`src/storage/data/table_manager.rs`::`apply_column_drop`/`publish_column_narrowing` 全文、`narrowed_meta` 两调用点、`CommittedNarrowing`/`register_committed_narrowing`/`publish_committed_narrowings`；`src/wal/record.rs` encode/decode/Display/`read_string`（截断 → `IncompleteRecord`）；`src/wal/recovery.rs` Step 1.5；`src/storage/catalog.rs`::`update_table_checks`（未改动）。
+- 测试实读：9 个新测试函数 + `create_lines` helper 全文（T8 往返、`.schema` 两形态、DROP 连带两用例、恢复通道、WAL 编解码 4 向）；夹具自纠两处最终形态核实（close 注释、内联 DROP 语句）。
+- 结构实读：`iterations/000–003` 各 `000-initial.md` 齐全（`ls -R`）；分支提交链与派发指令一致（`git log`）；工作区干净（`git status`）。
+
 **Follow-up Decision**
 
-**Iteration Plan Update**
+接受（accepted）：A16/A17/A18 全部满足——T8/T9 两个 First test 与配套用例、恢复通道用例、D13 编解码用例覆盖 Acceptance 全部分支；验证按 Iteration Plan 分级执行完毕（受影响回归集 + S10 真二进制端到端 + M19 全量分批全部 0 failed）；两项高风险面独立核实成立；6 项偏差全部非实质；4 项 Minor finding 不阻塞、不要求修复。无 Acceptance gap，无范围外新增实质缺陷（两项既有 Issue 候选维持只报告）。
+
+change 结构自检（accepted 交付项）：PASS——(1) tasks.md T8/T9/T10 定义与实际交付一致（T8 仅 lifecycle.rs；T9 八个目标文件逐一在 diff；T10 无产品代码）；(2) design.md D11/D13 与已实现行为一致（渲染形态、尾段格式 `u16 count | count × (u16 name_len | name | u16 expr_len | expr)`、仅清单变化写出、`IncompleteRecord` 失败语义、发布序先于列数刷盘、Option 编码语义）；(3) Iteration 000–003 目录与 Cycle 文件齐全（各 `000-initial.md`，无 rework/replan Cycle）；(4) `Review Result` 与流程状态一致（000/001/002 accepted，本 Cycle 由本 Review 置 accepted）。RTM R9/R10 首测与本文件两个 First test 一致。本 Iteration 为 change 最后一个 Iteration，无剩余 Iteration。
 
 **Next Cycle**
 
+None
+
 **Next Iteration**
+
+None
