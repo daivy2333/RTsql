@@ -137,14 +137,32 @@ Gate 2 通过：Step 5 审查 11 项逐项通过（无 TBD/未批准裁剪；tas
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
+独立检查（代码、diff merge-base b51d6b9 → HEAD 2dc6a3d、验证结论核对）完成，既有 Acceptance 全部满足；发现均为非阻塞 Minor finding：
+
+1. **F6 / S1.4 层序断言有误——Plan 错误（非阻塞，采纳 Act 建议归类）**。Plan Investigation Facts 断言 `CALL op(-?)`「0A000 先于参数个数校验」；实际层序为占位符 walker 编号计数 → 入口参数个数校验（`pipeline.rs::parameter_count_mismatch`，MS31；`execute_in_tx_with_params` :1491-1493 与 `execute_staged` :1975-1977 两处计数门均先于 `plan_stage` 调用，:2081-2083 注释明言「拒绝发生在计划前」）→ 计划期形态拒绝（0A000）。零参 `execute_sql` 路径观察 42601 而非 0A000；Act 将边界用例改经 `execute_with_params("CALL op(-?)", &[Value::Int(1)])` 按数供给后到达计划拒绝臂。独立核实：S1.4 验收可观察结果（0A000 + 消息含 argument + 零副作用）不变且实测 GREEN；walker 遍历 UnaryOp 内层这一 T2 依赖的实质事实与 F6 一致（`placeholder.rs:658` `Expr::UnaryOp { expr, .. } => self.walk_expr(expr)`、:308-315 CALL 实参遍历；42601 消息计得 1 个占位符即计数直接见证）。Plan Context 不可改写，本条为该事实的权威修正，后续引用 F6 层序时以本条为准。
+2. **S1.7 用例建立时点——Plan 映射含混，Act 按 TDD 正确方向解决（非阻塞）**。tasks.md RTM 将 S1.7 First Test 映射到 T2，而 Cycle T2 Task Definition 的 First test 引用「T1 用例组（已 RED）」，未钉住用例建立时点。Act 将 S1.7 用例归入 T1 组、在 T2 实施前建立并实测 RED（0A000）、T2 后 GREEN——满足 TDD 先行测试铁律与 T2 的 S1.7 验证职责，空间边界不变。属 Plan 遗漏（映射精度不足），非实现缺口。
+3. **折叠臂取 Implementation Guidance 第二形态——Plan 预留的非实质选择，非偏差**。直接匹配 `SqlValue::Number` 文本转换（先 i64 后 f64）与 `value_from_sqlparser`（`src/parser/value.rs:8-16`）逐结构同构，连两段均解析失败的兜底错误 `ParseError("Invalid number: {n}")` 亦同形（实际不可达：sqlparser 词法保证 Number 文本可解析）；Guidance 判据「非数值操作数落 CALL ARGUMENT 拒绝臂、不产 UnsupportedValue」经代码核实满足。
+4. **表面检查（Gate 3 遗留面）**：无死代码、无调试残留、命名与文件内先例一致（`write_one_arg_handler` 镜像 `write_two_args_handler` 形态）。一处非问题观察：边界用例对 arity-1 `op` 复用 `write_two_args_handler`——若拒绝面回归误接受，handler 将因 `args[1]` 越界 panic 使测试失败，属意外加固，无行动项。rustfmt 与 crate 存量漂移面沿用 Act 自检结论（本 Cycle 触碰文件无漂移）。
+
 **Evidence**
+
+- 独立阅读 diff（b51d6b9 → 2dc6a3d）：产品改动仅 `src/parser/planner/mod.rs`（`build_call` doc comment + 新折叠臂，位于 `_ =>` 拒绝臂之前，拒绝文本与既有臂逐字节一致）与 `tests/caller_operation_test.rs`（新增 helper + 3 用例，0 删除，既有 12 用例未动），与 Invariants 空间边界一致；工作区干净（0 处未提交改动）。
+- 代码核实：`src/parser/value.rs:8-16`（i64→f64→ParseError 序）；`src/pipeline.rs:1489-1506、1974-1991、2081-2091`（计数校验先于 `plan_stage`，42601）；`src/parser/placeholder.rs:300-315、650-660`（CALL 实参遍历 + UnaryOp 内层遍历）；`build_call` 现文（mod.rs:718-800 区域）与新用例断言逐条对照 Act Response 一致。
+- 验证结论沿用 Act Response（最终代码状态实跑，串行 `--test-threads=1`）：`caller_operation_test` 15 passed / 0 failed（12 既有 + 3 新）、`caller_operation_tx_test` 7 passed / 0 failed、`--lib` 581 passed / 0 failed / 1 ignored；T1 阶段 RED 基准（两接受用例失败于 0A000 CALL ARGUMENT 现场）实测在档。核对公共规则 › 验证 重跑触发条件：结论与代码/diff 无矛盾、被覆盖代码在结论产生后未变化（HEAD 2dc6a3d 即结论基线）、无可疑输出——不触发定向审计，未重复运行。
+- ISS60 登记面覆盖核对（主仓库 `.agents/issues/ISS60-call-negative-literal-argument.md`）：登记缺陷面为「build_call 只收裸 `Expr::Value`，`UnaryOp{Minus, Value}` 落 0A000」——折叠臂精确覆盖该面；登记建议的最小修复形态（拒绝臂前增折叠臂、非数值/`-?`/`+1` 维持拒绝、单文件单符号）逐项兑现；登记未确认项 U1（0A000 拒绝现场未独立实测）由 T1 RED 实跑直接观测补证；悬置项 U2（`+1`）按 proposal「明确不做」维持拒绝并在边界用例见证。登记处置栏更新（open → fixed）属交付后 docs-maintainer 职责（条目在主仓库），不在本 Review 范围。
 
 **Follow-up Decision**
 
+接受（accepted）。Act 报告的三项偏差逐项独立核实：偏差 1 为 Plan 错误（非阻塞，Act 等价调整正确且验收可观察结果不变）；偏差 2 为 Plan 映射含混（Act 按 TDD 方向解决，非阻塞）；偏差 3 为 Plan 明示预留的非实质选择（非偏差）。既有 Acceptance（S1.1–S1.8 + 验证边界三命令串行 0 failed）全部满足，无当前 Cycle 修复项，无 rework/replan 事由；ISS60 修复面完整覆盖登记缺陷。Finding 1 的层序修正以本 Review 为权威记录（Plan Context 冻结不改写），Iteration 001 展开及后续引用 F6 时以此为准。
+
 **Next Cycle**
 
+None
+
 **Next Iteration**
+
+Iteration 001「DROP COLUMN 目录发布重跑幂等收敛（ISS61 关闭）」（change `tasks.md` Iteration Map；目录与首 Cycle 尚未创建）——按本次派发边界由调度器下一批派发展开，本 Review 不展开。
