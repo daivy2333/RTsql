@@ -231,14 +231,36 @@ None（无当前 change 范围外、有证据的实质缺陷；批量编辑命�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
+独立检查范围：完整 diff（b52871a..56c8f52，27 文件）逐文件阅读——`check.rs` 全文、`ddl_dml.rs` 建表提取趟与 `build_insert` 装配、`catalog.rs` 序列化/读取链/`update_table_checks`、`table_manager.rs` 全部 TableMeta 构造点、`pipeline.rs` 通道与 SQLSTATE 单点、`insert.rs`/`upsert.rs` 门位、全部测试文件；Acceptance A1–A7 逐条对照代码与测试映射；Task Definition 的 Preserve/Forbidden 逐条核对（三处拒绝臂两处翻转且 ADD COLUMN 臂独立拒绝未动、CTAS 拒绝未动、`storage_error_sqlstate` 只追加、UpdateExecutor/DELETE 未触碰、`write_row`/`normalize_insert_select` 显式空为计划内中间态、M21 层向无新环边）。
+
+非阻塞 Minor finding（均不阻塞 Acceptance，不要求返工）：
+
+1. Act Response 验证节汇总行「合计 1054 passed」与所列分目标计数之和不符：同口径 11 目标之和为 990（含签名波及 4 目标 executor 39/datetime 16/keyless 14/sort_merge 15 则为 1074）。偏差原因：Act 偏离（记录层面算术笔误）。定向审计（`cargo test --lib -- --list`、`cargo test --test planner_test -- --list`，仅枚举计数、不重跑已通过验证）：lib 581 项（= 580 passed + 1 ignored）、planner_test 122，与 Act 分目标声明精确一致；其余目标增量由新增用例数算术锁定（26+2=28、8+1=9、33+3=36）。分目标「0 failed」判定不受影响；汇总数字以 990/1074 为准。
+2. Plan Context Starting point 基线「合计 960」与所列分目标之和 961 不符——同类记录层面算术笔误（偏差原因：Plan 错误）；基线分目标数字与增量链一致（+29 用例 = 同口径 990），不影响基线沿用结论。
+3. 表面检查：`table_manager.rs` 测试区 7 处恢复后的 `tm\n.create_table_with_constraints(` 换行形态（Act 自检报告的批量替换误伤修复现场）与常规链式书写不一，编译与行为无影响；按公共规则不为风格偏好创建修复，仅记录。
+
+Act 声明偏差 1–7 逐条核实为等价实现路径或机械必要后果：偏差 1（`build_where` 编译终点）归因 Plan 遗漏——T1 Required behavior 已锁定 `predicate: PredicateRef` 三值合同，`build_expression` 只产 `ExpressionRef`，计划文本「经 build_expression 编译」与该合同不可兼得；偏差 2（CHECK 提取趟位于既有全部建表门之后）仅改变双错语句的报错先后，单错语句可见行为无差，Preserve「既有门相对次序不变」在既有门之间成立；偏差 3（专趟统一提取）为 `PrimaryKey` 单独提取先例同型的等价机制，且实读确认 `extract_column_constraints` 仅 `build_create_table` 单一调用方，no-op 不波及其他路径；偏差 4（`explicit_rejection_messages_unchanged` 矩阵内嵌第三处 CHECK 见证）归因 Plan 遗漏，Act 已按新合同处理并由新增 S9 用例承载拒绝面；偏差 5/6（签名扩展 8 处测试直呼机械补参、`with_checks` builder 装配）为签名扩展的直接必要后果与 Task 未规定的等价局部实现；偏差 7（中断恢复后全量重跑）为过程记录，与本 Review 无冲突。
+
+疑点定向排除（逐一检查，均不构成实质缺陷）：世代尾段读取器与约束节的理论形态相交需「约束条数 == 二级索引数且首条目名字首字节 ≤ 0x03」，真实标识符不可达；`expr_len` u16 溢出需 >64KB 表达式，超出 4KB 页容量在 catalog 写入期即拒，不可达；附加库写目标经 `register_table_schema`（以参与库 table_meta 注册，含 checks）注入、键与 INSERT 目标 flat 名一致，附加写不漏门；walker 叶子透传形态逐类判定——`TypedString` 日期/时间戳编译为常量（确定性，D3 允许）、`Interval` 非算术位点名拒绝、`Array`/`ListAgg` 等落 catch-all 拒绝，无占位符/子查询逃逸面；窄化/加列继承点 `old.checks.clone()` 携带文本为计划内中间态（DROP COLUMN 连带删除 T9/003 收口，Act Response 未解决问题已如实记录）。
+
 **Evidence**
+
+- diff 与代码：`git diff b52871a..56c8f52` 全量；关键符号独立实读——`PlanBuilder::compile_check`/`compile_table_checks`（check.rs:43/:91）、`walk_check_expr` 四类点名拒绝与目标表限定改写（check.rs:159）、`allocate_check_name`（ddl_dml.rs:34）、建表提取趟与建表期编译验证（ddl_dml.rs:1524 起）、`serialize_catalog_row`/`parse_check_section`/`update_table_checks`（catalog.rs）、`TableMeta.checks` 全构造点（create/open_or_init/narrowed/加列/换根）、`InsertExecutor::evaluate_check_gate`（insert.rs:135，True/Unknown 通过、False/Err → `CheckViolation`）、门位（insert 一般类型门后 serialize 前；upsert `insert_row` 同位、`apply_do_update` 合并行既有预检后、`ConflictAction::DoNothing => continue` 先于任何求值——upsert.rs:808）、`storage_error_sqlstate` 23514 只追加、`set_table_checks` 注入单点（pipeline.rs:4584）与键归一一致（`object_name_to_table_name` 小写、`register_table` 小写键）。
+- 测试映射：planner_test 新增 9 + 翻转 2（声明接受/命名/消歧/重复名/四类 SQL 级拒绝）；check.rs 单测 11（三值求值/列位去重/限定改写/四类拒绝含 IN 列表内占位符/坏文本 0A000/未知列 42703）；constraint_enforcement_test +2（三要素+23514+批量部分行回滚全无、Unknown 满足+NOT NULL 先行）；schema_persistence_test +1（真实 open/close 重开后约束复原并拒绝违反）；upsert_test +3（插入臂/DO UPDATE 臂违反、DO NOTHING 冲突跳过）；catalog/table_manager 单测（往返五形态+仅非空写出字节面+截断读空、TableMeta 携带、open 重建）。
+- 验证沿用：Act Response 验证节分目标结论（2026-12-03 当次重跑，工作区即 HEAD 56c8f52，覆盖未变化）直接沿用并注明来源；本 Review 定向补查仅测试计数枚举（`--list`：lib 581、planner_test 122，与声明一致）。
 
 **Follow-up Decision**
 
+接受：A1–A7 全部满足——实现与 Task Definition 的 Targets/Required/Preserve/Forbidden 逐条一致，Act 声明偏差均为等价实现路径、机械必要后果或计划内中间态且已如实报告；3 项 Minor finding 不阻塞 Acceptance（汇总行笔误由本 Review 记录更正，不满足当前 Cycle 修复的必要条件——修复不改变任何可观察行为）。无既有 Acceptance 未满足项，无需当前 Cycle 修复，无需 rework/replan；无当前 change 范围外实质缺陷，无 Issue 候选。
+
 **Next Cycle**
 
+None
+
 **Next Iteration**
+
+`.agents/changes/ms63-declarative-check-constraint/iterations/001-full-write-gates/000-initial.md`（Iteration 001「全写口覆盖」T5+T6；展开由调度器下一批派发执行）
