@@ -146,6 +146,147 @@ fn extract_projection_expr(statements: &[sqlparser::ast::Statement]) -> Option<E
     }
 }
 
+/// MS63 Iter003（DROP COLUMN 存活判定的降级路径，design D12）：parse-only
+/// 名字收集——`compile_check` 失败（SQL 层不可达的损坏文本）时按名判定。
+/// 永不拒绝、不改写：只收集裸标识符与目标表自限定两段限定标识符的名字
+/// （小写归一、去重），调用方据其判定是否引用被删列。外表限定引用不收集
+/// （与 walker 的拒绝面一致——保留该约束维持既有写期失败语义）。重解析
+/// 失败返回 `None`——调用方视同引用被删列（移除）：不可解析文本永不再可
+/// 编译，保留只会让该表写入永久被拒而无执行价值。
+pub(crate) fn parse_only_check_column_names(
+    table_name: &str,
+    expr_text: &str,
+) -> Option<Vec<String>> {
+    let sql = format!("SELECT {expr_text}");
+    let statements = crate::parser::ast::parse_sql(&sql).ok()?;
+    let expr = extract_projection_expr(&statements)?;
+    let mut names = Vec::new();
+    collect_check_names(&expr, table_name, &mut names);
+    Some(names)
+}
+
+/// [`parse_only_check_column_names`] 的极简递归收集器：常见容器变体逐子
+/// 表达式下钻，其余形态（叶子与未列举容器）原样跳过。与语法域 walker
+/// （[`walk_check_expr`]）无共享逻辑——这里只收名字，不拒绝、不改写。
+fn collect_check_names(expr: &Expr, table_name: &str, names: &mut Vec<String>) {
+    match expr {
+        Expr::Identifier(ident) => push_check_name(names, &ident.value),
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            if parts[0].value.eq_ignore_ascii_case(table_name) {
+                push_check_name(names, &parts[1].value);
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            collect_check_names(left, table_name, names);
+            collect_check_names(right, table_name, names);
+        }
+        Expr::UnaryOp { expr: inner, .. } => collect_check_names(inner, table_name, names),
+        Expr::Nested(inner) => collect_check_names(inner, table_name, names),
+        Expr::IsFalse(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotUnknown(inner) => collect_check_names(inner, table_name, names),
+        Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
+            collect_check_names(a, table_name, names);
+            collect_check_names(b, table_name, names);
+        }
+        Expr::InList {
+            expr: inner, list, ..
+        } => {
+            collect_check_names(inner, table_name, names);
+            for item in list {
+                collect_check_names(item, table_name, names);
+            }
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            collect_check_names(inner, table_name, names);
+            collect_check_names(low, table_name, names);
+            collect_check_names(high, table_name, names);
+        }
+        Expr::Like {
+            expr: inner,
+            pattern,
+            ..
+        }
+        | Expr::ILike {
+            expr: inner,
+            pattern,
+            ..
+        }
+        | Expr::SimilarTo {
+            expr: inner,
+            pattern,
+            ..
+        } => {
+            collect_check_names(inner, table_name, names);
+            collect_check_names(pattern, table_name, names);
+        }
+        Expr::RLike { expr: inner, .. } => collect_check_names(inner, table_name, names),
+        Expr::Function(function) => {
+            for arg in &function.args {
+                if let sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(
+                    inner,
+                )) = arg
+                {
+                    collect_check_names(inner, table_name, names);
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            if let Some(inner) = operand {
+                collect_check_names(inner, table_name, names);
+            }
+            for item in conditions {
+                collect_check_names(item, table_name, names);
+            }
+            for item in results {
+                collect_check_names(item, table_name, names);
+            }
+            if let Some(inner) = else_result {
+                collect_check_names(inner, table_name, names);
+            }
+        }
+        Expr::Cast { expr: inner, .. }
+        | Expr::TryCast { expr: inner, .. }
+        | Expr::SafeCast { expr: inner, .. }
+        | Expr::Ceil { expr: inner, .. }
+        | Expr::Floor { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. }
+        | Expr::Position { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. } => {
+            collect_check_names(inner, table_name, names)
+        }
+        Expr::Tuple(items) => {
+            for item in items {
+                collect_check_names(item, table_name, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 名字小写归一入集（去重；与 [`column_index_of`] 同比较规则）。
+fn push_check_name(names: &mut Vec<String>, value: &str) {
+    let lowered = value.to_lowercase();
+    if !names.contains(&lowered) {
+        names.push(lowered);
+    }
+}
+
 /// 语法域 walker（D3）：递归预遍历重解析产物。
 ///
 /// - 点名拒绝：子查询三形态 + 数组子查询、函数名 `NOW`（按函数名单点）、

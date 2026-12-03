@@ -12,12 +12,15 @@
 //! - Checkpoint: lsn + timestamp
 //! - ColumnNarrowing: tx_id + table_name + removed_column_index + new_column_count
 //!   （change 2026-10-25-ms37-defect-ledger-closure Iteration 006 / Cycle 000：
-//!   窄化意图的事务作用域记录——随该事务的 `CommitTxn` 同一次持久化落地）
+//!   窄化意图的事务作用域记录——随该事务的 `CommitTxn` 同一次持久化落地；
+//!   MS63 Iter003（D13）：载荷尾部追加可选存活 CHECK 清单节（仅清单变化时
+//!   写出，缺失读 None））
 //! - GroupPrepare: group_id + tx_id + primary_path
 //! - GroupDecision: group_id + verdict + participants + timestamp
 //!   （change ms60-cross-file-commit Iteration 001 / Cycle 000（T3）：组协议
 //!   的两阶段记录——新类型**追加**，既有 `0x01`–`0x0A` 的编码与语义零改动）
 
+use crate::storage::catalog::StoredCheck;
 use crate::storage::RowId;
 use std::fmt;
 
@@ -154,6 +157,12 @@ pub enum WalRecord {
         removed_column_index: u32,
         /// 窄化**后**的列数。
         new_column_count: u32,
+        /// MS63 Iter003（D13）：DROP 后存活的 CHECK 约束清单——**仅清单
+        /// 变化**时 `Some` 并在载荷尾部写出（无 CHECK 表、未删到任何约束的
+        /// DROP 为 `None`，字节面与现状逐字节一致，S13）。storage/wal 层按
+        /// M21 只持文本，无法在恢复期从表达式文本重算存活清单 ⇒ 必须随
+        /// 意图记录携带；`None` 在恢复发布端表示「不触碰目录约束节」。
+        surviving_checks: Option<Vec<StoredCheck>>,
     },
     /// change ms60-cross-file-commit Iteration 001 / Cycle 000（T3）：
     /// **组准备**——参与者侧两阶段协议的准备登记。参与者恢复时据此识别
@@ -408,11 +417,22 @@ impl WalRecord {
                 table_name,
                 removed_column_index,
                 new_column_count,
+                surviving_checks,
             } => {
                 data.extend_from_slice(&tx_id.to_le_bytes());
                 serialize_string(&mut data, table_name);
                 data.extend_from_slice(&removed_column_index.to_le_bytes());
                 data.extend_from_slice(&new_column_count.to_le_bytes());
+                // MS63 Iter003（D13）：可选尾段——存活清单节（与 catalog D5
+                // 约束节同形：u16 count | count × (u16 name_len | name |
+                // u16 expr_len | expr)）。清单未变化（None）不写出。
+                if let Some(checks) = surviving_checks {
+                    data.extend_from_slice(&(checks.len() as u16).to_le_bytes());
+                    for check in checks {
+                        serialize_string(&mut data, &check.name);
+                        serialize_string(&mut data, &check.expr);
+                    }
+                }
             }
             WalRecord::GroupPrepare {
                 tx_id,
@@ -589,11 +609,34 @@ impl WalRecord {
                     buf[offset + 6],
                     buf[offset + 7],
                 ]);
+                // MS63 Iter003（D13）：读毕既有字段后剩余 ≥2 字节才解析存活
+                // 清单节；节存在但解析失败按 `IncompleteRecord` 显式失败（帧
+                // 有校验和，静默读空会丢存活清单——重开后砖化或静默丢约束）。
+                let rest = &buf[offset + 8..];
+                let surviving_checks = if rest.len() >= 2 {
+                    let count = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+                    let mut cursor = 2;
+                    let mut checks = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let (name, consumed) = read_string(&rest[cursor..])?;
+                        cursor += consumed;
+                        let (expr, consumed) = read_string(&rest[cursor..])?;
+                        cursor += consumed;
+                        checks.push(StoredCheck { name, expr });
+                    }
+                    if cursor != rest.len() {
+                        return Err(WalError::IncompleteRecord);
+                    }
+                    Some(checks)
+                } else {
+                    None
+                };
                 Ok(WalRecord::ColumnNarrowing {
                     tx_id,
                     table_name,
                     removed_column_index,
                     new_column_count,
+                    surviving_checks,
                 })
             }
             WalRecordType::GroupPrepare => {
@@ -742,12 +785,19 @@ impl fmt::Display for WalRecord {
                 table_name,
                 removed_column_index,
                 new_column_count,
+                surviving_checks,
             } => {
                 write!(
                     f,
-                    "ColumnNarrowing(tx={}, table={}, removed_index={}, new_count={})",
+                    "ColumnNarrowing(tx={}, table={}, removed_index={}, new_count={}",
                     tx_id, table_name, removed_column_index, new_column_count
-                )
+                )?;
+                // MS63 Iter003（D13）：存活清单节存在时补充计数；None 保持
+                // 既有 Display 形态逐字节不变。
+                if let Some(checks) = surviving_checks {
+                    write!(f, ", surviving_checks={}", checks.len())?;
+                }
+                write!(f, ")")
             }
             WalRecord::GroupPrepare {
                 tx_id,

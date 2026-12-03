@@ -621,7 +621,15 @@ pub enum AlterTableOp {
         compiled_checks: Vec<CompiledCheck>,
     },
     /// `DROP COLUMN <col>`（单隐式事务逐行重写）
-    DropColumn { column_name: String },
+    DropColumn {
+        column_name: String,
+        /// MS63 Iter003（R10/S12/D13）：DROP 后存活的 CHECK 约束清单（声明
+        /// 序，纯文本——DROP 不求值，无编译产物字段，与 AddColumn 的双清单
+        /// 形态是有意差异）。执行器经 [`PendingColumnDrop`] 随窄化布局携带，
+        /// 并入 WAL 意图记录（清单变化时）与目录约束节更新；无 CHECK 表为
+        /// 空清单（全链行为与字节面不变）。
+        surviving_checks: Vec<crate::storage::catalog::StoredCheck>,
+    },
 }
 
 /// ALTER TABLE 节点（MS21 Iter003 T3-b/c）

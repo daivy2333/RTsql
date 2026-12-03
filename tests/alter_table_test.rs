@@ -597,6 +597,123 @@ async fn drop_column_consistent_across_crash_recovery() {
 }
 
 // ===========================================================================
+// MS63 Iter003（R10/S12 / A17）：DROP COLUMN 连带删除被引用 CHECK 约束
+// ===========================================================================
+
+/// MS63 / R10-S12（First test / A17）：DROP 被引用列连带移除该约束、不引用
+/// 约束保留并持续生效——被拒 INSERT 零副作用（id 可复用）、close/reopen 同
+/// 态、dump 不含被删约束。
+#[tokio::test]
+async fn drop_column_removes_referencing_check() {
+    let dir = tempdir().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        exec_ok(
+            &db,
+            "CREATE TABLE t (id INT PRIMARY KEY, age INT CHECK (age > 0), v INT, \
+             CONSTRAINT keep_chk CHECK (v > 100))",
+            "create t",
+        )
+        .await;
+        // 见证：t_age_check 生效——违反行被点名拒绝（零副作用，id 未占用）。
+        expect_check_violation(
+            &db,
+            "INSERT INTO t VALUES (1, -5, 200)",
+            "pre-drop violate",
+            "t_age_check",
+        )
+        .await;
+        exec_ok(&db, "ALTER TABLE t DROP COLUMN age", "drop column").await;
+        // 被删约束已除名：合法行（满足 keep_chk）成功。残留的 `age > 0` 会让
+        // 该写入计划期 42703 失败（表砖化面）。
+        exec_ok(&db, "INSERT INTO t VALUES (1, 200)", "post-drop legal row").await;
+        // 保留约束持续生效。
+        expect_check_violation(&db, "INSERT INTO t VALUES (2, 50)", "kept chk", "keep_chk").await;
+        db.close().await.unwrap();
+    }
+    {
+        // close/reopen 同态。
+        let db = Database::open(&path).await.unwrap();
+        exec_ok(&db, "INSERT INTO t VALUES (3, 200)", "reopen legal row").await;
+        expect_check_violation(
+            &db,
+            "INSERT INTO t VALUES (4, 50)",
+            "reopen kept chk",
+            "keep_chk",
+        )
+        .await;
+        let meta = db.get_table("t").await.unwrap();
+        assert_eq!(meta.checks.len(), 1, "only the surviving check remains");
+        assert_eq!(meta.checks[0].name, "keep_chk");
+        db.close().await.unwrap();
+    }
+
+    // dump 渲染面：不含被删约束、保留约束照常渲染。
+    let dump_out = std::process::Command::new(env!("CARGO_BIN_EXE_rtsql"))
+        .args(["dump", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        dump_out.status.success(),
+        "dump must succeed: {}",
+        String::from_utf8_lossy(&dump_out.stderr)
+    );
+    let dump_sql = String::from_utf8_lossy(&dump_out.stdout).to_string();
+    assert!(
+        !dump_sql.contains("t_age_check"),
+        "dumped DDL must not contain the dropped constraint: {dump_sql}"
+    );
+    assert!(
+        dump_sql.contains("CONSTRAINT \"keep_chk\" CHECK (v > 100)"),
+        "dumped DDL must still render the surviving constraint: {dump_sql}"
+    );
+}
+
+/// MS63 / R10-S12（A17 多约束选择）：两条以上约束中仅引用被删列者被移除
+/// （含同时引用保留列的混合约束），其余保留。
+#[tokio::test]
+async fn drop_column_multi_check_selection() {
+    let dir = tempdir().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        exec_ok(
+            &db,
+            "CREATE TABLE m (id INT PRIMARY KEY, age INT, v INT, \
+             CONSTRAINT chk_age CHECK (age > 0), \
+             CONSTRAINT chk_mixed CHECK (v > age), \
+             CONSTRAINT chk_v CHECK (v > 100))",
+            "create m",
+        )
+        .await;
+        exec_ok(&db, "ALTER TABLE m DROP COLUMN age", "drop column").await;
+        // chk_age、chk_mixed 已移除：合法行成功（v = 200 满足 chk_v）。
+        exec_ok(&db, "INSERT INTO m VALUES (1, 200)", "legal row").await;
+        // chk_v 保留生效。
+        expect_check_violation(&db, "INSERT INTO m VALUES (2, 50)", "kept chk_v", "chk_v").await;
+        let meta = db.get_table("m").await.unwrap();
+        assert_eq!(meta.checks.len(), 1, "only chk_v survives: {:?}", meta.checks);
+        assert_eq!(meta.checks[0].name, "chk_v");
+        db.close().await.unwrap();
+    }
+    let dump_out = std::process::Command::new(env!("CARGO_BIN_EXE_rtsql"))
+        .args(["dump", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(dump_out.status.success(), "dump must succeed");
+    let dump_sql = String::from_utf8_lossy(&dump_out.stdout).to_string();
+    assert!(
+        !dump_sql.contains("chk_age") && !dump_sql.contains("chk_mixed"),
+        "dumped DDL must not contain removed constraints: {dump_sql}"
+    );
+    assert!(
+        dump_sql.contains("CONSTRAINT \"chk_v\" CHECK (v > 100)"),
+        "dumped DDL must render the surviving constraint: {dump_sql}"
+    );
+}
+
+// ===========================================================================
 // R3: ALTER 语句形态与既有面边界
 // ===========================================================================
 

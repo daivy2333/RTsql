@@ -162,25 +162,99 @@ PASS——Step 5 审查全部通过（无 TBD/TODO；无未批准需求裁剪—
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
+T8/T9/T10 全部交付（+943/−18，14 文件：9 产品文件 + 5 测试文件；`catalog.rs` 与既有 ADD COLUMN 交付面零改动）。
+
+**T8（渲染往返，R9/S10/A16）** `src/cli/lifecycle.rs::create_table_sql`：列清单 join 改经新私有函数 `render_table_body(table, &cols)`——`table.checks` 非空时按声明序逐条追加 `, CONSTRAINT "<name>" CHECK (<expr 原文>)`（名字经既有 `quote_ident`，expr 不归一化不重排），空清单不产出任何字符；签名不变，三个调用点（`rtsql schema` lifecycle.rs:590、`rtsql dump` :662、交互 `.schema` session.rs:851）零改动——单渲染点覆盖三通道；restore 经既有 plan_stage 重放消费 T2 具名表级提取臂（零改动）。`session.rs`、`CatalogRow`/`StoredCheck`、schema/dump/restore 命令编排零改动。
+
+**T9（DROP COLUMN 连带删除约束 + D13 恢复通道，R10/S12/A17）**：
+
+- 计划臂 `src/parser/planner/ddl_dml.rs::build_alter_table` DropColumn 臂：既有守卫矩阵（末列/PK/UNIQUE/二级索引/`IF EXISTS`/`CASCADE` 旗标点名拒绝）之后新增存活判定趟——`self.table_checks` 逐条按当前列清单（`self.tables` 名单 + `self.table_column_types` 类型、String(255) 兜底先例同型）`compile_check`，`referenced_columns` 含被删列位 ⇒ 移除；编译 Err 降级 parse-only 名字收集按名判定；连解析失败视同引用移除（defensive-unreachable，D12）；存活清单保持声明序；无 CHECK 表为空清单。
+- `src/parser/planner/check.rs`：新增 `parse_only_check_column_names`（`SELECT <expr>` 重解析复用 `extract_projection_expr`，解析失败返回 None）+ `collect_check_names`（极简递归收集器：裸标识符 + 目标表自限定两段限定名，小写归一去重；不拒绝、不改写，与 `walk_check_expr` 无共享逻辑）+ `push_check_name`。
+- `src/executor/plan.rs::AlterTableOp::DropColumn` 增 `surviving_checks: Vec<StoredCheck>`（纯文本，无编译产物字段——有意差异于 AddColumn 双清单）；`src/executor/plan_format.rs` 解构同步（Display 输出不变）；`src/executor/alter_table.rs` 原样透传 `alter_drop_column`。
+- `src/storage/data/table_manager.rs`：`alter_drop_column` 增 `surviving_checks: &[StoredCheck]` 参数；`narrowed_meta` 增 `checks: Vec<StoredCheck>` 参数（窄化布局携带存活，替代克隆继承——两调用点同步：正常路径传存活、恢复发布传意图携带清单，未携带时传旧布局清单）；WAL 意图记录在存活清单 ≠ 原清单（子集关系下长度判据）时载荷尾段携带；`apply_column_drop` 安装块在 `rewrite_column_rows_drop` 之后、`publish_narrowed_table_row`（列数刷盘提交点）之前经 `update_table_checks` 安装存活清单（调用门 = 目录行现清单 ≠ `pending.narrowed_layout.checks`，相等不调；步骤失败 keep_narrowing 语义不变——插入步不改变列数刷盘仍是最后发布）；`publish_column_narrowing` 增 `surviving_checks: Option<&[StoredCheck]>` 参数（重放 Step 1.5 与 checkpoint 发布两通道汇合点）；`CommittedNarrowing` 增 `surviving_checks` 字段（登记取 `pending.narrowed_layout.checks`，与 WAL 意图同源）；`publish_committed_narrowings` 传 `Some(&intent.surviving_checks)`；新增私有 `catalog_table_checks` 读取 helper（`catalog_column_count` 合同未动，各读一次——Risks 已列非实质局部选择）。
+- `src/wal/record.rs`：`ColumnNarrowing` 增 `surviving_checks: Option<Vec<StoredCheck>>`；encode 在 `Some` 时追加 `u16 count | count × (u16 name_len | name | u16 expr_len | expr)` 尾段（与 catalog D5 约束节同形）；decode 读毕既有字段后剩余 ≥2 字节才解析、节条目截断或节后有多余字节按 `IncompleteRecord` 显式失败；Display 仅 `Some` 时追加 `, surviving_checks=<n>`（`None` 形态逐字节不变）；模块文档补记。
+- `src/wal/recovery.rs` Step 1.5：意图记录 `surviving_checks` 透传 `publish_column_narrowing`（`None` 不触碰约束节）。
+
+**测试（13 个新用例 + 1 helper）**：`tests/schema_persistence_test.rs` 新增 `check_rendered_in_schema_and_dump_roundtrip`（T8 First test / S10 / A16：真二进制 dump 断言 4 条约束段含精确文本与声明序、`rtsql schema` 与 dump 的 CREATE 行逐字节相同、restore 后违反 INSERT 被 23514 点名、NULL/满足行成功、二次 dump CREATE 行逐字节幂等；表达式覆盖二元比较/AND/IN 列表/目标表自限定四种代表形态）与 `create_lines` helper；`tests/cli_session_test.rs` 新增 `schema_dot_command_renders_check_constraints`（`.schema` 无参与带单表参数两形态同行且含约束段）；`tests/alter_table_test.rs` 新增 `drop_column_removes_referencing_check`（T9 First test / S12 / A17：被拒 INSERT 零副作用见证、DROP 后约束除名、保留约束 23514 持续生效、close/reopen 同态、dump 不含被删约束且保留约束照常渲染）与 `drop_column_multi_check_selection`（多约束选择：仅引用者与混合引用者移除、保留者生效、dump 反映）；`tests/ddl_layout_publication_test.rs` 新增 `committed_narrowing_publishes_surviving_checks_after_crash`（恢复通道：CHECK 表 DROP 被引用列停窗 → 放弃 → 真实崩溃（drop 句柄不 close）→ 重开 → 目录约束节 = 存活清单、活布局同态、写路径无 42703、存活约束 23514 点名生效——`committed_narrowing_is_published_after_crash` 同型扩展）；`tests/wal_record_test.rs` 新增 4 用例（无节往返 = 字节面逐字节不变见证 + Display 形态不变；有节往返 = 条目逐一还原 + Display 计数；空清单节往返 = `Some([])` 与 `None` 可区分恰好多 2 字节；手工构造帧长自洽但条目截断 = `IncompleteRecord`）。
+
 ### 与计划的偏差
+
+1. **WAL 记录字段形态为 `Option<Vec<StoredCheck>>`**（Plan 正文写「存活清单」未标 Option）：D13「仅清单变化时写出」的直接机械后果——尾段缺失必须与「空清单节」可区分，否则「带 CHECK 但未删到约束」的 DROP 崩溃重开时恢复发布会把目录清单误清空（decoded 空 ≠ 目录原清单 ⇒ 误调用 `update_table_checks` 清空）。`Some/None` 正是「携带/未携带」的编码：`None` 端语义 = 不触碰目录约束节。四种情形（无 CHECK / 未删到 / 部分删 / 全删）逐一核验正确；无 CHECK 表 `None` ⇒ 字节面逐字节不变（S13）。
+2. **decode 对「节后多余字节」显式 `IncompleteRecord`**（Plan 只写「剩余 ≥2 字节才解析」）：节存在但消费不尽属载荷方言不符——与既有 `GroupVerdict::from_u8` 未知判定值显式失败先例同取向（旧二进制拒新方言），响亮失败优于静默错读；帧级 CRC 已保证完整性，该分支仅手工构造字节可达（测试见证截断方向）。
+3. **`PendingColumnDrop` 复用 `narrowed_layout.checks` 承载存活清单**（独立字段为另一形态）：Risks 已列非实质局部选择——WAL 意图、进程内登记、窄化布局三处同源同一清单，不设第二容器。
+4. **测试夹具自纠两处**（产品代码未动，先观察 RED 后修正再 GREEN，断言未弱化）：T8 First test 二次 dump 前库句柄未 drop 导致文件锁冲突（`close` 后补作用域 drop——既有用例同型注释）；恢复通道用例初稿误用共享常量 `DROP_SQL`（删 `w` 列，本用例表无该列，停窗锚点不可达）——改用本用例语句（删 `age`）后 RED 正确观察（重开后目录残留被删约束）。
+5. **测试代码编译修正**（先行 RED 观察之前）：`lines()` 迭代项 `.cloned()` 改 `.map(str::to_string)`、声明序断言容器类型 `Vec<usize>`——纯测试代码修正，非行为变更。
+6. **批次 1–2 重跑**（执行注记，非代码偏差）：会话因账号额度中断一次，恢复后的续跑循环批次标签从 3 起算，使原批次 1–2 的 22 个目标被重跑一遍——同一最终代码状态、同批次构成，两次结果一致（各 147/92 passed、exit 0）；全量 Gate 以任一次运行判定均成立，不构成验证增强性重跑的动机（M19 分批本身独立预算）。
 
 ### 阻塞交接
 
+无。
+
 ### 阻塞恢复
+
+无 Gate 5 阻塞。会话曾因账号 5 小时额度耗尽中断一次（平台限制，非任务失败）：恢复后重建现场——14 文件改动与分支状态（4bdb6e7）与中断前一致、`cargo build` 干净、无中断的 RED→实现中间态（T8/T9 两轮 RED→GREEN 循环均在中断前完整闭合）；中断前已完成的批次 0–2 为最终代码状态后实跑直接沿用，中断时正在写的批次 3 作废重跑，批次 4 起续跑。
 
 ### 自检
 
+Gate 3 逐任务执行（每任务 GREEN 后即审读该任务 diff；Phase 4 对全量 diff 独立复读），无 Critical/Important 问题，无遗留 Minor：
+
+- **T8**：渲染形态严格 D11（声明序、`quote_ident`、原文插入、空清单零字符）；三通道单渲染点（`session.rs` 未动）；restore 零改动消费既有具名臂；`CatalogRow`/`StoredCheck`/命令编排零改动；无 CHECK 输出逐字节不变由 legacy_compat_test（旧 dump 文本合同）+ cli_test dump 文本面 + 全量分批承载。
+- **T9**：守卫矩阵、门序、错误文本零改动（diff 核对——守卫臂代码无文本变化）；`alter_drop_column` 既有步骤相对位置不变（存活清单为参数与布局字段，非新步骤）；`apply_column_drop`/`publish_column_narrowing` 列数幂等判据、目录步骤序、keep_narrowing 语义、清令牌/撤登记时机不变（约束节更新为插入步，列数刷盘提交点仍最后发布——单发布点纪律）；`update_table_checks` 零改动复用（`catalog.rs` 零改动——git status 证实）；WAL 意图记录写入时机与提交过滤语义不变；`evaluate_check_gate` 求值面零触碰；ADD COLUMN 臂/`alter_add_column`/`rewrite_column_rows_drop`/`parse_check_section` 零改动；无新增错误变体或 SQLSTATE 分支（复用 `WalError::IncompleteRecord`）。
+- **存活判定**：主路径对 SQL 可达文本必成功（DDL 期对同一清单编译通过才持久化，D8/D12）；降级 parse-only 路径与「不可解析移除」为 defensive-unreachable，按 Risks 未建 SQL 级用例（Iteration 002 D12 豁免先例同型）；无 CHECK 表全链（计划空清单、布局空 ≡ 克隆、WAL 节不写、apply 调用门相等不调、恢复 `None` 不触碰）——由无 CHECK 回归集（alter_table_test 既有 DROP 套件、drop_persistence_test 11、ddl_catalog_transactional_test 3、ddl_layout_publication_test 既有 12、ddl_crash_recovery_test 6、ddl_rewrite_consistency_test 9、statement_cancellation_test 9、planner_test 122）与全量分批共同承载。
+- **M21 层向**：WAL 记录、进程内登记、窄化布局只持 `StoredCheck` 文本；存活判定（编译 + parse-only）只活 planner（check.rs / ddl_dml.rs）；wal→storage::catalog 单向依赖与既有 `RowId` 同向，无跨层环边。
+- **警告**：`cargo build` 0 代码警告；`cargo build --all-targets` 的 6 条警告全部来自未触碰的既有测试文件（wal_pair_integrity_test、caller_operation_test 的 dead_code/unused import）——非本次改动产生，按 Surgical Changes 不清理。
+- 无身份证明机制、无判定层（验证全走真实二进制 / 真实 SQL / 真实崩溃窗口模型）；diff 无计划外修改。
+
 ### 验证
+
+全部串行 `--test-threads=1`；档位 = Iteration Plan 默认档受影响回归集 + 全量套件分批（M19）。GREEN 结论均来自真实运行；除注明沿用外全部为最终代码状态当次实跑（2026-12-03，中断前后同一最终状态）。
+
+**先行测试轨迹（RED，实现前当次实跑）**：
+
+- T8：`cargo test --test schema_persistence_test check_rendered_in_schema_and_dump_roundtrip -- --test-threads=1` 失败——dump 输出无 `CONSTRAINT` 子串（`CREATE TABLE "t" ("id" INTEGER PRIMARY KEY, "age" INTEGER, "v" INTEGER, "s" TEXT);`），与 Plan RED 形态一致；`cargo test --test cli_session_test schema_dot_command_renders_check_constraints -- --test-threads=1` 同形态失败（`.schema` 输出无约束段）。
+- T9：`cargo test --test alter_table_test drop_column_ -- --test-threads=1`——`drop_column_removes_referencing_check` 与 `drop_column_multi_check_selection` 失败于 DROP 后合法 INSERT（残留约束计划期拒绝，42703 砖化形态；既有 3 个 DROP 用例不受扰）；`cargo test --test ddl_layout_publication_test committed_narrowing_publishes_surviving_checks_after_crash -- --test-threads=1` 失败——重开后目录约束节仍为 `[t_age_check, t_keep_check]`（陈旧清单驻留，D13 缺口直接见证）。
+
+**GREEN 后任务级验证（受影响回归集收尾重跑）**：
+
+- `cargo build`：0 代码 warning。
+- `cargo test --test schema_persistence_test -- --test-threads=1`：10 passed（既有 9 + First test）。
+- `cargo test --test cli_session_test -- --test-threads=1`：47 passed（既有 46 + 新增 1）。
+- `cargo test --test cli_test -- --test-threads=1`：162 passed + 2 ignored。
+- `cargo test --test legacy_compat_test -- --test-threads=1`：16 passed（无 CHECK 渲染逐字节不变合同见证）。
+- `cargo test --test alter_table_test -- --test-threads=1`：22 passed（既有 20 + 2）。
+- `cargo test --test ddl_layout_publication_test -- --test-threads=1`：13 passed（既有 12 + 1）。
+- `cargo test --test wal_record_test -- --test-threads=1`：18 passed（既有 14 + 4）。
+- `cargo test --test planner_test -- --test-threads=1`：122 passed。
+- `cargo test --test ddl_catalog_transactional_test --test ddl_crash_recovery_test --test ddl_rewrite_consistency_test --test statement_cancellation_test --test drop_persistence_test -- --test-threads=1`：3 + 6 + 9 + 9 + 11 passed。
+- `cargo test --test catalog_durability_test --test constraint_enforcement_test -- --test-threads=1`：4 + 28 passed。
+- `cargo test --lib -- --test-threads=1`：581 passed + 1 ignored。
+
+**端到端 S10（最终代码状态显式重跑，真二进制入口）**：`cargo test --test schema_persistence_test check_rendered_in_schema_and_dump_roundtrip -- --test-threads=1`：1 passed——真二进制 dump（约束段断言）→ restore → 违反 INSERT 被 23514 点名 → 二次 dump CREATE 行逐字节幂等。S12 端到端由 `alter_table_test`（真实 SQL 入口 + close/reopen + 真二进制 dump 断言）与 `ddl_layout_publication_test`（真实停窗 + drop 句柄不 close 崩溃 + reopen）承载。
+
+**全量套件分批（M19 强制方式，批次构成 = `ls tests/*.rs | sort` 字典序 11 目标/批、尾批 10，批间批内全串行）**：
+
+- 首批 `cargo test --lib --bins -- --test-threads=1`：exit 0，lib 581 passed + 1 ignored（bins 无测试目标）。
+- 集成 17 批（186 目标）：全部 exit 0、0 failed；逐批 passed/ignored：147、92、147、92、300+2i、125、109、183、92、89、76、128、237、79、136、146、141、160、74（第 1、2 批与重跑的第 3、4 批为同目标同状态两次一致结果——偏差 6）；合计 2314 passed + 2 ignored。
+- 抽检关键目标批内实测：cli_test 162+2i、alter_table_test 22、catalog_durability_test 4、ddl_layout_publication_test 13、legacy_compat_test 16、schema_persistence_test 10、wal_record_test 18——受影响回归集目标在最终代码状态的批内运行全部 GREEN。
+- **全量 Gate：全部批次 0 failed——通过。**
+
+**change 结构自检**：tasks.md T8/T9/T10 条目与实际交付一致（T8 仅 lifecycle.rs ✓；T9 八个目标文件逐一对应 ✓；T10 无产品代码 ✓）；design.md D11/D13 与已实现行为一致（渲染形态、尾段格式 `u16 count | count × (u16 name_len | name | u16 expr_len | expr)`、仅清单变化写出、`IncompleteRecord` 失败语义、发布序先于列数刷盘）；Iteration 000–003 目录与 Cycle 文件齐全（各 `000-initial.md`）；`Review Result` 与流程状态一致（000/001/002 accepted，本 Cycle pending 待 Plan Review）。
 
 ### Persisted Evidence
 
+未创建（Plan 设 none；Act Response 足以承载，无白名单情形命中）。
+
 ### Experience Candidates
 
+None。
+
 ### 未解决问题
+
+无。计划阶段已报告的两项 Issue 候选（`apply_column_drop` 中途失败重跑非幂等风险——ms34/ms37 既有机制需独立调查；CALL 实参不接受负数字面量）与本 Iteration 无关，按派发指令维持不登记、不处置。
 
 ## Plan Review
 

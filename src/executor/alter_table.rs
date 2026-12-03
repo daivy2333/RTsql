@@ -143,7 +143,10 @@ impl Executor for AlterTableExecutor {
                     )),
                 }
             }
-            crate::executor::AlterTableOp::DropColumn { column_name } => {
+            crate::executor::AlterTableOp::DropColumn {
+                column_name,
+                surviving_checks,
+            } => {
                 // 隐式事务（D10）：重写 DELETE/INSERT 全在一个事务内提交，
                 // 崩溃恢复全有或全无。
                 //
@@ -173,6 +176,10 @@ impl Executor for AlterTableExecutor {
                         tx_id,
                         self.database.transaction_manager.clone(),
                         self.database.wal_buffer.clone(),
+                        // MS63 Iter003（D13）：存活清单原样透传——窄化布局与
+                        // WAL 意图记录经它携带，提交点安装与恢复发布据此更新
+                        // 目录约束节。
+                        surviving_checks,
                     )
                     .await;
                 match result {

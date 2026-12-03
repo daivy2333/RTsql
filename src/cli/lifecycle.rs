@@ -1257,8 +1257,26 @@ pub(crate) fn create_table_sql(table: &CatalogRow, columns: &[CatalogColumnRow])
     format!(
         "CREATE TABLE {} ({});",
         quote_ident(&table.table_name),
-        cols.join(", ")
+        render_table_body(table, &cols)
     )
+}
+
+/// 列清单 join 后的表体：MS63 Iter003（D11/T8）——持久化 CHECK 约束按
+/// 声明序渲染为 `CONSTRAINT "<name>" CHECK (<expr 原文>)`（名字经
+/// `quote_ident`，expr 不归一化不重排），插在列清单之后、右括号之前。
+/// restore 经 plan_stage 重放该 DDL，由建表具名表级提取臂消费——约束随之
+/// 重建（往返幂等依赖 `Expr::to_string()` 的 parse→Display 不动点）。空
+/// 清单不产出任何字符：无 CHECK 表输出逐字节不变（S13）。
+fn render_table_body(table: &CatalogRow, cols: &[String]) -> String {
+    let mut body = cols.join(", ");
+    for check in &table.checks {
+        body.push_str(&format!(
+            ", CONSTRAINT {} CHECK ({})",
+            quote_ident(&check.name),
+            check.expr
+        ));
+    }
+    body
 }
 
 fn quote_ident(name: &str) -> String {

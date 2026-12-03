@@ -950,6 +950,7 @@ impl RecoveryManager {
                 table_name,
                 removed_column_index,
                 new_column_count,
+                surviving_checks,
             } = record
             else {
                 continue;
@@ -957,8 +958,16 @@ impl RecoveryManager {
             if !committed_tx_ids.contains(tx_id) {
                 continue;
             }
+            // MS63 Iter003（D13）：意图记录携带的存活清单透传——载荷尾段
+            // 存在时恢复发布在列数刷盘前更新目录约束节；`None`（清单未
+            // 变化，含旧版本记录）不触碰约束节。
             table_manager
-                .publish_column_narrowing(table_name, *removed_column_index, *new_column_count)
+                .publish_column_narrowing(
+                    table_name,
+                    *removed_column_index,
+                    *new_column_count,
+                    surviving_checks.as_deref(),
+                )
                 .await
                 .map_err(|e| {
                     WalError::RedoFailed(format!(

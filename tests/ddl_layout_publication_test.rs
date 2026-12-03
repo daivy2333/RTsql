@@ -314,6 +314,77 @@ async fn committed_narrowing_is_published_after_crash() {
     assert_narrowed(&after, "after the crash + reopen");
 }
 
+/// MS63 Iter003（T9 / A17 恢复通道 / D13）：带 CHECK 表 DROP 被引用列，语句
+/// 停在「提交完成 → 目录应用」窗口内被放弃后崩溃——重开后恢复发布必须把
+/// 存活清单写入目录与布局：被删约束消失、存活约束继续拒绝违反写入、写路径
+/// 无 42703 砖化（陈旧约束若驻留，任何写入都计划期点名失败）。
+#[tokio::test]
+async fn committed_narrowing_publishes_surviving_checks_after_crash() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let db = Database::open(&path).await.unwrap();
+    db.execute_sql(
+        "CREATE TABLE t (id INT PRIMARY KEY, age INT, v INT, \
+         CONSTRAINT t_age_check CHECK (age > 0), \
+         CONSTRAINT t_keep_check CHECK (v > 100))",
+    )
+    .await
+    .unwrap();
+    for id in 1..=5 {
+        db.execute_sql(&format!("INSERT INTO t VALUES ({id}, {id}, 150)"))
+            .await
+            .unwrap();
+    }
+
+    // DROP 被引用列，停窗、放弃、崩溃（不 close ⇒ WAL 意图记录未截断）。
+    let gate = arm_ddl_commit_window(&path);
+    let mut statement = Box::pin(db.execute_sql("ALTER TABLE t DROP COLUMN age"));
+    park_at_commit_window(&mut statement, &gate).await;
+    drop(statement);
+    crash(db).await;
+
+    // 重开 ⇒ 恢复发布实走（重放 Step 1.5）。
+    let db = Database::open(&path).await.unwrap();
+
+    // 目录约束节 == 存活清单：被删约束不在目录。
+    let row = db
+        .table_manager
+        .catalog()
+        .scan_tables()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.table_name == "t")
+        .expect("the table must have a catalog row");
+    assert_eq!(
+        row.checks.len(),
+        1,
+        "catalog must carry only the surviving checks, got {:?}",
+        row.checks
+    );
+    assert_eq!(row.checks[0].name, "t_keep_check");
+    assert_eq!(row.checks[0].expr, "v > 100");
+
+    // 活布局同态。
+    let meta = db.get_table("t").await.unwrap();
+    assert_eq!(meta.checks.len(), 1, "layout must match the catalog checks");
+    assert_eq!(meta.checks[0].name, "t_keep_check");
+
+    // 写路径无砖化：合法行成功（陈旧 t_age_check 若驻留，此写入计划期 42703）。
+    db.execute_sql("INSERT INTO t VALUES (9, 200)").await.unwrap();
+    // 存活约束继续生效。
+    match to_response(db.execute_sql("INSERT INTO t VALUES (10, 50)").await) {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("t_keep_check"),
+                "the surviving check must keep enforcing: {message}"
+            );
+            assert_eq!(sqlstate.as_deref(), Some("23514"));
+        }
+        other => panic!("expected surviving-check violation, got {other:?}"),
+    }
+}
+
 /// T6 / A21：未提交的窄化意图**不被发布**——目录列数仍为 3、读值与语句执行前
 /// 一致。
 ///

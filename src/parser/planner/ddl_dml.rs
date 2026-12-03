@@ -1958,10 +1958,66 @@ impl PlanBuilder {
                             .into(),
                     ));
                 }
+                // MS63 Iter003（R10/S12，proposal 裁定 2 CASCADE 语义的连带
+                // 删除面）：存活判定——对持久化约束文本逐条按当前列清单编译，
+                // 引用集合含被删列位 ⇒ 连带移除；不引用的保留并随节点全链
+                // （窄化布局 / 目录约束节 / WAL 意图记录）携带。编译 Err（损坏
+                // 文本，SQL 层不可达，D12）降级 parse-only 名字收集按名判定；
+                // 连解析都失败 ⇒ 视同引用移除（不可解析文本永不再可编译）。
+                // 存活清单保持声明序；无 CHECK 表为空清单，行为不变。
+                let stored_checks = self
+                    .table_checks
+                    .get(&table_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut surviving_checks: Vec<StoredCheck> =
+                    Vec::with_capacity(stored_checks.len());
+                if !stored_checks.is_empty() {
+                    let compile_columns: Vec<(String, crate::storage::page_format::ColumnType)> =
+                        column_list
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                (
+                                    name.clone(),
+                                    self.table_column_types
+                                        .get(&table_name)
+                                        .and_then(|types| types.get(i).cloned())
+                                        .unwrap_or(crate::storage::page_format::ColumnType::String(
+                                            255,
+                                        )),
+                                )
+                            })
+                            .collect();
+                    for check in &stored_checks {
+                        let references_dropped = match self.compile_check(
+                            &table_name,
+                            &compile_columns,
+                            &check.name,
+                            &check.expr,
+                        ) {
+                            Ok(compiled) => compiled.referenced_columns.contains(&col_index),
+                            Err(_) => match super::check::parse_only_check_column_names(
+                                &table_name,
+                                &check.expr,
+                            ) {
+                                Some(names) => names.iter().any(|name| *name == column_name),
+                                // 不可解析 ⇒ 视同引用（defensive-unreachable，D12）。
+                                None => true,
+                            },
+                        };
+                        if !references_dropped {
+                            surviving_checks.push(check.clone());
+                        }
+                    }
+                }
                 // PK 列：经 builder 注册的 PK 类型通道在 T3-c 消费；此处仅列
                 // 存在性校验，守卫臂由 build 层的独立通道判定（见 T3-c）。
                 let _ = col_index;
-                AlterTableOp::DropColumn { column_name }
+                AlterTableOp::DropColumn {
+                    column_name,
+                    surviving_checks,
+                }
             }
             other => {
                 return Err(PlanError::UnsupportedStatement(format!(

@@ -310,7 +310,10 @@ impl Drop for NarrowingGuard {
 /// `data_page_tail` 取调用时刻的活尾部——改写路径在改写**之后**另行同步
 /// （改写期间活尾部会前进）；恢复期发布在改写已落盘之后调用，取到的即是
 /// 真实链尾。
-fn narrowed_meta(old: &Arc<TableMeta>, removed: usize) -> Arc<TableMeta> {
+/// `checks` 参数（MS63 Iter003 / D13）：窄化后布局携带的 CHECK 约束清单——
+/// 正常路径传计划臂算出的存活清单，恢复期发布传意图记录携带的清单（未
+/// 携带时传旧布局清单保持原样）。清单由调用方全链同步，本函数只装入。
+fn narrowed_meta(old: &Arc<TableMeta>, removed: usize, checks: Vec<StoredCheck>) -> Arc<TableMeta> {
     let new_columns: Vec<(String, ColumnType)> = old
         .columns
         .iter()
@@ -381,9 +384,9 @@ fn narrowed_meta(old: &Arc<TableMeta>, removed: usize) -> Arc<TableMeta> {
         // MS61 Iteration 001（T5-b/T5-c）：自增标记与计数器单元同表共享。
         auto_increment: old.auto_increment,
         auto_increment_counter: old.auto_increment_counter.clone(),
-        // MS63：窄化副本继承原布局的 CHECK 约束文本清单（DROP COLUMN 连带
-        // 处置属 Iteration 003 范围）。
-        checks: old.checks.clone(),
+        // MS63：窄化布局的 CHECK 约束文本清单由调用方传入——正常路径为
+        // 存活清单（被引用约束已连带移除，R10），恢复期发布为意图携带清单。
+        checks,
     })
 }
 
@@ -837,6 +840,10 @@ pub struct CommittedNarrowing {
     pub removed_column_index: u32,
     /// 窄化**后**的列数。
     pub new_column_count: u32,
+    /// MS63 Iter003（D13）：DROP 后存活的 CHECK 约束清单（声明序，纯文本）
+    /// ——发布时经 `update_table_checks` 写入目录约束节（清单未变化时与
+    /// 目录相等，调用门不触发写）。
+    pub surviving_checks: Vec<StoredCheck>,
 }
 
 impl TableManager {
@@ -1621,6 +1628,9 @@ impl TableManager {
         tx_id: u64,
         tx_manager: Arc<crate::transaction::TransactionManager>,
         wal: Option<Arc<crate::wal::WALBuffer>>,
+        // MS63 Iter003（R10/D13）：DROP 后存活的 CHECK 约束清单（计划臂按
+        // 持久化文本的列引用集合算出，声明序）。
+        surviving_checks: &[StoredCheck],
     ) -> Result<PendingColumnDrop> {
         let old = self.get_table(table).await?;
 
@@ -1699,7 +1709,9 @@ impl TableManager {
         // 2. The narrowed in-memory layout — the rewrite writes the narrowed
         // tuples and their index keys against it. The live table mapping is
         // switched only at the commit point (`apply_column_drop`).
-        let new_meta = narrowed_meta(&old, removed);
+        // MS63 Iter003（D13）：窄化布局携带存活清单，提交点安装与 WAL 意图
+        // 记录同源。
+        let new_meta = narrowed_meta(&old, removed, surviving_checks.to_vec());
 
         // 3. Implicit-transaction row rewrite: every live (chain-tail,
         // non-tombstone) row is deleted (tombstone + index cleanup + WAL)
@@ -1939,12 +1951,22 @@ impl TableManager {
         // ⇒ 不出现「意图已持久但数据面未提交」或「数据面已提交但意图不存在」。
         //
         // 改写失败 / 语句中止 ⇒ 本行不可达 ⇒ **不产生**意图记录。
+        //
+        // MS63 Iter003（D13）：存活清单 ≠ 原清单（子集关系下长度相等即内容
+        // 相等）时载荷尾段携带存活清单；相等（无 CHECK 表、未删到任何约束
+        // 的 DROP）不写——WAL 字节面与现状逐字节一致（S13）。
         if let Some(wal) = &wal {
+            let checks_changed = surviving_checks.len() != old.checks.len();
             wal.append(crate::wal::WalRecord::ColumnNarrowing {
                 tx_id,
                 table_name: old.name.clone(),
                 removed_column_index: removed as u32,
                 new_column_count,
+                surviving_checks: if checks_changed {
+                    Some(surviving_checks.to_vec())
+                } else {
+                    None
+                },
             })
             .await;
         }
@@ -1998,6 +2020,31 @@ impl TableManager {
                 pending.keep_narrowing();
                 return Ok(());
             }
+            // MS63 Iter003（D13）：约束节更新置于列数刷盘**之前**——列数刷盘
+            // 的 flush_all_except 把约束节页一并落盘（单发布点纪律不变）。调用
+            // 门 = 目录行现清单 ≠ 存活清单（相等不调——无 CHECK 表与未删到
+            // 约束的 DROP 对 catalog 零触碰）。
+            match self.catalog_table_checks(&pending.table).await {
+                Ok(current) if current != pending.narrowed_layout.checks => {
+                    if self
+                        .catalog
+                        .update_table_checks(
+                            &pending.table,
+                            pending.narrowed_layout.checks.clone(),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        pending.keep_narrowing();
+                        return Ok(());
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    pending.keep_narrowing();
+                    return Ok(());
+                }
+            }
             if self
                 .catalog
                 .publish_narrowed_table_row(
@@ -2037,11 +2084,16 @@ impl TableManager {
     ///
     /// 在途窄化状态的**清除**由令牌持有者完成（见 [`NarrowingGuard`]）——本入口
     /// 不持有令牌，不代为清除。
+    /// MS63 Iter003 / D13：`surviving_checks` = 意图携带的存活 CHECK 清单。
+    /// `Some` = 载荷尾段携带的清单——在列数刷盘**之前**经 `update_table_checks`
+    /// 应用（目录行现清单 ≠ 存活清单时才调用，相等不调）；`None` = 清单未
+    /// 变化——不触碰目录约束节，布局继承旧清单。
     pub async fn publish_column_narrowing(
         &self,
         table: &str,
         removed_column_index: u32,
         new_column_count: u32,
+        surviving_checks: Option<&[StoredCheck]>,
     ) -> Result<()> {
         // 幂等判据：目录行广告的列数。
         let current_count = self.catalog_column_count(table).await?;
@@ -2049,22 +2101,46 @@ impl TableManager {
             // 已发布 ⇒ 不改任何页。
             return Ok(());
         }
-        // 未发布 ⇒ 改写列行 → 下调列数（ADD COLUMN 的提交点顺序：列定义先、
-        // 广告列数后）。
+        // 未发布 ⇒ 改写列行 → 约束节更新（MS63 D13，先于列数刷盘）→ 下调列数
+        //（ADD COLUMN 的提交点顺序：列定义先、广告列数后；列数刷盘提交点把
+        // 约束节页一并发布——单发布点纪律不变）。
         self.catalog
             .rewrite_column_rows_drop(table, removed_column_index)
             .await?;
+        if let Some(surviving) = surviving_checks {
+            let current = self.catalog_table_checks(table).await?;
+            if current != surviving {
+                self.catalog
+                    .update_table_checks(table, surviving.to_vec())
+                    .await?;
+            }
+        }
         self.catalog
             .publish_narrowed_table_row(table, removed_column_index, new_column_count)
             .await?;
-        // 活布局切换：目录已广告窄化布局 ⇒ 读者按窄化后的列定义解码。
+        // 活布局切换：目录已广告窄化布局 ⇒ 读者按窄化后的列定义解码。布局
+        // 清单取意图携带值（Some）；未携带（None）继承旧清单。
         let old = self.get_table(table).await?;
-        let new_meta = narrowed_meta(&old, removed_column_index as usize);
+        let layout_checks = surviving_checks
+            .map(|checks| checks.to_vec())
+            .unwrap_or_else(|| old.checks.clone());
+        let new_meta = narrowed_meta(&old, removed_column_index as usize, layout_checks);
         self.tables
             .write()
             .await
             .insert(table.to_string(), new_meta);
         Ok(())
+    }
+
+    /// MS63 Iter003（D13）：目录行当前的 CHECK 约束清单（约束节更新调用门的
+    /// 读取面；该表无目录行时为空清单——调用方此前已定位表行）。
+    async fn catalog_table_checks(&self, table: &str) -> Result<Vec<StoredCheck>> {
+        let rows = self.catalog.scan_tables().await?;
+        Ok(rows
+            .into_iter()
+            .find(|row| row.table_name == table)
+            .map(|row| row.checks)
+            .unwrap_or_default())
     }
 
     /// 目录行广告的列数（列数的唯一权威）——`None` = 该表没有目录行。
@@ -2089,6 +2165,9 @@ impl TableManager {
                 table: pending.table.clone(),
                 removed_column_index: pending.removed_column.column_index,
                 new_column_count: pending.new_column_count,
+                // MS63 Iter003（D13）：存活清单取窄化布局携带的清单——与
+                // WAL 意图记录同源。
+                surviving_checks: pending.narrowed_layout.checks.clone(),
             },
         );
     }
@@ -2118,6 +2197,9 @@ impl TableManager {
                 &intent.table,
                 intent.removed_column_index,
                 intent.new_column_count,
+                // MS63 Iter003（D13）：登记携带的存活清单——清单未变化时与
+                // 目录相等，调用门不触发写。
+                Some(&intent.surviving_checks),
             )
             .await?;
             self.forget_committed_narrowing(&intent.table);
