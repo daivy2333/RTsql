@@ -131,15 +131,20 @@ T5（UPDATE 求值门）与 T6（INSERT SELECT 归一装配 + CALL write_row 装
 - `src/pipeline.rs` 两调用臂装配：`execute_stage_routed_gated` InsertSelect 臂与 `execute_stage_in_tx_routed_gated` InsertSelect 臂在源物化之后、normalize 之前经 `compile_pipeline_checks` 装配；编译失败经既有 SqlError 通道携带 `sqlstate()` 点名拒绝（事务语义不变，无新提交点）。
 - `src/pipeline.rs::OperationContext::write_row`：`InsertNode` 构造点经 `compile_checks_from_meta(&table_meta, &routed_key)` 就地装配（作用域内 meta，不重复取表）；中间态注释移除。
 - `src/pipeline.rs` 新增两个装配 helper（load_table_meta 旁）：`compile_checks_from_meta`（空清单直通空产物零 builder 构造；非空经临时 `PlanBuilder::new()` + `register_table_schema` + `compile_table_checks`，与执行器消费通道同源，walker/编译零复制）与 `compile_pipeline_checks`（routed 感知取表 + 编译，直接返回 SqlError）。
-- `src/pipeline.rs::write_row` 执行循环：`executor.next()` 错误先经既有 `storage_error_sqlstate` 单点分类（`CheckViolation` → 23514，与 SQL DML 臂同面），未命中分类的其余错误维持 `executor_creation_error` 既有映射逐字节不变。
 - 测试：`tests/update_expression_test.rs` 新增 3 用例（单行违反点名/23514/行保持、表级 CHECK 合并行求值拒绝 + 合法赋值成功、NULL 满足）；`tests/full_table_dml_test.rs` 新增 `s23_full_table_update_check_violation_rolls_back_all`（全表 SET 表达式使后行违反，首行已写随整语句回滚、全部行保持原值，全表合法 UPDATE 照常生效）；`tests/insert_select_test.rs` 新增 2 用例（归一 Insert 臂违反整语句拒绝点名+23514+目标零净变化+合法源行照常插入、归一 Upsert 臂 ON CONFLICT DO UPDATE 合并行违反拒绝+原行保持+合法 DO UPDATE 生效）；`tests/caller_operation_test.rs` 新增 S8c 用例（CALL 写违反行 SqlError 点名+23514+行缺席、合法行落行）。
+
+Review Follow-up 修复（Plan Review finding 1/2，Follow-up Decision 修复目标 1/2）：
+
+- `src/pipeline.rs::write_row_execution_error`（新增私有纯函数，紧邻 `executor_creation_error`）：write_row 执行循环错误映射单点——仅 `StorageError::CheckViolation` 经既有 `storage_error_sqlstate` 单点分类 23514（裸文案为 CALL 写面既有约定；SQL DML 臂为 `Execution error: ` 前缀 + 23514，`execute_executor` 同面），其余全部错误（含 QueryMemoryExceeded）原样经 `executor_creation_error`——既有错误合同逐字节不变恢复（QueryMemoryExceeded 前缀 + 53200 与 SQL DML 面同面）。首次实现的全错误宽分类（`storage_error_sqlstate` 整体分流，QueryMemoryExceeded 被 `Some("53200")` 臂拦截丢前缀）与「与 SQL DML 臂同面」失实注释已移除，helper 文档按面如实描述（finding 2 措辞更正）。
+- `src/pipeline.rs` tests 模块新增 `write_row_execution_error_preserves_existing_contract`：三分支锁窄分支合同——CheckViolation 裸文案 + 23514；QueryMemoryExceeded `Execution error: ` 前缀 + 53200；其余错误裸文案无分类。
 
 ### 与计划的偏差
 
-1. **write_row 执行循环错误映射补全**（T6 Required behavior 等价局部补全）：Plan Investigation Facts 记载了编译失败的 SqlError 通道（`PlanError::sqlstate()`），未记载执行错误通道——write_row 的 `executor.next()` 循环此前只走 `executor_creation_error`（CheckViolation 落 `sqlstate: None`），S8c 的 23514 要求不可达。修复消费既有 `storage_error_sqlstate` 单点（不复制不改写），非 CheckViolation 错误经 `executor_creation_error` 面逐字节不变（含 QueryMemoryExceeded 前缀与 53200）。既有唯一 CALL 错误断言用例（UNIQUE 违反）只断言消息文本，不受影响（caller_operation_test 全绿承载）。
-2. **compile_pipeline_checks 直接返回 SqlError**：`load_table_meta` 返回 `storage::Result`（StorageError 无 `From → PlanError`），取表失败按 write_row 既有 42P01 形态显式映射（`Table '{}' not found`）——Investigation Facts 已预留「SqlError 构造形态为非实质局部选择」，取全局最优即与同函数既有映射同型。
-3. **normalize 调用臂装配位置**：置于源物化之后、normalize 之前——既有只读（25006）/源求值错误门优先级不变，CHECK 编译为归一前最后一道计划期门；Task Definition 未固定该顺序，两位置可观察结果相同。
-4. **S8c 测试违反值取 `0` 而非负值**：CALL 实参白名单只收裸 `Expr::Value` 字面量，`-3` 解析为 UnaryOp 形态被既有 0A000 点名拒绝（既有能力边界，非本 change 范围）——测试取值适配，产品代码未动。
+1. **write_row 执行循环错误通道补全及其修复轨迹**（偏差原因：Plan 遗漏——Investigation Facts 记载了编译失败通道，未记载执行错误通道，Act 识别该缺口正确且为 A10/S8c 的机械必要；Act 偏离——首次实现形状引入未声明副作用）：write_row 的 `executor.next()` 循环此前只走 `executor_creation_error`（CheckViolation 落 `sqlstate: None`），为使 S8c 的 23514 可达补全错误通道时，首次实现以 `storage_error_sqlstate` 对全部错误整体分流——QueryMemoryExceeded 被 `Some("53200")` 臂拦截，丢失既有 `Execution error: ` 前缀（Plan Review finding 1 定性为阻塞 A11 的实质偏离；Act Response 此前对该形状「非 CheckViolation 错误逐字节不变（含 QueryMemoryExceeded 前缀与 53200）」的表述与代码矛盾，本节为如实更正）。已按 Follow-up Decision 收窄为仅 CheckViolation 分类：非 CheckViolation 全部错误恢复 `executor_creation_error` 既有映射逐字节不变，窄分支合同由先行测试 RED（实测丢前缀）→ 修复 GREEN 锁定。
+2. **先行测试 seam 为 helper 单测而非黑盒 CALL 用例**（等价局部实现与验证落点自择）：CALL 执行循环内的 `QueryMemoryExceeded` 经公共入口不可达——该错误唯一产生点是 `QueryBudget::charge`（query_budget.rs:107），全部调用点为驻留算子（sort/join/aggregate/distinct/set_operation 等），`InsertExecutor`（write_row 执行循环内的执行器）及其装配臂无任何计费点——黑盒 CALL 用例无法在执行循环内复现该窄分支，构造它需给写路径新增计费（产品行为变更，超出 Follow-up Decision 修复目标，不实施）。全局最优路径：映射先逐字节抽取为行为保持的私有 helper（TDD 重构分支——改前 GREEN 沿用 Act Response 前次 caller_operation_test 结论，抽取后重跑 GREEN 保持：S8c CheckViolation 臂与 UNIQUE 违反错误循环路径经真实 CALL 入口覆盖），在 helper seam 上以单测复现窄分支并观察真实 RED（`left: "query memory limit exceeded (limit 100 bytes)"`——丢前缀），再收窄映射至 GREEN。目标行为、断言内容与验收边界不变。
+3. **compile_pipeline_checks 直接返回 SqlError**：`load_table_meta` 返回 `storage::Result`（StorageError 无 `From → PlanError`），取表失败按 write_row 既有 42P01 形态显式映射（`Table '{}' not found`）——Investigation Facts 已预留「SqlError 构造形态为非实质局部选择」，取全局最优即与同函数既有映射同型。
+4. **normalize 调用臂装配位置**：置于源物化之后、normalize 之前——既有只读（25006）/源求值错误门优先级不变，CHECK 编译为归一前最后一道计划期门；Task Definition 未固定该顺序，两位置可观察结果相同。
+5. **S8c 测试违反值取 `0` 而非负值**：CALL 实参白名单只收裸 `Expr::Value` 字面量，`-3` 解析为 UnaryOp 形态被既有 0A000 点名拒绝（既有能力边界，非本 change 范围）——测试取值适配，产品代码未动。
 
 ### 阻塞交接
 
@@ -155,22 +160,30 @@ Gate 3 逐任务执行，无 Critical/Important 问题，无遗留 Minor：
 
 - T5：diff 与 Task Definition Targets 逐项一致；`update_row` 既有门序（NOT NULL → 键列门/rekey 预检 → coerce → UNIQUE 预检 → 类型门 FLOAT 升格）位置与文本未动（diff 仅追加 CHECK 门调用）；Step 7 三分支/UNIQUE/二级索引维护、`scan_all` 枚举与行数汇总未动；`UpdateExecutor::new` 7 参签名不变；DELETE/Insert/Upsert 执行器/`evaluate_check_gate` 三态实现/`CheckViolation` Display 未动。先行测试 RED（`Expected Error, got AffectedRows { count: 1 }`）→ 实现后 GREEN，证明目标行为。
 - T6：`normalize_insert_select` 物化拼装、行宽门与 String 错误文本未动；两调用臂事务语义不变（auto-commit gated / 显式事务内不另开提交点）；`write_row` 参与事务开启、写闸门、预算、行宽门次序不变（装配为纯编译、无副作用、在既有门之后）；`build_insert_select` 计划臂未动；`register_table_schema` 本体只消费；CTAS/组提交/守卫机制未动。三用例先行 RED（CLI 两用例 exit 0 违实行落盘、CALL 用例 `Ok(AffectedRows(1))`）→ 实现后 GREEN。
+- Review Follow-up 修复：diff 范围仅 `src/pipeline.rs`（helper + 循环 `Err` 臂单行委托 + tests 模块单测）；收窄后非 CheckViolation 全部错误与 MS63 前合同逐字节同型（`executor_creation_error` 本体未动）；`storage_error_sqlstate`/`execute_executor`/SQL DML 面未触碰（query_memory_test 既有三入口前缀 + 53200 断言 GREEN 承载）；CheckViolation 臂由单测与 S8c 集成用例双重锁定；先行测试 RED 观察的是真实缺陷行为（实测丢前缀），非错误原因通过；helper 抽取为行为保持重构（抽取后 caller_operation_test GREEN 保持）。
 - 无新增警告（`cargo build` 干净）；diff 无计划外修改；无身份证明机制与判定层。
 
 ### 验证
 
-全部当次实跑（收尾档位 = Iteration Plan 默认档受影响回归集，最终代码状态全量重跑，串行 `--test-threads=1`）：
+串行 `--test-threads=1`；收尾档位 = Iteration Plan 默认档受影响回归集。
+
+本次修复后当次实跑（2026-12-03，最终代码状态，覆盖 write_row 错误循环改动面与新增单测）：
 
 - `cargo build`：0 warning。
-- `--lib`：580 passed + 1 ignored（基线口径一致）。
+- `--lib`：581 passed + 1 ignored（580 基线 + 新增窄分支合同单测，全量串行重跑）。
+- `--test caller_operation_test`：12 passed（S8c CheckViolation 23514 点名 + UNIQUE 违反错误循环路径经真实 CALL 入口）。
+- `--test caller_operation_tx_test`：7 passed；`--test single_writer_guard_test`：18 passed；`--test group_tx_session_test`：8 passed（write_row 共享路径与 CALL 会话面）。
+- `--test query_memory_test`：12 passed（三入口 `Execution error: ` 前缀 + 53200 既有断言不受影响——SQL DML 面未触碰的直接见证）。
+- 先行测试轨迹：单测建后对首次实现宽分类实跑 RED（`assertion left == right failed: 超限 SHALL 保持既有前缀；left: "query memory limit exceeded (limit 100 bytes)"`），映射收窄后同测试 GREEN。
+
+沿用既有结论（前次全量重跑，2026-12-03 当次实跑，HEAD c31b6df 工作区干净；本次修复仅触及 write_row 错误循环与 pipeline tests 模块，下列目标被覆盖代码未变化）：
+
 - `--test update_expression_test`：17 passed（既有 14 + 新增 3）。
 - `--test full_table_dml_test`：12 passed（既有 11 + 新增 1）。
 - `--test insert_select_test`：12 passed（既有 10 + 新增 2）。
-- `--test caller_operation_test`：12 passed（既有 11 + 新增 1）。
-- `--test caller_operation_tx_test`：7 passed；`--test single_writer_guard_test`：18 passed；`--test group_tx_session_test`：8 passed（write_row 共享路径与 CALL 会话面既有见证）。
 - `--test planner_test`：122 passed（build_update 计划面回归）。
 - 编译失败路径（D12，SQL 层不可达）：按 Iteration Plan 不设专项 SQL 用例——装配点对 Err 为机械上抛（`compile_table_checks` → SqlError 携带 sqlstate），行为由 000 编译单元既有单测与 build_insert 同型路径承载。
-- A11（无 CHECK 表逐字节不变）：上列全部目标 GREEN 承载（空清单直通路径无新行为）。
+- A11（无 CHECK 表逐字节不变）：无 CHECK 表 CALL 面（caller_operation_test / caller_operation_tx_test / single_writer_guard_test / group_tx_session_test）本次修复后重跑全 GREEN；CALL 执行循环 QueryMemoryExceeded 窄分支由新增单测逐字节锁合同（前缀 + 53200）；UPDATE / INSERT SELECT 面结论沿用且覆盖未变化。
 
 ### Persisted Evidence
 

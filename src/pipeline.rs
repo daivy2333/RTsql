@@ -2180,6 +2180,21 @@ fn executor_creation_error(e: StorageError) -> SqlError {
     }
 }
 
+/// MS63（D4/D7 Review follow-up）：write_row 执行循环错误映射——仅 CHECK
+/// 违反经 `storage_error_sqlstate` 单点分类 23514（裸文案为 CALL 写面既有
+/// 约定；SQL DML 臂为 `Execution error: ` 前缀 + 23514，`execute_executor`
+/// 同面）。其余全部错误原样经 `executor_creation_error`（QueryMemoryExceeded
+/// 保持既有前缀 + 53200，其余裸文案无分类），既有错误合同逐字节不变。
+fn write_row_execution_error(e: StorageError) -> SqlError {
+    match &e {
+        StorageError::CheckViolation { .. } => SqlError {
+            message: e.to_string(),
+            sqlstate: storage_error_sqlstate(&e),
+        },
+        _ => executor_creation_error(e),
+    }
+}
+
 /// 四个打开入口共用的计划准备：解析、占位符、个数、计划和参数物化。
 /// 错误文本与整段入口相同。成功返回的计划尚未执行。
 async fn prepare_cursor_plan(
@@ -3038,18 +3053,7 @@ impl OperationContext {
                 Ok(Some(ExecResult::AffectedRows(count))) => written += count,
                 Ok(Some(_)) => {}
                 Ok(None) => break,
-                Err(e) => {
-                    // MS63（D4/D7）：CHECK 违反经既有 `storage_error_sqlstate`
-                    // 单点携带 23514（与 SQL DML 臂同面）；其余错误维持
-                    // `executor_creation_error` 既有映射逐字节不变。
-                    return Err(match storage_error_sqlstate(&e) {
-                        Some(sqlstate) => SqlError {
-                            message: e.to_string(),
-                            sqlstate: Some(sqlstate),
-                        },
-                        None => executor_creation_error(e),
-                    });
-                }
+                Err(e) => return Err(write_row_execution_error(e)),
             }
         }
         self.write_count.fetch_add(written, Ordering::SeqCst);
@@ -5394,5 +5398,42 @@ mod tests {
             resp
         );
         db.commit(tx).await.unwrap();
+    }
+
+    // ---- write_row 执行循环错误映射（MS63 Review follow-up）----
+
+    /// write_row 执行循环错误合同：仅 CHECK 违反分类 23514（裸文案，CALL
+    /// 写面既有约定；SQL DML 臂为前缀 + 23514，`execute_executor` 同面）；
+    /// QueryMemoryExceeded 保持 `executor_creation_error` 既有
+    /// `Execution error: ` 前缀 + 53200；其余错误裸文案无分类。
+    #[test]
+    fn write_row_execution_error_preserves_existing_contract() {
+        // CHECK 违反：裸文案 + 23514。
+        let err = write_row_execution_error(StorageError::CheckViolation {
+            table: "t".to_string(),
+            constraint: "t_v_nonneg".to_string(),
+            detail: "v = -1".to_string(),
+        });
+        assert_eq!(
+            err.message,
+            "CHECK constraint 't_v_nonneg' violated for table 't': v = -1",
+            "CHECK 违反 SHALL 保持裸文案"
+        );
+        assert_eq!(err.sqlstate.as_deref(), Some("23514"), "CHECK 违反 SHALL 23514");
+
+        // QueryMemoryExceeded：`Execution error: ` 前缀 + 53200（既有错误
+        // 合同，`executor_creation_error` 同面；改前丢失前缀，本断言锁恢复面）。
+        let err = write_row_execution_error(StorageError::QueryMemoryExceeded { limit: 100 });
+        assert_eq!(
+            err.message,
+            "Execution error: query memory limit exceeded (limit 100 bytes)",
+            "超限 SHALL 保持既有前缀"
+        );
+        assert_eq!(err.sqlstate.as_deref(), Some("53200"), "超限 SHALL 53200");
+
+        // 其余错误：裸文案 + 无分类（`executor_creation_error` 既有面）。
+        let err = write_row_execution_error(StorageError::TableNotFound("t".to_string()));
+        assert_eq!(err.message, "table not found: t", "其余错误 SHALL 裸文案");
+        assert_eq!(err.sqlstate, None, "其余错误 SHALL 无分类");
     }
 }
