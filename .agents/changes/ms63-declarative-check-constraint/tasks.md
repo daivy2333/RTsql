@@ -91,7 +91,7 @@
 - Tasks: T7
 - Depends on: Iteration 000（编译单元、持久化通道、求值语义）
 - Stable result: `ALTER TABLE ADD COLUMN` 带 CHECK 按存量行校验（PostgreSQL 语义）——满足则约束随列生效，违反则零副作用点名错误；既有 ADD COLUMN CHECK 拒绝见证测试翻转。
-- Verification boundary: 默认档——新增用例 + alter_table_test、ddl_layout_publication_test、ddl_catalog_transactional_test GREEN。
+- Verification boundary: 默认档——新增用例 + alter_table_test、ddl_layout_publication_test、ddl_catalog_transactional_test、planner_test、constraint_enforcement_test、lib GREEN。（002 展开时按调查补全枚举：planner_test 因 build_alter_table 计划臂触及；constraint_enforcement_test 因求值门/错误面共享实现（insert.rs 渲染列清单参数化）触及；基线 a8687e7 同口径全绿 + 000/001 交付后全绿结论沿用。）
 - Diagnostic boundary: 失败排查范围为 ALTER 计划臂、存量行校验扫描、alter_add_column 补偿序；存量行校验的 MVCC 可见性判定复用 DataScanExecutor 既有语义，不自建可见性逻辑。
 - Non-goals: ADD COLUMN 带 PRIMARY KEY/UNIQUE/FK（I112 其余）；大表校验性能设计（Split signals 预留）。
 
