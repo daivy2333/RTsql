@@ -31,6 +31,7 @@ fn render_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
         PhysicalPlan::Sort(node) => render_node(&node.input, depth + 1, out),
         PhysicalPlan::Limit(node) => render_node(&node.input, depth + 1, out),
         PhysicalPlan::Aggregate(node) => render_node(&node.input, depth + 1, out),
+        PhysicalPlan::Window(node) => render_node(&node.input, depth + 1, out),
         PhysicalPlan::Having(node) => render_node(&node.input, depth + 1, out),
         PhysicalPlan::Projection(node) => render_node(&node.input, depth + 1, out),
         PhysicalPlan::Distinct(node) => render_node(&node.input, depth + 1, out),
@@ -328,6 +329,33 @@ fn describe(plan: &PhysicalPlan) -> String {
                 node.table_name,
                 node.group_by.join(", "),
                 aggregates.join(", ")
+            )
+        }
+        // MS64 Iteration 000：窗口节点参数确定性直出（分区/排序键表达式 Debug
+        // 形态、排序方向按节点字段、函数名小写逗号分隔）——同一计划两次渲染
+        // 逐字节一致。
+        PhysicalPlan::Window(node) => {
+            let partition: Vec<String> = node
+                .partition_exprs
+                .iter()
+                .map(|e| format!("{e:?}"))
+                .collect();
+            let order: Vec<String> = node
+                .order_keys
+                .iter()
+                .map(|(e, asc)| format!("{e:?} {}", if *asc { "ASC" } else { "DESC" }))
+                .collect();
+            let functions: Vec<String> = node
+                .functions
+                .iter()
+                .map(|f| format!("{}()", f.name()))
+                .collect();
+            format!(
+                "Window {} (partition_by=[{}], order_by=[{}], functions=[{}])",
+                node.table_name,
+                partition.join(", "),
+                order.join(", "),
+                functions.join(", ")
             )
         }
         PhysicalPlan::Having(node) => format!(

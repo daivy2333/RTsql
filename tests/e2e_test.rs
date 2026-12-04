@@ -1695,14 +1695,27 @@ fn e12_error_surface() {
         out.stderr
     );
 
-    // 不支持语句：exit 3 + 0A000 点名能力
+    // MS64 Iteration 000 翻转：ROW_NUMBER() OVER () 经 CLI 真实入口生效
+    //（exit 0、每输入行恰一行、名次 1..=3）。
     let out = run_cli(
         dir.path(),
-        &["hr", "SELECT ROW_NUMBER() OVER () FROM people"],
+        &["hr", "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM people ORDER BY rn"],
+    );
+    assert_eq!(out.code, Some(0), "stdout: {:?} stderr: {:?}", out.stdout, out.stderr);
+    assert_rows(
+        &out,
+        serde_json::json!(["rn"]),
+        serde_json::json!([[1], [2], [3]]),
+    );
+
+    // 不支持语句：exit 3 + 0A000 点名能力（清单外窗口函数保持 0A000 通道）
+    let out = run_cli(
+        dir.path(),
+        &["hr", "SELECT NTILE(1) OVER (ORDER BY id) FROM people"],
     );
     assert_eq!(out.code, Some(3));
     assert!(
-        out.stderr.contains("0A000") && out.stderr.contains("ROW_NUMBER"),
+        out.stderr.contains("0A000") && out.stderr.contains("NTILE"),
         "stderr: {:?}",
         out.stderr
     );

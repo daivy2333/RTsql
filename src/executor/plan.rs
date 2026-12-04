@@ -78,6 +78,12 @@ pub enum PhysicalPlan {
     NestedLoopJoin(NestedLoopJoinNode),
     /// 聚合节点（GROUP BY + 聚合函数）
     Aggregate(AggregateNode),
+    /// 窗口节点（MS64 Iteration 000 — 排名窗口函数）
+    ///
+    /// 输入行全物化 → 分区 → 分区内稳定排序 → 排名计算 → 按输入行序产出
+    /// `input_row ++ window_values`；分区/排序仅内部计算用，行序与行集基数
+    /// 不变（每输入行恰一行输出）。
+    Window(WindowNode),
     /// HAVING 过滤节点
     Having(HavingNode),
     /// Semi-Join 节点（IN/EXISTS 子查询反嵌套）
@@ -827,6 +833,44 @@ pub struct AggregateNode {
 pub struct HavingNode {
     pub input: Box<PhysicalPlan>,
     pub predicate: PredicateRef,
+    pub table_name: String,
+}
+
+/// 窗口函数种类（MS64 Iteration 000：排名三函数；001 扩展聚合/偏移、002 帧
+/// 参数属加性变更——枚举留扩展位但不实现）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFuncKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+}
+
+impl WindowFuncKind {
+    /// 小写函数名——窗口结果列默认显示名与 EXPLAIN 渲染共用。
+    pub fn name(&self) -> &'static str {
+        match self {
+            WindowFuncKind::RowNumber => "row_number",
+            WindowFuncKind::Rank => "rank",
+            WindowFuncKind::DenseRank => "dense_rank",
+        }
+    }
+}
+
+/// 窗口节点（MS64 Iteration 000）
+///
+/// `partition_exprs` / `order_keys` 在输入形状（`input` 的输出行）上编译；
+/// 执行器物化全部输入行后按分区键求值分桶（NULL 归并单组）、桶内按排序键
+/// 稳定排序（输入序 tie-break）、计算 `functions` 结果、按输入行序产出
+/// `input_row ++ window_values`。`output_columns` = 输入形状列名 ++ 窗口
+/// 内部名（显示名同源），与执行器行布局严格对齐。
+#[derive(Debug, Clone)]
+pub struct WindowNode {
+    pub input: Box<PhysicalPlan>,
+    pub partition_exprs: Vec<ExpressionRef>,
+    /// 排序键（表达式, asc）；空 = 整分区一个 peer 组。
+    pub order_keys: Vec<(ExpressionRef, bool)>,
+    pub functions: Vec<WindowFuncKind>,
+    pub output_columns: Vec<String>,
     pub table_name: String,
 }
 

@@ -11,6 +11,9 @@ use super::aggregate::{
 use super::binding::scope_window_layout;
 use super::ddl_dml::is_pure_equi_join_on;
 use super::expression::expr_to_column_name;
+use super::window::{
+    extract_window_call, is_window_function_call, register_window_calls, WindowCall,
+};
 use super::{CteDef, PlanBuilder};
 use crate::executor::{
     BoundMark, ColumnExpression, ColumnRef, DataScanNode, DistinctNode, ExpressionRef, FilterNode,
@@ -175,6 +178,8 @@ impl PlanBuilder {
             }
             PhysicalPlan::Limit(node) => self.get_plan_output_columns(&node.input),
             PhysicalPlan::Aggregate(node) => node.output_columns.clone(),
+            // MS64：窗口输出形状 = 输入形状 ++ 窗口结果列（节点字段直出）。
+            PhysicalPlan::Window(node) => node.output_columns.clone(),
             PhysicalPlan::Having(node) => self.get_plan_output_columns(&node.input),
             PhysicalPlan::IndexScan(node) => {
                 // MS15-Rest (I034): IndexScan columns are already narrowed to
@@ -1507,6 +1512,23 @@ impl PlanBuilder {
         // Extract Select body
         let select = extract_select_body(query)?;
 
+        // === MS64 Iteration 000（R7/E1/E3）：QUALIFY 与 WINDOW 子句计划期点名
+        // 拒绝 ===
+        // 此前 `select.qualify` / `select.named_window` 在 planner 全无消费——
+        // 两子句被静默忽略、返回未过滤/未声明面全行（缺陷面）。任何携带两者的
+        // SELECT 一律拒绝；悬空的 `OVER <名>` 引用（无 WINDOW 声明）由窗口提取
+        // 的命名窗口臂点名。
+        if select.qualify.is_some() {
+            return Err(PlanError::ParseError(
+                "QUALIFY clause is not supported".to_string(),
+            ));
+        }
+        if !select.named_window.is_empty() {
+            return Err(PlanError::ParseError(
+                "WINDOW clause (named windows) is not supported".to_string(),
+            ));
+        }
+
         // === MS25 T2: DISTINCT 量化词 ===
         // 修复静默面——`query.distinct` 此前在 planner 全无消费，`SELECT
         // DISTINCT` 照常返回重复行。`SELECT ALL` 解析为 `None`，与无量化词
@@ -1669,13 +1691,35 @@ impl PlanBuilder {
                 _ => false,
             })
         };
+        // MS64 Iteration 000：窗口项预扫描（与 `projection_has_aggregates` 同
+        // 样式）——窗口子句可引用 SELECT 清单外列，JOIN 基座须承载全组合列
+        // （窗口子句表达式在其上编译）。分类循环在基座构建之后，预扫描须在
+        // `build_from_clause_with_projection` 之前。
+        let projection_has_window = {
+            let items: &[sqlparser::ast::SelectItem] = if filtered_projection.is_empty() {
+                &select.projection
+            } else {
+                &filtered_projection
+            };
+            items.iter().any(|item| match item {
+                sqlparser::ast::SelectItem::UnnamedExpr(e)
+                | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                    is_window_function_call(e)
+                }
+                _ => false,
+            })
+        };
         let (base_plan, combined_qualifiers) = self.build_from_clause_with_projection(
             &select.from,
             &qualified_columns,
             // T3（change 2026-10-04-external-review-gaps D3）：ORDER BY 存在时
             // JOIN 节点同样承载全组合列（镜像 WHERE 规则）——排序键在组合形状
             // 上解析，SELECT 裁剪归其上的 Sort（sort_projection）。
-            select.selection.is_some() || projection_has_aggregates || !query.order_by.is_empty(),
+            // MS64：窗口项同规则（窗口子句可引用清单外列）。
+            select.selection.is_some()
+                || projection_has_aggregates
+                || projection_has_window
+                || !query.order_by.is_empty(),
             select_list_is_pure_column_list(select, &subquery_indices),
         )?;
         let decision = self.decide_leaf_order(query, select, &base_plan, &combined_qualifiers);
@@ -1740,8 +1784,17 @@ impl PlanBuilder {
             Column(String),
             /// 表达式项（输出名 = 别名 / 表达式文本）
             Expression(String),
+            /// 窗口项（MS64 Iteration 000；输出名 = 别名 / 小写函数名）+ 注册
+            /// 序号（扩展列 = 窗口输出行 `base_width + reg_idx`——重名显示名
+            /// 下按注册序号解析，T12 教训同源）
+            Window(String, usize),
         }
         let mut item_roles: Vec<Option<SelectItemRole>> = vec![None; select.projection.len()];
+        // MS64 Iteration 000：窗口调用清单（注册序号 = 扩展列位
+        // `base_width + reg_idx`）。裸窗口项在分类分支注册；表达式项内嵌的
+        // 窗口调用随后由 `register_window_calls` 追加（T4 教训同源：引用一律
+        // 按注册序号解析，显示名不参与）。
+        let mut window_calls: Vec<WindowCall> = Vec::new();
 
         for (item_idx, item) in select.projection.iter().enumerate() {
             // Skip subquery items (handled by SubqueryEval plan node later)
@@ -1750,7 +1803,22 @@ impl PlanBuilder {
             }
             match item {
                 sqlparser::ast::SelectItem::UnnamedExpr(expr) => {
-                    if is_aggregate_expr(expr) {
+                    if is_window_function_call(expr) {
+                        // MS64 Iteration 000（R1/R7）：窗口项判定先于聚合面
+                        //（over.is_some()）。真子查询上下文点名拒绝（E8）；
+                        // 其余范围外形态在 `extract_window_call` 点名。
+                        if inner_suppressed {
+                            return Err(PlanError::ParseError(
+                                "window functions are not supported in subqueries of this form"
+                                    .to_string(),
+                            ));
+                        }
+                        let call = extract_window_call(expr)?;
+                        let name = call.kind.name().to_string();
+                        let reg_idx = window_calls.len();
+                        item_roles[item_idx] = Some(SelectItemRole::Window(name, reg_idx));
+                        window_calls.push(call);
+                    } else if is_aggregate_expr(expr) {
                         let func = extract_aggregate_func(expr)?.ok_or_else(|| {
                             PlanError::InvalidAggregateArgument(
                                 "Unknown aggregate function".to_string(),
@@ -1773,17 +1841,23 @@ impl PlanBuilder {
                             &mut aggregate_args,
                             &mut aggregate_display_names,
                         )?;
+                        // MS64：同一表达式项内嵌窗口调用同面注册（混排守卫在
+                        // 分类循环后统一裁决）。
+                        register_window_calls(expr, &mut window_calls)?;
                         has_expression_items = true;
                         agg_row_expr_items.push(item_idx);
                         item_roles[item_idx] = Some(SelectItemRole::Expression(expr.to_string()));
                     } else if !inner_suppressed && !is_plain_column_expr(expr) {
                         has_expression_items = true;
                         // T4: 无列引用的纯常量项在聚合查询中按常量混排合法
-                        // （聚合输出行求值）；非聚合查询经既有顶层 Projection
+                        //（聚合输出行求值）；非聚合查询经既有顶层 Projection
                         // 通道，本标记不被消费、行为零变化。
                         if is_pure_constant_expr(expr) {
                             agg_row_expr_items.push(item_idx);
                         }
+                        // MS64：表达式项内嵌窗口调用注册进窗口清单（T3 窗口行
+                        // 编译器按注册序号引用扩展列）。
+                        register_window_calls(expr, &mut window_calls)?;
                         item_roles[item_idx] = Some(SelectItemRole::Expression(expr.to_string()));
                     } else {
                         let col = expr_to_column_name(expr)?;
@@ -1792,7 +1866,20 @@ impl PlanBuilder {
                     }
                 }
                 sqlparser::ast::SelectItem::ExprWithAlias { expr, alias } => {
-                    if is_aggregate_expr(expr) {
+                    if is_window_function_call(expr) {
+                        // MS64：别名窗口项（同 UnnamedExpr 臂；输出名 = 别名）。
+                        if inner_suppressed {
+                            return Err(PlanError::ParseError(
+                                "window functions are not supported in subqueries of this form"
+                                    .to_string(),
+                            ));
+                        }
+                        let call = extract_window_call(expr)?;
+                        let name = alias.value.clone();
+                        let reg_idx = window_calls.len();
+                        item_roles[item_idx] = Some(SelectItemRole::Window(name, reg_idx));
+                        window_calls.push(call);
+                    } else if is_aggregate_expr(expr) {
                         let func = extract_aggregate_func(expr)?.ok_or_else(|| {
                             PlanError::InvalidAggregateArgument(
                                 "Unknown aggregate function".to_string(),
@@ -1813,6 +1900,8 @@ impl PlanBuilder {
                             &mut aggregate_args,
                             &mut aggregate_display_names,
                         )?;
+                        // MS64：内嵌窗口调用同面注册。
+                        register_window_calls(expr, &mut window_calls)?;
                         has_expression_items = true;
                         agg_row_expr_items.push(item_idx);
                         item_roles[item_idx] =
@@ -1822,6 +1911,8 @@ impl PlanBuilder {
                         if is_pure_constant_expr(expr) {
                             agg_row_expr_items.push(item_idx);
                         }
+                        // MS64：内嵌窗口调用注册进窗口清单。
+                        register_window_calls(expr, &mut window_calls)?;
                         item_roles[item_idx] =
                             Some(SelectItemRole::Expression(alias.value.clone()));
                     } else {
@@ -1835,6 +1926,29 @@ impl PlanBuilder {
         }
 
         let has_aggregates = !aggregates.is_empty();
+
+        // MS64 Iteration 000（R7/E8）：窗口与聚合混排点名拒绝——同查询不可同时
+        // 装配两种输出行形状。窗口部分此前本就不可达执行，无先前通过的查询被
+        // 本守卫改变。
+        let has_window = !window_calls.is_empty();
+        if has_window && has_aggregates {
+            return Err(PlanError::ParseError(
+                "window functions cannot be combined with aggregate functions in the same query"
+                    .to_string(),
+            ));
+        }
+        // 窗口显示名清单（与注册序平行）：默认 = 小写函数名，裸窗口项被别名
+        // 覆盖（表达式项内嵌调用保持默认名）。内部引用一律按注册序号，显示名
+        // 不参与解析。
+        let mut window_display_names: Vec<String> = window_calls
+            .iter()
+            .map(|c| c.kind.name().to_string())
+            .collect();
+        for role in item_roles.iter().flatten() {
+            if let SelectItemRole::Window(name, reg_idx) = role {
+                window_display_names[*reg_idx] = name.clone();
+            }
+        }
 
         // change 2026-10-03-practical-core-gaps T6：聚合查询的 ORDER BY 键
         // 预扫描——键中的聚合调用（含 SELECT 未出现的新调用）须在 agg_plan
@@ -1869,6 +1983,7 @@ impl PlanBuilder {
         // 组合行承载与名字解析按 `join_layout` 同基座，输出名 = 别名。
         // 含通配符的清单仍维持改标前行为（会撞上「`*` 不能与表达式项混用」）。
         let alias_reroutable = !has_aggregates
+            && !has_window
             && !inner_suppressed
             && matches!(
                 &base_plan,
@@ -1959,7 +2074,7 @@ impl PlanBuilder {
                 ));
             }
         }
-        let mut projection_items = if has_expression_items && !mixed_aggregate {
+        let mut projection_items = if has_expression_items && !mixed_aggregate && !has_window {
             // 标量子查询项会追加一列（SubqueryEval 移位输出形状），与表达式
             // 项混用显式拒绝；子查询单独出现维持现状
             if !subquery_evals.is_empty() {
@@ -2072,6 +2187,9 @@ impl PlanBuilder {
             None
         };
         let projection_indices = if has_aggregates
+            // MS64：窗口查询恒等承载——窗口子句与投影项在窗口输出行上解析，
+            // 裁剪归其上的窗口 Projection。
+            || has_window
             // T4：清单全为标量子查询项——无基列可解析，维持恒等（既有行为：
             // 全行 + 插列）。
             || (!subquery_evals.is_empty() && filtered_projection.is_empty())
@@ -2624,6 +2742,9 @@ impl PlanBuilder {
                     }
                     SelectItemRole::Aggregate(..) => seen_aggregate = true,
                     SelectItemRole::Expression(_) => select_keys_first = false,
+                    // 结构性不可达：has_window && has_aggregates 在分类后点名
+                    // 拒绝，聚合分支不见窗口角色（穷尽臂）。
+                    SelectItemRole::Window(..) => select_keys_first = false,
                 }
             }
             // MS25 T9（design D9）：形状安全的直出判定——分组键集合必须是 SELECT
@@ -2754,6 +2875,9 @@ impl PlanBuilder {
                                 name: name.clone(),
                             });
                         }
+                        // 结构性不可达：has_window && has_aggregates 在分类后
+                        // 点名拒绝，聚合分支不见窗口角色（穷尽臂）。
+                        Some(SelectItemRole::Window(..)) => {}
                     }
                 }
                 let columns = items.iter().map(|it| it.name.clone()).collect();
@@ -2867,6 +2991,192 @@ impl PlanBuilder {
                 }),
                 None => with_having,
             }
+        } else if has_window {
+            // === MS64 Iteration 000：窗口装配（T3）===
+            // 真子查询上下文已在分类期点名拒绝——`has_window` 蕴含非抑制上
+            // 下文；`has_window && has_aggregates` 已点名拒绝——本分支独占装配。
+            //
+            // 形状：`Projection(Window(<plan_with_where>))`——窗口节点每输入行
+            // 恰一行产出 `input_row ++ window_values`，其上的 Projection 按
+            // SELECT 清单出值（输出形状在此就绪，DISTINCT/Sort/Limit 由既有
+            // 节点在其上承担）。
+            let input_schema = self.get_plan_output_columns(&plan_with_where);
+            let base_width = input_schema.len();
+            let column_indices: HashMap<String, usize> = input_schema
+                .iter()
+                .enumerate()
+                .map(|(i, col)| (col.to_lowercase(), i))
+                .collect();
+
+            // 同一窗口节点共享单一分区/排序规格：混合规格点名拒绝（SQLite 支
+            // 持混合——000 的窗口节点形态是单规格，多节点链属后续任务面）。
+            let spec_first = window_calls
+                .first()
+                .expect("has_window implies a registered call");
+            for call in window_calls.iter().skip(1) {
+                let same_spec = call.partition_exprs.len() == spec_first.partition_exprs.len()
+                    && call
+                        .partition_exprs
+                        .iter()
+                        .zip(spec_first.partition_exprs.iter())
+                        .all(|(a, b)| a == b)
+                    && call.order_keys.len() == spec_first.order_keys.len()
+                    && call
+                        .order_keys
+                        .iter()
+                        .zip(spec_first.order_keys.iter())
+                        .all(|(a, b)| a.1 == b.1 && &a.0 == &b.0);
+                if !same_spec {
+                    return Err(PlanError::ParseError(
+                        "window functions in the same query must share the same PARTITION BY and ORDER BY specification"
+                            .to_string(),
+                    ));
+                }
+            }
+
+            // 窗口子句表达式在输入形状上编译（JOIN 基座 = 组合布局列解析，
+            // 谓词通道同款：join_column_layout 置位 → build_expression 布局臂；
+            // 既有 AmbiguousColumn 点名沿用）。
+            let (partition_exprs, order_keys): (Vec<ExpressionRef>, Vec<(ExpressionRef, bool)>) = {
+                let mut parts = Vec::new();
+                let mut keys = Vec::new();
+                let saved_layout = self.join_column_layout.take();
+                if let Some(layout) = &join_layout {
+                    self.join_column_layout = Some(layout.clone());
+                }
+                let compiled = (|| {
+                    for call in &window_calls {
+                        for e in &call.partition_exprs {
+                            parts.push(self.build_expression(&table_name, e)?);
+                        }
+                        for (e, asc) in &call.order_keys {
+                            keys.push((self.build_expression(&table_name, e)?, *asc));
+                        }
+                    }
+                    Ok(())
+                })();
+                self.join_column_layout = saved_layout;
+                compiled?;
+                (parts, keys)
+            };
+
+            // 投影项在窗口输出行上装配（T3③）：纯列 → 输入列引用（JOIN 基座
+            // 按组合布局解析，歧义/查无沿用既有点名）；窗口项 →
+            // `base_width + reg_idx` 扩展列；表达式项 → 窗口行编译器；通配项 →
+            // 输入形状全列展开；子查询项跳过（SubqueryEval 在顶层插列）。
+            let mut items: Vec<ProjectionItem> = Vec::new();
+            for (i, role) in item_roles.iter().enumerate() {
+                match role {
+                    None => match &select.projection[i] {
+                        sqlparser::ast::SelectItem::Wildcard(_) => {
+                            for (idx, col) in input_schema.iter().enumerate() {
+                                items.push(ProjectionItem {
+                                    expr: Arc::new(ColumnExpression {
+                                        column_name: col.to_lowercase(),
+                                        column_index: idx,
+                                    }),
+                                    name: col.clone(),
+                                });
+                            }
+                        }
+                        sqlparser::ast::SelectItem::QualifiedWildcard(_, _) => {
+                            return Err(PlanError::ParseError(
+                                "Qualified wildcard is not supported in window function queries"
+                                    .to_string(),
+                            ));
+                        }
+                        // 子查询项：SubqueryEval 包装在链顶层插列（聚合 wrap 同
+                        // 款跳过）。
+                        _ => {}
+                    },
+                    Some(SelectItemRole::Column(col)) => {
+                        // 项显示名 = 别名（ExprWithAlias）否则列名。
+                        let name = match &select.projection[i] {
+                            sqlparser::ast::SelectItem::ExprWithAlias { alias, .. } => {
+                                alias.value.clone()
+                            }
+                            _ => col.clone(),
+                        };
+                        // JOIN 基座：限定/裸名按组合布局解析；单表面按输入形状
+                        // 列索引映射（既有语义）。
+                        let qualifier = match &select.projection[i] {
+                            sqlparser::ast::SelectItem::UnnamedExpr(Expr::CompoundIdentifier(
+                                parts,
+                            ))
+                            | sqlparser::ast::SelectItem::ExprWithAlias {
+                                expr: Expr::CompoundIdentifier(parts),
+                                ..
+                            } if parts.len() == 2 => Some(parts[0].value.clone()),
+                            _ => None,
+                        };
+                        let idx = match &join_layout {
+                            Some(layout) => {
+                                resolve_layout_index(self, layout, qualifier.as_deref(), col)?
+                                    .ok_or_else(|| PlanError::ColumnNotFound(col.clone()))?
+                            }
+                            None => *column_indices
+                                .get(&col.to_lowercase())
+                                .ok_or_else(|| PlanError::ColumnNotFound(col.clone()))?,
+                        };
+                        items.push(ProjectionItem {
+                            expr: Arc::new(ColumnExpression {
+                                column_name: col.to_lowercase(),
+                                column_index: idx,
+                            }),
+                            name,
+                        });
+                    }
+                    Some(SelectItemRole::Window(name, reg_idx)) => {
+                        items.push(ProjectionItem {
+                            expr: Arc::new(ColumnExpression {
+                                column_name: name.to_lowercase(),
+                                column_index: base_width + *reg_idx,
+                            }),
+                            name: name.clone(),
+                        });
+                    }
+                    Some(SelectItemRole::Expression(name)) => {
+                        let e = match &select.projection[i] {
+                            sqlparser::ast::SelectItem::UnnamedExpr(e) => e,
+                            sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => expr,
+                            _ => unreachable!("expression role is an expression item"),
+                        };
+                        let compiled = self.compile_window_row_expr(
+                            e,
+                            &input_schema,
+                            &window_calls,
+                            base_width,
+                        )?;
+                        items.push(ProjectionItem {
+                            expr: compiled,
+                            name: name.clone(),
+                        });
+                    }
+                    // 结构性不可达：has_window && has_aggregates 在分类后点名
+                    // 拒绝，窗口分支不见聚合角色（穷尽臂）。
+                    Some(SelectItemRole::Aggregate(..)) => {}
+                }
+            }
+
+            // WindowNode 输出列 = 输入形状列名 ++ 窗口内部名（显示名同源）。
+            let node_output_columns = input_schema
+                .iter()
+                .cloned()
+                .chain(window_display_names.iter().cloned())
+                .collect::<Vec<String>>();
+
+            PhysicalPlan::Projection(ProjectionNode {
+                input: Box::new(PhysicalPlan::Window(crate::executor::WindowNode {
+                    input: Box::new(plan_with_where),
+                    partition_exprs,
+                    order_keys,
+                    functions: window_calls.iter().map(|c| c.kind).collect(),
+                    output_columns: node_output_columns,
+                    table_name: table_name.clone(),
+                })),
+                columns: items.iter().map(|it| it.name.clone()).collect(),
+                items,
+            })
         } else {
             plan_with_where
         };
@@ -3267,6 +3577,14 @@ impl PlanBuilder {
                 }
                 sqlparser::ast::SelectItem::UnnamedExpr(expr)
                 | sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => {
+                    // MS64 Iteration 000（R7/E8）：no-FORM 窗口项点名拒绝
+                    //（既有聚合项拒绝面同款句式）。
+                    if is_window_function_call(expr) {
+                        return Err(PlanError::ParseError(format!(
+                            "Window function {} is not supported without FROM",
+                            expr
+                        )));
+                    }
                     if is_aggregate_expr(expr) {
                         return Err(PlanError::ParseError(format!(
                             "Aggregate function {} is not supported without FROM",

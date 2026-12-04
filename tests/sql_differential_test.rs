@@ -603,6 +603,28 @@ async fn q7_derived_cte_sets_order() {
     diff_group(&eng, 7, Q7).await;
 }
 
+/// Q8 窗口排名（MS64 Iteration 000）：ROW_NUMBER/RANK/DENSE_RANK 带
+/// PARTITION BY/ORDER BY、无 ORDER BY 全 peer 形态、派生表包裹。
+/// 子集纪律：窗口 ORDER BY 键全部非空列（可空键 NULL 位置为既有已知分歧
+/// `ORD-NULL-ORDERING`，不进子集、不新增白名单条目）；排名函数不与显式帧
+/// 组合（RTsql 计划期点名拒绝形态，两引擎差异面，子集排除）；
+/// ROW_NUMBER 查询的窗口排序键含唯一列（amount, id / v, id）——peer 组内
+/// 分配序是引擎自由度，唯一化后两引擎逐值一致。
+const Q8: &[&str] = &[
+    "SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM users WHERE id <= 20",
+    "SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY amount, id) FROM orders WHERE id <= 60 AND user_id IS NOT NULL",
+    "SELECT id, RANK() OVER (ORDER BY amount) FROM orders WHERE id <= 40",
+    "SELECT id, DENSE_RANK() OVER (ORDER BY amount) FROM orders WHERE id <= 40",
+    "SELECT id, RANK() OVER () FROM orders WHERE id <= 20",
+    "SELECT d.id, d.rn FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY amount, id) AS rn FROM orders WHERE id <= 50) d WHERE d.rn <= 10",
+];
+
+#[tokio::test]
+async fn q8_window_ranking() {
+    let eng = build_engines().await;
+    diff_group(&eng, 8, Q8).await;
+}
+
 // ---------------------------------------------------------------------------
 // 等价变换（D-3：普通函数生成变体，RTsql 内部互比 + 逐变体跨引擎差分）
 // ---------------------------------------------------------------------------

@@ -16,7 +16,7 @@ use crate::executor::{
     ScalarSubqueryFilterExecutor, ScanExecutor, SemiJoinExecutorV2, SetOperationExecutor,
     SingleRowExecutor, SortExecutor, SortMergeJoinExecutor, SubqueryEvalExecutor,
     SystemScanExecutor, TruncateExecutor, UpdateExecutor, UpsertExecutor, UpsertNode,
-    UpsertValueExpr, Value, ValueParamSlot,
+    UpsertValueExpr, Value, ValueParamSlot, WindowExecutor,
 };
 use crate::parser::placeholder::{assign_placeholder_indices, count_placeholders, PARAM_PREFIX};
 use crate::parser::planner::ViewDef;
@@ -2614,6 +2614,8 @@ fn plan_type_slots(plan: &PhysicalPlan) -> Vec<TypeSlot> {
         // 聚合 / 投影 / 派生表 / 子查询求值：类型不由声明承载——保持未知，
         // 由结果行值推导兜底。
         PhysicalPlan::Aggregate(node) => vec![TypeSlot::Unknown; node.output_columns.len()],
+        // MS64：窗口输出行 = 输入形状 ++ 窗口结果列——类型同样不由声明承载。
+        PhysicalPlan::Window(node) => vec![TypeSlot::Unknown; node.output_columns.len()],
         PhysicalPlan::Projection(node) => vec![TypeSlot::Unknown; node.columns.len()],
         PhysicalPlan::DerivedScan(node) => {
             vec![TypeSlot::Unknown; projected_column_names(&node.columns, &node.projection).len()]
@@ -2713,6 +2715,7 @@ fn collect_scan_tables(plan: &PhysicalPlan, out: &mut Vec<String>) {
         PhysicalPlan::Limit(node) => collect_scan_tables(&node.input, out),
         PhysicalPlan::Having(node) => collect_scan_tables(&node.input, out),
         PhysicalPlan::Distinct(node) => collect_scan_tables(&node.input, out),
+        PhysicalPlan::Window(node) => collect_scan_tables(&node.input, out),
         PhysicalPlan::Projection(node) => collect_scan_tables(&node.input, out),
         PhysicalPlan::SubqueryEval(node) => collect_scan_tables(&node.input, out),
         PhysicalPlan::SetOperation(node) => {
@@ -3524,6 +3527,38 @@ pub(crate) fn create_executor_from_plan<'a>(
                     as Box<dyn Executor + Send>)
             }
 
+            // MS64 Iteration 000：窗口臂——构造 WindowExecutor 并注入语句级
+            // 预算（输入物化行/分区键/结果列入账）。
+            PhysicalPlan::Window(node) => {
+                let crate::executor::WindowNode {
+                    input,
+                    partition_exprs,
+                    order_keys,
+                    functions,
+                    output_columns,
+                    table_name: _,
+                } = node;
+                let input_executor = create_executor_from_plan(
+                    *input,
+                    database,
+                    tx_id,
+                    snapshot.clone(),
+                    routed,
+                    &budget,
+                )
+                .await?;
+                Ok(Box::new(
+                    WindowExecutor::new(
+                        input_executor,
+                        partition_exprs,
+                        order_keys,
+                        functions,
+                        output_columns,
+                    )
+                    .with_budget(budget.clone()),
+                ) as Box<dyn Executor + Send>)
+            }
+
             PhysicalPlan::Sort(node) => {
                 // Recursively create input executor
                 let input = create_executor_from_plan(
@@ -4113,6 +4148,7 @@ fn plan_output_names(plan: &PhysicalPlan) -> Option<Vec<String>> {
                 .collect()
         }),
         PhysicalPlan::Aggregate(n) => Some(n.output_columns.clone()),
+        PhysicalPlan::Window(n) => Some(n.output_columns.clone()),
         PhysicalPlan::Sort(n) => Some(if n.projection.is_empty() {
             n.columns.clone()
         } else {
@@ -4299,6 +4335,16 @@ fn extract_column_indices(plan: &PhysicalPlan) -> Result<(HashMap<String, usize>
                 .collect();
             Ok((indices, agg_node.table_name.clone()))
         }
+        PhysicalPlan::Window(window_node) => {
+            // MS64：窗口输出行 = 输入形状 ++ 窗口结果列——映射与行布局同源。
+            let indices: HashMap<String, usize> = window_node
+                .output_columns
+                .iter()
+                .enumerate()
+                .map(|(idx, col)| (col.to_lowercase(), idx))
+                .collect();
+            Ok((indices, window_node.table_name.clone()))
+        }
         PhysicalPlan::SubqueryEval(node) => {
             // T4（change 2026-10-04-external-review-gaps）：扫描类/链式形状的
             // 输出列名序可得——按 output_width 截断 + 插列后的最终输出重建
@@ -4413,7 +4459,7 @@ fn extract_column_indices(plan: &PhysicalPlan) -> Result<(HashMap<String, usize>
         // MS13 T9: no-FORM 输入节点不可达此处（无列消费方）；空臂防御。
         PhysicalPlan::SingleRow => Ok((HashMap::new(), String::new())),
         _ => Err(crate::storage::StorageError::ExecutionError(
-            "Expected Scan, Join, SemiJoin, AntiJoin, Filter, Aggregate, SubqueryEval, ScalarSubqueryFilter, Sort, Limit, DerivedScan, IndexScan, or IndexScanAll".into(),
+            "Expected Scan, Join, SemiJoin, AntiJoin, Filter, Aggregate, Window, SubqueryEval, ScalarSubqueryFilter, Sort, Limit, DerivedScan, IndexScan, or IndexScanAll".into(),
         )),
     }
 }

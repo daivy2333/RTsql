@@ -174,6 +174,78 @@ PASS——Step 5 审查 11 项全部通过（无 TBD；无未批准裁剪；task
 - JOIN 基座同名列歧义沿用既有 `AmbiguousColumn` 点名；若窗口子句表达式编译出现未覆盖限定形态，按 T3 Stop when 返回 Plan。
 - `WindowFuncKind` 枚举 001/002 扩展属加性变更，不留 TBD；000 不实现帧/聚合臂（编译穷尽性由枚举当前变体保证）。
 
+## Act Response
+
+- Status: reported
+
+### 实际改动
+
+产品代码（分支 `changes/2026-12-04-ms64-window-functions`，基点 54d6038）：
+
+- `src/executor/plan.rs`：`PhysicalPlan::Window(WindowNode)` 变体；`WindowNode { input, partition_exprs, order_keys, functions, output_columns, table_name }`；`WindowFuncKind { RowNumber, Rank, DenseRank }` + `name()` 小写函数名（显示名默认值与 EXPLAIN 渲染共用）。
+- `src/executor/window.rs`（新模块）：`WindowExecutor`——`next()` 首拉物化全部输入行（逐行 `row_bytes` 入账）→ 分区键求值分桶（`HashMap<Vec<Value>, Vec<usize>>`，NULL 归并单组，新分区键入账键字节）→ 桶内 `sort_by` 稳定排序（复用 `sort::compare_values`，NULL 位置与跨类型序同源；输入序 tie-break）→ 排名计算（peer = 排序键元组相等；无 ORDER BY 整分区一 peer 组；RANK 跳跃 / DENSE_RANK 无跳跃 / ROW_NUMBER 连续）→ 按输入行序产出 `input_row ++ window_values`（逐值 `value_bytes` 入账）；`limit == 0` 由 `charge` 内部短路；超限 `QueryMemoryExceeded` 漏斗 53200；空输入 0 行。`#[cfg(test)]` 5 个纯逻辑单测（peer 语义、分区隔离与行序、无 ORDER BY、空输入、小预算超限）。
+- `src/executor/mod.rs`：window 模块注册；导出 `WindowExecutor` / `WindowFuncKind` / `WindowNode`。
+- `src/executor/sort.rs`：`compare_values` 收窄可见性 `fn` → `pub(crate)`（窗口执行器复用，零行为变化）。
+- `src/executor/correlated.rs`：`inject_correlated_values` Window 臂（下探 input；穷尽 + 防御面）。
+- `src/executor/plan_format.rs`：`render_node` Window 下探臂 + `describe` Window 行——`Window <table> (partition_by=[…], order_by=[… ASC/DESC], functions=[row_number(), …])`，节点字段确定性直出；既有臂未动。
+- `src/pipeline.rs`：`plan_type_slots`（`Unknown × output_columns.len()`）、`collect_scan_tables`（下探 input）、`create_executor_from_plan` Window 臂（`WindowExecutor::new(...).with_budget(budget.clone())`）、`plan_output_names`（直出 `output_columns`）、`extract_column_indices`（`output_columns` 小写映射 + `table_name`）、兜底臂错误文案补 Window；`WindowExecutor` 导入。
+- `src/parser/planner/window.rs`（新模块）：`is_window_function_call`（`over.is_some()` 且名 ∈ {ROW_NUMBER, RANK, DENSE_RANK}）；`contains_window_call`（递归嵌套检测）；`extract_window_call`——范围外形态计划期点名拒绝：命名窗口引用（"named window references are not supported; use OVER (…)"）、显式帧（"a frame clause is not supported for the window function '<name>'; frames apply to aggregate window functions"）、窗口 ORDER BY NULLS FIRST/LAST、窗口子句内嵌套窗口调用、带参排名调用；返回 `WindowCall { kind, source, partition_exprs, order_keys }`（AST 形态，窗口分支在输入形状编译）；`register_window_calls`（表达式项嵌窗提取-注册，按 `source` AST 相等去重）；`PlanBuilder::compile_window_row_expr`——窗口输出行编译器，臂集合镜像 `compile_aggregate_row_expr` 既有臂（Identifier / Function / Value / TypedString / 负数字面量 / 算术 BinaryOp / Nested / Cast / TryCast 拒绝 / Case / Trim / Ceil / Floor），差异只在引用解析：标识符在输入形状解析（查无 `ColumnNotFound`）、窗口调用按 `source` 回查注册序号的扩展列引用（`base_width + reg_idx`）、聚合调用防御拒绝、标量 OVER 既有文案逐字节保持。
+- `src/parser/planner/mod.rs`：window 模块注册（`pub(crate)`——`parser::ast` 复用名单判定，不复制名单）。
+- `src/parser/ast.rs`：`extract_columns` 与 `extract_qualified_columns` 的 `Expr::Function` 臂前置 000 名单放行门（`is_window_function_call(expr)` → Display 惰性文本）；名单外 OVER 名维持既有 `UnsupportedStatement(name)` 0A000 逐字节不变（NTILE/FIRST_VALUE/CUME_DIST 断言锁定）。
+- `src/parser/planner/query.rs`：
+  - QUALIFY 与 WINDOW 子句计划期点名拒绝（`extract_select_body` 后、DISTINCT 门前——no-FROM 与普通 SELECT 两路覆盖；此前 `select.qualify` / `select.named_window` 全无消费、静默忽略）。
+  - `projection_has_window` 预扫描（`projection_has_aggregates` 同样式）+ 基座全形状条件追加 `|| projection_has_window`（窗口子句可引用清单外列 → JOIN 组合行承载）。
+  - 分类循环：窗口项判定先于聚合面（UnnamedExpr 显示名 = 小写函数名、ExprWithAlias = 别名）；真子查询上下文（`inner_suppressed`）点名拒绝（"window functions are not supported in subqueries of this form"）；`SelectItemRole::Window(String, usize)`；两个表达式项分支内嵌窗调用经 `register_window_calls` 注册；`has_window && has_aggregates` → 混排点名拒绝（"window functions cannot be combined with aggregate functions in the same query"）。
+  - `alias_reroutable` 排除窗口查询；`projection_items` 构建条件排除窗口查询（窗口分支独占投影装配）；`projection_indices` 窗口查询恒 `None`（恒等承载，裁剪归窗口 Projection）。
+  - 窗口装配分支（`plan_with_aggregate` 装配点 `else if has_window`）：同查询窗口规格一致性校验（混合 PARTITION BY / ORDER BY 点名拒绝）→ 窗口子句表达式经 `build_expression(&table_name, …)` 在输入形状编译（JOIN 基座 `join_column_layout` 置位，既有 `AmbiguousColumn` 点名沿用）→ 构造 `PhysicalPlan::Projection(ProjectionNode { input: Window(WindowNode { input: plan_with_where, … }) })`；投影项 = 纯列（JOIN 按组合布局 `resolve_layout_index`、单表按列索引映射；显示名 = 别名或列名）/ 窗口项（`base_width + reg_idx` 扩展列）/ 表达式项（`compile_window_row_expr`）/ 普通 Wildcard 展开输入形状全列 / 子查询项跳过（SubqueryEval 顶层插列）；`WindowNode.output_columns` = 输入形状列名 ++ 窗口显示名（与执行器行布局严格对齐）。
+  - `get_plan_output_columns` Window 臂（`node.output_columns` 直出）。
+  - `build_no_from_select` 拒绝面：窗口项点名拒绝（"Window function … is not supported without FROM"），聚合项既有臂不动。
+- 测试（先行 RED 全部实现前实测，见下）：
+  - `tests/window_function_test.rs`（新，14 用例）：生效面 8（每输入行恰一行、分区内序列、RANK 跳跃 / DENSE_RANK 无跳跃 / 全 peer、空表 0 行、混排+别名排序+LIMIT、派生表 top-N、表达式嵌窗、JOIN 基座、CTE/CTAS/INSERT SELECT 通道）+ EXPLAIN 1（Window 行、参数直出、两次渲染逐字节一致）+ 拒绝面 5（QUALIFY、WINDOW 子句与 OVER 命名引用、E1–E8 矩阵 17 断言、no-FROM）。
+  - `tests/query_memory_test.rs`：新增 `window_operator_respects_query_memory_budget`（16B 上限 → 53200 + 固定消息；默认不限制 → 4 行）。
+  - `tests/e2e_test.rs::e12_error_surface`：ROW_NUMBER 断言翻转为生效断言（CLI 真实进程入口，exit 0、表头 `rn`、行集 [[1],[2],[3]]）；0A000 能力点名断言改用 NTILE（清单外窗口名）保持该测试错误面覆盖。
+  - `tests/sql_differential_test.rs`：新增 Q8 窗口排名组（6 查询：全局/分区 ROW_NUMBER、并列 RANK/DENSE_RANK、`RANK() OVER ()` 全 peer、派生表包裹 top-N）+ `q8_window_ranking` + 子集纪律注释（窗口 ORDER BY 键全非空列、不与显式帧组合、ROW_NUMBER 排序键含唯一列消除 peer 组内分配序自由度）；白名单既有条目不动。
+
+### 与计划的偏差
+
+1. **`parser/ast.rs` 投影列名提取器放行门**（Plan 遗漏，非阻塞）：Investigation Facts 未点名 `extract_columns` / `extract_qualified_columns`——UnnamedExpr 窗口项在分类循环之前被其 `UnsupportedStatement("ROW_NUMBER")` 0A000 拦截（RED 实测：别名形态经 `ExprWithAlias` 臂放行故先绿，裸形态失败）。修复在两臂前置 000 名单放行门，判定复用 T1 的 `is_window_function_call`（window 模块 `pub(crate)`），不复制名单；名单外名行为逐字节不变（矩阵断言锁定）。
+2. **带参排名调用点名拒绝**（计划未点名该形态，非实质）：`ROW_NUMBER(v) OVER (…)` → "window function 'ROW_NUMBER' takes no arguments"。静默忽略实参即静默错误结果，按范围外形态点名拒绝面处理（T1 校验函数内）。
+3. **同查询混合窗口规格点名拒绝**（计划场景无此形态，非实质）：`WindowNode` 为单规格节点（Plan Context 字段形态决定）；不同 PARTITION BY / ORDER BY 的多窗口调用 → "window functions in the same query must share the same PARTITION BY and ORDER BY specification"（42601）。SQLite 支持混合——000 点名拒绝，多节点链属后续任务面。
+4. **通配项 + 窗口项形态**（计划未点名，非实质）：普通 Wildcard 展开输入形状全列（SQLite 对齐）；QualifiedWildcard（`t.*`）点名拒绝（"Qualified wildcard is not supported in window function queries"）。
+5. **T5⑦ GROUP BY 键内窗口调用的"既有编译通道"实测两层**：无聚合查询既有 GROUP BY 守卫先行（文案点名子句，非函数名）；带聚合查询到达键校验 → `NonAggregatedColumn('ROW_NUMBER() OVER ()')` 点名表达式文本。两通道均不静默放行，无新增守卫；矩阵断言按实测文案锁定（含两层各一条）。同面确认：顶层 ORDER BY 键内窗口调用 → "ORDER BY only supports column names"（键校验点名子句）；WHERE / HAVING 内 → `UnsupportedExpression("ROW_NUMBER")` 点名函数。
+6. **e2e 翻转面覆盖调整**：翻转断言后该测试块的 0A000"不支持语句"面改用 NTILE（清单外窗口名保持既有 0A000 通道）承载，能力点名语义不变。
+7. **测试期望修正两处**（Gate 3 自检）：`rank_and_dense_rank_with_ties` 首版在同一查询混用两种窗口规格，与偏差 3 的单规格拒绝冲突——改为两函数共用 `ORDER BY v` 规格（并列语义更直接，RANK 1,2,2,4,5 / DENSE 1,2,2,3,4）；`window_call_in_expression_item` 首版期望值排序推算有误（实测引擎值正确：v,id 全序下 id1→104、id2→102、id3→101、id4→103、id5→105），修正期望。
+
+### 自检发现
+
+- Gate 3（T1–T5 逐任务）：名单外 OVER 形态（NTILE/FIRST_VALUE/CUME_DIST 0A000 点名含函数名、聚合/标量 OVER 42601 既有文案逐字节）复核绿；`aggregate.rs` / `expression.rs` 既有拒绝文案未触碰；执行器单测 5 项绿；守卫次序保持（S25 form 2 "HAVING clause is not supported without aggregate functions"、GROUP BY 守卫文案）绿；渲染确定性绿。
+- `cargo build --lib` 无本改动引入警告（实现过程中两处 `Option` 初值未读警告已重构消除）。
+- `rustfmt --check`：本 Cycle 改动引入的漂移已清（window.rs 两新文件、executor/mod.rs 导出位、query.rs 一处换行）；pipeline.rs 首部 import 块与 crate 其余存量漂移先于本 Cycle（stash 对照基线确认同 diff），未触碰。
+- 遗留 Minor 问题（不在 000 场景集，均为诚实拒绝、无静默面）：
+  a. 窗口查询顶层 ORDER BY 键只在窗口 Projection 输出列集上校验——基表非输出列作排序键 → 计划期 `ColumnNotFound`（SQLite 支持；扩展需 Sort 落窗口输出行以下，后续任务面）。
+  b. 表达式项内限定列引用（JOIN 基座 `l.id + 0` 形态）经 `compile_window_row_expr` 不解析 `CompoundIdentifier` → `UnsupportedExpression("EXPRESSION")`（镜像聚合行编译器既有臂限制）。
+- 未解决问题：无。范围外实质缺陷：无。
+
+### 验证
+
+全部串行（`--test-threads=1`），完成声明基于最终代码状态实跑：
+
+- 先行测试 RED 基准（实现前实测）：
+  - `cargo test --test window_function_test -- --test-threads=1` → **14 failed / 0 passed**：生效面失败于 0A000（"Unsupported statement type: ROW_NUMBER" / "Unsupported expression type: ROW_NUMBER"）；`qualify_is_named_rejected` 与 `window_clause_is_named_rejected` 失败于静默忽略返回全行（缺陷面实证）；no-FROM 文案未点名。
+  - `cargo test --test query_memory_test window_operator_respects_query_memory_budget -- --test-threads=1` → 失败（SQLSTATE 0A000 ≠ 53200）。
+  - `cargo test --test e2e_test e12_error_surface -- --test-threads=1` → 失败（翻转断言）。
+  - `cargo test --test sql_differential_test q8_window_ranking -- --test-threads=1` → 失败（RTsql 侧 0A000 → diff panic）。
+- GREEN（实现后）：
+  - `cargo test --test window_function_test -- --test-threads=1` → **14 passed / 0 failed**。
+  - `cargo test --test query_memory_test -- --test-threads=1` → **13 passed / 0 failed**（新预算用例在内）。
+  - `cargo test --test e2e_test -- --test-threads=1` → **27 passed / 0 failed**（含翻转后的 `e12_error_surface`）。
+  - `cargo test --test sql_differential_test -- --test-threads=1` → **11 passed / 0 failed**（Q1–Q8 + 白名单自检 + 等价变换组；窗口排名组与 SQLite 归一化行集相等）。
+  - `cargo test --lib -- --test-threads=1` → **596 passed / 0 failed / 1 ignored**（含 `executor::window` 5 个新单测）。
+  - 受影响回归批（各目标串行，全部 0 failed）：`aggregate_test` 21、`aggregate_extension_test` 40（S1–S3 拒绝面保持绿）、`scalar_function_test` 32、`cte_test` 14、`ctas_test` 17、`derived_scan_alias_test` 26、`explain_test` 10、`no_from_select_test` 9、`insert_select_test` 12、`pipeline_test` 17、`planner_test` 122、`parser_test` 6、`projection_expression_test` 16、`group_by_expr_test` 12。
+- Persisted Evidence：Mode none（按 Plan 设定，未创建 evidence 目录）。
+- Experience Candidates：None。
+- Issue 候选：None（QUALIFY 与 WINDOW 子句静默忽略两个缺陷面已由本 Cycle 点名拒绝承载修复；顶层 ORDER BY NULLS 静默忽略由 Iteration 003 承载，均在计划期已登记，不重复报告）。
+
 ## Plan Review
 
 - Review Result: pending

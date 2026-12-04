@@ -251,7 +251,10 @@ impl SortExecutor {
 
 /// Compare two values with NULL handling
 /// NULL values sort to the end regardless of ASC/DESC
-fn compare_values(a: &Value, b: &Value) -> Ordering {
+///
+/// MS64：`pub(crate)` 供窗口执行器的分区内排序键比较复用（NULL 位置、跨类型
+/// 稳定序与 ORDER BY 同源，零新比较语义）。
+pub(crate) fn compare_values(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         // NULL handling: NULL < non-NULL (so NULL sorts to end in ASC)
         (Value::Null, Value::Null) => Ordering::Equal,

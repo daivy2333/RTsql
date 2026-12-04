@@ -64,6 +64,13 @@ pub fn extract_columns(projection: &[SelectItem]) -> Result<Vec<String>, PlanErr
                 // Aggregate function: return result column name
                 Expr::Function(f) => {
                     let name = f.name.to_string().to_uppercase();
+                    // MS64 Iteration 000: 000 名单内的窗口调用放行至 planner
+                    // 分类（投影列名取 Display 惰性文本——窗口项的输出名由
+                    // 分类分支以别名/小写函数名承载）；名单外 OVER 调用维持
+                    // 下方既有拒绝（逐字节不变）。
+                    if crate::parser::planner::window::is_window_function_call(expr) {
+                        return Ok(expr.to_string());
+                    }
                     // MS11-T01 Iter001: COALESCE is a value expression
                     // (projection item), not an aggregate — the item must
                     // reach the planner's SELECT routing instead of being
@@ -206,6 +213,11 @@ pub fn extract_qualified_columns(
                 // Aggregate function: return result column name
                 Expr::Function(f) => {
                     let name = f.name.to_string().to_uppercase();
+                    // MS64 Iteration 000: 000 名单内的窗口调用放行（与
+                    // `extract_columns` 同门；限定面取惰性 Display 文本）。
+                    if crate::parser::planner::window::is_window_function_call(expr) {
+                        return Ok((None, expr.to_string()));
+                    }
                     // MS11-T01 Iter001: COALESCE 放行（值表达式投影项，非聚合）
                     if name == "COALESCE" {
                         return Ok((None, expr.to_string()));

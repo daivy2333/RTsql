@@ -68,6 +68,12 @@ pub fn inject_correlated_values(plan: &PhysicalPlan, param_values: &[(String, Va
         PhysicalPlan::Aggregate(node) => {
             inject_correlated_values(&node.input, param_values);
         }
+        // MS64：窗口子句表达式在输入形状上编译——其内相关参数占位沿输入链
+        // 注入（与聚合臂同型；000 真子查询内窗口项已计划期点名拒绝，本臂为
+        // 穷尽与防御面）。
+        PhysicalPlan::Window(node) => {
+            inject_correlated_values(&node.input, param_values);
+        }
         PhysicalPlan::Join(node) | PhysicalPlan::SortMergeJoin(node) => {
             inject_correlated_values(&node.left, param_values);
             inject_correlated_values(&node.right, param_values);

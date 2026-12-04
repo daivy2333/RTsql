@@ -17,6 +17,9 @@ mod ddl_dml;
 mod expression;
 mod query;
 mod subquery;
+/// MS64：`pub(crate)` 供 `parser::ast` 的投影列名提取器复用窗口名单判定
+///（000 排名三函数的放行门与 planner 分类同源，不复制名单）。
+pub(crate) mod window;
 
 use crate::executor::{AnalyzeNode, CallNode, CallParamSlot, ExplainNode, PhysicalPlan, Value};
 use crate::parser::ast::unsupported_statement_name;
