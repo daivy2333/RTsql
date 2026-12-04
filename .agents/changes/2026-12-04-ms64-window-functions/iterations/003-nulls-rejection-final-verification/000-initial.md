@@ -88,3 +88,53 @@ PASS——Step 5 审查 11 项全部通过（无 TBD；无未批准裁剪——N
 - 守卫先于键形态分派：同时带 NULLS 且键本身非法（不存在列等）的语句报 NULLS 拒绝而非列错误——限定词检查在先属计划期静态面，无既有断言依赖该次序冲突形态；若实测发现相反依赖，按 T15 Stop when 返回 Plan。
 - 窗口查询与顶层 NULLS 组合：窗口 OVER 内 NULLS 由 extract_window_call 先拒绝（SELECT 项分类阶段），顶层 ORDER BY NULLS 由本 Cycle 守卫拒绝（ORDER BY 装配阶段）——两处独立、均点名，无静默路径；组合语句报先到者。
 - T16 第 ⑪ 项沿用 T15 的 window_function_test 运行不构成「重跑已通过验证」：T16 无代码改动，同一最终代码状态一次运行同时服务 T15 GREEN 与收尾批次，计数不重复采集。
+
+## Act Response
+
+- Status: reported
+
+### 实际改动
+
+产品代码（分支 `changes/2026-12-04-ms64-window-functions`，基点 0f8e893；共 2 文件 101+，零删除）：
+
+- `src/parser/planner/query.rs`（T15，+20 行）：两处装配点守卫，均在 ORDER BY 键闭包体首语句、先于任何键形态分派——
+  - `build_query` 顶层 ORDER BY 键闭包（守卫后行号 3218 起）：`if o.nulls_first.is_some() { return Err(PlanError::ParseError("NULLS FIRST/LAST is not supported in ORDER BY".to_string())) }`——先于聚合行键（compile_aggregate_row_expr）/JOIN 布局键（resolve_order_by_layout_key）/裸列键三分派，单点覆盖全部键路径；`nulls_first: None`（不带限定词）时守卫不触发。
+  - `build_set_operation` 复合语句尾 ORDER BY 闭包（守卫后行号 1146 起）：同文案同错误通道，先于键解析与限定符 42P01 判定——复合尾与普通查询同为语句顶层排序，静默面不残留同型路径。
+  - 文案两处逐字节相同：`"NULLS FIRST/LAST is not supported in ORDER BY"`（`PlanError::ParseError` → "Parse error: " 前缀，SQLSTATE 42601，`src/parser/error.rs` 既有通道零改动）。
+- `tests/window_function_test.rs`（T15 先行测试，+81 行）：新增 `top_level_order_by_nulls_qualifier_is_named_rejected`——普通查询 `ORDER BY id NULLS FIRST` / `NULLS LAST` 点名拒绝断言（文案 contains + 42601）、复合尾 `SELECT id FROM t UNION SELECT id FROM t ORDER BY id NULLS FIRST` 同文案同 SQLSTATE、无限定词 ASC/DESC 对照查询正常返回排序结果（1,2,3,4,5 / 5,4,3,2,1）；全部走真实入口 `Database::execute_sql`。
+
+窗口侧零改动：`src/parser/planner/window.rs`、`src/executor/sort.rs` 未触碰（diff 核对），窗口 ORDER BY NULLS 既有拒绝文案与锁定断言逐字节保持。
+
+### 与计划的偏差
+
+无实质偏差。一处过程说明（非偏差）：T15 首次 GREEN（20 passed）后，rustfmt 收口本 Cycle 新增段的一处漂移（测试内数组字面量换行，空白等价改动），该收口覆盖了首轮 GREEN 所涉测试代码——按公共规则 › 验证（被覆盖代码在结论产生后变化）在最终代码状态重跑该目标一次，最终 GREEN 计数取最终一轮实跑；该轮同时服务 T16 ⑪（T16 零代码改动，与计划的沿用规则一致，计数未重复采集）。守卫位置、文案、错误通道、测试名与计划处方逐项一致。
+
+### 自检发现
+
+- Gate 3（T15→T16 逐任务）：T15 diff 全量核对——仅两处守卫 + 一个新测试，无计划外修改；守卫只读 `o.nulls_first`、只在 `is_some()` 触发（不新增其他拒绝形态，Forbidden 逐项遵守）；`o.asc` 语义、既有键路径、既有错误面（ColumnNotFound、复合尾限定符 42P01）未触碰。窗口侧 NULLS 锁（`:472-486`）与 000–002 全部拒绝矩阵、翻转断言在 20 passed 全绿中复核保持（C2）。T16 十一目标全部有当次实跑计数且 0 failed。
+- 计划 Risks 预判实测成立：守卫先于键校验的报错次序无既有断言依赖（11 目标回归全绿，零冲突形态）；sqlparser `nulls_first: Option<bool>` 落点与假设一致（`ast/query.rs:1154` 当次核对）。
+- `cargo build` 无本 Cycle 引入警告；rustfmt 本 Cycle 新增代码漂移清零（1 处已收口）；存量漂移（`planner/query.rs:2559`（原 2551，因本次插入 +8 行偏移）、`pipeline.rs`、`cli/key_cache.rs`、`executor/mod.rs:115`、`database.rs`、`executor/alter_table.rs`、`window_function_test.rs:72/79/92/138` 等，均先于本 Cycle，002 Act Response 已点名）未触碰。
+- 遗留 Minor 问题：无新增。未解决问题：无。范围外实质缺陷：无（11 目标回归与差分网零白名单外分歧，Split signals 未触发）。
+
+### 验证
+
+全部串行（`--test-threads=1`）；完成声明基于最终代码状态实跑。
+
+- 先行测试 RED（实现写入工作区之前实测）：`cargo test --test window_function_test top_level_order_by_nulls -- --test-threads=1` → 失败：`[top-level nulls-first] 须点名拒绝，实际返回 QueryResult { rows: [[1],[2],[3],[4],[5]] }`（0 passed / 1 failed）——限定词静默忽略缺陷面按计划预期复现。
+- T15 GREEN（最终代码状态）：`cargo test --test window_function_test -- --test-threads=1` → **20 passed / 0 failed**（002 末 19 + 新 1；含新测试拒绝形态/复合尾/对照查询、窗口侧 NULLS 既有锁、000–002 全部既有用例）。
+- T16 收尾验证批次（目标名字典序，批内与批间串行，M19）：
+  1. `cargo test --test aggregate_extension_test -- --test-threads=1` → **41 passed / 0 failed**
+  2. `cargo test --test aggregate_test -- --test-threads=1` → **21 passed / 0 failed**
+  3. `cargo test --test ctas_test -- --test-threads=1` → **17 passed / 0 failed**
+  4. `cargo test --test cte_test -- --test-threads=1` → **14 passed / 0 failed**
+  5. `cargo test --test derived_scan_alias_test -- --test-threads=1` → **26 passed / 0 failed**
+  6. `cargo test --test e2e_test -- --test-threads=1` → **27 passed / 0 failed**
+  7. `cargo test --lib -- --test-threads=1` → **600 passed / 0 failed / 1 ignored**
+  8. `cargo test --test query_memory_test -- --test-threads=1` → **13 passed / 0 failed**
+  9. `cargo test --test scalar_function_test -- --test-threads=1` → **32 passed / 0 failed**
+  10. `cargo test --test sql_differential_test -- --test-threads=1` → **13 passed / 0 failed**（Q1–Q10 + 白名单自检 + 等价变换组 + 固定期望，零白名单外分歧）
+  11. `window_function_test` → **20 passed / 0 failed**（沿用 T15 同一代码状态 GREEN 轮计数，未重复运行）
+- Acceptance 映射：C1 = 新测试（普通 NULLS FIRST/LAST 拒绝 + 复合尾 UNION 形态同拒绝 + 无限定词对照正常——build_query 与 build_set_operation 两装配点覆盖，静默缺陷面闭合）；C2 = 窗口侧 NULLS 锁在 20 passed 中保持绿（window.rs 文案零改动）；C3 = 上列 11 目标计数齐全且 0 failed（⑪ 为 T15 同状态沿用计数）。计数与 tasks.md RTM R9 行 First Test 一致，无 Missing、无 Simplified。
+- Persisted Evidence：Mode none（按默认省略，未创建 evidence 目录）。
+- Experience Candidates：None。
+- Issue 候选：None（范围外未发现实质缺陷）。

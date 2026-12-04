@@ -1144,6 +1144,14 @@ impl PlanBuilder {
                 .order_by
                 .iter()
                 .map(|o| {
+                    // R9（T15）：复合语句尾 ORDER BY 同为语句顶层排序——
+                    // NULLS FIRST/LAST 限定词与普通查询同文案计划期点名拒绝
+                    //（42601），闭包体首语句先于键解析，避免同型静默面残留。
+                    if o.nulls_first.is_some() {
+                        return Err(PlanError::ParseError(
+                            "NULLS FIRST/LAST is not supported in ORDER BY".to_string(),
+                        ));
+                    }
                     let (qualifier, column) = extract_column_name(&o.expr)?;
                     // design D4：复合查询无 FROM 作用域，任何限定键都不可达——
                     // 点名限定符（42P01），维持裸名键既有面。
@@ -3210,6 +3218,18 @@ impl PlanBuilder {
                 .order_by
                 .iter()
                 .map(|o| {
+                    // R9（T15）：顶层 ORDER BY 的 NULLS FIRST/LAST 限定词计划
+                    // 期点名拒绝（42601）——限定词静默忽略属缺陷面（ISS66）。
+                    // 守卫在闭包体首语句，先于任何键形态分派（聚合行键/JOIN
+                    // 布局键/裸列键），`nulls_first: None`（不带限定词）时不
+                    // 触发，既有行为零变化。窗口 OVER 内 ORDER BY 的 NULLS 由
+                    // extract_window_call（planner/window.rs）先行拒绝——两条
+                    // 路径均无静默点。
+                    if o.nulls_first.is_some() {
+                        return Err(PlanError::ParseError(
+                            "NULLS FIRST/LAST is not supported in ORDER BY".to_string(),
+                        ));
+                    }
                     // change 2026-10-03-practical-core-gaps T6：聚合查询的非
                     // 裸列键经聚合输出行编译器产出表达式键（键中聚合调用与
                     // 常量表达式在聚合输出行上求值）；裸列/限定列键维持既有

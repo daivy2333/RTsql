@@ -1537,3 +1537,84 @@ async fn rows_frame_empty_and_edge_bounds() {
 
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }
+
+// ===========================================================================
+// R9：顶层 ORDER BY NULLS FIRST/LAST 点名拒绝（ISS66 缺陷面闭合）
+// ===========================================================================
+
+/// R9 先行测试（T15）：顶层（含复合语句尾）`ORDER BY … NULLS FIRST/LAST`
+/// 计划期点名拒绝（42601）——改前 RED（限定词静默忽略、按默认 NULL 位置
+/// 排序成功返回）。无限定词对照查询行为零变化；窗口 OVER 内 NULLS 既有
+/// 点名拒绝见 out_of_scope_window_forms_are_named_rejected（文案逐字节不变）。
+#[tokio::test]
+async fn top_level_order_by_nulls_qualifier_is_named_rejected() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    seed_t(&db).await;
+
+    // 普通查询 NULLS FIRST / NULLS LAST：两个装配点守卫（build_query 键闭包）。
+    for (sql, label) in [
+        (
+            "SELECT id FROM t ORDER BY id NULLS FIRST",
+            "top-level nulls-first",
+        ),
+        (
+            "SELECT id FROM t ORDER BY id NULLS LAST",
+            "top-level nulls-last",
+        ),
+    ] {
+        let resp = to_response(db.execute_sql(sql).await);
+        let (msg, sqlstate) = match &resp {
+            Response::Error { message, sqlstate } => (message.clone(), sqlstate.clone()),
+            other => panic!("[{label}] 须点名拒绝，实际返回 {other:?}"),
+        };
+        assert!(
+            msg.contains("NULLS FIRST/LAST is not supported in ORDER BY"),
+            "[{label}] 文案须点名限定词，实际: {msg}"
+        );
+        assert_eq!(
+            sqlstate.as_deref(),
+            Some("42601"),
+            "[{label}] SQLSTATE 42601，实际: {sqlstate:?}"
+        );
+    }
+
+    // 复合语句尾 NULLS FIRST（build_set_operation 尾闭包装配点）：同文案同 SQLSTATE。
+    let resp = to_response(
+        db.execute_sql("SELECT id FROM t UNION SELECT id FROM t ORDER BY id NULLS FIRST")
+            .await,
+    );
+    let (msg, sqlstate) = match &resp {
+        Response::Error { message, sqlstate } => (message.clone(), sqlstate.clone()),
+        other => panic!("复合语句尾须点名拒绝，实际返回 {other:?}"),
+    };
+    assert!(
+        msg.contains("NULLS FIRST/LAST is not supported in ORDER BY"),
+        "复合语句尾文案须点名限定词，实际: {msg}"
+    );
+    assert_eq!(
+        sqlstate.as_deref(),
+        Some("42601"),
+        "复合语句尾 SQLSTATE 42601，实际: {sqlstate:?}"
+    );
+
+    // 无限定词对照：既有 ORDER BY 行为零变化（ASC 升序、DESC 降序）。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id FROM t ORDER BY id").await,
+    ));
+    assert_eq!(
+        rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+        vec![json!(1), json!(2), json!(3), json!(4), json!(5)],
+        "无限定词 ASC 对照: {rows:?}"
+    );
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id FROM t ORDER BY id DESC").await,
+    ));
+    assert_eq!(
+        rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+        vec![json!(5), json!(4), json!(3), json!(2), json!(1)],
+        "无限定词 DESC 对照: {rows:?}"
+    );
+
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
