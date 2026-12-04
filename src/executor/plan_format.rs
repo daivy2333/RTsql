@@ -12,6 +12,7 @@
 use crate::executor::aggregate::AggregateFunc;
 use crate::executor::plan::{
     ConflictAction, JoinCondition, NestedLoopJoinType, OrderByColumn, PhysicalPlan, SetOpKind,
+    WindowFuncSpec,
 };
 use crate::executor::{AlterTableOp, UpdateValue, UpsertValueExpr};
 use crate::storage::page_format::Key;
@@ -345,11 +346,7 @@ fn describe(plan: &PhysicalPlan) -> String {
                 .iter()
                 .map(|(e, asc)| format!("{e:?} {}", if *asc { "ASC" } else { "DESC" }))
                 .collect();
-            let functions: Vec<String> = node
-                .functions
-                .iter()
-                .map(|f| format!("{}()", f.name()))
-                .collect();
+            let functions: Vec<String> = node.functions.iter().map(window_function_text).collect();
             format!(
                 "Window {} (partition_by=[{}], order_by=[{}], functions=[{}])",
                 node.table_name,
@@ -469,6 +466,33 @@ fn aggregate_text(func: &AggregateFunc) -> String {
             Some(sep) => format!("group_concat({}, sep={})", col, sep),
             None => format!("group_concat({})", col),
         },
+    }
+}
+
+/// 窗口函数项文本（MS64 Iteration 001，确定性直出）：排名项 `name()` 形态
+///（000 断言锁定 `row_number()`）；聚合项 `name(<实参 Debug>)`，COUNT(\*) 为
+/// `count(*)`；偏移项 `lag(<value Debug>, offset=<n>)`，default 在场时追加
+/// `, default=<Debug>`。
+fn window_function_text(spec: &WindowFuncSpec) -> String {
+    use crate::executor::plan::WindowFuncKind as K;
+    match spec.kind {
+        K::RowNumber | K::Rank | K::DenseRank => format!("{}()", spec.kind.name()),
+        K::CountStar => "count(*)".to_string(),
+        K::Count | K::Sum | K::Avg | K::Min | K::Max | K::GroupConcat => {
+            format!("{}({:?})", spec.kind.name(), spec.args[0])
+        }
+        K::Lag | K::Lead => {
+            let mut text = format!(
+                "{}({:?}, offset={})",
+                spec.kind.name(),
+                spec.args[0],
+                spec.offset.unwrap_or(1)
+            );
+            if let Some(default) = &spec.default_expr {
+                text.push_str(&format!(", default={default:?}"));
+            }
+            text
+        }
     }
 }
 

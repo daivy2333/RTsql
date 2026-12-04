@@ -836,24 +836,56 @@ pub struct HavingNode {
     pub table_name: String,
 }
 
-/// 窗口函数种类（MS64 Iteration 000：排名三函数；001 扩展聚合/偏移、002 帧
-/// 参数属加性变更——枚举留扩展位但不实现）。
+/// 窗口函数种类（MS64 Iteration 000：排名三函数；001 加性扩展聚合名与偏移
+/// 名——枚举保持无载荷 Copy，实参与偏移参数由 [`WindowFuncSpec`] 承载）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowFuncKind {
     RowNumber,
     Rank,
     DenseRank,
+    CountStar,
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    GroupConcat,
+    Lag,
+    Lead,
 }
 
 impl WindowFuncKind {
-    /// 小写函数名——窗口结果列默认显示名与 EXPLAIN 渲染共用。
+    /// 小写函数名——窗口结果列默认显示名与 EXPLAIN 渲染共用
+    ///（COUNT(\*) 与 COUNT(col) 同名 count）。
     pub fn name(&self) -> &'static str {
         match self {
             WindowFuncKind::RowNumber => "row_number",
             WindowFuncKind::Rank => "rank",
             WindowFuncKind::DenseRank => "dense_rank",
+            WindowFuncKind::CountStar | WindowFuncKind::Count => "count",
+            WindowFuncKind::Sum => "sum",
+            WindowFuncKind::Avg => "avg",
+            WindowFuncKind::Min => "min",
+            WindowFuncKind::Max => "max",
+            WindowFuncKind::GroupConcat => "group_concat",
+            WindowFuncKind::Lag => "lag",
+            WindowFuncKind::Lead => "lead",
         }
     }
+}
+
+/// 窗口节点单个函数项的参数（MS64 Iteration 001）。
+///
+/// `args`：聚合实参 / LAG-LEAD value 表达式——CountStar 空、其余恰 1，在
+/// 输入形状（`WindowNode::input` 的输出行）上编译（分区/排序键同面）。
+/// `offset` / `default_expr` 仅 LAG/LEAD 消费：offset 缺省 1；default 缺省
+/// NULL，越界行在当前输入行上求值。
+#[derive(Debug, Clone)]
+pub struct WindowFuncSpec {
+    pub kind: WindowFuncKind,
+    pub args: Vec<ExpressionRef>,
+    pub offset: Option<u64>,
+    pub default_expr: Option<ExpressionRef>,
 }
 
 /// 窗口节点（MS64 Iteration 000）
@@ -869,7 +901,7 @@ pub struct WindowNode {
     pub partition_exprs: Vec<ExpressionRef>,
     /// 排序键（表达式, asc）；空 = 整分区一个 peer 组。
     pub order_keys: Vec<(ExpressionRef, bool)>,
-    pub functions: Vec<WindowFuncKind>,
+    pub functions: Vec<WindowFuncSpec>,
     pub output_columns: Vec<String>,
     pub table_name: String,
 }

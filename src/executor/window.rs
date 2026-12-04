@@ -1,17 +1,29 @@
-//! Window executor（MS64 Iteration 000 — 排名窗口函数）。
+//! Window executor（MS64 Iteration 000 — 排名窗口函数；001 — 聚合默认帧与
+//! LAG/LEAD 偏移）。
 //!
 //! 语义：`next()` 首拉物化全部输入行 → 按分区键求值分桶（NULL 归并单组）→
 //! 桶内按排序键稳定排序（Rust `sort_by` 稳定 + 输入序 tie-break；peer 组 =
-//! 排序键元组相等）→ 计算 [`WindowFuncKind`] 结果 → 按输入行序产出
+//! 排序键元组相等）→ 计算 [`WindowFuncSpec`] 结果 → 按输入行序产出
 //! `input_row ++ window_values`。分区/排序仅内部计算用：行序 = 输入行序、
 //! 行集基数不变（每输入行恰一行输出）。
+//!
+//! 函数族求值（001）：
+//! - 排名族：peer 组跟踪（000 语义不变）。
+//! - 聚合族：默认帧单趟累加——无 ORDER BY = 整分区一个帧；有 ORDER BY =
+//!   `RANGE UNBOUNDED PRECEDING AND CURRENT ROW`，帧尾 = 当前 peer 组末行，
+//!   同 peer 组各行共享帧值（每分区每函数一个 [`AggregateState`]，语句内
+//!   生命周期）。
+//! - 偏移族：分区内排序序列按位置索引（无 ORDER BY 该序列即输入行序）；
+//!   LAG 取 `pos - offset`、LEAD 取 `pos + offset`，越界在当前输入行求值
+//!   `default_expr`（缺省 NULL）。
 //!
 //! 预算计费（design D10）：物化输入行逐行 `row_bytes` 入账；新分区键入账键
 //! 字节；输出构建时窗口结果列按 `value_bytes` 入账；`limit == 0` 时
 //! `charge` 全部短路，零开销。超限 `QueryMemoryExceeded` → 语句整句失败。
 
+use crate::executor::aggregate::{AggregateFunc, AggregateState};
 use crate::executor::executor_trait::Executor;
-use crate::executor::plan::WindowFuncKind;
+use crate::executor::plan::{WindowFuncKind, WindowFuncSpec};
 use crate::executor::query_budget::{row_bytes, unlimited_budget, value_bytes, SharedBudget};
 use crate::executor::result::ExecResult;
 use crate::executor::{ExpressionRef, Value};
@@ -21,13 +33,13 @@ use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
-/// Hash-based window executor for ranking window functions.
+/// Hash-based window executor for ranking/aggregate/offset window functions.
 pub struct WindowExecutor {
     input: Box<dyn Executor + Send>,
     partition_exprs: Vec<ExpressionRef>,
     /// 排序键（表达式, asc），在输入形状行上求值。
     order_keys: Vec<(ExpressionRef, bool)>,
-    functions: Vec<WindowFuncKind>,
+    functions: Vec<WindowFuncSpec>,
     /// 输入形状列名 ++ 窗口内部名（与输出行布局对齐；显示不解析）。
     #[allow(dead_code)]
     output_columns: Vec<String>,
@@ -44,7 +56,7 @@ impl WindowExecutor {
         input: Box<dyn Executor + Send>,
         partition_exprs: Vec<ExpressionRef>,
         order_keys: Vec<(ExpressionRef, bool)>,
-        functions: Vec<WindowFuncKind>,
+        functions: Vec<WindowFuncSpec>,
         output_columns: Vec<String>,
     ) -> Self {
         Self {
@@ -108,7 +120,7 @@ impl WindowExecutor {
             }
         }
 
-        // 逐桶稳定排序并计算排名。results[f][input_row_idx] = 该行该函数值。
+        // 逐桶稳定排序并按函数族计算。results[f][input_row_idx] = 该行该函数值。
         let width = input_rows.len();
         let mut results: Vec<Vec<Value>> = vec![vec![Value::Null; width]; self.functions.len()];
         for indices in buckets.values() {
@@ -124,7 +136,9 @@ impl WindowExecutor {
                 }
                 Ordering::Equal
             });
-            // peer 组 = 排序键元组相等；无 ORDER BY 整分区一个 peer 组。
+
+            // 排名族（000 语义不变）：peer 组 = 排序键元组相等；无 ORDER BY
+            // 整分区一个 peer 组。
             let mut prev_key: Option<&Vec<Value>> = None;
             let mut rank = 0usize;
             let mut dense = 0usize;
@@ -136,12 +150,106 @@ impl WindowExecutor {
                     dense += 1;
                     prev_key = Some(key);
                 }
-                for (func, slot) in self.functions.iter().zip(results.iter_mut()) {
-                    slot[row_idx] = match func {
-                        WindowFuncKind::RowNumber => Value::Int((pos + 1) as i64),
-                        WindowFuncKind::Rank => Value::Int(rank as i64),
-                        WindowFuncKind::DenseRank => Value::Int(dense as i64),
+                for (fi, spec) in self.functions.iter().enumerate() {
+                    match spec.kind {
+                        WindowFuncKind::RowNumber => {
+                            results[fi][row_idx] = Value::Int((pos + 1) as i64);
+                        }
+                        WindowFuncKind::Rank => results[fi][row_idx] = Value::Int(rank as i64),
+                        WindowFuncKind::DenseRank => {
+                            results[fi][row_idx] = Value::Int(dense as i64);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // 聚合族（001 默认帧）：单趟按稳定序累加，帧尾 = 当前 peer 组末行
+            //（RANGE UNBOUNDED PRECEDING AND CURRENT ROW）；同 peer 组各行共享
+            // 帧值。无 ORDER BY 时全桶一个 peer 组 = 整分区一个帧。
+            let agg_slots: Vec<(usize, AggregateFunc)> = self
+                .functions
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    matches!(
+                        s.kind,
+                        WindowFuncKind::CountStar
+                            | WindowFuncKind::Count
+                            | WindowFuncKind::Sum
+                            | WindowFuncKind::Avg
+                            | WindowFuncKind::Min
+                            | WindowFuncKind::Max
+                            | WindowFuncKind::GroupConcat
+                    )
+                })
+                .map(|(fi, s)| (fi, window_aggregate_func(s)))
+                .collect();
+            if !agg_slots.is_empty() {
+                let mut states: Vec<AggregateState> = agg_slots
+                    .iter()
+                    .map(|(_, func)| AggregateState::new(func))
+                    .collect();
+                let mut group_start = 0;
+                while group_start < sorted.len() {
+                    let peer_key = &sort_vals[sorted[group_start]];
+                    let mut group_end = group_start + 1;
+                    while group_end < sorted.len() && &sort_vals[sorted[group_end]] == peer_key {
+                        group_end += 1;
+                    }
+                    for &row_idx in &sorted[group_start..group_end] {
+                        let row = &input_rows[row_idx];
+                        for (state, (fi, _)) in states.iter_mut().zip(agg_slots.iter()) {
+                            // COUNT(*) 无实参不消费行值（累计器忽略 value）。
+                            let value = if self.functions[*fi].args.is_empty() {
+                                Value::Null
+                            } else {
+                                evaluate(
+                                    &self.functions[*fi].args[0],
+                                    row,
+                                    "window aggregate argument",
+                                )?
+                            };
+                            state.update(&value);
+                        }
+                    }
+                    for (state, (fi, _)) in states.iter().zip(agg_slots.iter()) {
+                        let value = state.finalize();
+                        for &row_idx in &sorted[group_start..group_end] {
+                            results[*fi][row_idx] = value.clone();
+                        }
+                    }
+                    group_start = group_end;
+                }
+            }
+
+            // 偏移族（001）：分区内排序序列上的位置索引；无 ORDER BY 该序列
+            // 即输入行序。越界在当前输入行求值 default_expr（缺省 NULL）。
+            for (fi, spec) in self.functions.iter().enumerate() {
+                if !matches!(spec.kind, WindowFuncKind::Lag | WindowFuncKind::Lead) {
+                    continue;
+                }
+                let offset = spec.offset.unwrap_or(1) as usize;
+                for (pos, &row_idx) in sorted.iter().enumerate() {
+                    let target = match spec.kind {
+                        WindowFuncKind::Lag => pos.checked_sub(offset),
+                        WindowFuncKind::Lead => pos.checked_add(offset),
+                        _ => unreachable!("offset family filtered above"),
                     };
+                    let value = match target.and_then(|t| sorted.get(t)) {
+                        Some(&target_idx) => evaluate(
+                            &spec.args[0],
+                            &input_rows[target_idx],
+                            "window offset argument",
+                        )?,
+                        None => match &spec.default_expr {
+                            Some(default) => {
+                                evaluate(default, &input_rows[row_idx], "window offset default")?
+                            }
+                            None => Value::Null,
+                        },
+                    };
+                    results[fi][row_idx] = value;
                 }
             }
         }
@@ -158,6 +266,24 @@ impl WindowExecutor {
         }
         self.output_rows = Some(rows);
         Ok(())
+    }
+}
+
+/// 窗口聚合项的累计器描述（占位列名——`AggregateFunc` 的列名只影响
+/// `result_column_name`，窗口结果列名走显示名通道，与执行器累计无交集）。
+fn window_aggregate_func(spec: &WindowFuncSpec) -> AggregateFunc {
+    match spec.kind {
+        WindowFuncKind::CountStar => AggregateFunc::CountStar,
+        WindowFuncKind::Count => AggregateFunc::Count("window".into()),
+        WindowFuncKind::Sum => AggregateFunc::Sum("window".into()),
+        WindowFuncKind::Avg => AggregateFunc::Avg("window".into()),
+        WindowFuncKind::Min => AggregateFunc::Min("window".into()),
+        WindowFuncKind::Max => AggregateFunc::Max("window".into()),
+        WindowFuncKind::GroupConcat => AggregateFunc::GroupConcat {
+            col: "window".into(),
+            separator: None,
+        },
+        _ => unreachable!("aggregate kind filtered by caller"),
     }
 }
 
@@ -196,7 +322,7 @@ impl Executor for WindowExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::ColumnExpression;
+    use crate::executor::{ColumnExpression, ConstantExpression};
     use std::sync::Arc;
 
     /// 直构行输入执行器（单测现场，无存储依赖）。
@@ -223,6 +349,26 @@ mod tests {
             column_name: name.to_string(),
             column_index: idx,
         })
+    }
+
+    /// 无参函数项（排名族）。
+    fn spec(kind: WindowFuncKind) -> WindowFuncSpec {
+        WindowFuncSpec {
+            kind,
+            args: Vec::new(),
+            offset: None,
+            default_expr: None,
+        }
+    }
+
+    /// 单实参函数项（聚合族 / 偏移族 value）。
+    fn spec_arg(kind: WindowFuncKind, arg: ExpressionRef) -> WindowFuncSpec {
+        WindowFuncSpec {
+            kind,
+            args: vec![arg],
+            offset: None,
+            default_expr: None,
+        }
     }
 
     async fn drain(exec: &mut WindowExecutor) -> Vec<Vec<Value>> {
@@ -252,9 +398,9 @@ mod tests {
             Vec::new(),
             order,
             vec![
-                WindowFuncKind::Rank,
-                WindowFuncKind::DenseRank,
-                WindowFuncKind::RowNumber,
+                spec(WindowFuncKind::Rank),
+                spec(WindowFuncKind::DenseRank),
+                spec(WindowFuncKind::RowNumber),
             ],
             vec![
                 "v".to_string(),
@@ -296,7 +442,7 @@ mod tests {
             input,
             parts,
             order,
-            vec![WindowFuncKind::RowNumber],
+            vec![spec(WindowFuncKind::RowNumber)],
             vec!["g".to_string(), "v".to_string(), "row_number".to_string()],
         );
         let rows = drain(&mut exec).await;
@@ -328,7 +474,7 @@ mod tests {
             input,
             Vec::new(),
             Vec::new(),
-            vec![WindowFuncKind::Rank, WindowFuncKind::RowNumber],
+            vec![spec(WindowFuncKind::Rank), spec(WindowFuncKind::RowNumber)],
             vec![
                 "v".to_string(),
                 "rank".to_string(),
@@ -358,7 +504,7 @@ mod tests {
             input,
             Vec::new(),
             Vec::new(),
-            vec![WindowFuncKind::RowNumber],
+            vec![spec(WindowFuncKind::RowNumber)],
             vec!["row_number".to_string()],
         );
         assert!(drain(&mut exec).await.is_empty(), "空输入必须 0 行");
@@ -375,7 +521,7 @@ mod tests {
             input,
             Vec::new(),
             Vec::new(),
-            vec![WindowFuncKind::RowNumber],
+            vec![spec(WindowFuncKind::RowNumber)],
             vec!["row_number".to_string()],
         )
         .with_budget(std::sync::Arc::new(
@@ -393,6 +539,173 @@ mod tests {
         assert!(
             matches!(err, Some(storage::StorageError::QueryMemoryExceeded { .. })),
             "2 行 × 32B > 16B 上限必须超限，实际: {err:?}（已产出 {rows:?}）"
+        );
+    }
+
+    // ==========================================================================
+    // MS64 Iteration 001：聚合默认帧与偏移族
+    // ==========================================================================
+
+    /// 聚合默认帧（有 ORDER BY）：SUM 帧尾 = peer 组末行——v = 10,20,20,30
+    /// → 10,50,50,80（peer 组 {20,20} 共享帧值）。
+    #[tokio::test]
+    async fn aggregate_frames_share_peer_group_values() {
+        let input = Box::new(VecExecutor {
+            rows: vec![
+                vec![Value::Int(10)],
+                vec![Value::Int(20)],
+                vec![Value::Int(20)],
+                vec![Value::Int(30)],
+            ],
+            idx: 0,
+        });
+        let order = vec![(col("v", 0), true)];
+        let mut exec = WindowExecutor::new(
+            input,
+            Vec::new(),
+            order,
+            vec![
+                spec(WindowFuncKind::CountStar),
+                spec_arg(WindowFuncKind::Sum, col("v", 0)),
+            ],
+            vec!["v".to_string(), "count".to_string(), "sum".to_string()],
+        );
+        let rows = drain(&mut exec).await;
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(10), Value::Int(1), Value::Int(10)],
+                vec![Value::Int(20), Value::Int(3), Value::Int(50)],
+                vec![Value::Int(20), Value::Int(3), Value::Int(50)],
+                vec![Value::Int(30), Value::Int(4), Value::Int(80)],
+            ],
+            "聚合默认帧累计含 peer 组（帧尾 = 组末行，组内共享帧值）"
+        );
+    }
+
+    /// 聚合默认帧（无 ORDER BY）：整分区一个帧——SUM 全分区同值；全 NULL
+    /// 实参帧 SUM → NULL（AggregateState 空集语义）。
+    #[tokio::test]
+    async fn aggregate_without_order_by_covers_whole_partition() {
+        let input = Box::new(VecExecutor {
+            rows: vec![vec![Value::Null], vec![Value::Int(5)], vec![Value::Int(7)]],
+            idx: 0,
+        });
+        let mut exec = WindowExecutor::new(
+            input,
+            Vec::new(),
+            Vec::new(),
+            vec![
+                spec(WindowFuncKind::CountStar),
+                spec_arg(WindowFuncKind::Count, col("v", 0)),
+                spec_arg(WindowFuncKind::Sum, col("v", 0)),
+                spec_arg(WindowFuncKind::GroupConcat, col("v", 0)),
+            ],
+            vec![
+                "v".to_string(),
+                "count_star".to_string(),
+                "count".to_string(),
+                "sum".to_string(),
+                "group_concat".to_string(),
+            ],
+        );
+        let rows = drain(&mut exec).await;
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::Null,
+                    Value::Int(3),
+                    Value::Int(2),
+                    Value::Int(12),
+                    Value::String("5,7".to_string()),
+                ],
+                vec![
+                    Value::Int(5),
+                    Value::Int(3),
+                    Value::Int(2),
+                    Value::Int(12),
+                    Value::String("5,7".to_string()),
+                ],
+                vec![
+                    Value::Int(7),
+                    Value::Int(3),
+                    Value::Int(2),
+                    Value::Int(12),
+                    Value::String("5,7".to_string()),
+                ],
+            ],
+            "无 ORDER BY 整分区同帧值；COUNT 跳过 NULL、SUM 忽略 NULL"
+        );
+    }
+
+    /// 偏移族：排序序列位置索引——LAG(v,1,0) → 0,10,20；LEAD(v) 缺省 NULL；
+    /// offset 0 = 当前行；越界 default 在当前输入行求值。
+    #[tokio::test]
+    async fn lag_lead_positional_with_default() {
+        let input = Box::new(VecExecutor {
+            rows: vec![
+                vec![Value::Int(10)],
+                vec![Value::Int(20)],
+                vec![Value::Int(30)],
+            ],
+            idx: 0,
+        });
+        let order = vec![(col("v", 0), true)];
+        let zero_default = || -> ExpressionRef {
+            Arc::new(ConstantExpression {
+                value: Value::Int(0),
+            })
+        };
+        let lag = WindowFuncSpec {
+            kind: WindowFuncKind::Lag,
+            args: vec![col("v", 0)],
+            offset: Some(1),
+            default_expr: Some(zero_default()),
+        };
+        let lag0 = WindowFuncSpec {
+            kind: WindowFuncKind::Lag,
+            args: vec![col("v", 0)],
+            offset: Some(0),
+            default_expr: None,
+        };
+        let lead = WindowFuncSpec {
+            kind: WindowFuncKind::Lead,
+            args: vec![col("v", 0)],
+            offset: None,
+            default_expr: None,
+        };
+        let mut exec = WindowExecutor::new(
+            input,
+            Vec::new(),
+            order,
+            vec![lag, lag0, lead],
+            vec![
+                "v".to_string(),
+                "lag".to_string(),
+                "lag0".to_string(),
+                "lead".to_string(),
+            ],
+        );
+        let rows = drain(&mut exec).await;
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::Int(10),
+                    Value::Int(0),
+                    Value::Int(10),
+                    Value::Int(20)
+                ],
+                vec![
+                    Value::Int(20),
+                    Value::Int(10),
+                    Value::Int(20),
+                    Value::Int(30)
+                ],
+                vec![Value::Int(30), Value::Int(20), Value::Int(30), Value::Null],
+            ],
+            "LAG offset/default、offset 0 当前行、LEAD 越界缺省 NULL"
         );
     }
 }

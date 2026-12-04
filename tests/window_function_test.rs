@@ -503,13 +503,16 @@ async fn out_of_scope_window_forms_are_named_rejected() {
         "nested",
     ).await;
 
-    // E5 聚合/标量 OVER：既有 42601 文案逐字节保持（回归锁）。
+    // E5 聚合/标量 OVER：MS64 Iteration 001 翻转后聚合名 OVER 走窗口通道
+    //（正面语义见 aggregate_over_cumulative_default_frame）；「OVER + aggregate
+    // function」42601 文案由聚合查询 ORDER BY 键内的聚合 OVER 调用保持
+    //（聚合行编译器既有通道，文案逐字节不变——回归锁换仍拒形态）。
     reject(
         &db,
-        "SELECT SUM(v) OVER (ORDER BY id) FROM t",
+        "SELECT SUM(v) FROM t ORDER BY SUM(v) OVER ()",
         &["OVER", "aggregate function"],
         Some("42601"),
-        "aggregate-over",
+        "aggregate-over-orderby",
     ).await;
     reject(
         &db,
@@ -615,6 +618,460 @@ async fn window_in_no_from_select_is_named_rejected() {
         msg.contains("without FROM") && msg.contains("ROW_NUMBER"),
         "no-FROM 窗口项必须点名拒绝，实际: {msg}"
     );
+
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+// ===========================================================================
+// MS64 Iteration 001：聚合 OVER 与偏移函数（R2/R3/R7）
+// ===========================================================================
+
+/// 聚合/偏移窗口夹具（proposal S3–S6 四行形态）：t(id, g, v)——v 按 id 序
+/// = 10,20,30,30（g=1: id1,id2；g=2: id3,id4；v=30 两行构成 peer 组）。
+async fn seed_agg_t(db: &Database) {
+    exec_ok(db, "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT)").await;
+    exec_ok(db, "INSERT INTO t VALUES (1, 1, 10)").await;
+    exec_ok(db, "INSERT INTO t VALUES (2, 1, 20)").await;
+    exec_ok(db, "INSERT INTO t VALUES (3, 2, 30)").await;
+    exec_ok(db, "INSERT INTO t VALUES (4, 2, 30)").await;
+}
+
+/// T7 先行测试（R2 S3/S4/S5）：聚合带 OVER 默认帧端到端生效——
+/// 改前 RED（42601 OVER + aggregate）。有 ORDER BY = RANGE UNBOUNDED
+/// PRECEDING 到 CURRENT ROW 含 peer 组累计（帧尾 = peer 组末行）；无
+/// ORDER BY = 整分区同值；表达式项内聚合 OVER 引用扩展列；DISTINCT 聚合
+/// OVER 与 GROUP_CONCAT 分隔符形态计划期点名拒绝。
+#[tokio::test]
+async fn aggregate_over_cumulative_default_frame() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    seed_agg_t(&db).await;
+
+    // S3：累计含裸排序——SUM(v) OVER (ORDER BY id) → 10,30,60,90。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, SUM(v) OVER (ORDER BY id) FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(10)],
+            vec![json!(2), json!(30)],
+            vec![json!(3), json!(60)],
+            vec![json!(4), json!(90)],
+        ],
+        "S3 累计默认帧: {rows:?}"
+    );
+
+    // S4：peer 组共享帧值——SUM(v) OVER (ORDER BY v)：v=10 → 10；
+    // v=20 → 30；v=30 两行（peer 组）帧尾 = 组末行 → 同得 90。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, SUM(v) OVER (ORDER BY v) FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(10)],
+            vec![json!(2), json!(30)],
+            vec![json!(3), json!(90)],
+            vec![json!(4), json!(90)],
+        ],
+        "S4 peer 组帧值共享: {rows:?}"
+    );
+
+    // S5：无 ORDER BY 整分区同值——COUNT(*) OVER (PARTITION BY g) 每行 2。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, COUNT(*) OVER (PARTITION BY g) FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(2)],
+            vec![json!(2), json!(2)],
+            vec![json!(3), json!(2)],
+            vec![json!(4), json!(2)],
+        ],
+        "S5 整分区同值: {rows:?}"
+    );
+
+    // 全聚合族整分区：COUNT(*) 计全行、COUNT/AVG/MIN/MAX/GROUP_CONCAT 按
+    // AggregateState NULL/空集语义（v 全非 NULL → 计数 2、均值、拼接）。
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, COUNT(*) OVER (PARTITION BY g), COUNT(v) OVER (PARTITION BY g), \
+             AVG(v) OVER (PARTITION BY g), MIN(v) OVER (PARTITION BY g), \
+             MAX(v) OVER (PARTITION BY g), GROUP_CONCAT(v) OVER (PARTITION BY g) \
+             FROM t ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(2), json!(2), json!(15.0), json!(10), json!(20), json!("10,20")],
+            vec![json!(2), json!(2), json!(2), json!(15.0), json!(10), json!(20), json!("10,20")],
+            vec![json!(3), json!(2), json!(2), json!(30.0), json!(30), json!(30), json!("30,30")],
+            vec![json!(4), json!(2), json!(2), json!(30.0), json!(30), json!(30), json!("30,30")],
+        ],
+        "全聚合族整分区帧: {rows:?}"
+    );
+
+    // NULL/空集语义：v 含 NULL → COUNT(v) 跳过、SUM/AVG/MIN/MAX/GROUP_CONCAT
+    // 对全 NULL 帧返回 NULL；COUNT(*) 计全行。
+    exec_ok(&db, "CREATE TABLE n (id INT PRIMARY KEY, v INT)").await;
+    exec_ok(&db, "INSERT INTO n VALUES (1, NULL)").await;
+    exec_ok(&db, "INSERT INTO n VALUES (2, 5)").await;
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, COUNT(*) OVER (), COUNT(v) OVER (), SUM(v) OVER (), \
+             AVG(v) OVER (), MIN(v) OVER (), MAX(v) OVER (), GROUP_CONCAT(v) OVER () \
+             FROM n ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(2), json!(1), json!(5), json!(5.0), json!(5), json!(5), json!("5")],
+            vec![json!(2), json!(2), json!(1), json!(5), json!(5.0), json!(5), json!(5), json!("5")],
+        ],
+        "NULL 跳过与全 NULL 帧 NULL 语义: {rows:?}"
+    );
+
+    // 表达式项内聚合 OVER：扩展列参与算术求值。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, SUM(v) OVER (ORDER BY id) + 0 AS x FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(10)],
+            vec![json!(2), json!(30)],
+            vec![json!(3), json!(60)],
+            vec![json!(4), json!(90)],
+        ],
+        "表达式项内聚合 OVER: {rows:?}"
+    );
+
+    // EXPLAIN：窗口函数项确定性直出（聚合名 + 实参 Debug 形态）。
+    let rows = query_rows(to_response(
+        db.execute_sql("EXPLAIN SELECT SUM(v) OVER (ORDER BY id) FROM t").await,
+    ));
+    let joined = rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("Window"), "EXPLAIN 须含 Window 行: {joined}");
+    assert!(joined.contains("sum("), "EXPLAIN 须含聚合函数项 sum(: {joined}");
+
+    // R7 拒绝面：DISTINCT 聚合 OVER（42601，点名函数与 DISTINCT）。
+    let (msg, state) = error_resp(to_response(
+        db.execute_sql("SELECT COUNT(DISTINCT v) OVER () FROM t").await,
+    ));
+    assert!(
+        msg.contains("DISTINCT") && msg.contains("COUNT"),
+        "DISTINCT 聚合 OVER 必须点名拒绝，实际: {msg}"
+    );
+    assert_eq!(state.as_deref(), Some("42601"), "DISTINCT 聚合 OVER 42601");
+    let (msg, _) = error_resp(to_response(
+        db.execute_sql("SELECT SUM(DISTINCT v) OVER () FROM t").await,
+    ));
+    assert!(
+        msg.contains("DISTINCT") && msg.contains("SUM"),
+        "SUM DISTINCT OVER 必须点名拒绝，实际: {msg}"
+    );
+
+    // R7 拒绝面：GROUP_CONCAT 分隔符形态（42601，点名函数）。
+    let (msg, state) = error_resp(to_response(
+        db.execute_sql("SELECT GROUP_CONCAT(v, '-') OVER () FROM t").await,
+    ));
+    assert!(
+        msg.contains("GROUP_CONCAT"),
+        "GROUP_CONCAT 分隔符形态必须点名拒绝，实际: {msg}"
+    );
+    assert_eq!(state.as_deref(), Some("42601"), "GROUP_CONCAT 分隔符 42601");
+
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// T8 先行测试（R2 显式 RANGE / R7 E4-001）：显式 `RANGE BETWEEN UNBOUNDED
+/// PRECEDING AND CURRENT ROW` 与默认帧同语义（逐值相等）；聚合名带其余帧
+/// 形态计划期点名拒绝（文案点名帧单位与 not supported）；排名名带帧保持
+/// 既有文案。RED 与 T7 共享（聚合 OVER 当前 42601）。
+#[tokio::test]
+async fn explicit_range_default_frame_equivalence() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    seed_agg_t(&db).await;
+
+    // 显式 RANGE = 默认帧（同查询两种写法逐值相等，含 peer 组）。
+    let default_frame = query_rows(to_response(
+        db.execute_sql("SELECT id, SUM(v) OVER (ORDER BY v) FROM t ORDER BY id")
+            .await,
+    ));
+    let explicit_range = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, SUM(v) OVER (ORDER BY v RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        explicit_range, default_frame,
+        "显式 RANGE 与默认帧逐值相等: explicit={explicit_range:?} default={default_frame:?}"
+    );
+    assert_eq!(
+        default_frame,
+        vec![
+            vec![json!(1), json!(10)],
+            vec![json!(2), json!(30)],
+            vec![json!(3), json!(90)],
+            vec![json!(4), json!(90)],
+        ],
+        "默认帧累计值: {default_frame:?}"
+    );
+
+    // 聚合名 × 其余帧形态：计划期点名拒绝（帧单位 + not supported）。
+    async fn reject_frame(db: &Database, frame_sql: &str, unit: &str, label: &str) {
+        let sql = format!(
+            "SELECT SUM(v) OVER (ORDER BY id {frame_sql}) FROM t"
+        );
+        let (msg, state) = error_resp(to_response(db.execute_sql(&sql).await));
+        assert!(
+            msg.contains(unit) && msg.contains("not supported"),
+            "[{label}] 文案须含 {unit:?} 与 not supported，实际: {msg}"
+        );
+        assert_eq!(state.as_deref(), Some("42601"), "[{label}] SQLSTATE 42601");
+    }
+    reject_frame(
+        &db,
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+        "ROWS",
+        "rows-bounds",
+    )
+    .await;
+    reject_frame(&db, "ROWS UNBOUNDED PRECEDING", "ROWS", "rows-shorthand").await;
+    reject_frame(
+        &db,
+        "GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+        "GROUPS",
+        "groups",
+    )
+    .await;
+    reject_frame(&db, "RANGE BETWEEN 1 PRECEDING AND CURRENT ROW", "RANGE", "range-offset").await;
+    reject_frame(
+        &db,
+        "RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+        "RANGE",
+        "range-following",
+    )
+    .await;
+
+    // 排名名 × 显式 RANGE：既有文案逐字节（frame clause + 函数名）。
+    let (msg, state) = error_resp(to_response(
+        db.execute_sql(
+            "SELECT ROW_NUMBER() OVER (ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t",
+        )
+        .await,
+    ));
+    assert!(
+        msg.contains("frame clause") && msg.contains("ROW_NUMBER"),
+        "排名帧文案逐字节保持，实际: {msg}"
+    );
+    assert_eq!(state.as_deref(), Some("42601"), "排名帧 42601");
+
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// T9 先行测试（R3 S6 / R7 E9）：LAG/LEAD 偏移函数端到端生效——改前 RED
+///（0A000 UnsupportedExpression）。offset 非负整数字面量（缺省 1、0 = 当前行），
+/// 越界 default 在当前输入行求值（缺省 NULL）；无 ORDER BY 按输入行序；表达式
+/// 项内可用；非法 offset / 裸 LAG-LEAD / 帧形态各自点名拒绝。
+#[tokio::test]
+async fn lag_lead_offset_and_default() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    seed_agg_t(&db).await;
+
+    // S6：LAG(v, 1, 0) OVER (ORDER BY id) → 0,10,20,30。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, LAG(v, 1, 0) OVER (ORDER BY id) FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(0)],
+            vec![json!(2), json!(10)],
+            vec![json!(3), json!(20)],
+            vec![json!(4), json!(30)],
+        ],
+        "S6 LAG offset+default: {rows:?}"
+    );
+
+    // S6：LEAD(v) OVER (ORDER BY id) → 20,30,30,NULL（缺省 default = NULL）。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, LEAD(v) OVER (ORDER BY id) FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(20)],
+            vec![json!(2), json!(30)],
+            vec![json!(3), json!(30)],
+            vec![json!(4), json!(null)],
+        ],
+        "S6 LEAD 缺省 NULL: {rows:?}"
+    );
+
+    // offset 0 = 当前行。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, LAG(v, 0) OVER (ORDER BY id) FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(10)],
+            vec![json!(2), json!(20)],
+            vec![json!(3), json!(30)],
+            vec![json!(4), json!(30)],
+        ],
+        "LAG offset 0 当前行: {rows:?}"
+    );
+
+    // 越界 default 表达式（负数字面量）在当前输入行求值。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, LAG(v, 2, -1) OVER (ORDER BY id) FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(-1)],
+            vec![json!(2), json!(-1)],
+            vec![json!(3), json!(10)],
+            vec![json!(4), json!(20)],
+        ],
+        "LAG 越界 default 求值: {rows:?}"
+    );
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, LEAD(v, 2, 99) OVER (ORDER BY id) FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(30)],
+            vec![json!(2), json!(30)],
+            vec![json!(3), json!(99)],
+            vec![json!(4), json!(99)],
+        ],
+        "LEAD 越界 default 求值: {rows:?}"
+    );
+
+    // 无 ORDER BY：按输入行序取偏移。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, LAG(v) OVER () FROM t ORDER BY id").await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(null)],
+            vec![json!(2), json!(10)],
+            vec![json!(3), json!(20)],
+            vec![json!(4), json!(30)],
+        ],
+        "无 ORDER BY LAG 输入行序: {rows:?}"
+    );
+
+    // 表达式项内 LAG/LEAD：扩展列参与算术求值（default 0 消除 NULL）。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, LAG(v, 1, 0) OVER (ORDER BY id) + 1 AS x FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(1)],
+            vec![json!(2), json!(11)],
+            vec![json!(3), json!(21)],
+            vec![json!(4), json!(31)],
+        ],
+        "表达式项内 LAG: {rows:?}"
+    );
+
+    // EXPLAIN：偏移函数项直出（lag( + offset= + default=）。
+    let rows = query_rows(to_response(
+        db.execute_sql("EXPLAIN SELECT LAG(v, 1, 0) OVER (ORDER BY id) FROM t").await,
+    ));
+    let joined = rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("lag("), "EXPLAIN 须含偏移函数项 lag(: {joined}");
+    assert!(joined.contains("offset=1"), "EXPLAIN 须含 offset=1: {joined}");
+    assert!(joined.contains("default="), "EXPLAIN 须含 default=: {joined}");
+
+    // E9 拒绝面：offset 非负整数字面量之外的形态（42601，点名函数与 offset）。
+    async fn reject_offset(db: &Database, sql: &str, func: &str, label: &str) {
+        let (msg, state) = error_resp(to_response(db.execute_sql(sql).await));
+        assert!(
+            msg.contains(func) && msg.contains("offset"),
+            "[{label}] 文案须含 {func:?} 与 offset，实际: {msg}"
+        );
+        assert_eq!(state.as_deref(), Some("42601"), "[{label}] SQLSTATE 42601");
+    }
+    reject_offset(&db, "SELECT LAG(v, -1) OVER (ORDER BY id) FROM t", "LAG", "negative").await;
+    reject_offset(&db, "SELECT LAG(v, 1.5) OVER (ORDER BY id) FROM t", "LAG", "float").await;
+    reject_offset(&db, "SELECT LAG(v, 'x') OVER (ORDER BY id) FROM t", "LAG", "string").await;
+    reject_offset(&db, "SELECT LAG(v, id) OVER (ORDER BY id) FROM t", "LAG", "non-literal").await;
+    reject_offset(&db, "SELECT LEAD(v, -1) OVER (ORDER BY id) FROM t", "LEAD", "lead-negative").await;
+
+    // 实参数越界形态点名（文案点名函数）。
+    for (sql, func) in [
+        ("SELECT LAG() OVER (ORDER BY id) FROM t", "LAG"),
+        ("SELECT LAG(v, 1, 0, 5) OVER (ORDER BY id) FROM t", "LAG"),
+        ("SELECT LEAD(v, 1, 0, 5) OVER (ORDER BY id) FROM t", "LEAD"),
+    ] {
+        let (msg, state) = error_resp(to_response(db.execute_sql(sql).await));
+        assert!(
+            msg.contains(func),
+            "[arity {func}] 文案须含 {func:?}，实际: {msg}"
+        );
+        assert_eq!(state.as_deref(), Some("42601"), "[arity {func}] SQLSTATE 42601");
+    }
+
+    // Preserve：LAG/LEAD 不带 OVER → UnsupportedExpression 0A000 逐字节。
+    for (sql, func) in [
+        ("SELECT LAG(v) FROM t", "LAG"),
+        ("SELECT LEAD(v) FROM t", "LEAD"),
+    ] {
+        let (msg, state) = error_resp(to_response(db.execute_sql(sql).await));
+        assert!(
+            msg.contains(func),
+            "[no-over {func}] 文案须含 {func:?}，实际: {msg}"
+        );
+        assert_eq!(state.as_deref(), Some("0A000"), "[no-over {func}] SQLSTATE 0A000");
+    }
+
+    // Preserve：偏移名带帧 → 既有排名帧文案（frame clause + 函数名）。
+    let (msg, state) = error_resp(to_response(
+        db.execute_sql(
+            "SELECT LAG(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+        )
+        .await,
+    ));
+    assert!(
+        msg.contains("frame clause") && msg.contains("LAG"),
+        "偏移帧文案保持既有，实际: {msg}"
+    );
+    assert_eq!(state.as_deref(), Some("42601"), "偏移帧 42601");
 
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }

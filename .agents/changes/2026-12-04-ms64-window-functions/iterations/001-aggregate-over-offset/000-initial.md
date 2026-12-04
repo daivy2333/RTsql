@@ -165,6 +165,69 @@ PASS——Step 5 审查 11 项全部通过（无 TBD；无未批准裁剪——G
 
 ## Act Response
 
+- Status: reported
+
+### 实际改动
+
+产品代码（分支 `changes/2026-12-04-ms64-window-functions`，基点 ce07c3f）：
+
+- `src/executor/plan.rs`：`WindowFuncKind` 加性扩展 9 变体（`CountStar`/`Count`/`Sum`/`Avg`/`Min`/`Max`/`GroupConcat`/`Lag`/`Lead`，保持无载荷 Copy 枚举）；`name()` 增补小写名（COUNT(*) 与 COUNT(col) 同名 `count`）；新增 `WindowFuncSpec { kind, args: Vec<ExpressionRef>, offset: Option<u64>, default_expr: Option<ExpressionRef> }`（接口决定：args = 聚合实参 / LAG-LEAD value——CountStar 空、其余恰 1，输入形状编译；offset/default 仅偏移族消费，default 缺省 NULL、越界在当前输入行求值）；`WindowNode.functions` 类型 `Vec<WindowFuncKind>` → `Vec<WindowFuncSpec>`。
+- `src/executor/mod.rs`：导出 `WindowFuncSpec`。
+- `src/parser/planner/window.rs`：
+  - `is_window_function_call` 名单 = 排名三函数 ∪ 聚合六名 ∪ {LAG, LEAD}（名单扩展点，Investigation Facts 首条）；名单外 OVER 名通道不变。
+  - `WindowCall` 增补 `args` / `offset` / `default_expr` 字段（AST 形态，窗口分支编译）。
+  - `extract_window_call` 按函数类分派（通道分派表）：排名臂 000 校验逐字节（无实参文案、命名窗口、帧文案、嵌套、NULLS）；聚合臂——DISTINCT 量化词点名拒绝（"DISTINCT is not supported for aggregate window function '<name>'"）、GROUP_CONCAT 分隔符形态点名拒绝、实参恰 1（COUNT(*) 通配 → CountStar）、帧形态接受「无帧」与显式 `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`（同语义默认帧），其余（ROWS/GROUPS 任意、带偏移 RANGE、`UNBOUNDED FOLLOWING` 尾、RANGE 简写）→ "frame clause <UNITS> is not supported for the window function '<name>'; only the default frame or RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW is supported"（42601）；偏移臂——实参 1..=3、offset 须非负整数字面量（`parse_window_offset`：负数/浮点/字符串/非字面量 → "window function '<name>' offset must be a non-negative integer literal"，42601）、帧 → 既有排名帧文案逐字节；嵌套检测下探扩展到函数实参与 default（共享既有嵌套文案）。
+  - `compile_window_row_expr` Function 臂判定次序交换：窗口判定先于聚合防御——聚合名 OVER 调用解析为扩展列引用，非窗口聚合维持既有防御文案逐字节（T7 修改点）。
+- `src/parser/planner/aggregate.rs`：`register_aggregate_calls` 顶部对 `is_window_function_call` 的调用早退（不再注册为聚合；表达式项臂既有的 `register_window_calls` 承接注册）。HAVING / 聚合输出行上的聚合 OVER 由 `compile_aggregate_row_expr` 既有文案点名拒绝（:147-157/:211 逐字节不动，D5 防御通道保留）。
+- `src/parser/planner/query.rs`：窗口装配分支在同一 saved-`join_column_layout` 编译闭包内把函数实参与 default 编译为 `Vec<WindowFuncSpec>`（分区/排序键同面）；`WindowNode.functions = func_specs`。
+- `src/executor/window.rs`：`WindowExecutor.functions` → `Vec<WindowFuncSpec>`；三族求值——排名族 000 语义逐字节；聚合族每分区每函数一个 `AggregateState`（`window_aggregate_func` 占位列名构造，列名不进输出——显示名走 `kind.name()` 通道）按稳定序单趟累加、peer 组边界提交帧值（无 ORDER BY 整分区一帧；有 ORDER BY 帧尾 = 组末行，组内共享帧值；COUNT(*) 无实参不消费行值；NULL/空集语义沿 `AggregateState`）；偏移族在分区内排序序列按位置索引（无 ORDER BY = 输入行序；LAG `pos-offset`、LEAD `pos+offset`，`checked_sub/checked_add` + 越界 default 在当前输入行求值、缺省 NULL、offset 0 = 当前行）。预算三段计费口径不变（D10，无新驻留类别）。单测 5 项适配 `spec()` 形态 + 新增 3 项（peer 组帧值共享、无 ORDER BY 整分区帧 + NULL 跳过/全 NULL 帧、LAG/LEAD 位置索引与 default）。
+- `src/executor/plan_format.rs`：`window_function_text` 按函数项直出——排名 `row_number()` 形态逐字节不变（000 断言锁定）；聚合 `count(*)` / `name(<实参 Debug>)`；偏移 `lag(<value Debug>, offset=<n>)` + default 在场追加 `, default=<Debug>`。
+- `src/pipeline.rs`：零改动（Window 臂按字段名解构，类型随 `WindowFuncSpec` 流转）。
+- 测试：
+  - `tests/window_function_test.rs`：新增 `aggregate_over_cumulative_default_frame`（T7 先行测试：S3 累计 10,30,60,90 / S4 peer 共享 10,30,90,90 / S5 整分区、全聚合族整分区帧、NULL 跳过与全 NULL 帧 NULL 语义、表达式项内聚合 OVER、EXPLAIN `sum(` 直出、DISTINCT 聚合 OVER 与 GROUP_CONCAT 分隔符拒绝）+ `explicit_range_default_frame_equivalence`（T8 先行测试：显式 RANGE = 默认帧逐值相等 + ROWS/GROUPS/偏移 RANGE/FOLLOWING 尾/简写 ROWS 帧形态拒绝 + 排名帧文案保持）+ `lag_lead_offset_and_default`（T9 先行测试：S6 两查询、offset 0、越界 default 负数字面量、LEAD default 99、无 ORDER BY 输入行序、表达式项、EXPLAIN `offset=`/`default=`、E9 五形态、arity 三形态、no-OVER 0A000 逐字节、偏移帧文案）+ 夹具 `seed_agg_t`（四行 v=10,20,30,30）。
+  - `tests/aggregate_extension_test.rs`：T10 翻转——原 `aggregate_over_is_named_rejected` 拆为 `aggregate_over_window_is_effective`（S1 → [[1],[1],[1]]、S2 → [(1,1),(2,1),(3,1)] 生效断言）与 `aggregate_over_in_having_is_named_rejected`（S3 两段拒绝断言文本与 SQLSTATE 逐字节保持）；节注释更新翻转说明。
+  - `tests/sql_differential_test.rs`：新增 Q9 聚合/偏移窗口组（8 查询：累计 SUM/AVG/COUNT、amount 重复簇 peer 形态（唯一键收尾）、整分区 AVG/MIN/MAX（IS NOT NULL 过滤）、LAG/LEAD offset+default 两参、GROUP_CONCAT 定序拼接、派生表包裹）+ `q9_window_aggregates` + 子集纪律追加说明；`KNOWN_DIVERGENCES` 与 Q1–Q8 不动。
+
+### 与计划的偏差
+
+1. **夹具形态**（Plan 引用失准，非实质）：T7/T9 引用「000 Cycle 的 `seed_t` 四行形态」——实际 000 `seed_t` 为五行 (id,g,v)。新增专用夹具 `seed_agg_t`（四行 v 按 id 序 = 10,20,30,30），S3/S4/S6 期望值与 proposal 场景数值逐值吻合。
+2. **路由机制**（Investigation Facts 处方「表达式项分支先判 `contains_window_call`」的等价替代，非实质）：改为 `register_aggregate_calls` 对窗口调用早退。可观察结果与处方一致（聚合名 OVER 调用脱离 `extract_aggregate_func` :761 通道、由同分支既有的 `register_window_calls` 注册），且额外保住混排守卫文案逐字节——窗口+裸聚合表达式项（`ROW_NUMBER() OVER () + COUNT(*)` 形态）继续命中 "window functions cannot be combined…"，窗口先行分支会把该面移到窗口行防御文案（另一条 42601）。取保面方案（Scope Control 方案优先序：同为可满足时的最小行为面变化）。
+3. **000 E5 回归锁换面**（计划翻转清单只点名 aggregate_extension S1/S2，非阻塞）：window_function_test 拒绝矩阵的 `SUM(v) OVER (ORDER BY id)` 锁随 T7 必然翻转——按 000 先例（e2e ROW_NUMBER 面换 NTILE）换成同文案仍拒形态 `SELECT SUM(v) FROM t ORDER BY SUM(v) OVER ()`（ORDER BY 聚合预扫描早退窗口调用后，聚合行编译器 OutputRow 通道以同文案同 SQLSTATE 点名）。首版锁形态 `SELECT id, SUM(v) FROM t ORDER BY …` 被 GROUP BY 校验先行拦截（未达 OVER 面），Gate 3 自检发现后修正。
+4. **RANGE 简写形态点名拒绝**（范围外形态处置选择，非实质）：`RANGE UNBOUNDED PRECEDING`（end_bound None 简写，语义与接受形态相同）与 start=CURRENT ROW 形态不接收——T8 只点名显式 BETWEEN 形态；拒绝为计划期点名（42601 帧文案）非静默，差分子集不含简写。002 实装帧时按其范围收窄。
+5. **名单扩展的通道迁移连带面**（Investigation Facts「自动脱离既有通道」的连带，全部仍为点名拒绝、无静默面）：no-FROM 上下文聚合 OVER 现命中 no-FROM 窗口守卫（"Window function SUM is not supported without FROM"，42601）；真子查询上下文聚合 OVER 现命中子查询窗口守卫；grep 复核无既有测试锁定上述两处旧文案。
+6. **单测期望修正**（Gate 3 自检）：聚合帧单测首版期望用逐行 COUNT（1,2,3,4）——RANGE peer 语义帧尾 = 组末行，正确值为 1,3,3,4（与 SQLite 一致）；修正期望，实现无误。
+
+### 自检发现
+
+- Gate 3（T7–T11 逐任务）：T7 全聚合族 NULL/空集语义（COUNT(*) 计全行、COUNT(v) 跳过 NULL、全 NULL 帧 SUM/AVG/MIN/MAX/GROUP_CONCAT → NULL、GROUP_CONCAT 单参逗号拼接）实跑断言；表达式项内聚合 OVER 与偏移调用扩展列引用绿。T8 显式 RANGE 与默认帧逐值相等 + 五类帧形态拒绝（帧单位点名 + not supported）+ 排名帧文案逐字节绿。T9 S6 两查询、offset 0 当前行、越界 default（负数字面量在当前输入行求值）、无 ORDER BY 输入行序、E9 五形态与 arity 三形态、no-OVER 0A000 逐字节、偏移帧文案绿。T10 S1/S2 生效断言 + S3 两段保持 + aggregate_test/scalar_function_test 复核绿。T11 Q9 八查询与 SQLite 归一化行集逐值相等——零白名单外分歧，Split signals 未触发（peer 帧值 / GROUP_CONCAT 拼接序 / NULL 聚合语义均一致）。
+- `cargo build` 无本改动引入警告；rustfmt：本 Cycle 新增代码漂移清零（`executor/window.rs` 整文件 rustfmt——000 版本无存量漂移；`plan_format.rs`/`planner/window.rs` 新增段手工收口）；存量漂移（`planner/query.rs:2551`、`executor/mod.rs:114` 等，先于本 Cycle）未触碰。
+- 既有守卫面复核：S3 两段、S25/S26、scalar R1/S2、混排守卫、同规格校验、000 拒绝矩阵 17 用例全部保持绿（invariants 逐项）。
+- 遗留 Minor 问题：无新增（偏差 4/5 为范围外形态的诚实点名拒绝，与 000 拒绝矩阵同性质）。
+- 未解决问题：无。范围外实质缺陷：无（差分网与定向用例未发现白名单外分歧）。
+
+### 验证
+
+全部串行（`--test-threads=1`），完成声明基于最终代码状态实跑。本 Cycle 执行中途经历一次平台中断（非工作错误）；恢复后对中断前已绿的受影响目标全量重跑（fmt 收口改动覆盖了前轮结论所涉代码），下表 GREEN 列为恢复后最终一轮实测。
+
+- 先行测试 RED 基准（实现前实测，实现写入工作区之前）：
+  - `cargo test --test window_function_test aggregate_over_cumulative_default_frame -- --test-threads=1` → 失败：42601 "OVER (window function) is not supported for aggregate function 'SUM'"（T7）。
+  - `cargo test --test window_function_test explicit_range_default_frame_equivalence -- --test-threads=1` → 失败（同 42601 面，T8 与 T7 共享 RED）。
+  - `cargo test --test window_function_test lag_lead_offset_and_default -- --test-threads=1` → 失败：Expected QueryResult got Error（0A000 面，T9）。
+  - `cargo test --test aggregate_extension_test aggregate_over -- --test-threads=1` → `aggregate_over_window_is_effective` 失败（S1 落拒绝面）+ `aggregate_over_in_having_is_named_rejected` 通过（保持锁，T10）。
+  - `cargo test --test sql_differential_test q9_window_aggregates -- --test-threads=1` → 失败：[Q9-01] RTsql 42601 → diff panic（T11）。
+  - E5 换面锁 `out_of_scope_window_forms_are_named_rejected`（含新形态 `SELECT SUM(v) FROM t ORDER BY SUM(v) OVER ()`）实现前即通过（回归锁换面，改前改后双绿）。
+- GREEN（最终代码状态，恢复后全量实跑）：
+  - `cargo test --test window_function_test -- --test-threads=1` → **17 passed / 0 failed**（000 14 + 新 3）。
+  - `cargo test --test aggregate_extension_test -- --test-threads=1` → **41 passed / 0 failed**（翻转后）。
+  - `cargo test --test aggregate_test -- --test-threads=1` → **21 passed / 0 failed**；`cargo test --test scalar_function_test -- --test-threads=1` → **32 passed / 0 failed**（S25/S26/R1/S2 保持）。
+  - `cargo test --test sql_differential_test -- --test-threads=1` → **12 passed / 0 failed**（Q1–Q9 + 白名单自检 + 等价变换组 + 固定期望；Q9 与 SQLite 逐值相等）。
+  - `cargo test --test e2e_test -- --test-threads=1` → **27 passed / 0 failed**；`cargo test --test query_memory_test -- --test-threads=1` → **13 passed / 0 failed**。
+  - `cargo test --lib -- --test-threads=1` → **599 passed / 0 failed / 1 ignored**（含 `executor::window` 8 单测）。
+- Acceptance 映射：B1 = window_function_test 新 2 测试 + 翻转断言（S3/S4/S5、显式 RANGE 等价、S1/S2 生效）；B2 = lag_lead_offset_and_default；B3 = 各拒绝断言 + 既有守卫面跑绿；B4 = q9_window_aggregates + 既有组全绿；B5 = 上列八目标全绿。
+- Persisted Evidence：Mode none（按默认省略，未创建 evidence 目录）。
+- Experience Candidates：None。
+- Issue 候选：None（RANGE 简写不接收为范围外形态的点名拒绝选择、非缺陷；差分网无白名单外分歧）。
+
 ## Plan Review
 
 - Review Result: pending

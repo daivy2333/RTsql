@@ -97,7 +97,7 @@ pub use plan::{
     PhysicalPlan, ProjectionItem, ProjectionNode, ScalarSubqueryBinding, ScalarSubqueryFilterNode,
     ScanNode, SemiJoinNode, SetOpKind, SetOperationNode, SortNode, SubqueryEvalNode, TruncateNode,
     UpdateAssignment, UpdateNode, UpdateValue, UpsertAssignment, UpsertNode, UpsertValueExpr,
-    ValueParamSlot, WindowFuncKind, WindowNode,
+    ValueParamSlot, WindowFuncKind, WindowFuncSpec, WindowNode,
 };
 pub use predicate::{
     ArithOp, BinaryArithExpression, CaseExpression, CastExpression, CastType, CoalesceExpression,

@@ -3036,10 +3036,16 @@ impl PlanBuilder {
 
             // 窗口子句表达式在输入形状上编译（JOIN 基座 = 组合布局列解析，
             // 谓词通道同款：join_column_layout 置位 → build_expression 布局臂；
-            // 既有 AmbiguousColumn 点名沿用）。
-            let (partition_exprs, order_keys): (Vec<ExpressionRef>, Vec<(ExpressionRef, bool)>) = {
+            // 既有 AmbiguousColumn 点名沿用）。MS64 Iteration 001：函数实参
+            //（聚合实参 / LAG-LEAD value 与 default）同面编译进 WindowFuncSpec。
+            let (partition_exprs, order_keys, func_specs): (
+                Vec<ExpressionRef>,
+                Vec<(ExpressionRef, bool)>,
+                Vec<crate::executor::WindowFuncSpec>,
+            ) = {
                 let mut parts = Vec::new();
                 let mut keys = Vec::new();
+                let mut specs = Vec::with_capacity(window_calls.len());
                 let saved_layout = self.join_column_layout.take();
                 if let Some(layout) = &join_layout {
                     self.join_column_layout = Some(layout.clone());
@@ -3053,11 +3059,27 @@ impl PlanBuilder {
                             keys.push((self.build_expression(&table_name, e)?, *asc));
                         }
                     }
+                    for call in &window_calls {
+                        let mut args = Vec::with_capacity(call.args.len());
+                        for e in &call.args {
+                            args.push(self.build_expression(&table_name, e)?);
+                        }
+                        let default_expr = match &call.default_expr {
+                            Some(e) => Some(self.build_expression(&table_name, e)?),
+                            None => None,
+                        };
+                        specs.push(crate::executor::WindowFuncSpec {
+                            kind: call.kind,
+                            args,
+                            offset: call.offset,
+                            default_expr,
+                        });
+                    }
                     Ok(())
                 })();
                 self.join_column_layout = saved_layout;
                 compiled?;
-                (parts, keys)
+                (parts, keys, specs)
             };
 
             // 投影项在窗口输出行上装配（T3③）：纯列 → 输入列引用（JOIN 基座
@@ -3170,7 +3192,7 @@ impl PlanBuilder {
                     input: Box::new(plan_with_where),
                     partition_exprs,
                     order_keys,
-                    functions: window_calls.iter().map(|c| c.kind).collect(),
+                    functions: func_specs,
                     output_columns: node_output_columns,
                     table_name: table_name.clone(),
                 })),
