@@ -3073,6 +3073,7 @@ impl PlanBuilder {
                             args,
                             offset: call.offset,
                             default_expr,
+                            frame: call.frame.clone(),
                         });
                     }
                     Ok(())

@@ -1,12 +1,14 @@
 //! PlanBuilder — 窗口函数调用检测、提取与窗口输出行表达式编译
 //! （MS64 Iteration 000：排名函数 ROW_NUMBER / RANK / DENSE_RANK；
-//! 001：聚合名 COUNT/SUM/AVG/MIN/MAX/GROUP_CONCAT 默认帧与偏移名 LAG/LEAD）。
+//! 001：聚合名 COUNT/SUM/AVG/MIN/MAX/GROUP_CONCAT 默认帧与偏移名 LAG/LEAD；
+//! 002：聚合名 ROWS 显式帧）。
 //!
 //! 窗口名单 = 排名三函数 ∪ 聚合六名 ∪ LAG/LEAD；名单外 OVER 调用不进入
 //! 本模块（标量名 / 其余名沿既有通道逐字节不变）。范围外形态在
-//! [`extract_window_call`] 计划期点名拒绝：命名窗口引用、聚合名的非默认帧
-//! 形态与 DISTINCT/分隔符形态、排名/偏移名的任意帧子句、窗口 ORDER BY
-//! NULLS 限定词、嵌套窗口调用、带参排名调用、非法 LAG-LEAD offset。
+//! [`extract_window_call`] 计划期点名拒绝：命名窗口引用、聚合名的矩阵外
+//! 帧形态与 DISTINCT/分隔符形态、排名/偏移名的任意帧子句、窗口 ORDER BY
+//! NULLS 限定词、嵌套窗口调用、带参排名调用、非法 LAG-LEAD offset 与
+//! 非法 ROWS 帧边界。
 
 use super::aggregate::is_aggregate_expr;
 use super::PlanBuilder;
@@ -14,7 +16,7 @@ use crate::executor::WindowFuncKind;
 use crate::executor::{
     check_scalar_function, is_scalar_function, ArithOp, BinaryArithExpression, CaseExpression,
     CastExpression, CoalesceExpression, ColumnExpression, ConstantExpression, ExpressionRef,
-    FunctionExpression, Value,
+    FunctionExpression, Value, WindowFrameBoundSpec, WindowFrameSpec,
 };
 use crate::parser::error::PlanError;
 use crate::parser::value::value_from_sqlparser;
@@ -41,6 +43,9 @@ pub(crate) struct WindowCall {
     pub offset: Option<u64>,
     /// LAG/LEAD default 表达式（缺省 NULL）。
     pub default_expr: Option<Expr>,
+    /// 帧形态（MS64 Iteration 002 承载：Default = 无帧子句；RangeDefault =
+    /// 显式 RANGE 默认帧；Rows = 显式 ROWS 帧——边界已过计划期静态校验）。
+    pub frame: WindowFrameSpec,
 }
 
 /// 窗口名单判定（MS64 Iteration 001 名单）：`over` 存在且函数名 ∈
@@ -111,11 +116,12 @@ pub(crate) fn contains_window_call(expr: &Expr) -> bool {
 /// - 排名名（ROW_NUMBER/RANK/DENSE_RANK）：000 校验逐字节不变——无实参、
 ///   任意帧子句点名拒绝；
 /// - 聚合名（COUNT/SUM/AVG/MIN/MAX/GROUP_CONCAT）：实参解析（COUNT(*) 与
-///   单实参形态），帧形态接受「缺省」与显式
-///   `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`（同语义默认帧），
-///   其余帧形态（ROWS/GROUPS 任意、带偏移 RANGE、`UNBOUNDED FOLLOWING` 尾、
-///   RANGE 简写）点名拒绝；DISTINCT 量化词与 GROUP_CONCAT 分隔符形态点名
-///   拒绝；
+///   单实参形态），帧形态接受「缺省」、显式
+///   `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`（同语义默认帧）与
+///   ROWS 显式帧全接受矩阵（含 `ROWS <start>` 简写；边界静态校验见
+///   [`parse_rows_frame`]），其余帧形态（GROUPS 任意、带偏移 RANGE、
+///   `UNBOUNDED FOLLOWING` 尾、RANGE 简写）点名拒绝；DISTINCT 量化词与
+///   GROUP_CONCAT 分隔符形态点名拒绝；
 /// - 偏移名（LAG/LEAD）：实参 1..=3（value[, offset[, default]]），offset
 ///   须非负整数字面量（缺省 1、0 = 当前行），帧子句沿既有排名帧文案拒绝。
 ///
@@ -228,39 +234,35 @@ pub(crate) fn extract_window_call(expr: &Expr) -> Result<WindowCall, PlanError> 
         }
     }
 
-    // 聚合名帧形态分派：接受「无帧」与显式
+    // 聚合名帧形态分派（MS64 Iteration 002）：接受「无帧」、显式
     // `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`（SQL 默认帧，与
-    // 无帧同语义）；其余形态（ROWS/GROUPS 任意、带偏移边界、`UNBOUNDED
-    // FOLLOWING` 尾、RANGE 简写）点名拒绝。排名/偏移名沿既有排名帧文案
-    // 逐字节（002 实装 ROWS 时按其范围收窄）。
-    if let Some(frame) = spec.window_frame.as_ref() {
+    // 无帧同语义）与 ROWS 显式帧全接受矩阵（含 `ROWS <start>` 简写）；其余
+    // 形态（GROUPS 任意、带偏移 RANGE、`UNBOUNDED FOLLOWING` 尾、RANGE
+    // 简写）点名拒绝（单位文案语义收窄为真实支持面）。排名/偏移名沿既有
+    // 排名帧文案逐字节。
+    let mut frame = WindowFrameSpec::Default;
+    if let Some(window_frame) = spec.window_frame.as_ref() {
+        if ranking || matches!(kind, WindowFuncKind::Lag | WindowFuncKind::Lead) {
+            return Err(PlanError::ParseError(format!(
+                "a frame clause is not supported for the window function '{name}'; frames apply to aggregate window functions"
+            )));
+        }
         let default_frame_form = matches!(
-            frame,
+            window_frame,
             sqlparser::ast::WindowFrame {
                 units: sqlparser::ast::WindowFrameUnits::Range,
                 start_bound: sqlparser::ast::WindowFrameBound::Preceding(None),
                 end_bound: Some(sqlparser::ast::WindowFrameBound::CurrentRow),
             }
         );
-        let aggregate_accepts = matches!(
-            kind,
-            WindowFuncKind::Count
-                | WindowFuncKind::CountStar
-                | WindowFuncKind::Sum
-                | WindowFuncKind::Avg
-                | WindowFuncKind::Min
-                | WindowFuncKind::Max
-                | WindowFuncKind::GroupConcat
-        ) && default_frame_form;
-        if !aggregate_accepts {
-            if ranking || matches!(kind, WindowFuncKind::Lag | WindowFuncKind::Lead) {
-                return Err(PlanError::ParseError(format!(
-                    "a frame clause is not supported for the window function '{name}'; frames apply to aggregate window functions"
-                )));
-            }
+        if default_frame_form {
+            frame = WindowFrameSpec::RangeDefault;
+        } else if matches!(window_frame.units, sqlparser::ast::WindowFrameUnits::Rows) {
+            frame = parse_rows_frame(name.as_str(), window_frame)?;
+        } else {
             return Err(PlanError::ParseError(format!(
-                "frame clause {} is not supported for the window function '{name}'; only the default frame or RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW is supported",
-                frame.units
+                "frame clause {} is not supported for the window function '{name}'; only the default frame, RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, or ROWS frame bounds is supported",
+                window_frame.units
             )));
         }
     }
@@ -305,6 +307,7 @@ pub(crate) fn extract_window_call(expr: &Expr) -> Result<WindowCall, PlanError> 
         args,
         offset,
         default_expr,
+        frame,
     })
 }
 
@@ -324,6 +327,79 @@ fn parse_window_offset(name: &str, expr: &Expr) -> Result<u64, PlanError> {
         },
         _ => reject(),
     }
+}
+
+/// ROWS 帧边界 `<n>` 字面量解析（E10）：非负整数字面量合法（0 = 当前行）；
+/// 负数（sqlparser 落 UnaryOp Minus）、浮点、字符串、非字面量表达式点名
+/// 拒绝——与 [`parse_window_offset`] 同模式，文案点名函数与 frame bound。
+fn parse_frame_bound_offset(name: &str, expr: &Expr) -> Result<u64, PlanError> {
+    let reject = || {
+        Err(PlanError::ParseError(format!(
+            "window function '{name}' frame bound must be a non-negative integer literal"
+        )))
+    };
+    match expr {
+        Expr::Value(v) => match value_from_sqlparser(v) {
+            Ok(Value::Int(n)) if n >= 0 => Ok(n as u64),
+            _ => reject(),
+        },
+        _ => reject(),
+    }
+}
+
+/// 单个 ROWS 帧边界 AST → 承载形态（CURRENT ROW / UNBOUNDED 两端 / `<n>`
+/// 偏移，`<n>` 经 [`parse_frame_bound_offset`] 校验）。
+fn parse_frame_bound(
+    name: &str,
+    bound: &sqlparser::ast::WindowFrameBound,
+) -> Result<WindowFrameBoundSpec, PlanError> {
+    match bound {
+        sqlparser::ast::WindowFrameBound::CurrentRow => Ok(WindowFrameBoundSpec::CurrentRow),
+        sqlparser::ast::WindowFrameBound::Preceding(None) => {
+            Ok(WindowFrameBoundSpec::UnboundedPreceding)
+        }
+        sqlparser::ast::WindowFrameBound::Following(None) => {
+            Ok(WindowFrameBoundSpec::UnboundedFollowing)
+        }
+        sqlparser::ast::WindowFrameBound::Preceding(Some(n)) => Ok(
+            WindowFrameBoundSpec::Preceding(parse_frame_bound_offset(name, n)?),
+        ),
+        sqlparser::ast::WindowFrameBound::Following(Some(n)) => Ok(
+            WindowFrameBoundSpec::Following(parse_frame_bound_offset(name, n)?),
+        ),
+    }
+}
+
+/// ROWS 帧解析与静态校验（E10，计划期）：`ROWS <start>` 简写 end 缺省
+/// CURRENT ROW；结构非法形态（end UNBOUNDED PRECEDING、start UNBOUNDED
+/// FOLLOWING）与越序边界点名拒绝——边界序 UNBOUNDED PRECEDING < `<n>`
+/// PRECEDING < CURRENT ROW < `<n>` FOLLOWING < UNBOUNDED FOLLOWING，同
+/// PRECEDING 类内 start ≤ end 当且仅当 n_start ≥ n_end，同 FOLLOWING 类内
+/// 当且仅当 n_start ≤ n_end（符号偏移一次比较覆盖）。
+fn parse_rows_frame(
+    name: &str,
+    frame: &sqlparser::ast::WindowFrame,
+) -> Result<WindowFrameSpec, PlanError> {
+    let start = parse_frame_bound(name, &frame.start_bound)?;
+    let end = match &frame.end_bound {
+        Some(bound) => parse_frame_bound(name, bound)?,
+        // `ROWS <start>` 简写：标准缺省 end = CURRENT ROW。
+        None => WindowFrameBoundSpec::CurrentRow,
+    };
+    let reject = || {
+        Err(PlanError::ParseError(format!(
+            "window function '{name}' frame bounds are invalid or misordered"
+        )))
+    };
+    if matches!(end, WindowFrameBoundSpec::UnboundedPreceding)
+        || matches!(start, WindowFrameBoundSpec::UnboundedFollowing)
+    {
+        return reject();
+    }
+    if start.relative_offset() > end.relative_offset() {
+        return reject();
+    }
+    Ok(WindowFrameSpec::Rows { start, end })
 }
 
 /// 提取-注册遍历（表达式项嵌窗面）：自顶向下遇窗口调用即注册进共享清单

@@ -651,6 +651,32 @@ async fn q9_window_aggregates() {
     diff_group(&eng, 9, Q9).await;
 }
 
+/// Q10 ROWS 显式帧（MS64 Iteration 002）：滑窗 SUM/COUNT/AVG（n PRECEDING..
+/// CURRENT ROW、n PRECEDING..n FOLLOWING）、UNBOUNDED 两端整分区、单边界
+/// 简写三形态（ROWS 1 PRECEDING / ROWS UNBOUNDED PRECEDING / ROWS CURRENT
+/// ROW）、派生表包裹。
+/// 子集纪律（追加）：窗口 ORDER BY 以唯一列 id 收尾——ROWS 帧按物理行偏移
+/// 取帧，帧序确定、无 peer 自由度；排除 GROUPS 帧、带偏移 RANGE 帧、RANGE
+/// 简写与排名/偏移名带帧（RTsql 计划期点名拒绝面，两引擎差异面，子集排
+/// 除）；空帧形态与大 n 钳制不在子集（语义由 window_function_test 定向用
+/// 例断言，非差分面）。
+const Q10: &[&str] = &[
+    "SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM orders WHERE id <= 40",
+    "SELECT id, COUNT(*) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM orders WHERE id <= 40",
+    "SELECT id, AVG(amount) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING) FROM orders WHERE id <= 40",
+    "SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM orders WHERE id <= 40",
+    "SELECT id, SUM(amount) OVER (ORDER BY id ROWS 1 PRECEDING) FROM orders WHERE id <= 40",
+    "SELECT id, COUNT(*) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM orders WHERE id <= 40",
+    "SELECT id, SUM(amount) OVER (ORDER BY id ROWS CURRENT ROW) FROM orders WHERE id <= 40",
+    "SELECT d.id, d.s FROM (SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS s FROM orders WHERE id <= 30) d WHERE d.s > 100",
+];
+
+#[tokio::test]
+async fn q10_rows_frames() {
+    let eng = build_engines().await;
+    diff_group(&eng, 10, Q10).await;
+}
+
 // ---------------------------------------------------------------------------
 // 等价变换（D-3：普通函数生成变体，RTsql 内部互比 + 逐变体跨引擎差分）
 // ---------------------------------------------------------------------------

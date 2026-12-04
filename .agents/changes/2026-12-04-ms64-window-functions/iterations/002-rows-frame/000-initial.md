@@ -125,6 +125,61 @@ PASS——Step 5 审查 11 项全部通过（无 TBD；无未批准裁剪——G
 
 ## Act Response
 
+- Status: reported
+
+### 实际改动
+
+产品代码（分支 `changes/2026-12-04-ms64-window-functions`，基点 225cc89）：
+
+- `src/executor/plan.rs`：新增 `WindowFrameBoundSpec` 五变体枚举（`UnboundedPreceding`/`Preceding(u64)`/`CurrentRow`/`Following(u64)`/`UnboundedFollowing`）与 `WindowFrameSpec` 三态枚举（`Default`/`RangeDefault`/`Rows { start, end }`，design D3 增补）；`WindowFrameBoundSpec` 两个 `pub(crate)` 算术方法——`relative_offset()`（相对当前行符号偏移，计划期静态校验用；UNBOUNDED 两端饱和 i64::MIN/MAX）与 `offset_at(pos)`（执行期绝对偏移；Preceding 差值不溢出、Following `saturating_add`）；`WindowFuncSpec` 增补 `frame: WindowFrameSpec` 字段（Default 与 RangeDefault 同走缺省帧求值路径，Rows 逐行重建）。
+- `src/executor/mod.rs`：导出 `WindowFrameBoundSpec`、`WindowFrameSpec`。
+- `src/parser/planner/window.rs`：
+  - `WindowCall` 增补 `frame: WindowFrameSpec` 字段（extract 期把 AST 帧形态解析为承载形态；去重键仍为 `source` 全调用 AST，相等语义不变）。
+  - `extract_window_call` 帧分派重写（T12）：帧在场时先判排名/偏移名 → 既有排名帧文案逐字节（"a frame clause is not supported for the window function '{name}'; frames apply to aggregate window functions"）；聚合名三分派——default 形态（Range + UNBOUNDED PRECEDING + CURRENT ROW）→ `RangeDefault`，Rows 单位 → `parse_rows_frame`，其余（GROUPS 任意、带偏移 RANGE、FOLLOWING 尾、RANGE 简写）→ 单位文案语义收窄："frame clause {units} is not supported for the window function '{name}'; only the default frame, RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, or ROWS frame bounds is supported"（42601）。
+  - 新增三个解析函数（T12）：`parse_frame_bound_offset`（`<n>` 非负整数字面量，文案 "window function '{name}' frame bound must be a non-negative integer literal"；负数落 UnaryOp Minus 一并拒）→ `parse_frame_bound`（单边界 AST → 承载形态）→ `parse_rows_frame`（`ROWS <start>` 简写 end 缺省 CURRENT ROW；结构非法 end=UNBOUNDED PRECEDING / start=UNBOUNDED FOLLOWING 与越序边界 → "window function '{name}' frame bounds are invalid or misordered"，42601——越序判定用 `relative_offset()` 符号偏移一次比较，同 PRECEDING 类内 n_start ≥ n_end、同 FOLLOWING 类内 n_start ≤ n_end 由数值序自然覆盖）。
+- `src/parser/planner/query.rs`：窗口编译闭包 `WindowFuncSpec` 构造增补 `frame: call.frame.clone()`（帧随 spec 流转，装配结构零改动）。
+- `src/executor/window.rs`（T13）：聚合族按帧分派——既有 `agg_slots` 过滤追加 `!matches!(s.frame, WindowFrameSpec::Rows { .. })`（缺省帧与显式 RANGE 默认帧单趟 peer 提交路径逐字节不动）；新增 `rows_slots`（聚合族 × Rows 帧项）与逐行重建路径——分区内每行按 `start.offset_at(pos)` / `end.offset_at(pos)` 符号算术取帧区间 `[max(start_off,0), min(end_off,last)]`，帧空三条件（`start_off > end_off`、`end_off < 0`、`start_off > 末行`）→ 新建 `AggregateState` 直接 `finalize()`（空集语义：COUNT 0、其余 NULL，不退化为单行帧），非空帧在 `sorted[lo..=hi]` 帧行集上重建累计；大 n 经符号算术自然钳制。预算三段口径不变（瞬态分配，无新驻留类别）。单测 5 项适配 `frame` 字段 + 新增 `rows_frame_per_row_rebuild_with_empty_frame`（滑窗 SUM、空帧 COUNT(*) 0、显式 RANGE 默认帧同路径）。
+- `src/executor/plan_format.rs`（T13）：`window_function_text` 重构为 base + 帧后缀两段——聚合项（含 CountStar）显式帧追加 `window_frame_suffix`（`, RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` / `, ROWS BETWEEN <start> AND <end>`），缺省帧空后缀；`window_frame_bound_text` 五边界直出（`UNBOUNDED PRECEDING`/`<n> PRECEDING`/`CURRENT ROW`/`<n> FOLLOWING`/`UNBOUNDED FOLLOWING`）；排名/偏移项无帧（计划期拒绝面）。
+- 测试：
+  - `tests/window_function_test.rs`：新增 `rows_frame_sliding_aggregate`（T12/T13 共享 First test：S7 滑窗 SUM 10,30,50,60、滑窗 COUNT/AVG、UNBOUNDED 两端整分区同值、简写三形态 `ROWS 1 PRECEDING`/`ROWS UNBOUNDED PRECEDING`/`ROWS CURRENT ROW`、GROUP_CONCAT 帧序拼接、E10 七形态拒绝——越序/结构非法二文案点名、非字面量四形态、矩阵外四形态单位文案收窄文本锁定）+ `rows_frame_empty_and_edge_bounds`（T13 First test：空帧空集语义全聚合族、`0 PRECEDING` = 当前行、FOLLOWING 越界空帧、大 n 钳制、EXPLAIN ROWS/RANGE 帧直出、缺省帧无后缀、两次渲染逐字节一致）。
+  - `explicit_range_default_frame_equivalence` 翻转（T13 点名换面）：原 `reject_frame` 两处 ROWS 调用（UP..CURRENT ROW 与 `ROWS UNBOUNDED PRECEDING` 简写）改写为生效断言（累计 10,30,60,90）；GROUPS/偏移 RANGE/FOLLOWING 尾既有拒绝保持；追加 RANGE 简写 `RANGE UNBOUNDED PRECEDING` 拒绝锁（001 Review 遗留 Minor 的 002 承载）。节注释同步。
+  - `tests/sql_differential_test.rs`（T14）：新增 Q10 ROWS 帧组（8 查询：滑窗 SUM/COUNT/AVG 三形态、UNBOUNDED 两端、简写三形态、派生表包裹）+ `q10_rows_frames` + Q10 子集纪律追加说明（唯一键 id 收尾、排除 GROUPS/带偏移 RANGE/RANGE 简写/排名偏移带帧、空帧与大 n 不进子集）；`KNOWN_DIVERGENCES` 与 Q1–Q9、等价变换组不动。
+
+### 与计划的偏差
+
+1. **帧分派控制流等价替代**（非实质）：计划 Investigation Facts 处方为「`aggregate_accepts` = 聚合名且 default_frame_form；不满足时排名/偏移 → 排名帧文案，聚合 → 单位文案」的组合判定；实现改为帧在场先早退排名/偏移臂、聚合臂再三分派（default 形态 / Rows / 单位文案）。两条路径对每个（函数类 × 帧形态）组合产出同一文案与 SQLSTATE（排名/偏移帧文案逐字节、单位文案仅按 T12 点名收窄），可观察行为无差异。
+2. **`WindowCall.frame` 承载解析形态而非原始 AST**（非实质）：处方「`WindowCall` 同步承载 AST 帧形态」——实现承载 extract 期解析并通过静态校验的 `WindowFrameSpec`（等价的帧形态承载；转换单次发生在 extract，编译闭包零 AST 依赖，执行层仍不接触 sqlparser AST，六层依赖方向不变）。
+3. **越序校验实现**（非实质）：处方给出「同 PRECEDING/FOLLOWING 类内分段比较」规则；实现以 `relative_offset()` i64 符号偏移一次比较覆盖同一偏序（`<n>` ≤ i64::MAX 由字面量解析保证、UNBOUNDED 饱和，边界值精确），拒绝文案与覆盖形态一致。
+
+### 自检发现
+
+- Gate 3（T12→T13→T14 逐任务）：T12 接受矩阵全形态解析承载、E10 两文案逐字点名、矩阵外单位文案收窄文本、排名/偏移帧文案逐字节（`:466`/`:873`/`:1063` 既有锁绿）绿。T13 滑窗/累计/整分区/简写值断言、空帧空集语义（COUNT(*) 0、SUM/AVG/MIN/MAX/GROUP_CONCAT NULL，首行不退化为单行帧）、`0 PRECEDING`、FOLLOWING 越界、大 n 钳制、EXPLAIN 帧直出与缺省帧无后缀、两次渲染一致、`:849-856` 翻转断言绿；缺省帧求值路径零改动（001 既有窗口用例复核绿）。T14 Q10 八查询与 SQLite 归一化行集逐值相等——零白名单外分歧，Split signals 未触发（帧边界值、空帧语义均一致），Q1–Q9 与等价变换组复核绿。
+- 测试编写自检修正一处（先于 RED 实测）：EXPLAIN 两次渲染一致性断言首版误写为 `assert_eq!(joined, joined)` 自比较恒真——RED 实测前改为两次真实渲染比对。
+- `cargo build` 无本 Cycle 引入警告；rustfmt 本 Cycle 新增代码漂移清零（executor/window.rs、planner/window.rs、window_function_test.rs 新增段的 4 处漂移已收口，收口后全量重跑 8 目标，见验证）；存量漂移（`planner/query.rs:2551`、`executor/mod.rs:115`、`cli/key_cache.rs` 等，先于本 Cycle，001 Act Response 已点名）未触碰。
+- 既有守卫面复核：S3 两段、S25/S26、scalar R1/S2、混排守卫、同规格校验、000/001 拒绝矩阵全部保持绿（invariants 逐项）；行集基数不变（每输入行恰一行输出，窗口用例与差分网复核）。
+- 遗留 Minor 问题：无新增（RANGE 简写拒绝断言锁定已在本 Cycle 落地，001 Review 遗留项闭合）。
+- 未解决问题：无。范围外实质缺陷：无（差分网与定向用例未发现白名单外分歧）。
+
+### 验证
+
+全部串行（`--test-threads=1`），完成声明基于最终代码状态实跑（fmt 收口为空白等价改动，覆盖了前轮结论所涉代码，故 8 目标在最终代码状态全量重跑，下表 GREEN 为最终一轮实测）。
+
+- 执行序：T12 编辑先于 T13 编辑落地；两者完成前无任何编译/运行发生（先行 RED 在实现写入工作区之前实测），ROWS 对外接受与求值在首次编译时同时生效——「T12 单独落地期间 ROWS 接受不得先行生效」的禁令以无中间可观察状态满足。
+- 先行测试 RED 基准（实现前实测）：
+  - `cargo test --test window_function_test rows_frame_sliding_aggregate -- --test-threads=1` → 失败：42601 "frame clause ROWS is not supported for the window function 'SUM'; only the default frame or RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW is supported"（T12/T13）。
+  - `cargo test --test window_function_test rows_frame_empty_and_edge_bounds -- --test-threads=1` → 失败：同 ROWS 42601 面（'COUNT' 点名，T13）。
+  - `cargo test --test sql_differential_test q10_rows_frames -- --test-threads=1` → 失败：[Q10-01] RTsql 42601 → diff panic（T14）。
+- GREEN（最终代码状态实跑）：
+  - `cargo test --test window_function_test -- --test-threads=1` → **19 passed / 0 failed**（001 末 17 + 新 2，含翻转）。
+  - `cargo test --test sql_differential_test -- --test-threads=1` → **13 passed / 0 failed**（Q1–Q10 + 白名单自检 + 等价变换组 + 固定期望；Q10 与 SQLite 逐值相等）。
+  - `cargo test --test aggregate_extension_test -- --test-threads=1` → **41 passed / 0 failed**；`cargo test --test aggregate_test -- --test-threads=1` → **21 passed / 0 failed**；`cargo test --test scalar_function_test -- --test-threads=1` → **32 passed / 0 failed**（S25/S26/R1/S2 保持）。
+  - `cargo test --test e2e_test -- --test-threads=1` → **27 passed / 0 failed**；`cargo test --test query_memory_test -- --test-threads=1` → **13 passed / 0 failed**。
+  - `cargo test --lib -- --test-threads=1` → **600 passed / 0 failed / 1 ignored**（含 `executor::window` 9 单测，新增 1）。
+- Acceptance 映射：B1 = `rows_frame_sliding_aggregate`（S7 滑窗、UNBOUNDED 两端、简写三形态、GROUP_CONCAT 帧拼接）；B2 = `rows_frame_empty_and_edge_bounds`（空帧空集、`0 PRECEDING`、FOLLOWING 越界、大 n 钳制）；B3 = `rows_frame_sliding_aggregate` E10 段 + `explicit_range_default_frame_equivalence` 矩阵外拒绝锁 + `:466`/`:1063` 排名偏移帧锁跑绿；B4 = `rows_frame_empty_and_edge_bounds` EXPLAIN 段；B5 = `q10_rows_frames` + 既有组全绿；B6 = 上列八目标全绿。计数与 tasks.md RTM R4/R5/R7 行 First Test 一致，无 Missing、无 Simplified。
+- Persisted Evidence：Mode none（按默认省略，未创建 evidence 目录）。
+- Experience Candidates：None。
+- Issue 候选：None（差分网零白名单外分歧；范围外未发现实质缺陷）。
+
 ## Plan Review
 
 - Review Result: pending

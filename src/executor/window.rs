@@ -1,5 +1,5 @@
 //! Window executor（MS64 Iteration 000 — 排名窗口函数；001 — 聚合默认帧与
-//! LAG/LEAD 偏移）。
+//! LAG/LEAD 偏移；002 — 聚合 ROWS 显式帧）。
 //!
 //! 语义：`next()` 首拉物化全部输入行 → 按分区键求值分桶（NULL 归并单组）→
 //! 桶内按排序键稳定排序（Rust `sort_by` 稳定 + 输入序 tie-break；peer 组 =
@@ -7,12 +7,14 @@
 //! `input_row ++ window_values`。分区/排序仅内部计算用：行序 = 输入行序、
 //! 行集基数不变（每输入行恰一行输出）。
 //!
-//! 函数族求值（001）：
+//! 函数族求值：
 //! - 排名族：peer 组跟踪（000 语义不变）。
-//! - 聚合族：默认帧单趟累加——无 ORDER BY = 整分区一个帧；有 ORDER BY =
-//!   `RANGE UNBOUNDED PRECEDING AND CURRENT ROW`，帧尾 = 当前 peer 组末行，
-//!   同 peer 组各行共享帧值（每分区每函数一个 [`AggregateState`]，语句内
-//!   生命周期）。
+//! - 聚合族：缺省帧与显式 RANGE 默认帧单趟累加——无 ORDER BY = 整分区一个
+//!   帧；有 ORDER BY = `RANGE UNBOUNDED PRECEDING AND CURRENT ROW`，帧尾 =
+//!   当前 peer 组末行，同 peer 组各行共享帧值（每分区每函数一个
+//!   [`AggregateState`]，语句内生命周期）。显式 ROWS 帧（002）逐行按位置
+//!   符号算术取帧行区间，帧行集上重建 [`AggregateState`]（design D3
+//!   O(n·k)；空帧 = 空集语义，不退化为单行帧）。
 //! - 偏移族：分区内排序序列按位置索引（无 ORDER BY 该序列即输入行序）；
 //!   LAG 取 `pos - offset`、LEAD 取 `pos + offset`，越界在当前输入行求值
 //!   `default_expr`（缺省 NULL）。
@@ -23,7 +25,9 @@
 
 use crate::executor::aggregate::{AggregateFunc, AggregateState};
 use crate::executor::executor_trait::Executor;
-use crate::executor::plan::{WindowFuncKind, WindowFuncSpec};
+use crate::executor::plan::{
+    WindowFrameBoundSpec, WindowFrameSpec, WindowFuncKind, WindowFuncSpec,
+};
 use crate::executor::query_budget::{row_bytes, unlimited_budget, value_bytes, SharedBudget};
 use crate::executor::result::ExecResult;
 use crate::executor::{ExpressionRef, Value};
@@ -166,7 +170,8 @@ impl WindowExecutor {
 
             // 聚合族（001 默认帧）：单趟按稳定序累加，帧尾 = 当前 peer 组末行
             //（RANGE UNBOUNDED PRECEDING AND CURRENT ROW）；同 peer 组各行共享
-            // 帧值。无 ORDER BY 时全桶一个 peer 组 = 整分区一个帧。
+            // 帧值。无 ORDER BY 时全桶一个 peer 组 = 整分区一个帧。缺省帧与
+            // 显式 RANGE 默认帧同走本路径（002 帧三态）。
             let agg_slots: Vec<(usize, AggregateFunc)> = self
                 .functions
                 .iter()
@@ -181,7 +186,7 @@ impl WindowExecutor {
                             | WindowFuncKind::Min
                             | WindowFuncKind::Max
                             | WindowFuncKind::GroupConcat
-                    )
+                    ) && !matches!(s.frame, WindowFrameSpec::Rows { .. })
                 })
                 .map(|(fi, s)| (fi, window_aggregate_func(s)))
                 .collect();
@@ -220,6 +225,67 @@ impl WindowExecutor {
                         }
                     }
                     group_start = group_end;
+                }
+            }
+
+            // ROWS 显式帧（002）：逐行按位置符号算术取帧行区间，帧行集上重建
+            // [`AggregateState`]（design D3 O(n·k)；瞬态分配，语句内生命周
+            // 期）。空帧（start_off > end_off、end_off < 0 或 start_off 越过
+            // 分区末行）= 空集语义——新建状态直接 finalize（COUNT → 0，
+            // SUM/AVG/MIN/MAX/GROUP_CONCAT → NULL），不退化为单行帧；大 n
+            // 经符号算术自然钳到分区端。
+            let rows_slots: Vec<(
+                usize,
+                AggregateFunc,
+                &WindowFrameBoundSpec,
+                &WindowFrameBoundSpec,
+            )> = self
+                .functions
+                .iter()
+                .enumerate()
+                .filter_map(|(fi, s)| match (&s.kind, &s.frame) {
+                    (
+                        WindowFuncKind::CountStar
+                        | WindowFuncKind::Count
+                        | WindowFuncKind::Sum
+                        | WindowFuncKind::Avg
+                        | WindowFuncKind::Min
+                        | WindowFuncKind::Max
+                        | WindowFuncKind::GroupConcat,
+                        WindowFrameSpec::Rows { start, end },
+                    ) => Some((fi, window_aggregate_func(s), start, end)),
+                    _ => None,
+                })
+                .collect();
+            if !rows_slots.is_empty() {
+                let last_i = (sorted.len() - 1) as i64;
+                for (pos, &row_idx) in sorted.iter().enumerate() {
+                    for (fi, func, start, end) in &rows_slots {
+                        let start_off = start.offset_at(pos);
+                        let end_off = end.offset_at(pos);
+                        let frame = if start_off > end_off || end_off < 0 || start_off > last_i {
+                            None
+                        } else {
+                            Some(start_off.max(0) as usize..=end_off.min(last_i) as usize)
+                        };
+                        let mut state = AggregateState::new(func);
+                        if let Some(range) = frame {
+                            for &src_idx in &sorted[range] {
+                                // COUNT(*) 无实参不消费行值（累计器忽略 value）。
+                                let value = if self.functions[*fi].args.is_empty() {
+                                    Value::Null
+                                } else {
+                                    evaluate(
+                                        &self.functions[*fi].args[0],
+                                        &input_rows[src_idx],
+                                        "window aggregate argument",
+                                    )?
+                                };
+                                state.update(&value);
+                            }
+                        }
+                        results[*fi][row_idx] = state.finalize();
+                    }
                 }
             }
 
@@ -358,6 +424,7 @@ mod tests {
             args: Vec::new(),
             offset: None,
             default_expr: None,
+            frame: WindowFrameSpec::Default,
         }
     }
 
@@ -368,6 +435,7 @@ mod tests {
             args: vec![arg],
             offset: None,
             default_expr: None,
+            frame: WindowFrameSpec::Default,
         }
     }
 
@@ -662,18 +730,21 @@ mod tests {
             args: vec![col("v", 0)],
             offset: Some(1),
             default_expr: Some(zero_default()),
+            frame: WindowFrameSpec::Default,
         };
         let lag0 = WindowFuncSpec {
             kind: WindowFuncKind::Lag,
             args: vec![col("v", 0)],
             offset: Some(0),
             default_expr: None,
+            frame: WindowFrameSpec::Default,
         };
         let lead = WindowFuncSpec {
             kind: WindowFuncKind::Lead,
             args: vec![col("v", 0)],
             offset: None,
             default_expr: None,
+            frame: WindowFrameSpec::Default,
         };
         let mut exec = WindowExecutor::new(
             input,
@@ -706,6 +777,73 @@ mod tests {
                 vec![Value::Int(30), Value::Int(20), Value::Int(30), Value::Null],
             ],
             "LAG offset/default、offset 0 当前行、LEAD 越界缺省 NULL"
+        );
+    }
+
+    /// ROWS 显式帧（002）：逐行重建——滑窗 SUM 1 PRECEDING..CURRENT ROW；
+    /// 空帧（2 PRECEDING AND 1 PRECEDING 首行）空集语义（COUNT(*) 0）；
+    /// 显式 RANGE 默认帧与缺省帧同路径（peer 组累计共享帧值）。
+    #[tokio::test]
+    async fn rows_frame_per_row_rebuild_with_empty_frame() {
+        let input = Box::new(VecExecutor {
+            rows: vec![
+                vec![Value::Int(10)],
+                vec![Value::Int(20)],
+                vec![Value::Int(30)],
+                vec![Value::Int(30)],
+            ],
+            idx: 0,
+        });
+        let order = vec![(col("v", 0), true)];
+        let sliding = WindowFuncSpec {
+            kind: WindowFuncKind::Sum,
+            args: vec![col("v", 0)],
+            offset: None,
+            default_expr: None,
+            frame: WindowFrameSpec::Rows {
+                start: WindowFrameBoundSpec::Preceding(1),
+                end: WindowFrameBoundSpec::CurrentRow,
+            },
+        };
+        let empty_first = WindowFuncSpec {
+            kind: WindowFuncKind::CountStar,
+            args: Vec::new(),
+            offset: None,
+            default_expr: None,
+            frame: WindowFrameSpec::Rows {
+                start: WindowFrameBoundSpec::Preceding(2),
+                end: WindowFrameBoundSpec::Preceding(1),
+            },
+        };
+        let range_default = WindowFuncSpec {
+            kind: WindowFuncKind::CountStar,
+            args: Vec::new(),
+            offset: None,
+            default_expr: None,
+            frame: WindowFrameSpec::RangeDefault,
+        };
+        let mut exec = WindowExecutor::new(
+            input,
+            Vec::new(),
+            order,
+            vec![sliding, empty_first, range_default],
+            vec![
+                "v".to_string(),
+                "sum".to_string(),
+                "cnt_prev".to_string(),
+                "cnt_range".to_string(),
+            ],
+        );
+        let rows = drain(&mut exec).await;
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(10), Value::Int(10), Value::Int(0), Value::Int(1)],
+                vec![Value::Int(20), Value::Int(30), Value::Int(1), Value::Int(2)],
+                vec![Value::Int(30), Value::Int(50), Value::Int(2), Value::Int(4)],
+                vec![Value::Int(30), Value::Int(60), Value::Int(2), Value::Int(4)],
+            ],
+            "ROWS 逐行重建、空帧空集（COUNT(*) 0）、显式 RANGE 默认帧同路径"
         );
     }
 }

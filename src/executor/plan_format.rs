@@ -12,7 +12,7 @@
 use crate::executor::aggregate::AggregateFunc;
 use crate::executor::plan::{
     ConflictAction, JoinCondition, NestedLoopJoinType, OrderByColumn, PhysicalPlan, SetOpKind,
-    WindowFuncSpec,
+    WindowFrameBoundSpec, WindowFrameSpec, WindowFuncSpec,
 };
 use crate::executor::{AlterTableOp, UpdateValue, UpsertValueExpr};
 use crate::storage::page_format::Key;
@@ -472,10 +472,11 @@ fn aggregate_text(func: &AggregateFunc) -> String {
 /// 窗口函数项文本（MS64 Iteration 001，确定性直出）：排名项 `name()` 形态
 ///（000 断言锁定 `row_number()`）；聚合项 `name(<实参 Debug>)`，COUNT(\*) 为
 /// `count(*)`；偏移项 `lag(<value Debug>, offset=<n>)`，default 在场时追加
-/// `, default=<Debug>`。
+/// `, default=<Debug>`。002：聚合项显式帧追加帧后缀（见
+/// [`window_frame_suffix`]）。
 fn window_function_text(spec: &WindowFuncSpec) -> String {
     use crate::executor::plan::WindowFuncKind as K;
-    match spec.kind {
+    let base = match spec.kind {
         K::RowNumber | K::Rank | K::DenseRank => format!("{}()", spec.kind.name()),
         K::CountStar => "count(*)".to_string(),
         K::Count | K::Sum | K::Avg | K::Min | K::Max | K::GroupConcat => {
@@ -493,6 +494,42 @@ fn window_function_text(spec: &WindowFuncSpec) -> String {
             }
             text
         }
+    };
+    // 聚合项显式帧直出（002，R5/D9）；排名/偏移项恒缺省帧（帧子句计划期
+    // 拒绝），缺省帧不追加。
+    match spec.kind {
+        K::CountStar | K::Count | K::Sum | K::Avg | K::Min | K::Max | K::GroupConcat => {
+            format!("{base}{}", window_frame_suffix(&spec.frame))
+        }
+        _ => base,
+    }
+}
+
+/// 显式帧后缀（MS64 Iteration 002，R5/D9 确定性直出）：缺省帧为空；显式
+/// RANGE 默认帧与 ROWS 帧按 `, <units> BETWEEN <start> AND <end>` 追加。
+fn window_frame_suffix(frame: &WindowFrameSpec) -> String {
+    match frame {
+        WindowFrameSpec::Default => String::new(),
+        WindowFrameSpec::RangeDefault => {
+            ", RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".to_string()
+        }
+        WindowFrameSpec::Rows { start, end } => format!(
+            ", ROWS BETWEEN {} AND {}",
+            window_frame_bound_text(start),
+            window_frame_bound_text(end)
+        ),
+    }
+}
+
+/// 帧边界文本（002）：`UNBOUNDED PRECEDING` / `<n> PRECEDING` /
+/// `CURRENT ROW` / `<n> FOLLOWING` / `UNBOUNDED FOLLOWING`。
+fn window_frame_bound_text(bound: &WindowFrameBoundSpec) -> String {
+    match bound {
+        WindowFrameBoundSpec::UnboundedPreceding => "UNBOUNDED PRECEDING".to_string(),
+        WindowFrameBoundSpec::Preceding(n) => format!("{n} PRECEDING"),
+        WindowFrameBoundSpec::CurrentRow => "CURRENT ROW".to_string(),
+        WindowFrameBoundSpec::Following(n) => format!("{n} FOLLOWING"),
+        WindowFrameBoundSpec::UnboundedFollowing => "UNBOUNDED FOLLOWING".to_string(),
     }
 }
 

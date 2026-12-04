@@ -874,6 +874,60 @@ impl WindowFuncKind {
     }
 }
 
+/// 窗口帧边界五形态（MS64 Iteration 002）：`UNBOUNDED PRECEDING` / `<n>`
+/// `PRECEDING` / `CURRENT ROW` / `<n> FOLLOWING` / `UNBOUNDED FOLLOWING`。
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowFrameBoundSpec {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+impl WindowFrameBoundSpec {
+    /// 相对当前行的符号偏移（计划期帧边界静态校验用）：UNBOUNDED 两端饱和
+    /// 到 i64::MIN/MAX；`<n>` ≤ i64::MAX（非负整数字面量经 Value::Int 解析
+    /// 保证），取负不溢出。
+    pub(crate) fn relative_offset(&self) -> i64 {
+        match self {
+            Self::UnboundedPreceding => i64::MIN,
+            Self::Preceding(n) => -(*n as i64),
+            Self::CurrentRow => 0,
+            Self::Following(n) => *n as i64,
+            Self::UnboundedFollowing => i64::MAX,
+        }
+    }
+
+    /// 行位置 pos 上的绝对帧偏移（执行期 ROWS 帧算术用，design D3）：
+    /// Preceding 差值不溢出（pos ≥ 0、n ≤ i64::MAX，差 ≥ i64::MIN）；
+    /// Following 用饱和加法——越过分区末行由帧空判定处理。
+    pub(crate) fn offset_at(&self, pos: usize) -> i64 {
+        match self {
+            Self::UnboundedPreceding => i64::MIN,
+            Self::Preceding(n) => pos as i64 - *n as i64,
+            Self::CurrentRow => pos as i64,
+            Self::Following(n) => (pos as i64).saturating_add(*n as i64),
+            Self::UnboundedFollowing => i64::MAX,
+        }
+    }
+}
+
+/// 窗口帧形态三态（MS64 Iteration 002，design D3 增补）：缺省（无帧子句，
+/// EXPLAIN 不显出）、显式 `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT
+/// ROW`（求值与缺省帧同路径，EXPLAIN 显出）、显式 ROWS 帧（逐行重建求值，
+/// EXPLAIN 显出）。边界已过计划期静态校验（结构非法与越序在计划期点名拒
+/// 绝）。排名/偏移窗口项恒 Default（帧子句计划期拒绝）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowFrameSpec {
+    Default,
+    RangeDefault,
+    Rows {
+        start: WindowFrameBoundSpec,
+        end: WindowFrameBoundSpec,
+    },
+}
+
 /// 窗口节点单个函数项的参数（MS64 Iteration 001）。
 ///
 /// `args`：聚合实参 / LAG-LEAD value 表达式——CountStar 空、其余恰 1，在
@@ -886,6 +940,9 @@ pub struct WindowFuncSpec {
     pub args: Vec<ExpressionRef>,
     pub offset: Option<u64>,
     pub default_expr: Option<ExpressionRef>,
+    /// 帧形态（MS64 Iteration 002）：Default 与 RangeDefault 同走缺省帧求
+    /// 值路径；Rows 逐行重建。
+    pub frame: WindowFrameSpec,
 }
 
 /// 窗口节点（MS64 Iteration 000）

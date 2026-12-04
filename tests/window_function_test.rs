@@ -799,9 +799,10 @@ async fn aggregate_over_cumulative_default_frame() {
 }
 
 /// T8 先行测试（R2 显式 RANGE / R7 E4-001）：显式 `RANGE BETWEEN UNBOUNDED
-/// PRECEDING AND CURRENT ROW` 与默认帧同语义（逐值相等）；聚合名带其余帧
-/// 形态计划期点名拒绝（文案点名帧单位与 not supported）；排名名带帧保持
-/// 既有文案。RED 与 T7 共享（聚合 OVER 当前 42601）。
+/// PRECEDING AND CURRENT ROW` 与默认帧同语义（逐值相等）；002 起 ROWS 帧生
+/// 效（翻转断言见下）；聚合名带矩阵外帧形态（GROUPS/带偏移 RANGE/FOLLOWING
+/// 尾/RANGE 简写）计划期点名拒绝（文案点名帧单位与 not supported）；排名
+/// 名带帧保持既有文案。RED 与 T7 共享（聚合 OVER 当前 42601）。
 #[tokio::test]
 async fn explicit_range_default_frame_equivalence() {
     let dir = tempdir().unwrap();
@@ -846,14 +847,26 @@ async fn explicit_range_default_frame_equivalence() {
         );
         assert_eq!(state.as_deref(), Some("42601"), "[{label}] SQLSTATE 42601");
     }
-    reject_frame(
-        &db,
+    // 002 翻转（000→001 E5 换面先例）：ROWS 接受面生效——显式
+    // UP..CURRENT ROW 与 ROWS UNBOUNDED PRECEDING 简写 = 累计帧
+    //（ORDER BY id 物理行累计 → 10,30,60,90）。
+    for frame_sql in [
         "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
-        "ROWS",
-        "rows-bounds",
-    )
-    .await;
-    reject_frame(&db, "ROWS UNBOUNDED PRECEDING", "ROWS", "rows-shorthand").await;
+        "ROWS UNBOUNDED PRECEDING",
+    ] {
+        let sql = format!("SELECT id, SUM(v) OVER (ORDER BY id {frame_sql}) FROM t ORDER BY id");
+        let rows = query_rows(to_response(db.execute_sql(&sql).await));
+        assert_eq!(
+            rows,
+            vec![
+                vec![json!(1), json!(10)],
+                vec![json!(2), json!(30)],
+                vec![json!(3), json!(60)],
+                vec![json!(4), json!(90)],
+            ],
+            "[{frame_sql}] ROWS 累计帧生效: {rows:?}"
+        );
+    }
     reject_frame(
         &db,
         "GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
@@ -869,6 +882,8 @@ async fn explicit_range_default_frame_equivalence() {
         "range-following",
     )
     .await;
+    // RANGE 简写维持点名拒绝（002 拒绝面断言锁定）。
+    reject_frame(&db, "RANGE UNBOUNDED PRECEDING", "RANGE", "range-shorthand").await;
 
     // 排名名 × 显式 RANGE：既有文案逐字节（frame clause + 函数名）。
     let (msg, state) = error_resp(to_response(
@@ -1072,6 +1087,453 @@ async fn lag_lead_offset_and_default() {
         "偏移帧文案保持既有，实际: {msg}"
     );
     assert_eq!(state.as_deref(), Some("42601"), "偏移帧 42601");
+
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+// ===========================================================================
+// MS64 Iteration 002：聚合 ROWS 显式帧（R4/R5/R7）
+// ===========================================================================
+
+/// T12/T13 先行测试（R4 S7 / R7 E4/E10-002）：聚合带显式 ROWS 帧端到端生效
+/// ——改前 RED（42601 单位文案）。滑窗 `1 PRECEDING AND CURRENT ROW`、整分
+/// 区 UNBOUNDED 两端、单边界简写三形态、GROUP_CONCAT 帧序拼接；帧参数静态
+/// 校验（越序、结构非法、非负整数字面量之外）计划期点名拒绝；矩阵外形态
+///（GROUPS/带偏移 RANGE/RANGE FOLLOWING 尾/RANGE 简写）维持单位文案。
+#[tokio::test]
+async fn rows_frame_sliding_aggregate() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    seed_agg_t(&db).await;
+
+    // S7：滑窗 SUM(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT
+    // ROW) → 10,30,50,60（帧 = 前一行到当前行，物理行偏移）。
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(10)],
+            vec![json!(2), json!(30)],
+            vec![json!(3), json!(50)],
+            vec![json!(4), json!(60)],
+        ],
+        "S7 ROWS 滑窗 SUM: {rows:?}"
+    );
+
+    // 滑窗 COUNT/AVG 同型：COUNT(*) → 1,2,2,2；AVG → 10.0,15.0,25.0,30.0。
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, COUNT(*) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), \
+             AVG(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(1), json!(10.0)],
+            vec![json!(2), json!(2), json!(15.0)],
+            vec![json!(3), json!(2), json!(25.0)],
+            vec![json!(4), json!(2), json!(30.0)],
+        ],
+        "滑窗 COUNT/AVG: {rows:?}"
+    );
+
+    // UNBOUNDED 两端：整分区一个帧——SUM 全 90。
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(90)],
+            vec![json!(2), json!(90)],
+            vec![json!(3), json!(90)],
+            vec![json!(4), json!(90)],
+        ],
+        "UNBOUNDED 两端整分区同值: {rows:?}"
+    );
+
+    // 单边界简写三形态（缺省 AND，end = CURRENT ROW）：ROWS 1 PRECEDING =
+    // 滑窗 → 10,30,50,60；ROWS UNBOUNDED PRECEDING = 累计 → 10,30,60,90；
+    // ROWS CURRENT ROW = 单行帧 → 10,20,30,30。
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, SUM(v) OVER (ORDER BY id ROWS 1 PRECEDING) FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(10)],
+            vec![json!(2), json!(30)],
+            vec![json!(3), json!(50)],
+            vec![json!(4), json!(60)],
+        ],
+        "简写 ROWS 1 PRECEDING: {rows:?}"
+    );
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, SUM(v) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM t ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(10)],
+            vec![json!(2), json!(30)],
+            vec![json!(3), json!(60)],
+            vec![json!(4), json!(90)],
+        ],
+        "简写 ROWS UNBOUNDED PRECEDING: {rows:?}"
+    );
+    let rows = query_rows(to_response(
+        db.execute_sql("SELECT id, SUM(v) OVER (ORDER BY id ROWS CURRENT ROW) FROM t ORDER BY id")
+            .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(10)],
+            vec![json!(2), json!(20)],
+            vec![json!(3), json!(30)],
+            vec![json!(4), json!(30)],
+        ],
+        "简写 ROWS CURRENT ROW: {rows:?}"
+    );
+
+    // GROUP_CONCAT 帧序拼接：1 PRECEDING..CURRENT ROW → 每帧按帧内行序拼接。
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, GROUP_CONCAT(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!("10")],
+            vec![json!(2), json!("10,20")],
+            vec![json!(3), json!("20,30")],
+            vec![json!(4), json!("30,30")],
+        ],
+        "GROUP_CONCAT ROWS 帧序拼接: {rows:?}"
+    );
+
+    // E10 静态校验拒绝（42601 点名）：越序边界。
+    async fn reject_rows(db: &Database, frame_sql: &str, want: &str, label: &str) {
+        let sql = format!("SELECT SUM(v) OVER (ORDER BY id {frame_sql}) FROM t");
+        let (msg, state) = error_resp(to_response(db.execute_sql(&sql).await));
+        assert!(
+            msg.contains(want),
+            "[{label}] 文案须含 {want:?}，实际: {msg}"
+        );
+        assert_eq!(state.as_deref(), Some("42601"), "[{label}] SQLSTATE 42601");
+    }
+    reject_rows(
+        &db,
+        "ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING",
+        "frame bounds are invalid or misordered",
+        "rows-misordered",
+    )
+    .await;
+    reject_rows(
+        &db,
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED PRECEDING",
+        "frame bounds are invalid or misordered",
+        "rows-end-unbounded-preceding",
+    )
+    .await;
+    reject_rows(
+        &db,
+        "ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING",
+        "frame bounds are invalid or misordered",
+        "rows-start-unbounded-following",
+    )
+    .await;
+    // E10 静态校验拒绝：`<n>` 非非负整数字面量（字符串/浮点/负数/列引用）。
+    reject_rows(
+        &db,
+        "ROWS BETWEEN 'x' PRECEDING AND CURRENT ROW",
+        "frame bound must be a non-negative integer literal",
+        "rows-string-bound",
+    )
+    .await;
+    reject_rows(
+        &db,
+        "ROWS BETWEEN 1.5 PRECEDING AND CURRENT ROW",
+        "frame bound must be a non-negative integer literal",
+        "rows-float-bound",
+    )
+    .await;
+    reject_rows(
+        &db,
+        "ROWS BETWEEN -1 PRECEDING AND CURRENT ROW",
+        "frame bound must be a non-negative integer literal",
+        "rows-negative-bound",
+    )
+    .await;
+    reject_rows(
+        &db,
+        "ROWS BETWEEN v PRECEDING AND CURRENT ROW",
+        "frame bound must be a non-negative integer literal",
+        "rows-column-bound",
+    )
+    .await;
+    // 矩阵外形态维持单位文案（002 语义收窄文本：点名真实支持面）。
+    reject_rows(
+        &db,
+        "GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+        "frame clause GROUPS is not supported",
+        "groups-unit",
+    )
+    .await;
+    reject_rows(
+        &db,
+        "RANGE BETWEEN 1 PRECEDING AND CURRENT ROW",
+        "frame clause RANGE is not supported",
+        "range-offset-unit",
+    )
+    .await;
+    reject_rows(
+        &db,
+        "RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+        "frame clause RANGE is not supported",
+        "range-following-unit",
+    )
+    .await;
+    reject_rows(
+        &db,
+        "RANGE UNBOUNDED PRECEDING",
+        "frame clause RANGE is not supported",
+        "range-shorthand-unit",
+    )
+    .await;
+
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// T13 先行测试（R4 S7 边界面 / R5 EXPLAIN 帧直出）：空帧空集语义、
+/// `0 PRECEDING` = 当前行、FOLLOWING 越界空帧、大 n 钳制；EXPLAIN 显式
+/// ROWS/RANGE 帧直出、缺省帧无后缀、两次渲染逐字节一致。改前 RED（42601
+/// 拒绝面）。
+#[tokio::test]
+async fn rows_frame_empty_and_edge_bounds() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    seed_agg_t(&db).await;
+
+    // 空帧空集语义：`ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING` 首行帧区间
+    // 为空 → COUNT(*)/COUNT 0、SUM/AVG/MIN/MAX/GROUP_CONCAT NULL（不退化为
+    // 单行帧）。pos0 [-2,-1] 空、pos1 [-1,0]={10}、pos2 [0,1]={10,20}、
+    // pos3 [1,2]={20,30}。
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, COUNT(*) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), \
+             COUNT(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), \
+             SUM(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), \
+             AVG(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), \
+             MIN(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), \
+             MAX(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), \
+             GROUP_CONCAT(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) \
+             FROM t ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                json!(1),
+                json!(0),
+                json!(0),
+                json!(null),
+                json!(null),
+                json!(null),
+                json!(null),
+                json!(null)
+            ],
+            vec![
+                json!(2),
+                json!(1),
+                json!(1),
+                json!(10),
+                json!(10.0),
+                json!(10),
+                json!(10),
+                json!("10")
+            ],
+            vec![
+                json!(3),
+                json!(2),
+                json!(2),
+                json!(30),
+                json!(15.0),
+                json!(10),
+                json!(20),
+                json!("10,20")
+            ],
+            vec![
+                json!(4),
+                json!(2),
+                json!(2),
+                json!(50),
+                json!(25.0),
+                json!(20),
+                json!(30),
+                json!("20,30")
+            ],
+        ],
+        "空帧空集语义（首行 NULL/0）: {rows:?}"
+    );
+
+    // `0 PRECEDING` = 当前行：帧 [当前行, 当前行] → 逐行原值。
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN 0 PRECEDING AND CURRENT ROW) FROM t ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(10)],
+            vec![json!(2), json!(20)],
+            vec![json!(3), json!(30)],
+            vec![json!(4), json!(30)],
+        ],
+        "0 PRECEDING = 当前行: {rows:?}"
+    );
+
+    // FOLLOWING 越界空帧：`ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING` 末行帧
+    // 区间越过分区末行 → 空帧。pos0 [1,2]→50、pos1 [2,3]→60、pos2 [3,3]→30、
+    // pos3 [4,3] 空 → NULL（COUNT(*) 0）。
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING), \
+             COUNT(*) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM t ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(50), json!(2)],
+            vec![json!(2), json!(60), json!(2)],
+            vec![json!(3), json!(30), json!(1)],
+            vec![json!(4), json!(null), json!(0)],
+        ],
+        "FOLLOWING 越界空帧: {rows:?}"
+    );
+
+    // 大 n 钳制：UNBOUNDED PRECEDING AND 100 FOLLOWING = 整分区（90）；
+    // 100 PRECEDING AND CURRENT ROW = 累计（10,30,60,90）。
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 100 FOLLOWING), \
+             SUM(v) OVER (ORDER BY id ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) FROM t ORDER BY id",
+        )
+        .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(90), json!(10)],
+            vec![json!(2), json!(90), json!(30)],
+            vec![json!(3), json!(90), json!(60)],
+            vec![json!(4), json!(90), json!(90)],
+        ],
+        "大 n 自然钳制到分区端: {rows:?}"
+    );
+
+    // EXPLAIN 显式帧直出（R5/D9）：ROWS 帧后缀在场。
+    let rows = query_rows(to_response(
+        db.execute_sql("EXPLAIN SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
+            .await,
+    ));
+    let joined = rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|c| c.as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("ROWS BETWEEN 1 PRECEDING AND CURRENT ROW"),
+        "EXPLAIN 须直出 ROWS 帧: {joined}"
+    );
+    assert!(
+        joined.contains("sum("),
+        "EXPLAIN 须含聚合函数项 sum(: {joined}"
+    );
+
+    // EXPLAIN 显式 RANGE 默认帧直出。
+    let rows = query_rows(to_response(
+        db.execute_sql("EXPLAIN SELECT SUM(v) OVER (ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t")
+            .await,
+    ));
+    let joined_range = rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|c| c.as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined_range.contains("RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"),
+        "EXPLAIN 须直出显式 RANGE 帧: {joined_range}"
+    );
+
+    // 缺省帧（无子句）无帧后缀。
+    let rows = query_rows(to_response(
+        db.execute_sql("EXPLAIN SELECT SUM(v) OVER (ORDER BY id) FROM t")
+            .await,
+    ));
+    let joined_default = rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|c| c.as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !joined_default.contains("ROWS BETWEEN") && !joined_default.contains("RANGE BETWEEN"),
+        "缺省帧不得带帧后缀: {joined_default}"
+    );
+
+    // 确定性直出：同计划两次渲染逐字节一致。
+    let rows_again = query_rows(to_response(
+        db.execute_sql("EXPLAIN SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")
+            .await,
+    ));
+    let joined_again = rows_again
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|c| c.as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(joined, joined_again, "同计划两次渲染须逐字节一致");
 
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }
