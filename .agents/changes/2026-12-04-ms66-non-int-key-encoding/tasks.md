@@ -1,0 +1,94 @@
+# MS66 非 INT 键编码 — Tasks
+
+- Change: `2026-12-04-ms66-non-int-key-encoding`
+- 需求与场景见 `proposal.md`，决定见 `design.md`
+
+## Task 清单
+
+| Task | 结果 | Requirement | Scenario |
+|---|---|---|---|
+| T1 | 键派生基座与核验原语可用：统一派生入口、规范字节、稳定哈希、NaN 判定、回表核验辅助 | R4、R8 | S2、S8 |
+| T2 | 非 INT 显式主键在计划期可声明并建树 | R1、R9 | S1、S15 |
+| T3 | 六个写口对非 INT 主键执行键位门、重复预检与索引维护 | R1、R8 | S1、S5、S8、S9、S13、S14、S16、S17 |
+| T4 | 主键等值查询走索引并回表核验；无键判定改为「不可派生」 | R1、R4 | S1、S2 |
+| T5 | 恢复与放弃回收按统一派生重建索引，重复判定按完整值 | R7 | S11、S12 |
+| T6 | 关闭重开与 dump/restore 保持非 INT 主键与唯一性 | R7 | S10 |
+| T7 | catalog 扩展唯一约束节与 TableMeta 多列唯一可用 | R2、R3 | S3、S4 |
+| T8 | 非 INT 单列 UNIQUE 与组合 UNIQUE 在六个写口生效，含 UPSERT 仲裁与 REPLACE | R2、R3 | S3、S4、S5 |
+| T9 | 唯一约束的恢复重建与 dump/restore 渲染 | R2、R3、R7 | S3、S4、S10、S11 |
+| T10 | CREATE INDEX 类型门放开，二级索引按世代 2 派生 | R6 | S7 |
+| T11 | 二级索引等值回表核验，含非 INT 键列的索引不做范围 | R4、R5、R6 | S6、S7 |
+| T12 | 旧世代非 INT 二级索引的打开处理：读写重建，只读点名拒绝 | R7 | S10、S11 |
+| T13 | 差分白名单、legacy fixture 与断言旧拒绝面的既有测试更新 | R9、R10 | S15 |
+| T14 | 全量回归与收口验证 | 全部 | 全部 |
+
+## Iteration Plan
+
+### Iteration 000: 非 INT 单列主键运行期可用
+
+- Tasks: T1, T2, T3, T4
+- Depends on: None
+- Stable result: 文本等非 INT 类型可声明为单列主键；写入按派生键入索引并强制唯一性；主键等值查询走索引并回表核验；INT 键字节与现有行为不变。
+- Verification boundary: 派生基座单元测试；非 INT 主键的写入、唯一性、等值、rekey、删除、并发与取消测试；受影响回归集（`constraint_enforcement_test`、`key_type_conformance_test`、`keyless_row_test`、`keyless_eq_routing_test`、`write_type_conformance_test`、`update_index_maintenance_test`、`upsert_test`）串行全绿；真实 CLI 端到端一条建表加写入加等值查询。收尾验证按默认档（受影响回归集）。
+- Diagnostic boundary: 派生函数与哈希、计划期主键门、六个写口的键位门与预检、计划面等值路由与索引执行器。失败时在这四处定位，不涉及恢复与 catalog 格式。
+- Non-goals: 恢复重建、dump/restore 渲染、唯一约束、二级索引、旧库处理。
+
+### Iteration 001: 非 INT 主键的持久化、恢复与工具面
+
+- Tasks: T5, T6
+- Depends on: Iteration 000
+- Stable result: 非 INT 主键在关闭重开、崩溃恢复与 dump/restore 后保持唯一性与等值命中；放弃回收与 `truncate_table` 走统一派生。
+- Verification boundary: 进程内崩溃模拟（runbook `in-process-crash-simulation.md`）与重开测试；`rtsql dump` → `rtsql restore` 往返；`rtsql check` 无新 finding；受影响回归集（`recovery_replay_convergence_test`、`recovery_tail_persistence_test`、`wal_recovery_large_test`、`ddl_crash_recovery_test`、`cli_test`、`check_command_test`）串行全绿。收尾验证按默认档。
+- Diagnostic boundary: WAL 恢复的派生与重建、`build_pk_version_maps` 分桶、放弃回收的三条通道、`create_table_sql` 渲染。
+- Non-goals: 唯一约束、二级索引、旧世代索引处理。
+
+### Iteration 002: 非 INT 单列 UNIQUE 与组合 UNIQUE
+
+- Tasks: T7, T8, T9
+- Depends on: Iteration 001
+- Stable result: 非 INT 单列 `UNIQUE` 与组合 `UNIQUE` 可声明并在全部写入口生效；NULL 豁免；随库持久、恢复重建与 dump/restore 保持。
+- Verification boundary: 唯一约束的六写口、UPSERT 仲裁与 REPLACE、恢复重建、dump/restore 往返测试；catalog 尾段的缺失与截断两种输入单元测试；受影响回归集串行全绿。收尾验证按默认档。
+- Diagnostic boundary: catalog 扩展唯一约束节的序列化与解析、`TableMeta` 唯一索引承载、写路径唯一预检、恢复的合格唯一列集合、`create_table_sql` 渲染。
+- Non-goals: 二级索引面、旧世代索引处理。
+- Split signals: 组合 `UNIQUE` 的多列键派生与单列非 INT `UNIQUE` 在写路径或恢复上需要分别设计时，拆为两个 Iteration，单列先成立。
+
+### Iteration 003: 二级索引面
+
+- Tasks: T10, T11, T12
+- Depends on: Iteration 002
+- Stable result: CREATE INDEX 接受全部可键控列类型；含非 INT 键列的索引按世代 2 派生，等值查询回表核验，超容量值入树；含非 INT 键列的索引不做范围访问；旧世代非 INT 二级索引在读写打开时重建、只读打开点名拒绝。
+- Verification boundary: 二级索引等值与超容量值测试、范围路由测试、`EXPLAIN` 断言、旧库 fixture 打开行为测试；受影响回归集（`secondary_index_test`、`secondary_index_equality_test`、`index_range_routing_test`、`string_index_sql_test`、`string_secondary_index_test`、`composite_index_runtime_test`、`legacy_compat_test`）串行全绿。收尾验证按默认档。
+- Diagnostic boundary: CREATE INDEX 类型门与世代赋值、二级索引派生与核验、范围路由判定、打开路径的旧世代处理。
+- Non-goals: 收口与全量回归。
+
+### Iteration 004: 收口
+
+- Tasks: T13, T14
+- Depends on: Iteration 003
+- Stable result: 差分白名单与 legacy fixture 期望与新行为一致；全量回归串行通过。
+- Verification boundary: 与 SQLite 差分测试；legacy fixture 恢复期望更新；按 `.agents/runbooks/m19-batched-full-regression.md` 的分批串行全量回归，每批 0 failed。收尾验证按全量档：本阶段触及键编码、catalog 格式与恢复这类跨模块公共面。
+- Diagnostic boundary: 差分白名单条目、legacy fixture README 与相关测试断言、全量回归批次。
+- Non-goals: 用户文档同步（由 `docs-maintainer` 按用户指令处理）。
+
+## 平衡与拆分审计
+
+- Iteration 000 与 001 拆开：运行期（写路径与计划面）与崩溃恢复是不同故障域，验证方式分别是语句级测试与崩溃模拟，拆开后失败时排查范围不重叠。
+- Iteration 002 单列与组合 `UNIQUE` 合并：两者共用 catalog 扩展唯一约束节与同一套多列键派生，拆开会重复改同一段序列化与恢复代码；拆分信号记在条目里。
+- Iteration 003 独立：二级索引的世代、范围关闭与旧库处理是索引面独有的故障域，与主键和唯一约束的写路径无耦合。
+- Iteration 004 只承载白名单、fixture 与全量回归，不混入功能改动。
+- 没有把键派生基座单列为 Iteration：它是纯函数基座，单独完成不形成可观察的稳定结果，并入 Iteration 000。
+
+## Requirements Traceability Matrix
+
+| Requirement | Task | First Test |
+|---|---|---|
+| R1 非 INT 单列主键 | T2、T3、T4、T5、T6 | `create_table_text_primary_key_accepted`（Iteration 000） |
+| R2 非 INT 单列 UNIQUE | T7、T8、T9 | `non_int_unique_duplicate_rejected_side_effect_free`（Iteration 002） |
+| R3 组合 UNIQUE | T7、T8、T9 | `composite_unique_duplicate_and_null_semantics`（Iteration 002） |
+| R4 派生键与回表核验 | T1、T3、T4、T11 | `hashed_key_collision_equality_returns_only_matching_row`（Iteration 000） |
+| R5 范围谓词回退 | T11 | `non_int_key_column_range_stays_scan`（Iteration 003） |
+| R6 二级索引超容量值入树 | T10、T11 | `over_capacity_secondary_index_equality_hits`（Iteration 003） |
+| R7 持久化、恢复、check、dump/restore | T5、T6、T9、T12 | `non_int_pk_survives_crash_recovery`（Iteration 001） |
+| R8 键相等语义与 NaN | T1、T3 | `nan_key_value_rejected`（Iteration 000） |
+| R9 计划期放开与仍拒绝面 | T2、T13 | `create_table_all_keyable_types_accepted`（Iteration 000） |
+| R10 差分白名单同步 | T13 | `sql_differential_test` 白名单结构自检与新增用例（Iteration 004） |

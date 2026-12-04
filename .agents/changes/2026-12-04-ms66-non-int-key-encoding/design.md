@@ -1,0 +1,125 @@
+# MS66 非 INT 键编码 — Design
+
+## 背景
+
+键是定长 32 字节（`src/storage/page_format/key.rs`），叶槽条目 32 字节键加 6 字节 RowId（`src/storage/btree/node.rs:211`）。`Value::to_key()` 只对 `Value::Int` 返回键（`src/executor/value.rs:395`），非 Int 值是无键行：不入索引、不做重复检查。计划期拒绝非 INTEGER 显式主键（`src/parser/planner/ddl_dml.rs:1501`）、非 INT 列 `UNIQUE`（`:1620`、`:1645`）与组合 `UNIQUE`（`:1633`）。
+
+调查确认的现状约束：
+
+- 唯一索引根在 catalog 表行里只存根页号，列序号靠 `__columns` 的 `unique && Int && != pk_index` 升序重算（`src/storage/catalog.rs:1418`、`src/storage/data/table_manager.rs:1086`、`src/wal/recovery.rs:1518`）。改变合格列集合会让旧根全部错位。
+- 索引等值路径不回表比对完整值：`IndexScanExecutor`（`src/executor/index_scan.rs:69`）、`IndexScanAllExecutor`（`:84`）、`IndexRangeScanExecutor`（`:196`）拿到 RowId 后直接读行返回。
+- 范围访问依赖 32 字节键的字典序：`secondary_range_bounds`（`src/executor/value.rs:699`）算哨兵，`IndexRangeScanExecutor` 用 `omitted_scan` 补回派生键为空的行（`src/executor/index_range_scan.rs:107`）。
+- 放弃回收与恢复都以「键可由行值直接派生」为前提：`extract_pk_key`、`extract_index_keys`（`src/wal/recovery.rs:365`、`:392`）、`read_prev_index_keys`、`restore_tombstone_index_entries`（`src/transaction/manager.rs:710`、`:629`）。
+- `TableMeta::auto_increment_derive` 取键的前 8 字节按大端 i64 求最大（`src/storage/data/table_manager.rs:670`），硬前提是「主键键 = i64 大端字节」。
+- `src/executor/scan.rs:69` 的 `is_keyless` 与 `src/parser/planner/query.rs:3889` 的 `pk_type_known_non_int` 都把「键列非 Int」当作「全表无键行」。
+- `check_integrity` 不派生键、不校验键与行值一致（`src/storage/integrity.rs` 全文无 `to_key`）。
+- `rtsql dump` 只渲染 INT 主键与 INT `UNIQUE`，二级索引不进 dump 文本（`src/cli/lifecycle.rs:1222`、`:1237`、`:606`）。
+
+## 目标与非目标
+
+目标：非 INT 类型可作单列主键与 `UNIQUE`，组合 `UNIQUE` 可用；声明了键的列一定有唯一性检查；主键等值查询走索引；键派生随库持久并覆盖恢复、`rtsql check`、`rtsql dump`/`restore`。
+
+非目标：变长键与节点布局改动；非 INT 键的范围扫描与索引顺序；旧库文件兼容；外键与 `ADD COLUMN` 带约束（MS65）；全文与空间索引；性能承诺。
+
+## 决定
+
+### D1 键派生：全部 INT 走现有编码，含非 INT 走哈希派生
+
+统一派生入口按索引的键列类型集合决定形态，不按单个值决定：
+
+- 全部键列为 `Int`：字节与今天完全一致（单列 `to_key()` 的 8 字节大端；组合键沿用 `derive_secondary_index_key` 世代 1 的翻转符号位分量）。INT 索引的键字节、范围访问与 `auto_increment_derive` 全部不变。
+- 含任一非 INT 键列：32 字节派生键 = 1 字节形状标签 + 15 字节保留 + 128 位稳定哈希，不保序。
+
+理由：范围访问已由 A4 放弃，有序编码在非 INT 键上没有查询价值，却要承担容量上限与逐类型排序语义（DECIMAL 跨 scale、Float 归一、BLOB 变长）。单一哈希形态覆盖全部类型、无容量上限、核验路径统一。
+
+备选：保留短值有序编码、仅超容量值用哈希。否决理由：同一索引内两种形态并存，旧库索引对长值不完整，需要按世代区分 `omitted_scan` 补偿，规则与验证面都翻倍。
+
+### D2 稳定哈希在仓库内实现
+
+实现 FNV-1a 128 位哈希，输入为 D3 的规范字节，输出 16 字节；派生键布局与哈希算法写入本 change 并由固定向量单元测试锁定。
+
+理由：键字节随库持久，算法必须跨版本稳定。`std::collections::hash_map::DefaultHasher` 不保证跨版本稳定；`crc32fast` 只有 32 位；不新增依赖。
+
+### D3 规范字节与键相等性
+
+哈希输入按列类型取规范字节，键相等性严格等于 `Value::equals`：
+
+| 类型 | 规范字节 |
+|---|---|
+| TEXT | UTF-8 字节 |
+| BLOB | 原始字节 |
+| Date | i32 大端 |
+| Timestamp | i64 大端 |
+| Bool | 1 字节（0/1） |
+| Float | `-0.0` 归一为 `+0.0` 后的 8 字节位模式大端；NaN 不可作键值 |
+| DECIMAL | `canonical_decimal` 的系数 i128 大端加 scale 1 字节 |
+| Int | i64 大端（仅组合键内部使用） |
+
+组合键按列序拼接「1 字节类型标签 + 4 字节长度 + 规范字节」后整体哈希，避免分量边界歧义。
+
+NULL：任一键列分量为 NULL 时不派生键，保持现有无键行与 `UNIQUE` 豁免语义（A2）。
+
+### D4 等值与唯一性判定一律回表核验
+
+所有经索引的等值查找与唯一性预检改为：`search_all(派生键)` 取全部候选 RowId，逐个读回可见行，按 `Value::equals` 比对键列，命中即为目标行或重复键。
+
+理由：哈希碰撞下同一派生键对应多行；不核验会误判重复、漏行或返回错行。核验对全部非 INT 键统一执行，不按是否可能碰撞分支。
+
+备选：只在派生键为哈希形态时核验。否决理由：两套判定路径更容易漏改。
+
+### D5 索引世代与 catalog
+
+- 二级索引：`CatalogSecondaryIndex.generation` 新增取值 `2`，表示含非 INT 键列的哈希派生；`0` 与 `1` 语义不变。CREATE INDEX 按键列类型集合赋值。
+- 主键：单列，派生形态由 `__columns` 的列类型推导，不加标记。旧库不可能含非 INT 显式主键（计划期一直拒绝）。
+- 唯一约束：新增表行尾段「扩展唯一约束节」，位于 `auto_increment` 之后，条目为 `u32 root | u8 generation | u16 col_count | col_count × u32 col_index`。非 INT 单列 `UNIQUE` 与组合 `UNIQUE` 登记在该节；旧行无该节，唯一索引仍按现有 positional 规则解释，`unique_roots` 段与合格列判据不变。
+
+理由：`unique_roots` 的位置序语义是隐式的，扩展合格列集合会让旧根整体错位。追加尾段沿用 catalog 既有「缺失即降级」的解析约定，旧代码读新库时忽略尾段。
+
+### D6 计划面
+
+- `range_order_usable` 增加「全部键列为 Int」条件；含非 INT 键列的索引只产 `SecondaryRoute::Equality`，不产 `Range`。
+- `pk_type_known_non_int`、`has_non_keyable_pk_literal_leg`、`extract_pk_from_where_gated` 与 `src/executor/scan.rs` 的 `is_keyless` 前提由「键列非 Int」改为「键列不可派生键」。NULL 键位仍是无键行。
+- 主键等值可路由 `IndexScan`；执行器改为 `search_all` + 核验。
+- `table_unique_columns` 扩展为携带列清单与列类型（组合 `UNIQUE` 需要）；`primary_key_types` 保持单列。
+- 计划缓存失效沿用 `bump_schema_version`，不新增机制。
+
+### D7 写路径与错误面
+
+- 键位类型门与 `UNIQUE` 门的 `expected` 文案按列声明类型生成，不再硬编码 `INT`；错误变体仍为 `StorageError::KeyTypeMismatch` 与 `ColumnTypeMismatch`，SQLSTATE 面不变（当前为 `None`）。
+- 新增 `StorageError::InvalidKeyValue { column, reason }`，用于 NaN 作键值的点名拒绝。
+- 六个写口（INSERT、UPSERT 三形态、UPDATE 改键、INSERT … SELECT、`CALL write_row`）共用同一派生与预检；索引条目写入、rekey、删除改用新派生函数；`delete_exact(key, rid)` 语义不变。
+- `auto_increment_derive` 仍只对 INT 主键生效；AUTOINCREMENT 声明门保持「INTEGER PRIMARY KEY only」。
+
+### D8 恢复与重建
+
+- `extract_pk_key`、`extract_index_keys` 改用统一派生入口；`build_pk_version_maps` 的 keyed 桶按派生键分桶、桶内按完整值区分（`derive_old_row_id` 已按 tuple 字节比对，保持）。
+- `rebuild_pk_indexes` 的主键与唯一重复判定按完整值比对；合格唯一列集合改为「旧 positional 规则 + 扩展唯一约束节」。
+- redo 的 Insert/Update 分支不再对可派生类型报 `PK extraction failed`。
+
+### D9 工具面
+
+- `create_table_sql` 渲染非 INT `PRIMARY KEY`、非 INT 列级 `UNIQUE` 与表级 `UNIQUE (a, b)`；dump → restore 往返后唯一性生效。
+- `rtsql check` 不派生键，页级校验对 38 字节叶条目不变，本阶段不改；确认新索引树不产生新 finding。
+
+### D10 旧库与既有测试
+
+- 旧库中含非 INT 键列的旧世代二级索引（generation 0/1）：读写打开时重建为哈希派生；只读打开遇到此类索引时点名拒绝，不静默错读。
+- 旧库中未强制的非 INT `UNIQUE` 标记（历史遗留）不追溯强制，保持现状。
+- 断言旧拒绝面的既有测试与 legacy fixture 期望随行为翻转更新：`tests/constraint_enforcement_test.rs` 的 `create_table_non_integer_pk_rejected_side_effect_free`、`tests/cli_test.rs` 的 `test_dump_pk_rendering_matches_enforced_semantics` 与 `non_integer_unique_stock_dump_roundtrips_without_the_constraint`、`tests/fixtures/legacy/README.md` 记录的三条范围外 restore 失败文案。
+- 与 SQLite 差分白名单（`tests/sql_differential_test.rs` 的 `KNOWN_DIVERGENCES`）按新行为同步。
+
+## 风险
+
+- **核验遗漏**：任一索引读路径漏掉回表核验都会在碰撞时产生错误结果。缓解：核验集中在统一派生与查找辅助函数内，测试用构造碰撞的固定输入覆盖等值、唯一性、删除与恢复四条路径。
+- **catalog 尾段解析**：追加节位于 `auto_increment` 之后，解析要能区分「节缺失」与「节存在但截断」。缓解：缺失即降级为旧形态，截断按现有尾段惯例处理，并在单元测试中固定两种输入。
+- **两处合格唯一列判据**：`open_or_init` 与 `rebuild_pk_indexes` 各自实现同一判据。本阶段把扩展唯一约束节作为唯一新增来源，两处都读同一节。
+- **范围能力回退**：含非 INT 键列的索引不再支持范围访问，结果不变但 `EXPLAIN` 与访问路径变化（A4 已批准）。
+- **恢复重建覆盖面**：恢复重建、放弃回收、`truncate_table` 三条路径都要改用统一派生，漏一处会在崩溃后产生不一致索引。
+
+## 回滚
+
+change 分支不合并即回滚。catalog 扩展唯一约束节是追加尾段，旧代码读新库时忽略；派生键形态由索引世代与列类型决定，不改 B-Tree 节点布局与页格式。
+
+## 实现顺序
+
+键派生基座 → 计划期放开与建表 → 写路径 → 计划面等值与核验（运行期可用）→ 恢复与工具面（持久化可用）→ 唯一约束与组合 `UNIQUE` → 二级索引面 → 收口。依赖原因：派生基座是所有写路径、计划面与恢复的共同前提；运行期先于恢复，便于把崩溃面与逻辑面分开定位。
