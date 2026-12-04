@@ -2,7 +2,7 @@
 
 ## Plan Context
 
-- Status: draft
+- Status: ready
 - Cycle Type: initial
 
 **Cycle Scope**
@@ -136,7 +136,7 @@ change 级 RTM（R1–R10 对 T1–T14 的完整映射）见 `../../tasks.md`。
 
 **Gate 2 Readiness**
 
-Step 5 审查通过；RTM 无 Missing，无 Simplified；设计闭合；Cycle 与 tasks、design 一致；Persisted Evidence 为 none。BLOCKED：无。三项待确认已由用户 2026-12-04 裁定：不实现旧库兼容路径（原 T12 删除）；新增 `StorageError::InvalidKeyValue` 并把 CREATE INDEX 类型门放开到全部可键控类型。Gate 2 待用户批准计划后通过。
+Step 5 审查通过；RTM 无 Missing，无 Simplified；设计闭合；Cycle 与 tasks、design 一致；Persisted Evidence 为 none。BLOCKED：无。三项待确认已由用户 2026-12-04 裁定：不实现旧库兼容路径（原 T12 删除）；新增 `StorageError::InvalidKeyValue` 并把 CREATE INDEX 类型门放开到全部可键控类型。Gate 2 通过（用户 2026-12-04 批准计划）。
 
 **Risks and Notes**
 
