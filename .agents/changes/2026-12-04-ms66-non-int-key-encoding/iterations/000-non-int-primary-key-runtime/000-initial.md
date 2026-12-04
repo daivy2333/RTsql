@@ -136,13 +136,14 @@ change 级 RTM（R1–R10 对 T1–T14 的完整映射）见 `../../tasks.md`。
 
 **Gate 2 Readiness**
 
-Step 5 审查通过；RTM 无 Missing，无 Simplified；设计闭合；Cycle 与 tasks、design 一致；Persisted Evidence 为 none。BLOCKED：无。待用户确认三项后 Gate 2 通过：（1）design D10 的旧世代非 INT 二级索引处理（读写打开重建、只读点名拒绝）；（2）旧库未强制的非 INT `UNIQUE` 标记不追溯强制；（3）新增 `StorageError::InvalidKeyValue` 错误面与 CREATE INDEX 类型门放开到全部可键控类型。
+Step 5 审查通过；RTM 无 Missing，无 Simplified；设计闭合；Cycle 与 tasks、design 一致；Persisted Evidence 为 none。BLOCKED：无。三项待确认已由用户 2026-12-04 裁定：不实现旧库兼容路径（原 T12 删除）；新增 `StorageError::InvalidKeyValue` 并把 CREATE INDEX 类型门放开到全部可键控类型。Gate 2 待用户批准计划后通过。
 
 **Risks and Notes**
 
 - FNV-1a 128 的具体实现、形状标签取值、辅助函数命名与放置位置由 Act 决定，不影响可观察行为。
 - `tests/support/index_key_encoding.rs` 是评估用原型，不进入产品库，本 Iteration 不引用。
 - 碰撞测试需要能构造同派生键的两个不同值；Act 可用固定输入加测试专用钩子，或选取已知碰撞前缀。
+- 旧库静默错读：用户 2026-12-04 裁定不承担前后兼容，本阶段不实现旧库检测；旧版本建的含非 INT 键列索引的库用新代码打开时等值查询可能静默漏行。MS36 的 G1/G2 旧库样本只有 INT 主键且无二级索引，不受影响。
 
 ## Act Response
 

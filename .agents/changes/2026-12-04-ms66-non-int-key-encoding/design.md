@@ -103,8 +103,8 @@ NULL：任一键列分量为 NULL 时不派生键，保持现有无键行与 `UN
 
 ### D10 旧库与既有测试
 
-- 旧库中含非 INT 键列的旧世代二级索引（generation 0/1）：读写打开时重建为哈希派生；只读打开遇到此类索引时点名拒绝，不静默错读。
-- 旧库中未强制的非 INT `UNIQUE` 标记（历史遗留）不追溯强制，保持现状。
+- 不实现旧库兼容路径（用户 2026-12-04 裁定：当前属早期开发阶段，不考虑前后兼容）。旧版本建的、含非 INT 键列索引的库不在支持范围，本阶段不实现检测、重建或点名拒绝。
+- MS36 已交付的 G1/G2 目录行代际兼容读不变：现有旧库样本只有 INT 主键、唯一根计数 0、二级索引计数 0，不受新派生影响。
 - 断言旧拒绝面的既有测试与 legacy fixture 期望随行为翻转更新：`tests/constraint_enforcement_test.rs` 的 `create_table_non_integer_pk_rejected_side_effect_free`、`tests/cli_test.rs` 的 `test_dump_pk_rendering_matches_enforced_semantics` 与 `non_integer_unique_stock_dump_roundtrips_without_the_constraint`、`tests/fixtures/legacy/README.md` 记录的三条范围外 restore 失败文案。
 - 与 SQLite 差分白名单（`tests/sql_differential_test.rs` 的 `KNOWN_DIVERGENCES`）按新行为同步。
 
@@ -115,6 +115,7 @@ NULL：任一键列分量为 NULL 时不派生键，保持现有无键行与 `UN
 - **两处合格唯一列判据**：`open_or_init` 与 `rebuild_pk_indexes` 各自实现同一判据。本阶段把扩展唯一约束节作为唯一新增来源，两处都读同一节。
 - **范围能力回退**：含非 INT 键列的索引不再支持范围访问，结果不变但 `EXPLAIN` 与访问路径变化（A4 已批准）。
 - **恢复重建覆盖面**：恢复重建、放弃回收、`truncate_table` 三条路径都要改用统一派生，漏一处会在崩溃后产生不一致索引。
+- **旧库静默错读**：不实现旧库检测，旧版本建的含非 INT 键列索引的库用新代码打开时，等值查询可能静默漏行。用户 2026-12-04 裁定不承担兼容，风险记录在案。
 
 ## 回滚
 

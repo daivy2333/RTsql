@@ -18,7 +18,6 @@
 | T9 | 唯一约束的恢复重建与 dump/restore 渲染 | R2、R3、R7 | S3、S4、S10、S11 |
 | T10 | CREATE INDEX 类型门放开，二级索引按世代 2 派生 | R6 | S7 |
 | T11 | 二级索引等值回表核验，含非 INT 键列的索引不做范围 | R4、R5、R6 | S6、S7 |
-| T12 | 旧世代非 INT 二级索引的打开处理：读写重建，只读点名拒绝 | R7 | S10、S11 |
 | T13 | 差分白名单、legacy fixture 与断言旧拒绝面的既有测试更新 | R9、R10 | S15 |
 | T14 | 全量回归与收口验证 | 全部 | 全部 |
 
@@ -54,11 +53,11 @@
 
 ### Iteration 003: 二级索引面
 
-- Tasks: T10, T11, T12
+- Tasks: T10, T11
 - Depends on: Iteration 002
-- Stable result: CREATE INDEX 接受全部可键控列类型；含非 INT 键列的索引按世代 2 派生，等值查询回表核验，超容量值入树；含非 INT 键列的索引不做范围访问；旧世代非 INT 二级索引在读写打开时重建、只读打开点名拒绝。
-- Verification boundary: 二级索引等值与超容量值测试、范围路由测试、`EXPLAIN` 断言、旧库 fixture 打开行为测试；受影响回归集（`secondary_index_test`、`secondary_index_equality_test`、`index_range_routing_test`、`string_index_sql_test`、`string_secondary_index_test`、`composite_index_runtime_test`、`legacy_compat_test`）串行全绿。收尾验证按默认档。
-- Diagnostic boundary: CREATE INDEX 类型门与世代赋值、二级索引派生与核验、范围路由判定、打开路径的旧世代处理。
+- Stable result: CREATE INDEX 接受全部可键控列类型；含非 INT 键列的索引按世代 2 派生，等值查询回表核验，超容量值入树；含非 INT 键列的索引不做范围访问。
+- Verification boundary: 二级索引等值与超容量值测试、范围路由测试、`EXPLAIN` 断言；受影响回归集（`secondary_index_test`、`secondary_index_equality_test`、`index_range_routing_test`、`string_index_sql_test`、`string_secondary_index_test`、`composite_index_runtime_test`）串行全绿。收尾验证按默认档。
+- Diagnostic boundary: CREATE INDEX 类型门与世代赋值、二级索引派生与核验、范围路由判定。
 - Non-goals: 收口与全量回归。
 
 ### Iteration 004: 收口
@@ -74,7 +73,7 @@
 
 - Iteration 000 与 001 拆开：运行期（写路径与计划面）与崩溃恢复是不同故障域，验证方式分别是语句级测试与崩溃模拟，拆开后失败时排查范围不重叠。
 - Iteration 002 单列与组合 `UNIQUE` 合并：两者共用 catalog 扩展唯一约束节与同一套多列键派生，拆开会重复改同一段序列化与恢复代码；拆分信号记在条目里。
-- Iteration 003 独立：二级索引的世代、范围关闭与旧库处理是索引面独有的故障域，与主键和唯一约束的写路径无耦合。
+- Iteration 003 独立：二级索引的世代与范围关闭是索引面独有的故障域，与主键和唯一约束的写路径无耦合。
 - Iteration 004 只承载白名单、fixture 与全量回归，不混入功能改动。
 - 没有把键派生基座单列为 Iteration：它是纯函数基座，单独完成不形成可观察的稳定结果，并入 Iteration 000。
 
@@ -88,7 +87,7 @@
 | R4 派生键与回表核验 | T1、T3、T4、T11 | `hashed_key_collision_equality_returns_only_matching_row`（Iteration 000） |
 | R5 范围谓词回退 | T11 | `non_int_key_column_range_stays_scan`（Iteration 003） |
 | R6 二级索引超容量值入树 | T10、T11 | `over_capacity_secondary_index_equality_hits`（Iteration 003） |
-| R7 持久化、恢复、check、dump/restore | T5、T6、T9、T12 | `non_int_pk_survives_crash_recovery`（Iteration 001） |
+| R7 持久化、恢复、check、dump/restore | T5、T6、T9 | `non_int_pk_survives_crash_recovery`（Iteration 001） |
 | R8 键相等语义与 NaN | T1、T3 | `nan_key_value_rejected`（Iteration 000） |
 | R9 计划期放开与仍拒绝面 | T2、T13 | `create_table_all_keyable_types_accepted`（Iteration 000） |
 | R10 差分白名单同步 | T13 | `sql_differential_test` 白名单结构自检与新增用例（Iteration 004） |
