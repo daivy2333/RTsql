@@ -1,6 +1,6 @@
 # 显式事务内写附加库被拒（SQLSTATE 0A000）——依赖方 ewf 若按项目或 ref 分库则跨库写入无原子性（依赖方能力需求，非本仓行为缺陷）
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-04
 - Source: 依赖方项目 ewf（`/home/daivy/projects/ewf-cli`）的能力需求登记。登记依据：用户指令 2026-12-04（原话：「之前我们不是只传递了两个iss么，尽管有些路径这边可以进行补充，但是最好还是都传递到数据库那一侧，因为那个数据库也是我在做，这些工作迟早都会做」）+ ewf 项目规范 `M03-rtsql-capability-requests.md`。需求分析正文：`/home/daivy/projects/ewf-cli/.agents/analysis/2026-12-04-rtsql-interface-and-ewf-data-model.md`。本条是能力缺失登记，不是本仓已有行为的缺陷指控。
 - Environment: Linux x86_64（WSL2）。证据代码 revision：master `d42a1a9`（登记时 HEAD）；sqlparser 0.44.0。本条未实跑任何命令，结论来自源码与文档阅读。
@@ -31,6 +31,8 @@ None。需求在 ewf 设计阶段调查中发现，未引发故障。
 
 待用户处置（用户 2026-12-04 表示会在本仓处理）。ewf 侧当前规避方式：单库多 ref，不使用 `ATTACH` 写路径，不阻塞 ewf 自身实施。
 
+closed 2026-12-04（用户指令「允许处理遗留的事情」）：本条前提不成立。显式事务内写附加库已由 MS60 跨文件一次提交交付（归档 change `ms60-cross-file-commit`，design D10「显式事务参与面」把 0A000 解除与参与事务列为需求本体；`git show adf2b00^:.agents/changes/ms60-cross-file-commit/design.md` 取回），交付先于本条登记。登记时依据的 `README.md:263` 与 `rtsql-docs/SKILL.md:252`、`:266` 是过期表述，已于 2026-12-04 同步（commit 34ed996）。定性：fixed → change（MS60，非本条触发）。仍成立的相邻边界：附加库上的 DDL 在计划期拒绝（现行设计，README「DDL stays local」未过期）。
+
 相邻条目（不是重复）：`I103-in-process-multi-writer.md`（进程内多写者）、`I102-wal-segmentation.md`（提到跨文件一次提交的恢复决议判定）、`I109-single-database-foreign-key.md`（明确跨库外键不做）。
 
 编号说明：顺延编号 ISS71（登记时 `.agents/issues/` 已有 ISS64–ISS70）。
@@ -42,3 +44,6 @@ None。需求在 ewf 设计阶段调查中发现，未引发故障。
 - 需求正文：`/home/daivy/projects/ewf-cli/.agents/analysis/2026-12-04-rtsql-interface-and-ewf-data-model.md`（「跨项目跨分支」节：不要按项目分库，`ATTACH` 跨文件写入在 `BEGIN` 内被 `0A000` 拒绝）。
 - 查重：`grep -rn -i -E '跨文件|cross-file|ATTACH' .agents/memory/improvements/ .agents/docs/milestones/` 命中 I110、I102、I109、I077，均为其他主题的边界提及，无跨文件事务方向登记。
 - 未确认项：显式事务内附加库写入拒绝的代码位置未定位（行为依据 README 与 rtsql-docs）；放开跨文件事务与 MS60 组决议协议、I103 的边界未评估；单库规模上限未测。
+- 2026-12-04 关闭验证（CLI 实跑，`target/debug/rtsql` 构建于 2026-12-04 15:19；构建至验证时点 master 的提交均为文档提交，代码与 `4e840c5` 一致）：临时目录两库 `ATTACH` 后四组探针——`BEGIN` 内写附加库、写主库、`COMMIT`，两库均落地（主库 2 行、附加库 1 行）；写附加库后 `ROLLBACK`，附加库无新行；写附加库后主库语句失败（PK 重复），整事务回滚、附加库无新行，报错点名 `previous statement(s) were not committed`；`BEGIN` 内对附加库 `CREATE TABLE` 仍 0A000（现行设计）。
+- 归档 MS60 设计依据：`git show adf2b00^:.agents/changes/ms60-cross-file-commit/design.md`（D10 显式事务参与面；Iteration 003 多文件事务）。
+- 过期文档同步：commit 34ed996（README 两份跨库会话两条、`rtsql-docs/SKILL.md` `:252`、`:266`）。
