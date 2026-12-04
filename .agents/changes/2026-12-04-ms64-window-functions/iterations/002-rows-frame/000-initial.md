@@ -182,4 +182,48 @@ PASS——Step 5 审查 11 项全部通过（无 TBD；无未批准裁剪——G
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立核验范围：全量 diff 225cc89..6fdb980（merge-base 核验即 225cc89；区间内单提交 6fdb980 覆盖全部声明改动，9 文件 910+/57-；worktree 干净，HEAD 即被测状态——「结论产生后代码变化」情形排除）。Act 声明与代码逐项核对结果：
+
+- 帧承载（T12）：`WindowFrameBoundSpec` 五变体 + `relative_offset`/`offset_at`（i64 符号算术；UNBOUNDED 饱和到 i64::MIN/MAX；字面量解析保证 `n` ≤ i64::MAX，取负与差值无溢出）、`WindowFrameSpec` 三态、`WindowCall.frame`、`WindowFuncSpec.frame`、query.rs 编译闭包 `frame: call.frame.clone()` 流转——与声明一致。
+- 帧分派：帧在场先早退排名/偏移臂（文案与旧实现同串逐字节），聚合三分派——default 形态 → `RangeDefault`、Rows → `parse_rows_frame`、其余 → 单位文案收窄文本；RANGE 简写落 units=Range 非默认形态臂维持拒绝，新锁 `reject_frame("RANGE UNBOUNDED PRECEDING", …)` 在场（001 Review 遗留 Minor 闭合）。每个（函数类 × 帧形态）组合的可观察行为与计划处方一致。
+- E10 静态校验：结构非法（end UNBOUNDED PRECEDING、start UNBOUNDED FOLLOWING）前置拒绝；越序经 `relative_offset` 单次比较——独立推演偏序覆盖成立（`1 PRECEDING AND 2 PRECEDING` → -1 > -2 拒；`2 PRECEDING AND 1 PRECEDING` → 接受；FOLLOWING 类同向；混合类由数值序覆盖），边界值精确。
+- 执行器（T13）：`agg_slots` 过滤仅追加 Rows 排除——单趟 peer 循环逐字节未动（diff 对照）；`rows_slots` 逐行重建，空帧三条件（start_off > end_off ∨ end_off < 0 ∨ start_off > 末行）必要且充分——独立核验非空分支恒有 0 ≤ lo ≤ hi ≤ last_i，无非法区间/panic 路径；实参在帧行上求值（`input_rows[src_idx]`，上下文串与单趟路径一致）；COUNT(*) Null 占位约定两路径一致；预算三段口径未触碰。
+- EXPLAIN（T13）：`window_function_text` = base + 聚合类帧后缀；Default 空后缀、RangeDefault/Rows 直出；纯函数确定性；两次渲染一致性断言为两次真实渲染（`joined` 与 `joined_again` 来自两次独立 `execute_sql`——Act 自检申报的自比较修正在代码确认）。
+- 翻转面：`:849-856` 两处 `reject_frame("ROWS …")` 改写为生效断言（期望 10,30,60,90 独立重算吻合——UP..CURRENT ROW 与 `ROWS UNBOUNDED PRECEDING` 简写在四行 t 上均为累计帧）；GROUPS/偏移 RANGE/FOLLOWING 尾三处拒绝保持；`reject_frame` 为 contains(unit) && contains("not supported") 断言，收窄文本下仍绿（与 Cycle Risks 预判一致）。
+- 排名/偏移×帧既有锁：`:466`（ROW_NUMBER × ROWS，contains "frame clause"+点名）与偏移×ROWS 锁（LAG × ROWS，contains "frame clause"+"LAG"）在早退臂文案下绿。
+- 差分（T14）：Q10 八查询全部在接受矩阵内、唯一键 id 收尾、子集纪律注释追加；`KNOWN_DIVERGENCES` 与 Q1–Q9、等价变换组未动（diff 核对）。
+- 测试期望值独立重算：S7 滑窗 10,30,50,60、滑窗 COUNT/AVG（10.0/15.0/25.0/30.0）、UNBOUNDED 两端 90、简写三形态、GROUP_CONCAT 帧序拼接、空帧全族（首行 0/NULL，pos1–3 逐帧重算吻合）、`0 PRECEDING`、FOLLOWING 越界（末行空帧 0/NULL）、大 n 钳制——全部与断言一致。
+- 计数对账：window_function_test 19 个测试函数（= 001 末 17 + 新 2）无漂移；sql_differential 13 = 12 `#[tokio::test]` + 1 whitelist 单测；executor::window 9 单测（新增 1）；其余目标（41/21/32/27/13）所在文件未被本 Cycle 触碰，结论沿用。
+- 范围与禁令：diff 无声明外文件；`AggregateState`、默认帧单趟求值语义、差分白名单、HAVING/标量 OVER 通道未触碰；无身份证明机制、判定层或新脚本。
+
+偏差 3 项（Act 已申报，独立复核均非实质、非阻塞）：
+
+| # | 偏差 | 分类 | 判定 |
+|---|---|---|---|
+| 1 | 帧分派控制流等价替代（处方「aggregate_accepts 组合判定」→ 帧在场先早退排名/偏移臂再三分派） | Act 偏离（等价控制流） | 每组合产出同一文案与 SQLSTATE，可观察行为无差异 |
+| 2 | `WindowCall.frame` 承载解析后 `WindowFrameSpec` 而非原始 AST（处方「承载 AST 帧形态」） | Act 偏离（等价承载；处方未定义承载粒度） | 转换单次发生在 extract，执行层仍不接触 sqlparser AST，六层依赖方向保持 |
+| 3 | 越序校验以 `relative_offset` 单次比较替代分类型分段比较 | Act 偏离（等价实现） | 覆盖同一偏序，拒绝文案与覆盖形态一致 |
+
+阻塞 Acceptance 的 finding：无。非阻塞 Minor finding：无新增。范围外实质缺陷：无（差分零白名单外分歧，Split signals 未触发）。
+
+**Evidence**
+
+- diff/代码阅读：225cc89..6fdb980 全量（src 5 文件 + tests 2 文件 + Cycle 产物；worktree、HEAD、提交构成核验）；关键符号逐项核对见 Findings。
+- 沿用结论（未失效，来源注明）：GREEN 八目标计数与先行 RED 三实测——002 Act Response「验证」节（最终代码状态 = HEAD 6fdb980 全量串行实跑）；001 既有面（aggregate_extension 41 / aggregate 21 / scalar 32 / e2e 27 / query_memory 13）所在文件未被本 Cycle 触碰。
+- 本次独立执行（非重跑）：计数对账、期望值重算、行号锁与翻转面核对、空帧区间无 panic 推演；未重跑任何已通过验证（无矛盾、无可疑、被覆盖代码在结论产生后未变化）。
+
+**Follow-up Decision**
+
+既有 Acceptance B1–B6 全部满足，无 Acceptance gap；偏差 3 项均非实质等价实现；无阻塞项。Review Result = accepted——Iteration 002 完成，按 Iteration Map 展开最后一个 Iteration 003（T15 顶层 ORDER BY NULLS 点名拒绝【ISS66 缺陷面承载】+ T16 收尾验证），其 Cycle 000-initial 已创建并通过 Gate 2（goal 授权），见 Next Iteration。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+.agents/changes/2026-12-04-ms64-window-functions/iterations/003-nulls-rejection-final-verification/000-initial.md
