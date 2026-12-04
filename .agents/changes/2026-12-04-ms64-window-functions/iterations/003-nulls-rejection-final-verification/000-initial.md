@@ -138,3 +138,38 @@ PASS——Step 5 审查 11 项全部通过（无 TBD；无未批准裁剪——N
 - Persisted Evidence：Mode none（按默认省略，未创建 evidence 目录）。
 - Experience Candidates：None。
 - Issue 候选：None（范围外未发现实质缺陷）。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+独立检查（完整 diff `0f8e893..b8c23d8`，merge-base 核验 0f8e893 为祖先、3 文件 151+/0-，与 Act 声明改动面一致）：
+
+1. 代码与声明一致性：产品代码仅 `query.rs` 两处守卫（+20）与 `window_function_test.rs` 新测试（+81），`window.rs`/`sort.rs` 未出现在 diff；change 产物 +50 为本 Cycle Act Response 本体。无计划外修改、无死代码；新增注释的编号引用风格与代码库既有先例（如 change 2026-10-03-practical-core-gaps T6 注记）一致。
+2. 守卫位置独立核验：两守卫均为闭包体首语句——`build_set_operation`（query.rs:1150）先于 `extract_column_name` 与限定符 42P01 判定（:1155-1160）；`build_query`（query.rs:3228）先于聚合行键（:3237 `compile_aggregate_row_expr`）/JOIN 布局键（:3271-3285 `resolve_order_by_layout_key`）/裸列键（:3289-3294）三分派。`o.asc` 语义（`unwrap_or(true)`）与既有键路径未触碰。
+3. 文案与错误通道：两处守卫文案逐字节相同 `"NULLS FIRST/LAST is not supported in ORDER BY"`；`PlanError::ParseError` → `"Parse error: {msg}"`（`src/parser/error.rs:85`）→ SQLSTATE 42601（`error.rs:161`），通道零改动。
+4. 缺陷面闭合穷举核验：全仓库 `nulls_first` 读取点恰 3 处——window.rs:286（窗口 ORDER BY 既有拒绝，本次零改动）+ 两新守卫；`OrderByColumn` 构造点恰 4 处（query.rs:1162/3247/3278/3290，全部位于两守卫闭包之内；plan_format.rs:548 为单元测试夹具构造、:296 为 EXPLAIN 渲染读取，均不消费 `OrderByExpr`）；`Query.order_by` 其余消费点不构成静默路径——query.rs:1730/2177 为布尔条件、:1966 聚合键预扫描只读 `ob.expr`、:2987 wrap 投影判定、:3659 no-FROM 整句拒绝 ORDER BY；窗口 `spec.order_by` 的 order_keys 装配（window.rs:303）被 :285 拒绝先行覆盖；函数内 ORDER BY（aggregate.rs:236、expression.rs:633）为整形态点名拒绝。同型静默面无残留，Plan Context「全仓库装配点仅此两处」经独立 grep 复核成立。
+5. 测试独立阅读：新测试走真实入口（`Database::execute_sql` → `to_response`，helper 经 tests/window_function_test.rs:20 自 `rtsql::network::protocol` 导入），断言文案 contains + 42601、复合尾 UNION 形态同拒绝、无限定词 ASC/DESC 对照（1..5 / 5..1）——C1 两装配点均覆盖；窗口侧 NULLS 锁（:472-486）复核在位，C2 成立。
+6. 验证结论沿用：RED（静默返回行集，0 passed/1 failed）、T15 GREEN（window 20）、T16 十一批次计数（41/21/17/14/26/27/lib 600/13/32/差分 13/window 20）全部沿用 Act Response 并注明来源——被覆盖代码在结论产生后未变化（HEAD b8c23d8 即被测最终状态，工作树干净，只读 git 核对）；计数与 002 末基线对账：window 19→20（+1 新测试）、其余八目标零漂移。无公共规则 › 验证 重跑触发情形，未复跑。
+7. 偏差分类（1 项，非阻塞）：Plan 遗漏（已由 Iteration 003 计划自补、gate 通过）——change 级 design D8 的机制注记只点名 `build_query` 装配处，实现按本 Cycle gate-passed 计划覆盖两装配点（复合尾同为语句顶层 ORDER BY，R9「不静默忽略」的最小完整实现）；行为契约（顶层 NULLS 限定词计划期点名拒绝）与 design 一致，无 Acceptance 影响。
+8. Act 自检声明核对：fmt 收口后按「被覆盖代码在结论产生后变化」规则在最终状态重跑 window_function_test 一次——处置符合公共规则 › 验证，非偏差；守卫只读 `nulls_first`、只在 `is_some()` 触发，不新增其他拒绝形态（Forbidden 逐项遵守）。
+
+**Evidence**
+
+- 文件与符号：`src/parser/planner/query.rs:1150-1154`（`build_set_operation` 守卫）、`:3228-3232`（`build_query` 守卫）、`tests/window_function_test.rs:1545-1620`（`top_level_order_by_nulls_qualifier_is_named_rejected`）、`src/parser/error.rs:85,161`（错误通道）、`src/parser/planner/window.rs:286-288`（窗口侧既有文案，未改）。
+- 命令与沿用结论：RED/GREEN/十一批次计数来源 = 本 Cycle Act Response › 验证（最终代码状态 b8c23d8 实跑）；沿用依据见 Findings 6。
+- diff 界定：`git diff 0f8e893..b8c23d8`（merge-base = 0f8e893）。
+
+**Follow-up Decision**
+
+Acceptance C1（两装配点实测覆盖，静默缺陷面闭合）、C2（窗口侧锁逐字节保持）、C3（11 目标计数齐全且 0 failed）全部满足，无 Acceptance gap；唯一 finding 非阻塞且无需修复（见 Findings 7）；Issue 候选 None、Experience Candidates 沿用 Act None。Review Result = accepted——本 Iteration（change 最后一个 Iteration）完成，无后继 Iteration 展开；收尾验证分级（默认档 11 目标）已按 tasks.md Iteration 003 Verification boundary 执行完毕。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None
