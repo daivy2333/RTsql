@@ -230,4 +230,45 @@ PASS——Step 5 审查 11 项全部通过（无 TBD；无未批准裁剪——G
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查范围：diff `ce07c3f..661d1cc` 全量阅读（11 文件，1216 insertions / 89 deletions；`git merge-base` 确认 ce07c3f 为基点，边界正确）；声明涉及的关键代码当次阅读核验——`AggregateState::update/finalize`（CountStar 无条件计数、其余跳 NULL、空集语义）、`query.rs` 分类循环两臂与 :1936 混排守卫、`compile_window_row_expr` 判定次序交换、`aggregate_extension_test` S3 两段后像逐字比对、`window_function_text` 与帧分派实现。核对结果：Act Response「实际改动」10 项与 diff 内容逐项吻合，无未声明改动、无声明未落地；新测试期望值独立重算（S3 10,30,60,90 / S4 10,30,90,90 / S5 每分区 2 / S6 偏移序列 / NULL 跳过与全 NULL 帧空集语义 / LAG-LEAD checked 算术与当前行 default）全部与断言一致；`register_aggregate_calls` 早退后聚合 OVER 调用脱离 `extract_aggregate_func` :761 通道、由表达式项臂既有 `register_window_calls` 承接注册的声明与代码路径一致。
+
+配额中断恢复核验（派发指令点名的定向审计疑点）：`git status` 工作树无未提交改动（0 项）；`ce07c3f..661d1cc` 为单 commit，覆盖全部 11 个声明文件，HEAD 即 Act 声明的最终被测代码状态，无代码残留在声明状态之外——「结论产生后代码变化」疑点排除。Act 的 GREEN 结论（恢复后对最终代码状态全量串行重跑，8 目标）按未失效沿用：window_function_test 17、aggregate_extension_test 41、aggregate_test 21、scalar_function_test 32、sql_differential_test 12、e2e_test 27、query_memory_test 13、lib 599/1 ignored。
+
+计数对账（独立 grep 核验）：window_function_test 17 = 14+3（新 3 测试）；aggregate_extension_test 41 = 40 `#[tokio::test]` + 1 `#[test]`（翻转拆分 1 → 2）；sql_differential_test 12 = 11+1（同构成分）；aggregate_test 21、scalar_function_test 32 与文件内测试数逐一相等——声明计数与代码清单一致，无文案计数漂移。
+
+偏差分类（Act Response › 与计划的偏差 6 项，全部非阻塞）：
+
+| # | 偏差 | 分类 | 定级 |
+|---|---|---|---|
+| 1 | 夹具 `seed_agg_t`（Plan 引用「000 `seed_t` 四行」失准，实为五行） | Plan 遗漏 | 非阻塞 Minor（期望值与 proposal S3–S6 逐值吻合） |
+| 2 | 路由改为 `register_aggregate_calls` 窗口调用早退（处方：表达式项臂先判 `contains_window_call`） | Act 偏离（等价控制流替代） | 非阻塞 Minor（可观察结果与处方一致，且额外保住混排守卫文案逐字节——:1936 当次阅读证实；取保面属最小行为面变化） |
+| 3 | 000 E5 回归锁换面（`SELECT SUM(v) FROM t ORDER BY SUM(v) OVER ()`，同文案同 SQLSTATE 经聚合行编译器通道） | Plan 遗漏（翻转清单未点名该锁；随 T7 名单扩展必然翻转） | 非阻塞 Minor（换面后仍为同面点名拒绝锁；首版形态缺陷由 Gate 3 自检修复） |
+| 4 | RANGE 简写（end_bound None）与 start=CURRENT ROW 形态点名拒绝 | Plan 遗漏 + Act 处置选择（T8 只点名显式 BETWEEN；范围外形态诚实拒绝非静默） | 非阻塞 Minor |
+| 5 | no-FROM / 真子查询上下文聚合 OVER 文案随名单扩展迁移至窗口守卫 | 现状变化的连带（Investigation Facts 已预告名单扩展自动脱离既有通道） | 非阻塞 Minor（仍为计划期点名拒绝；grep 复核无既有测试锁定旧文案） |
+| 6 | 聚合帧单测期望首版错误（逐行 1,2,3,4 → peer 帧正确值 1,3,3,4） | Act 自检修正（Gate 3 内），非计划偏差 | 非阻塞（修正后值与 SQLite peer 语义一致） |
+
+Review 自查新增 Minor finding：RANGE 简写拒绝路径当前无测试断言锁定（:856 只锁 ROWS 简写）——Iteration 002 的 E4 断言清单已纳入该面，本 Cycle 不要求修复，不阻塞 Acceptance。
+
+**Evidence**
+
+- `git diff --stat ce07c3f..661d1cc`：11 files changed, 1216 insertions(+), 89 deletions(-)，与声明一致。
+- `git status --short`：空；`git log ce07c3f..661d1cc --oneline`：单 commit 661d1cc。
+- 代码锚点核验：`src/executor/aggregate.rs`（AggregateState update/finalize）、`src/parser/planner/query.rs:1826-1936`（分类循环、混排守卫）、`src/parser/planner/window.rs`（帧分派、offset 解析、判定次序交换）、`src/executor/window.rs:150-252`（三族求值）、`src/executor/plan_format.rs:476`（渲染）、`tests/aggregate_extension_test.rs:1008-1040`（S3 两段后像）。
+- 验证结论沿用来源：Act Response › 验证（恢复后最终代码状态全量串行实测）；本 Review 未重跑（无矛盾、无可疑输出、被覆盖代码在结论产生后未变化）。
+- 既有守卫面保持核验：S3 两段、S25/S26、scalar R1/S2 断言文本在 diff 中为零改动；排名/偏移帧文案字符串逐字节未变。
+
+**Follow-up Decision**
+
+accepted——B1–B5 全部满足：B1（S3/S4/S5、显式 RANGE 等价、S1/S2 翻转）、B2（S6 + offset 0 + 越界 default）、B3（新拒绝面 + 既有守卫面跑绿）、B4（Q9 八查询与 SQLite 逐值相等、零白名单外分歧）、B5（八目标串行全绿 + lib）。无 Acceptance gap；偏差 6 项全部分类非阻塞，均不要求当前 Cycle 修复；范围外无实质缺陷，Issue 候选 None。Iteration Plan 不变。按 Review 结果展开 Iteration 002（goal 授权）。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/002-rows-frame/000-initial.md`（已展开，Gate 2 PASS，Status: ready——goal 授权）
