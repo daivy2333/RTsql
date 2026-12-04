@@ -8,6 +8,7 @@
 
 use super::expression::expr_to_column_name;
 use super::query::aggregate_arg_expr;
+use super::window::is_window_function_call;
 use super::PlanBuilder;
 use crate::executor::{
     check_scalar_function, is_scalar_function, AggregateFunc, ArithOp, BinaryArithExpression,
@@ -626,6 +627,14 @@ pub(crate) fn register_aggregate_calls(
 ) -> Result<(), PlanError> {
     match expr {
         Expr::Function(f) => {
+            // MS64 Iteration 001：聚合名带 OVER 的调用已划入窗口通道
+            //（`is_window_function_call`）——不再注册为聚合，交由表达式项臂
+            // 的 `register_window_calls` 注册；聚合名裸调用与其余递归臂不变
+            //（HAVING / 聚合输出行上的聚合 OVER 由 `compile_aggregate_row_expr`
+            // 既有文案点名拒绝，通道不动）。
+            if is_window_function_call(expr) {
+                return Ok(());
+            }
             if is_aggregate_expr(expr) {
                 let func = extract_aggregate_func(expr)?.ok_or_else(|| {
                     PlanError::InvalidAggregateArgument("Unknown aggregate function".to_string())

@@ -603,6 +603,80 @@ async fn q7_derived_cte_sets_order() {
     diff_group(&eng, 7, Q7).await;
 }
 
+/// Q8 窗口排名（MS64 Iteration 000）：ROW_NUMBER/RANK/DENSE_RANK 带
+/// PARTITION BY/ORDER BY、无 ORDER BY 全 peer 形态、派生表包裹。
+/// 子集纪律：窗口 ORDER BY 键全部非空列（可空键 NULL 位置为既有已知分歧
+/// `ORD-NULL-ORDERING`，不进子集、不新增白名单条目）；排名函数不与显式帧
+/// 组合（RTsql 计划期点名拒绝形态，两引擎差异面，子集排除）；
+/// ROW_NUMBER 查询的窗口排序键含唯一列（amount, id / v, id）——peer 组内
+/// 分配序是引擎自由度，唯一化后两引擎逐值一致。
+const Q8: &[&str] = &[
+    "SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM users WHERE id <= 20",
+    "SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY amount, id) FROM orders WHERE id <= 60 AND user_id IS NOT NULL",
+    "SELECT id, RANK() OVER (ORDER BY amount) FROM orders WHERE id <= 40",
+    "SELECT id, DENSE_RANK() OVER (ORDER BY amount) FROM orders WHERE id <= 40",
+    "SELECT id, RANK() OVER () FROM orders WHERE id <= 20",
+    "SELECT d.id, d.rn FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY amount, id) AS rn FROM orders WHERE id <= 50) d WHERE d.rn <= 10",
+];
+
+#[tokio::test]
+async fn q8_window_ranking() {
+    let eng = build_engines().await;
+    diff_group(&eng, 8, Q8).await;
+}
+
+/// Q9 聚合/偏移窗口（MS64 Iteration 001）：SUM/COUNT/AVG 累计帧、amount
+/// 重复簇的 peer 形态（唯一键收尾）、整分区 AVG/MIN/MAX、LAG/LEAD offset 与
+/// default 两参形态、GROUP_CONCAT 定序拼接、派生表包裹。
+/// 子集纪律（追加）：窗口 ORDER BY 键以唯一列（id）收尾——peer 组退化为
+/// 单行、帧值无组内自由度，累计拼接序两引擎一致；可空键（user_id）作
+/// PARTITION BY 时一律搭配 IS NOT NULL 过滤（键值 NULL 位置为既有已知分歧
+/// `ORD-NULL-ORDERING` 的同源面）；排除 DISTINCT 聚合 OVER 与 GROUP_CONCAT
+/// 分隔符形态（RTsql 计划期点名拒绝面）；排除排名/偏移名带帧与聚合名带
+/// 非默认帧形态（同面）。
+const Q9: &[&str] = &[
+    "SELECT id, SUM(amount) OVER (ORDER BY id) FROM orders WHERE id <= 40",
+    "SELECT id, AVG(amount) OVER (ORDER BY id) FROM orders WHERE id <= 40",
+    "SELECT id, COUNT(*) OVER (ORDER BY id) FROM orders WHERE id <= 40",
+    "SELECT id, SUM(amount) OVER (ORDER BY amount, id) FROM orders WHERE id <= 40",
+    "SELECT id, AVG(amount) OVER (PARTITION BY user_id), MIN(amount) OVER (PARTITION BY user_id), MAX(amount) OVER (PARTITION BY user_id) FROM orders WHERE id <= 60 AND user_id IS NOT NULL",
+    "SELECT id, LAG(amount, 1, 0) OVER (ORDER BY id), LEAD(amount, 2, -1) OVER (ORDER BY id) FROM orders WHERE id <= 20",
+    "SELECT user_id, GROUP_CONCAT(id) OVER (PARTITION BY user_id ORDER BY id) FROM orders WHERE id <= 40 AND user_id IS NOT NULL",
+    "SELECT d.id, d.s FROM (SELECT id, SUM(amount) OVER (ORDER BY id) AS s FROM orders WHERE id <= 30) d WHERE d.s > 100",
+];
+
+#[tokio::test]
+async fn q9_window_aggregates() {
+    let eng = build_engines().await;
+    diff_group(&eng, 9, Q9).await;
+}
+
+/// Q10 ROWS 显式帧（MS64 Iteration 002）：滑窗 SUM/COUNT/AVG（n PRECEDING..
+/// CURRENT ROW、n PRECEDING..n FOLLOWING）、UNBOUNDED 两端整分区、单边界
+/// 简写三形态（ROWS 1 PRECEDING / ROWS UNBOUNDED PRECEDING / ROWS CURRENT
+/// ROW）、派生表包裹。
+/// 子集纪律（追加）：窗口 ORDER BY 以唯一列 id 收尾——ROWS 帧按物理行偏移
+/// 取帧，帧序确定、无 peer 自由度；排除 GROUPS 帧、带偏移 RANGE 帧、RANGE
+/// 简写与排名/偏移名带帧（RTsql 计划期点名拒绝面，两引擎差异面，子集排
+/// 除）；空帧形态与大 n 钳制不在子集（语义由 window_function_test 定向用
+/// 例断言，非差分面）。
+const Q10: &[&str] = &[
+    "SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM orders WHERE id <= 40",
+    "SELECT id, COUNT(*) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM orders WHERE id <= 40",
+    "SELECT id, AVG(amount) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING) FROM orders WHERE id <= 40",
+    "SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM orders WHERE id <= 40",
+    "SELECT id, SUM(amount) OVER (ORDER BY id ROWS 1 PRECEDING) FROM orders WHERE id <= 40",
+    "SELECT id, COUNT(*) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM orders WHERE id <= 40",
+    "SELECT id, SUM(amount) OVER (ORDER BY id ROWS CURRENT ROW) FROM orders WHERE id <= 40",
+    "SELECT d.id, d.s FROM (SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS s FROM orders WHERE id <= 30) d WHERE d.s > 100",
+];
+
+#[tokio::test]
+async fn q10_rows_frames() {
+    let eng = build_engines().await;
+    diff_group(&eng, 10, Q10).await;
+}
+
 // ---------------------------------------------------------------------------
 // 等价变换（D-3：普通函数生成变体，RTsql 内部互比 + 逐变体跨引擎差分）
 // ---------------------------------------------------------------------------

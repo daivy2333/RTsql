@@ -55,6 +55,7 @@ mod update;
 mod upsert;
 mod value;
 mod value_ref;
+mod window;
 
 pub use join_config::JoinConfig;
 pub use join_related_config::JoinRelatedConfig;
@@ -96,7 +97,8 @@ pub use plan::{
     PhysicalPlan, ProjectionItem, ProjectionNode, ScalarSubqueryBinding, ScalarSubqueryFilterNode,
     ScanNode, SemiJoinNode, SetOpKind, SetOperationNode, SortNode, SubqueryEvalNode, TruncateNode,
     UpdateAssignment, UpdateNode, UpdateValue, UpsertAssignment, UpsertNode, UpsertValueExpr,
-    ValueParamSlot,
+    ValueParamSlot, WindowFrameBoundSpec, WindowFrameSpec, WindowFuncKind, WindowFuncSpec,
+    WindowNode,
 };
 pub use predicate::{
     ArithOp, BinaryArithExpression, CaseExpression, CastExpression, CastType, CoalesceExpression,
@@ -124,6 +126,7 @@ pub use value::{
     BoundMark, ColumnType, IndexColumnBound, RangeSentinel, SecondaryRangeBounds, Value, ValueError,
 };
 pub use value_ref::ValueRef;
+pub use window::WindowExecutor;
 
 /// MS10-T01 Iter001: narrow a full-schema row to the selected column indices
 /// (projection order). An empty projection is the identity, returning the row

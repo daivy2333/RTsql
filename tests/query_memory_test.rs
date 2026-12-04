@@ -361,3 +361,40 @@ async fn insert_select_over_limit_writes_nothing() {
         "INSERT SELECT 超限 SHALL 零写入，实得 {rows:?}"
     );
 }
+
+// ------------------------------------------------- MS64 Iter000：Window 算子（4.2 扩展）
+
+/// MS64 Iteration 000（R6/E11）：Window 算子进入查询内存预算——输入行物化
+/// 逐行入账，超限 53200 整句失败（改前 RED：窗口查询 0A000 拒绝、非 53200）；
+/// 默认不限制行为不变。
+#[tokio::test]
+async fn window_operator_respects_query_memory_budget() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&dir.path().join("t.db")).await.unwrap();
+    setup_t(&db).await;
+    // 4 行 × 32B 输入物化 > 16B 上限 → 超限。
+    db.set_query_memory_limit(16);
+    let result = db.execute_sql("SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t").await;
+    let err = result.expect_err("窗口物化输入行驻留超限应整句失败: {result:?}");
+    assert_eq!(
+        err.sqlstate.as_deref(),
+        Some("53200"),
+        "窗口超限 SQLSTATE SHALL 53200: {err:?}"
+    );
+    assert!(
+        err.message.contains("query memory limit exceeded"),
+        "窗口超限消息 SHALL 固定: {}",
+        err.message
+    );
+
+    // 默认不限制：同查询正常返回 4 行（limit 0 全部短路）。
+    let dir2 = TempDir::new().unwrap();
+    let db2 = Database::open(&dir2.path().join("t.db")).await.unwrap();
+    setup_t(&db2).await;
+    let rows = rows_of(
+        db2.execute_sql("SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(rows.len(), 4, "默认不限制窗口查询返回全部行: {rows:?}");
+}

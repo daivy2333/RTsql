@@ -78,6 +78,12 @@ pub enum PhysicalPlan {
     NestedLoopJoin(NestedLoopJoinNode),
     /// 聚合节点（GROUP BY + 聚合函数）
     Aggregate(AggregateNode),
+    /// 窗口节点（MS64 Iteration 000 — 排名窗口函数）
+    ///
+    /// 输入行全物化 → 分区 → 分区内稳定排序 → 排名计算 → 按输入行序产出
+    /// `input_row ++ window_values`；分区/排序仅内部计算用，行序与行集基数
+    /// 不变（每输入行恰一行输出）。
+    Window(WindowNode),
     /// HAVING 过滤节点
     Having(HavingNode),
     /// Semi-Join 节点（IN/EXISTS 子查询反嵌套）
@@ -827,6 +833,133 @@ pub struct AggregateNode {
 pub struct HavingNode {
     pub input: Box<PhysicalPlan>,
     pub predicate: PredicateRef,
+    pub table_name: String,
+}
+
+/// 窗口函数种类（MS64 Iteration 000：排名三函数；001 加性扩展聚合名与偏移
+/// 名——枚举保持无载荷 Copy，实参与偏移参数由 [`WindowFuncSpec`] 承载）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFuncKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+    CountStar,
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    GroupConcat,
+    Lag,
+    Lead,
+}
+
+impl WindowFuncKind {
+    /// 小写函数名——窗口结果列默认显示名与 EXPLAIN 渲染共用
+    ///（COUNT(\*) 与 COUNT(col) 同名 count）。
+    pub fn name(&self) -> &'static str {
+        match self {
+            WindowFuncKind::RowNumber => "row_number",
+            WindowFuncKind::Rank => "rank",
+            WindowFuncKind::DenseRank => "dense_rank",
+            WindowFuncKind::CountStar | WindowFuncKind::Count => "count",
+            WindowFuncKind::Sum => "sum",
+            WindowFuncKind::Avg => "avg",
+            WindowFuncKind::Min => "min",
+            WindowFuncKind::Max => "max",
+            WindowFuncKind::GroupConcat => "group_concat",
+            WindowFuncKind::Lag => "lag",
+            WindowFuncKind::Lead => "lead",
+        }
+    }
+}
+
+/// 窗口帧边界五形态（MS64 Iteration 002）：`UNBOUNDED PRECEDING` / `<n>`
+/// `PRECEDING` / `CURRENT ROW` / `<n> FOLLOWING` / `UNBOUNDED FOLLOWING`。
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowFrameBoundSpec {
+    UnboundedPreceding,
+    Preceding(u64),
+    CurrentRow,
+    Following(u64),
+    UnboundedFollowing,
+}
+
+impl WindowFrameBoundSpec {
+    /// 相对当前行的符号偏移（计划期帧边界静态校验用）：UNBOUNDED 两端饱和
+    /// 到 i64::MIN/MAX；`<n>` ≤ i64::MAX（非负整数字面量经 Value::Int 解析
+    /// 保证），取负不溢出。
+    pub(crate) fn relative_offset(&self) -> i64 {
+        match self {
+            Self::UnboundedPreceding => i64::MIN,
+            Self::Preceding(n) => -(*n as i64),
+            Self::CurrentRow => 0,
+            Self::Following(n) => *n as i64,
+            Self::UnboundedFollowing => i64::MAX,
+        }
+    }
+
+    /// 行位置 pos 上的绝对帧偏移（执行期 ROWS 帧算术用，design D3）：
+    /// Preceding 差值不溢出（pos ≥ 0、n ≤ i64::MAX，差 ≥ i64::MIN）；
+    /// Following 用饱和加法——越过分区末行由帧空判定处理。
+    pub(crate) fn offset_at(&self, pos: usize) -> i64 {
+        match self {
+            Self::UnboundedPreceding => i64::MIN,
+            Self::Preceding(n) => pos as i64 - *n as i64,
+            Self::CurrentRow => pos as i64,
+            Self::Following(n) => (pos as i64).saturating_add(*n as i64),
+            Self::UnboundedFollowing => i64::MAX,
+        }
+    }
+}
+
+/// 窗口帧形态三态（MS64 Iteration 002，design D3 增补）：缺省（无帧子句，
+/// EXPLAIN 不显出）、显式 `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT
+/// ROW`（求值与缺省帧同路径，EXPLAIN 显出）、显式 ROWS 帧（逐行重建求值，
+/// EXPLAIN 显出）。边界已过计划期静态校验（结构非法与越序在计划期点名拒
+/// 绝）。排名/偏移窗口项恒 Default（帧子句计划期拒绝）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowFrameSpec {
+    Default,
+    RangeDefault,
+    Rows {
+        start: WindowFrameBoundSpec,
+        end: WindowFrameBoundSpec,
+    },
+}
+
+/// 窗口节点单个函数项的参数（MS64 Iteration 001）。
+///
+/// `args`：聚合实参 / LAG-LEAD value 表达式——CountStar 空、其余恰 1，在
+/// 输入形状（`WindowNode::input` 的输出行）上编译（分区/排序键同面）。
+/// `offset` / `default_expr` 仅 LAG/LEAD 消费：offset 缺省 1；default 缺省
+/// NULL，越界行在当前输入行上求值。
+#[derive(Debug, Clone)]
+pub struct WindowFuncSpec {
+    pub kind: WindowFuncKind,
+    pub args: Vec<ExpressionRef>,
+    pub offset: Option<u64>,
+    pub default_expr: Option<ExpressionRef>,
+    /// 帧形态（MS64 Iteration 002）：Default 与 RangeDefault 同走缺省帧求
+    /// 值路径；Rows 逐行重建。
+    pub frame: WindowFrameSpec,
+}
+
+/// 窗口节点（MS64 Iteration 000）
+///
+/// `partition_exprs` / `order_keys` 在输入形状（`input` 的输出行）上编译；
+/// 执行器物化全部输入行后按分区键求值分桶（NULL 归并单组）、桶内按排序键
+/// 稳定排序（输入序 tie-break）、计算 `functions` 结果、按输入行序产出
+/// `input_row ++ window_values`。`output_columns` = 输入形状列名 ++ 窗口
+/// 内部名（显示名同源），与执行器行布局严格对齐。
+#[derive(Debug, Clone)]
+pub struct WindowNode {
+    pub input: Box<PhysicalPlan>,
+    pub partition_exprs: Vec<ExpressionRef>,
+    /// 排序键（表达式, asc）；空 = 整分区一个 peer 组。
+    pub order_keys: Vec<(ExpressionRef, bool)>,
+    pub functions: Vec<WindowFuncSpec>,
+    pub output_columns: Vec<String>,
     pub table_name: String,
 }
 

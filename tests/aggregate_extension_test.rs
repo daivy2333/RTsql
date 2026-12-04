@@ -958,43 +958,53 @@ async fn shared_output_column_for_same_call() {
 }
 
 // ===========================================================================
-// MS61 Iteration 000 T1：聚合函数带 OVER 计划期点名拒绝（S1–S3，ISS50）。
-// 病灶：聚合带 OVER 被静默降级为普通聚合。修复前 RED：S1 返回行、
-// S2 经 Non-aggregated column 通道、S3 HAVING 正常消费。
+// MS61 Iteration 000 T1 → MS64 Iteration 001 T10 翻转：SELECT 清单内的聚合
+// OVER 从计划期点名拒绝翻转为窗口通道生效（S1/S2）；HAVING 通道拒绝保持
+//（S3 两段，聚合输出行编译器既有文案逐字节）。
 // ===========================================================================
 
-/// S1/S2/S3：聚合带 OVER 计划期点名拒绝（42601，零行返回）。
+/// S1/S2（001 翻转为生效断言）：聚合带 OVER 端到端生效——夹具 v 全唯一，
+/// 每分区恰 1 行 → 每行 COUNT = 1。
 #[tokio::test]
-async fn aggregate_over_is_named_rejected() {
+async fn aggregate_over_window_is_effective() {
     let dir = tempdir().unwrap();
     let db = seed_expr_table(&dir).await;
 
     // S1：纯聚合带 OVER。
-    let resp = to_response(
+    let rows = query_rows(to_response(
         db.execute_sql("SELECT COUNT(*) OVER (PARTITION BY v) FROM t")
             .await,
+    ));
+    assert_eq!(
+        rows,
+        vec![vec![json!(1)], vec![json!(1)], vec![json!(1)]],
+        "S1 聚合 OVER 每分区计数: {rows:?}"
     );
-    match &resp {
-        Response::Error { message, sqlstate } => {
-            assert!(message.contains("OVER"), "S1 文案须含 OVER，实际: {message}");
-            assert!(
-                message.contains("aggregate"),
-                "S1 文案须含 aggregate，实际: {message}"
-            );
-            assert_eq!(sqlstate.as_deref(), Some("42601"), "S1 SQLSTATE 42601");
-        }
-        other => panic!("S1 聚合带 OVER 必须计划期点名拒绝，实际: {other:?}"),
-    }
 
     // S2：SELECT 混排项（聚合 OVER + 裸列）。
-    let msg = error_msg(to_response(
+    let rows = query_rows(to_response(
         db.execute_sql("SELECT id, COUNT(*) OVER (PARTITION BY v) FROM t")
             .await,
     ));
-    assert!(
-        msg.contains("OVER") && msg.contains("aggregate"),
-        "S2 混排项须点名聚合 OVER，实际: {msg}"
+    assert_eq!(
+        rows,
+        vec![
+            vec![json!(1), json!(1)],
+            vec![json!(2), json!(1)],
+            vec![json!(3), json!(1)],
+        ],
+        "S2 混排项聚合 OVER: {rows:?}"
     );
+
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// S3 两段（保持拒绝）：HAVING 内聚合带 OVER 点名拒绝（42601，OVER +
+/// aggregate 关键词；聚合输出行编译器通道不动）。
+#[tokio::test]
+async fn aggregate_over_in_having_is_named_rejected() {
+    let dir = tempdir().unwrap();
+    let db = seed_expr_table(&dir).await;
 
     // S3：HAVING 内聚合带 OVER（规范名已注册形态）。
     let msg = error_msg(to_response(
