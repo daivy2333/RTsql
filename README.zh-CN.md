@@ -259,8 +259,8 @@ rtsql app "ATTACH 'orders' AS o; \
   SELECT COUNT(*) FROM o.recent"
 ```
 
-- **写入路由到附加文件**：对 `别名.表` 的 `INSERT`、`UPDATE`、`DELETE` 及 upsert 形态在该文件上执行，使用其自身的事务、WAL 与缓冲池。每个文件独立提交：某条语句失败时，之前的语句保持已提交——包括写到其他文件的那些。
-- **无跨文件事务**：`BEGIN` 内对附加库的写入在任何行被触碰之前以 SQLSTATE `0A000`（退出码 `3`）拒绝。主库写入保持完整的 `BEGIN` / `COMMIT` / `ROLLBACK` 语义，显式主库事务内可以读取附加库。
+- **写入路由到附加文件**：对 `别名.表` 的 `INSERT`、`UPDATE`、`DELETE` 及 upsert 形态在该文件上执行，使用其自身的事务、WAL 与缓冲池。`BEGIN` 之外每个文件独立提交：某条语句失败时，之前的语句保持已提交——包括写到其他文件的那些。
+- **显式事务跨文件：** `BEGIN` 内对附加库的写入加入该显式事务。`COMMIT` 与 `ROLLBACK` 覆盖事务写过的每个文件；语句失败时整个事务回滚，附加库上的写入一并回滚。
 - **DDL 仅限主库**：附加库只接受查询与 DML——对附加目标的 `CREATE TABLE`、`DROP TABLE`、`CREATE TABLE AS SELECT` 及其他 DDL 在计划期点名拒绝。
 - **`INSERT ... SELECT`**：`INSERT INTO <既有表> SELECT ...` 先完整物化源行，再走常规插入路径写入。源可以跨库 JOIN、写回自身目标表（只消费语句开始前读到的行），并支持 `ON CONFLICT DO NOTHING` / `DO UPDATE` 或 `REPLACE INTO`。显式列清单按位置映射，省略列取声明的 `DEFAULT` 或 `NULL`；源失败则目标零变化，空源报告 `affected_rows: 0`。
 - **只读会话**以只读模式打开附加库，所有写入照常以 SQLSTATE `25006` 拒绝。
