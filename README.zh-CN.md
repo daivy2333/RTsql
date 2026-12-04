@@ -320,6 +320,7 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 - **子查询：** 标量子查询——可用于 `WHERE` 比较与选择清单，含关联子查询（相同关联参数复用语句级结果）——以及 `IN`、`EXISTS` 与派生表。标量子查询返回多行时点名拒绝（`Subquery returns multiple rows`）；空结果按 `NULL` 参与三值比较；`JOIN` 基座的 `WHERE` 中仍维持点名拒绝。
 - **分组：** 可按列、别名、表达式文本或序号执行 `GROUP BY`。
 - **聚合表达式：** 聚合可嵌套于 SELECT 值表达式（`SELECT MAX(id) + 1`）、`HAVING` 条件（`HAVING MAX(id) + 1 > 2`）与聚合查询 `ORDER BY` 键（`ORDER BY MAX(v)`）；选择清单可与纯常量混排（`SELECT MAX(id), 1`）；同一聚合调用多次出现共享一个输出列。`WHERE`/`JOIN ... ON` 内聚合、聚合嵌套、无 `GROUP BY` 的非聚合列引用在计划期点名拒绝。
+- **窗口函数：** `ROW_NUMBER`/`RANK`/`DENSE_RANK`、`LAG`/`LEAD`，以及 `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`GROUP_CONCAT` 带 `OVER`，支持 `PARTITION BY` 与 `ORDER BY`；默认帧在无 `ORDER BY` 时为整个分区，有 `ORDER BY` 时为 `RANGE UNBOUNDED PRECEDING..CURRENT ROW` 的运行累加，另接受 `ROWS BETWEEN` 各边界形态。窗口算子计入每语句查询内存上限并出现在 `EXPLAIN` 输出中。`QUALIFY`、命名 `WINDOW` 子句、`GROUPS` 帧、带偏移 `RANGE` 帧、排名函数的显式帧以及 `NULLS FIRST`/`NULLS LAST` 排序限定词在计划期点名拒绝。
 - **常量查询：** 支持 `SELECT 1 + 1` 等无 `FROM` 表达式。
 - **事务：** 显式库 API 事务，以及 CLI `BEGIN` / `COMMIT` / `ROLLBACK` 会话。
 - **MVCC：** 默认 Repeatable Read，也可通过 `Database::open_with_isolation` 选择 Read Committed。
@@ -336,7 +337,8 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 - **NOT NULL** 在 `INSERT` 与 `UPDATE` 强制。违反的写入以 `NOT NULL constraint violation: column '<列名>'` 失败，零副作用。
 - **UNIQUE** 对 `INT` 列强制（主键列除外），经专属内部唯一索引实现；重复值以 `Duplicate key` 拒绝，`NULL` 豁免，且重启与崩溃恢复后强制保持。声明在主键列上的 `UNIQUE` 由主键既有唯一性消费，不建第二索引。
 - **PRIMARY KEY** 必须声明在 `INTEGER` 列上——这是引擎强制的唯一形态。显式非整数 `PRIMARY KEY` 计划期点名拒绝；未声明主键的表沿用首列隐式主键既有语义，零变化。
-- **计划期点名拒绝（表不创建）：** `CHECK`、`FOREIGN KEY`、方言特定列选项、显式非 `INTEGER` `PRIMARY KEY`、非 `INT` 列的 `UNIQUE`、组合（多列）`UNIQUE`。
+- **CHECK** 在列级或表级声明（可用 `CONSTRAINT <名>` 命名），在 `INSERT`、`UPSERT`、`UPDATE`、`INSERT ... SELECT` 与 `ALTER TABLE ADD COLUMN`（校验存量行）上强制。违反以 `CHECK constraint '<名>' violated for table '<表>': <列> = <值>` 失败，零副作用；`UNKNOWN` 视为满足。定义随目录持久化，重启与崩溃恢复后仍在，由 `rtsql schema` 与 `rtsql dump` 渲染，`rtsql restore` 重建后生效。子查询、`NOW`、占位符与引用其他表列在计划期点名拒绝。
+- **计划期点名拒绝（表不创建）：** `FOREIGN KEY`、方言特定列选项、显式非 `INTEGER` `PRIMARY KEY`、非 `INT` 列的 `UNIQUE`、组合（多列）`UNIQUE`。
 - **存量兼容：** 旧库与旧 dump 的支持范围按**系统表目录行的布局代际**划分（`G1` 最旧：`__tables` 行止于数据链尾指针；`G3` 当前：行上还带唯一根段、二级索引段与表类型字节），**不按文件格式版本划分**——版本号是产品格式契约，唯一版本 `v1`，只声明产品写出的布局。范围内：旧库可打开、可查询、可写入、可通过完整性扫描、打开时可重建、可导出 dump；带未决写入日志的旧库能恢复出已提交行；旧 dump 可恢复到新库且行数据等价，恢复出的库使用当前格式、可继续写入、可再次导出。写入有一处可见后果：**被写到的**表的目录行被重写为当前布局，未被写到的表保持各自原有代际。旧版本创建的、含非 `INT` `UNIQUE` 列的数据库可正常打开（这些列不被强制），且当前导出不渲染 `UNIQUE`，因此 `dump` → `restore` 可以往返；以非整数 `PRIMARY KEY` 声明的存量表同样可正常打开、读取与 dump，且 dump DDL 不渲染 `PRIMARY KEY`（`dump` → `restore` 往返可达）。范围外：输入被明确拒绝并定位到语句——非整数 `PRIMARY KEY`（`NON-INTEGER PRIMARY KEY`）、非 `INT` 列的 `UNIQUE`（`UNIQUE (INT columns only)`——表本身按上述计划期规则拒绝）、`NOT NULL` 列含 `NULL`（`NOT NULL constraint violation: column '<列名>'`）三类都以退出码 3 结束 restore，点名拒绝原因并给出失败语句序号；旧版本生成的、内嵌非整数 `... PRIMARY KEY` DDL 的 dump 因前者失败（该声明从未被强制），在 `NOT NULL` 强制落地前写入的、「NOT NULL 列含 NULL」的存量行因后者失败。迁移路径：去掉 dump 中的 `PRIMARY KEY` 声明后重新 restore；去掉 `UNIQUE` 声明后重新 restore，或把被约束列改为整数类型**并同步转换该列的行值**后重新 restore；回填该行的 `NULL` 后重新 restore，或删除该行后重新 restore。格式版本高于当前支持版本的文件被拒绝（`NewerFileVersion`，退出码 1），不含文件头的文件被拒绝（`NotADatabase`，退出码 1）——产品不做旧格式嗅探，也不做猜测性迁移。
 
 ### 写面
@@ -431,7 +433,7 @@ CLI 级资源占用（一次性进程，加载 2,000 行后执行 `SELECT COUNT(
 - 不包含密钥轮换和加密性能基线。页格式和伴生文件格式不变。
 - 打开加密数据库时会执行 Argon2id。2026-09-24 记录的一次小库 dev profile 样本约为 0.35–0.39 秒，明文打开低于 1 毫秒；该数字仅是现场观察，不是基准保证。
 - 支持 Repeatable Read 和 Read Committed，不支持 serializable。
-- 不包含窗口函数、自定义函数、时区类型、`TIMESTAMPTZ` 和 `INTERVAL` 存储列。
+- 不包含自定义函数、时区类型、`TIMESTAMPTZ` 和 `INTERVAL` 存储列。
 - 不提供多用户角色模型或远程访问控制。
 - 当前交付面不包含 CI、预编译 Release、`cargo install` 发布和生成的 man page。
 
