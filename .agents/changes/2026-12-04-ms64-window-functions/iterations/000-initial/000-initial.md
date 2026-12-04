@@ -248,4 +248,60 @@ PASS——Step 5 审查 11 项全部通过（无 TBD；无未批准裁剪；task
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查范围：完整 diff `54d6038..55f4b2a`（16 文件，+2238/-12）逐文件阅读——`src/executor/{plan,window,plan_format,sort,correlated,mod}.rs`、`src/parser/{ast.rs,planner/window.rs,planner/query.rs,planner/mod.rs}`、`src/pipeline.rs`、`tests/{window_function,query_memory,e2e,sql_differential}_test.rs`；并对照未改动代码核验引用面（`aggregate.rs` 聚合行编译器臂集合与 :761/:150 拒绝、`query_budget.rs::charge` limit==0 短路、`sort.rs::compare_rows` 方向处理、`sql_differential_test.rs` 种子生成、`aggregate_extension_test.rs::aggregate_over_is_named_rejected` 现状、标量注册表）。核对结果：Act Response 声明与代码一致；Gate 3 留下的表面质量无实质问题；TDD 先行 RED 与 GREEN 声明与测试文件现状吻合（沿用 Act 验证结论，来源：Act Response › 验证节，未复跑）。
+
+逐项核验要点：
+
+- 执行语义（T2）：分区桶 `HashMap<Vec<Value>, Vec<usize>>` NULL 归并、`sort_by` 稳定 + 输入序 tie-break、peer 组边界提交 rank/dense、ROW_NUMBER 连续、空输入 0 行——与 proposal S1/S2/S13 一致；DESC 处理（`compare_values` 后 `reverse()`）与 `SortExecutor::compare_rows` 逐字节同源，NULL 位置同源声明成立。
+- 装配（T3）：QUALIFY/WINDOW 拒绝在 DISTINCT 门前（no-FROM 与普通两路覆盖）；`projection_has_window` 预扫描先于基座条件；窗口分支产 `Projection(Window(...))`、`output_columns` 与执行器行布局对齐；`alias_reroutable`/`projection_items`/`projection_indices` 三处窗口排除均以 `has_window` 门控——非窗口查询全部新路径不可达，零行为变化不变式成立。
+- 拒绝矩阵（T5）：E1–E8、QUALIFY、WINDOW、no-FROM、混排、嵌套、带参、帧、窗口 NULLS 断言齐备；`aggregate.rs`/`expression.rs` 未入 diff——既有拒绝文案逐字节不变的声明由 diff 范围直接证实。
+- 预算（R6）：`charge` limit==0 短路（`query_budget.rs:101`）+ 三段计费（输入行/新分区键/输出值）与 D10 一致；query_memory 新用例 16B → 53200 + 默认不限 4 行。
+- 差分子集（T6）：Q8 六查询的排序键 `id`/`amount` 在种子中恒非 NULL（`sql_differential_test.rs:283-291`，amount 恒取值域内随机数；user_id 可 NULL 但对应查询 `IS NOT NULL` 过滤）、排序键含唯一列消除 peer 组内分配序自由度——子集纪律声明成立。
+- 翻转面（E12/A7）：e2e ROW_NUMBER 生效断言 + NTILE 承载 0A000 面覆盖，意图保持。
+
+偏差分类（全部非阻塞）：
+
+| # | 偏差 | 分类 | 阻塞性 |
+|---|---|---|---|
+| 1 | `parser/ast.rs` 投影列名提取器放行门（Act 偏差 1） | Plan 遗漏 | 非阻塞——修复复用 `is_window_function_call` 单一名单源，名单外名 0A000 逐字节不变（矩阵断言锁定） |
+| 2 | `executor/correlated.rs::inject_correlated_values` Window 臂（Review 新发现；T4 目标清单未点名该穷尽 match 位点） | Plan 遗漏 | 非阻塞——新增变体的编译器强制臂，与 Aggregate 臂同型（下探 input），Act 已在「实际改动」披露 |
+| 3 | 带参排名调用点名拒绝（Act 偏差 2） | Plan 未点名该形态 | 非阻塞——静默忽略实参即静默错误结果，点名拒绝方向正确 |
+| 4 | 同查询混合窗口规格点名拒绝（Act 偏差 3） | Plan 未点名该形态 | 非阻塞——窗口节点单规格形态为计划既定（WindowNode 字段），SQLite 支持面为点名拒绝边界、差分子集不含多规格查询；后续任务面 |
+| 5 | 通配项形态（Act 偏差 4） | Plan 未点名该形态 | 非阻塞——Wildcard 展开 SQLite 对齐、QualifiedWildcard 点名 |
+| 6 | 上下文拒绝两层实测文案（Act 偏差 5） | Plan 未点名该形态 | 非阻塞——两通道均点名不静默，矩阵按实测锁定 |
+| 7 | e2e 0A000 面改用 NTILE 承载（Act 偏差 6） | Plan 遗漏的连带 | 非阻塞——错误面覆盖意图保持 |
+| 8 | 两处测试期望修正（Act 偏差 7） | Act 自检修正 | 非阻塞——Review 独立重算 `v,id` 全序名次（id3→1、id2→2、id4→3、id1→4、id5→5）与修正后期望一致；混规格改同规格与偏差 4 拒绝一致 |
+
+非阻塞 Minor finding（Review 补充）：
+
+- Act Response 文案计数漂移：「E1–E8 矩阵 17 断言」实际为 19 个 `reject` 断言（覆盖只多不少）；生效面/拒绝面小标题计数与列表项数不符（总数 14 正确）。记录性偏差，不影响声明有效性。
+- Act Response 章节序与模板略有出入（自检发现先于验证、Experience Candidates 显式写 None 而模板为省略——后者与公共规则「没有则写 None」一致），内容完整，不处理。
+
+Act 报告 2 项遗留 Minor 的定性（均为诚实点名拒绝、非静默面，不在 000 场景集，不阻塞）：
+
+- a. 窗口查询顶层 ORDER BY 非输出键 → 计划期 `ColumnNotFound`：与 SQLite 的能力差异面，Sort 需落窗口输出行以下（后续任务面）。当前为点名拒绝、零行返回，符合「范围外形态点名拒绝」的 change 边界；不规划默认修复，用户需要时并入 change 增补 Iteration。
+- b. 表达式项内限定列引用（`l.id + 0`）→ `UnsupportedExpression("EXPRESSION")`：经查 `compile_aggregate_row_expr` 同样无 `CompoundIdentifier` 臂——镜像既有聚合行编译器限制的声明成立；同名态、同文案通道，不构成新缺陷面。
+
+身份证明机制 / 判定层检查：无新增；验证全部走既有 `cargo test` 集合与真实入口。守卫次序（S25/S26）与 M19/M21/M22 不变式核验通过。
+
+**Evidence**
+
+- diff：`git diff 54d6038..55f4b2a`（merge-base 即 54d6038，无分叉）；上节逐文件清单。
+- 沿用 Act 验证结论（未复跑，覆盖未失效）：window_function_test 14 passed、query_memory_test 13、e2e_test 27、sql_differential_test 11、lib 596 passed/1 ignored、回归批 14 目标 0 failed（Act Response › 验证）。
+- 独立代码核验：`compile_aggregate_row_expr`（aggregate.rs:117 起）臂集合与 `compile_window_row_expr` 逐臂对照（差异仅引用解析与防御拒绝通道，与 Act 声明一致）；`charge` limit==0 短路（query_budget.rs:100-111）；`SortExecutor::compare_rows` DESC reverse（sort.rs:231-247）；差分种子 amount 恒非 NULL（sql_differential_test.rs:283-291）。
+
+**Follow-up Decision**
+
+接受（accepted）：A1–A7 全部由在库测试与 Act 实跑结论支撑，独立代码阅读无矛盾；8 项偏差全部非阻塞且处置方向正确（不静默、名单单源、复用先例）；2 项遗留 Minor 为诚实点名拒绝、不属当前 Iteration 场景集。不要求当前 Cycle 修复；不需要 rework/replan。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+.agents/changes/2026-12-04-ms64-window-functions/iterations/001-aggregate-over-offset/000-initial.md
