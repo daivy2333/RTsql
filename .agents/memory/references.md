@@ -42,7 +42,7 @@
 
 - **类型**：source-index
 - **路径或 URL**：`src/`（符号与文件对照见速查表）
-- **版本或日期**：2026-12-03（自 project-model M11 迁入；行号锚点按当前源码校准）
+- **版本或日期**：2026-12-04（自 project-model M11 迁入；planner 模块数同步为九模块；行号锚点按当前源码校准）
 - **用途**：公共 API 与关键符号的文件定位速查；符号语义以源码为准
 - **状态**：active
 
@@ -99,7 +99,7 @@
 | subquery_eval.rs | src/executor/subquery_eval.rs | SubqueryEvalExecutor |
 | correlated.rs | src/executor/correlated.rs | inject_correlated_values |
 | predicate.rs | src/executor/predicate.rs | Predicate/Expression + ParameterExpression |
-| planner/ | src/parser/planner/ | PlanBuilder 八模块（mod/query/expression/aggregate/subquery/ddl_dml/check/binding） |
+| planner/ | src/parser/planner/ | PlanBuilder 九模块（mod/query/expression/aggregate/subquery/ddl_dml/check/binding/window） |
 | data_page.rs | src/storage/data_page.rs | 数据页读写 + VersionHeader |
 | table_manager.rs | src/storage/data/table_manager.rs | TableMeta（data_page_head/tail） |
 | page_visibility.rs | src/storage/page_visibility.rs | PageVisibilityInfo（页面级 MVCC 摘要） |
@@ -110,7 +110,7 @@
 
 - **类型**：source-index
 - **路径或 URL**：仓库目录布局（对照见速查表）
-- **版本或日期**：2026-12-03（自 project-model M14 迁入；planner 模块数同步为八模块）
+- **版本或日期**：2026-12-04（自 project-model M14 迁入；planner 模块数同步为九模块）
 - **用途**：源码、测试与基准的目录定位速查；组织约束见 project-model M21
 - **状态**：active
 
@@ -119,7 +119,7 @@
 | `src/` | 源码 |
 | `src/storage/` | 存储层（buffer_pool、btree、page_format、file_storage、data） |
 | `src/executor/` | 执行器（每个执行器独立文件） |
-| `src/parser/` | 解析与计划层（`planner/` 八模块、ast） |
+| `src/parser/` | 解析与计划层（`planner/` 九模块、ast） |
 | `tests/` | 集成测试 |
 | 各源文件内 `#[cfg(test)]` | 单元测试 |
 | `benches/` | 基准测试（criterion） |

@@ -3,4 +3,4 @@
 - **方向**：单个库文件内的外键：父行被删除或更新时的限制与级联策略，以及 MVCC 可见性下的引用检查。跨库外键不做，它会与跨文件一次提交的组决议协议纠缠。
 - **依据**：`FOREIGN KEY` 现在被点名拒绝（`src/parser/planner/ddl_dml.rs:1142`、`:1409`）。外键是引擎职责，与调用方操作机制无关。
 - **影响**：写入与删除路径的引用检查、约束的目录持久化、与跨文件一次提交协议的边界。
-- **状态**：proposed（2026-11-29 用户确认登记；未承诺实施、未排期；来源分析 `.agents/analysis/2026-11-29-engineering-directions-and-user-defined-semantics.md`「点名拒绝的放开评估」节；未参与 2026-10-19 逐项排序）
+- **状态**：promoted（2026-12-04 经 MS65 表定义演进批准纳入，与 ISS67、ISS68、I112 余项同阶段；跨库外键仍不做；原登记 2026-11-29 用户确认，来源分析 `.agents/analysis/2026-11-29-engineering-directions-and-user-defined-semantics.md`「点名拒绝的放开评估」节；未参与 2026-10-19 逐项排序）
