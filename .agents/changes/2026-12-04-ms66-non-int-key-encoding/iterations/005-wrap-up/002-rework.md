@@ -135,3 +135,48 @@ Step 5 审查通过：无 TBD（修复 = 单臂原语替换，机制、备选与
 **未解决问题**
 
 - 无阻塞。A-R7 三项（First test RED→GREEN 闭合、IPO 全文件与 stack_overflow 全绿、五调用点切换完整经 diff 盘点证实）与 A-R8（定向集 + lib 零翻转）全部满足；A-R9 关闭条件就绪（待本 Cycle Plan Review `accepted` 后，Recorder 处置清单第 4 项可按「已由 002-rework 修复待登记关闭」处置）。fmt 既有漂移见上，不阻塞。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+以下为本轮独立阅读增量 `8063582..42e0296`（3 文件含 Cycle 文档，代码 2 文件 +45/-1）与相关上下文代码的核对结论；Act 已运行且覆盖未失效的验证结论按来源沿用（见 Evidence），未重跑。
+
+1. **核对①（目标臂切换的参数形态与调用点上下文）——一致，PASS。** diff 仅 `update.rs:546-553` 一块：exact 臂 `delete_exact(key, old_row_id)` → `delete_exact_rebalancing(key, old_row_id)`，参数逐字节不变，+2 行注释点名（句式对齐 delete.rs:291 / table_manager.rs:2164 先例）；非 exact 臂 `delete(key)`（:554）与其余全部代码逐字节不变（diff 无第二代码块）。exact 判定来源核实两路同源：单行形态经 `update_row` 的 `probe.is_some()`（:188，probe 由 planner `extract_pk_probe_from_where` 注入、回表 `pk_value_matches` 值核验后定位），全表形态经 `scan_all()` 枚举按条目自身 rid 恒真（:143）——两路传入的 `old_row_id` 都是核验后的行身份，`(key, old_row_id)` 条目在删除时点必在树的「KeyNotFound 面不变」前提与父 Cycle Review 裁定一致。唯一通道（:588-603 `update`/`delete`/`insert`，MS21/MS23 契约）与二级通道（:622/627 `sindex.index.delete_exact`，D3 契约）不在 diff 内。
+2. **核对②（新用例夹具与断言面——诚实锁定、GREEN 因目标原因）——成立，PASS。** 用例为既有 DELETE 形态 IPO 用例（:262-296）的同构镜像：真实文件库 `Database::open`、`seed_table(&db, "t", 200)`（50 行一批 → 4×50 叶）、`markers_before == 0` 预置断言、单事务逐条 `execute_in_tx("UPDATE t SET id = NULL WHERE id = {id}")`（单行 probe 形态 → exact 臂）、commit、目标断言 `markers_after > markers_before`、尾部 `assert_allocatable_set_has_no_duplicate` 同时对账 IPO R1（标记数 == 被释放页数）与 IPO R2（可分配集合无重复页号）。RED 诚实性：Act 报告 panic 于 `tests/index_page_ownership_test.rs:332:5`——经读码证实正是目标断言本体（:332-335），前置 `markers_before == 0`（:311-314）在 RED 时通过，RED 落在目标行为而非夹具或前置；150 条目自 4 叶树移除、无重平衡则合并不发生、标记保持 0 的确定性论证与父 Cycle DELETE 形态 RED 同型。GREEN 归因：修复前后 diff 仅该臂原语名替换，断言链（释放断言 + 双重对账）经该臂经真实 SQL 入口通过，UPDATE 写新版本的新增数据页由高水位 `< hwm` 判定隔离（夹具逻辑读码核实）——GREEN 因目标原因成立。
+3. **核对③（bd87561 第五切换点归因抽查）——证实。** `git show bd87561` 证实该臂切换前为 `None => self.table_meta.index_manager.delete(key).await?`（重平衡歧义形态），T15 拆分 exact/非 exact 时 exact 侧换为非重平衡 `delete_exact`——父 Cycle Review「Plan 遗漏 / PK 通道第五调用点」归因与「相对 master 失去重平衡」的缺陷家族定性复核成立。
+4. **核对④（全仓 `delete_exact` 残留盘点抽查）——一致，PASS。** 独立 grep 复核：executor 层 `delete_exact_rebalancing` 实调用恰五点（delete.rs:295、update.rs:208/551、upsert.rs:926、table_manager.rs:2166；index_manager.rs:611 为机制内部委托，非调用点）；update.rs PK 通道残留非重平衡 `delete_exact` 清零；其余 `.delete_exact(` 全部位于排除清单并逐一核对接收者——二级通道（update.rs:622/627、upsert.rs:796/804/947、delete.rs:309、table_manager.rs:2173，接收者均为 `sindex`/`sindex.index`）、恢复重放（transaction/manager.rs:497-508）、机制本体（index_manager.rs:574 非 exact 委托 + :1058-1386 单元测试）。
+5. **验证沿用（来源：Act Response，`42e0296`）**：First test RED（panic 于目标断言本体，形态与本轮静态读码预测一致）→ GREEN（1 passed）；IPO 两文件 6 passed + stack_overflow 1 passed；lib 612/0/1；定向集四目标 64/0——覆盖未失效（结论产生后被覆盖代码未变化，git 只读核对 42e0296 即 HEAD）、无重跑触发情形，全部沿用。Cycle 001 批次 B00–B17 沿用生效前提（定向集零翻转）成立，A-R8 成立；收尾验证分级维持默认档（受影响回归集）不升全量，理由（单调用点替换、D12 机制已被 Cycle 001 全量覆盖）经本轮核对成立。
+6. **非阻塞 Minor（fmt 既有漂移，定向审计）**：`cargo fmt --check` 独立复核证实——update.rs 漂移 hunk 恰四处（:232/:399/:414/:535），与本次编辑区（546-553）无重叠；`tests/index_page_ownership_test.rs` 不在漂移清单（新增 42 行 fmt 干净）。维持 Cycle 001 Act Response 处置：仓库既有现状，按 Surgical Changes 不触碰。
+7. **非阻塞 Minor（注释精度，无动作）**：`update_row` 内 ：186-187 既有注释仍以「`delete_exact` 精确删本行条目」点名 exact 通道——本次切换后实调用为重平衡变体，文字未随改；其精确性描述（槽级精确删本行条目）对重平衡变体仍然成立，且该注释属既有文本、改动会触碰 Preserve 边界之外的无谓面。仅记录精度观察，不要求修复。
+
+**Evidence**
+
+- 独立读码：增量 diff `8063582..42e0296`（update.rs 一块 +4/-1、测试文件纯新增 +42、Cycle 文档 Act Response 区）；`update_row_at` 键位分支与门序上下文（update.rs:516-564）、exact 两路来源（:133-147、:156-189）、唯一/二级维护区（:576-631）、`reindex_pk_entry`（:197-227）；新用例全文与文件级夹具（tests/index_page_ownership_test.rs:108-123、:131-195、:262-338）；`git show bd87561` T15 切换 diff 对照；全仓 `delete_exact_rebalancing`/`.delete_exact(` grep 盘点及接收者逐一核对；`cargo fmt --check` 定向审计。
+- 沿用 Act Response（`42e0296`）验证结论，覆盖未失效、无重跑触发情形：First test RED（:332:5 目标断言）→ GREEN、IPO 全文件 6 passed + stack_overflow 1 passed、lib 612/0/1、定向集 64/0 零翻转。
+- 沿用父 Cycle Review（`8896286`）机制链与归因结论：D12 原语精确性/重平衡完整性/发布序四项重点核对、全量批次 B00–B17 1953/0/1、对账 0/0/0。
+
+**Follow-up Decision**
+
+`accepted`：A-R7（键位 NULL exact 臂经真实 SQL 入口的欠载合并释放成立，RED→GREEN 闭合、IPO 全文件与 stack_overflow 全绿、五调用点切换完整经独立盘点证实）、A-R8（定向集 + lib 零翻转，Cycle 001 已过批次沿用生效）、A-R9（候选 4 处置材料就绪）全部满足；无阻塞 finding，无 Acceptance gap。Act 无实质偏差（用例名取建议名、插入位置与断言形态逐字符合 First test 形态）；两条非阻塞 Minor（fmt 既有漂移、:186-187 注释精度）不构成修复目标。**Iteration 005 完成（Iteration Map 已尽），change 具备收尾条件——最终收尾由 `docs-maintainer` 按用户指令执行，本 Review 不收尾、不动主仓库、不调用其他技能。**
+
+Recorder 处置清单（终态；全部只交接、不登记，登记与关闭由 `experience-recorder` 按用户指令处理）：
+
+1. **Issue 候选 1（本缺陷：Iteration 001 T15 将 PK 通道切换 `delete_exact` 丢失 PK 树重平衡）**——已由 Cycle 001 T14-R1 修复并经全量回归闭合，待登记后关闭；登记材料指向 Cycle 001 Review、design D12 与父 Cycle 归因实测。
+2. **Issue 候选 2（B06 `explicit_tx_test:615` 偶发首跑失败、复核通过）**——待独立分诊（现场信息见 Cycle 000 Act Response；本 Cycle 未涉及）。
+3. **Issue 候选 3（Iteration 000 碰撞定位候选）**——T15 已修复，待登记后关闭（Iteration 000 Review 已注明；本 Cycle 未涉及）。
+4. **Issue 候选 4（`update.rs` 键位 NULL exact 臂保持非重平衡 `delete_exact`）**——**已由本 Cycle T14-R3 修复**（`delete_exact_rebalancing` 切换 + IPO 用例 `update_pk_null_exact_arm_releases_the_merged_page` RED→GREEN），待登记后关闭；登记材料指向本 Cycle（002-rework.md）、提交 `42e0296` 的 diff、父 Cycle Review Findings 3 归因与本 Review 核对③。
+
+**Iteration Plan Update**
+
+None（accepted，Iteration Plan 不变。）
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None（Iteration 005 为 Map 最后一个 Iteration，随本 Cycle accepted 即完成；无后继 Iteration。change 具备收尾条件。）
