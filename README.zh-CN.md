@@ -191,7 +191,7 @@ rtsql [OPTIONS] [DB] [SQL] [COMMAND]
 | `rtsql <db>` | 进入交互会话，从标准输入读语句 |
 | `rtsql new <target>` | 创建空的裸名数据库或路径数据库 |
 | `rtsql list` | 列出集中存储目录中的数据库 |
-| `rtsql schema <db>` | 输出用户表 DDL（列类型渲染标准长名：`INTEGER`、`TEXT`、`FLOAT`、`BOOLEAN`、`DATE`、`TIMESTAMP`） |
+| `rtsql schema <db>` | 输出用户表 DDL（列类型渲染标准长名：`INTEGER`、`TEXT`、`FLOAT`、`BOOLEAN`、`DATE`、`TIMESTAMP`、`DECIMAL`、`BLOB`） |
 | `rtsql dump <db>` | 将 DDL 和数据导出为 SQL 文本（同样的类型名渲染；`dump` → `restore` 往返可重建 schema 与数据） |
 | `rtsql restore <db> <file>` | 将 dump 恢复到空数据库；`-` 表示 stdin |
 | `rtsql import <db> <table> <file\|-> --csv` | 按表头列名导入 CSV，或按表头自动建表；`-` 表示 stdin；接受 `:memory:` 目标 |
@@ -324,7 +324,7 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 - **常量查询：** 支持 `SELECT 1 + 1` 等无 `FROM` 表达式。
 - **事务：** 显式库 API 事务，以及 CLI `BEGIN` / `COMMIT` / `ROLLBACK` 会话。
 - **MVCC：** 默认 Repeatable Read，也可通过 `Database::open_with_isolation` 选择 Read Committed。
-- **存储：** 持久化 schema、B-Tree 主键索引、带帧校验和的 WAL、checkpoint、崩溃恢复和页复用。单列非唯一 `CREATE INDEX` 接受 INTEGER 和字符串声明（TEXT、VARCHAR、CHAR、CLOB）。它自动服务等值谓词，其结果集与全表扫描严格一致——同行集、不重复、不漏行——任意表规模成立，重启与崩溃恢复两态一致。字符串在完整键编码放得进 32 字节时走索引。更长的字符串整值写入，等值查询扫描该完整字面量；即使该行因为其他列进入溢出页，这条回落也不变。不截断，不给列加长度上限。NULL 不入索引。重复字符串允许。PRIMARY KEY 与 UNIQUE 仍只接受整数。INT 与字符串列可以建多列非唯一索引，键仍是 32 字节。新建的单列 INT 索引按有符号数值序服务范围。升级前的单列 INT 索引保持原字节，范围仍扫描，等值不变。可能漏掉非 NULL 行的范围结果还包含未入树且谓词成立的行，结果与全表扫描相同。
+- **存储：** 持久化 schema、B-Tree 主键索引、带帧校验和的 WAL、checkpoint、崩溃恢复和页复用。`CREATE INDEX` 可在全部可键控类型——`INTEGER`、`FLOAT`、`TEXT`、`BOOLEAN`、`DATE`、`TIMESTAMP`、`DECIMAL`、`BLOB`——上建非唯一二级索引，单列或多列组合，并回填存量行。索引列上的等值谓词命中的行集与「存储值逐值比对」严格一致——引擎按存储值核验候选行——且与全表扫描严格一致：同行集、不重复、不漏行，任意表规模成立，重启与崩溃恢复两态一致。键为 32 字节且无值长度上限：超过键宽的值完整入树，不截断，不给列加长度上限。键列全为 `INTEGER` 的索引还按有符号数值序服务范围谓词，范围结果还包含未入树且谓词成立的行，与全表扫描相同。含非 `INTEGER` 键列的索引使用哈希派生键，只做等值——范围谓词回退为带同一过滤条件的扫描，结果相同（`EXPLAIN` 中读索引显示 `IndexScan`/`IndexScanAll`，回退显示 `DataScan`）。本版本之前建的单列 `INTEGER` 索引保持原字节：等值不变，范围仍扫描。
 - **长值存储：** 超过单页内联容量（约 4KB）的行值自动经溢出页链存取，无人为长度上限。溢出对 SQL 层透明：`INSERT`/`UPDATE`/`SELECT`、`dump`/`restore`/`import`、崩溃恢复、GC 与 `DROP TABLE`/`TRUNCATE` 释放、加密库、`:memory:` 与只读会话同等可用（此前超过页容量的行以 `No enough space in page` 失败，该失败形态已终止）。
 - **运行形态：** 共享锁上的只读会话（多个并发读者、零写入），以及全程驻留内存的 `:memory:` 数据库。
 
@@ -335,11 +335,11 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 `CREATE TABLE` 接受的每一条约束要么被执行面强制，要么在计划期点名拒绝——声明的约束绝不会被静默忽略。
 
 - **NOT NULL** 在 `INSERT` 与 `UPDATE` 强制。违反的写入以 `NOT NULL constraint violation: column '<列名>'` 失败，零副作用。
-- **UNIQUE** 对 `INT` 列强制（主键列除外），经专属内部唯一索引实现；重复值以 `Duplicate key` 拒绝，`NULL` 豁免，且重启与崩溃恢复后强制保持。声明在主键列上的 `UNIQUE` 由主键既有唯一性消费，不建第二索引。
-- **PRIMARY KEY** 必须声明在 `INTEGER` 列上——这是引擎强制的唯一形态。显式非整数 `PRIMARY KEY` 计划期点名拒绝；未声明主键的表沿用首列隐式主键既有语义，零变化。
+- **UNIQUE** 对全部可键控类型——`INTEGER`、`FLOAT`、`TEXT`、`BOOLEAN`、`DATE`、`TIMESTAMP`、`DECIMAL`、`BLOB`——强制，单列与组合（多列）声明皆可，经专属内部唯一索引实现；重复值以 `Duplicate key` 拒绝，`NULL` 豁免（任一约束列为 `NULL` 的行不携带键），且重启与崩溃恢复后强制保持。声明在主键列上的 `UNIQUE` 由主键既有唯一性消费，不建第二索引。一处边界：未声明显式 `PRIMARY KEY` 的表以首列为隐式键，声明在该首列上的 `UNIQUE` 随隐式键走——首列为 `INTEGER` 时强制，其余类型接受声明但不强制（`schema` 与 `dump` 照常渲染该声明）；需要首列上的非整数强制键时，请显式声明 `PRIMARY KEY`。`NaN` 永远不能作为键值：库 API 会点名拒绝 `NaN` 键值（`invalid key value ...: NaN is not a valid key value`）且零副作用，CLI 无法构造出 `NaN`（`CAST('NaN' AS FLOAT)` 求值为 `NULL`）。
+- **PRIMARY KEY** 可声明在全部可键控类型——`INTEGER`、`FLOAT`、`TEXT`、`BOOLEAN`、`DATE`、`TIMESTAMP`、`DECIMAL`、`BLOB`——上，且每一种都被强制：重复值以 `Duplicate key` 拒绝，主键等值查询走主键索引（`EXPLAIN` 显示 `IndexScan`；非 `INTEGER` 类型的键字节为 32 字节哈希派生键，因此这类主键上的范围谓词不走索引有序访问，改为带过滤条件的扫描）。未声明主键的表沿用首列隐式主键既有语义：`INTEGER` 首列的重复首列值按主键唯一性拒绝，`FLOAT`、`TEXT` 或 `NULL` 首列允许重复。
 - **CHECK** 在列级或表级声明（可用 `CONSTRAINT <名>` 命名），在 `INSERT`、`UPSERT`、`UPDATE`、`INSERT ... SELECT` 与 `ALTER TABLE ADD COLUMN`（校验存量行）上强制。违反以 `CHECK constraint '<名>' violated for table '<表>': <列> = <值>` 失败，零副作用；`UNKNOWN` 视为满足。定义随目录持久化，重启与崩溃恢复后仍在，由 `rtsql schema` 与 `rtsql dump` 渲染，`rtsql restore` 重建后生效。子查询、`NOW`、占位符与引用其他表列在计划期点名拒绝。
-- **计划期点名拒绝（表不创建）：** `FOREIGN KEY`、方言特定列选项、显式非 `INTEGER` `PRIMARY KEY`、非 `INT` 列的 `UNIQUE`、组合（多列）`UNIQUE`。
-- **存量兼容：** 旧库与旧 dump 的支持范围按**系统表目录行的布局代际**划分（`G1` 最旧：`__tables` 行止于数据链尾指针；`G3` 当前：行上还带唯一根段、二级索引段与表类型字节），**不按文件格式版本划分**——版本号是产品格式契约，唯一版本 `v1`，只声明产品写出的布局。范围内：旧库可打开、可查询、可写入、可通过完整性扫描、打开时可重建、可导出 dump；带未决写入日志的旧库能恢复出已提交行；旧 dump 可恢复到新库且行数据等价，恢复出的库使用当前格式、可继续写入、可再次导出。写入有一处可见后果：**被写到的**表的目录行被重写为当前布局，未被写到的表保持各自原有代际。旧版本创建的、含非 `INT` `UNIQUE` 列的数据库可正常打开（这些列不被强制），且当前导出不渲染 `UNIQUE`，因此 `dump` → `restore` 可以往返；以非整数 `PRIMARY KEY` 声明的存量表同样可正常打开、读取与 dump，且 dump DDL 不渲染 `PRIMARY KEY`（`dump` → `restore` 往返可达）。范围外：输入被明确拒绝并定位到语句——非整数 `PRIMARY KEY`（`NON-INTEGER PRIMARY KEY`）、非 `INT` 列的 `UNIQUE`（`UNIQUE (INT columns only)`——表本身按上述计划期规则拒绝）、`NOT NULL` 列含 `NULL`（`NOT NULL constraint violation: column '<列名>'`）三类都以退出码 3 结束 restore，点名拒绝原因并给出失败语句序号；旧版本生成的、内嵌非整数 `... PRIMARY KEY` DDL 的 dump 因前者失败（该声明从未被强制），在 `NOT NULL` 强制落地前写入的、「NOT NULL 列含 NULL」的存量行因后者失败。迁移路径：去掉 dump 中的 `PRIMARY KEY` 声明后重新 restore；去掉 `UNIQUE` 声明后重新 restore，或把被约束列改为整数类型**并同步转换该列的行值**后重新 restore；回填该行的 `NULL` 后重新 restore，或删除该行后重新 restore。格式版本高于当前支持版本的文件被拒绝（`NewerFileVersion`，退出码 1），不含文件头的文件被拒绝（`NotADatabase`，退出码 1）——产品不做旧格式嗅探，也不做猜测性迁移。
+- **计划期点名拒绝（表不创建）：** `FOREIGN KEY`、方言特定列选项。非 `INTEGER` 主键、全部可键控类型上的 `UNIQUE` 与组合 `UNIQUE` 均已放开并强制（见上）。
+- **存量兼容：** 旧库与旧 dump 的支持范围按**系统表目录行的布局代际**划分（`G1` 最旧：`__tables` 行止于数据链尾指针；`G3` 当前：行上还带唯一根段、二级索引段与表类型字节），**不按文件格式版本划分**——版本号是产品格式契约，唯一版本 `v1`，只声明产品写出的布局。范围内：旧库可打开、可查询、可写入、可通过完整性扫描、打开时可重建、可导出 dump；带未决写入日志的旧库能恢复出已提交行；旧 dump 可恢复到新库且行数据等价，恢复出的库使用当前格式、可继续写入、可再次导出。写入有一处可见后果：**被写到的**表的目录行被重写为当前布局，未被写到的表保持各自原有代际。声明了非整数 `PRIMARY KEY`、非 `INT` 列 `UNIQUE` 或组合 `UNIQUE` 的旧 dump 原样恢复进当前格式：声明落入 catalog，`dump` / `schema` 照常渲染，并在恢复出的库中强制。范围外：输入被明确拒绝并定位到语句——`NOT NULL` 列含 `NULL`（`NOT NULL constraint violation: column '<列名>'`）以退出码 3 结束 restore，点名拒绝原因并给出失败语句序号；在 `NOT NULL` 强制落地前写入的、「NOT NULL 列含 NULL」的存量行因该原因失败。迁移路径：回填该行的 `NULL` 后重新 restore，或删除该行后重新 restore。格式版本高于当前支持版本的文件被拒绝（`NewerFileVersion`，退出码 1），不含文件头的文件被拒绝（`NotADatabase`，退出码 1）——产品不做旧格式嗅探，也不做猜测性迁移。
 
 ### 写面
 
@@ -352,7 +352,7 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 - **全表 `UPDATE`/`DELETE`：** 省略 `WHERE` 时语句作用于全部行。行级语义逐行生效——写入类型门、`NOT NULL`、键列类型门、碰撞预检、rekey 与唯一/次级索引维护——语句中途失败回滚该语句已写入的全部行（隐式事务语义；`BEGIN` 内可用并可随事务 `ROLLBACK`）。`affected_rows` 为实际行数。`TRUNCATE TABLE` 仍是更快的物理释放替代。
 - **`ON CONFLICT DO NOTHING`：** 冲突行被跳过，不计入受影响行数。
 - **`ON CONFLICT (col) DO UPDATE SET ...`：** 冲突行原位更新。右值接受字面量、`DEFAULT`、`excluded.<列名>`（待插行值）或裸列名（冲突行旧值），可一次赋值多列。仅被赋值列发生变化。
-- **冲突目标：** 省略目标时仲裁主键与全部唯一索引（先主键，再按声明序的唯一列）。显式目标必须是承载唯一性的单列——`INT` 主键列或 `UNIQUE` 列。
+- **冲突目标：** 省略目标时仲裁主键与全部唯一约束（先主键，再按声明序的唯一约束——组合约束包含在内）。显式目标必须是承载唯一性的单列——任意可键控类型的主键列或单列 `UNIQUE` 列；组合 `UNIQUE` 的成员列不能单独作目标。
 - **`REPLACE INTO`：** 删除全部冲突行后插入新行；每个插入行计一个受影响行。
 - **计划期点名拒绝（CLI exit 3）：** 组合与非唯一冲突目标，报 `ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint`；`ON CONFLICT ON CONSTRAINT`；`DO UPDATE WHERE`；MySQL 的 `ON DUPLICATE KEY UPDATE`；`REPLACE INTO` 与 `ON CONFLICT` 子句并存；赋值右值除字面量、`DEFAULT`、`excluded.<列名>` 与列引用之外的一切形态（含算术与函数表达式）。`INSERT OR ...` 方言在本引擎 SQL 方言下不可达。
 - 三个动作都维护主键与唯一索引条目，结果在重启与崩溃恢复后保持。
@@ -374,6 +374,8 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 - `Database::open_readonly_with_lock_wait(path, key, lock_wait)`：同一预算的只读打开。
 - `Database::execute_sql(sql)`：执行 SQL。
 - `Database::execute_in_tx(...)`：在显式库事务中执行。
+- `Database::dump_sql()`：将数据库导出为 SQL 文本，与 `rtsql dump` 输出逐字节一致（含断链告警）。
+- `Database::restore_sql(sql)`：按 CLI `restore` 语义将 dump 文本恢复进空库；CLI 的 `dump` / `restore` / `schema` 复用同一实现。
 - `Database::checkpoint()`：刷写 checkpoint。
 - `Database::close()`：刷写、执行 checkpoint 并释放文件锁。
 
