@@ -2383,21 +2383,19 @@ impl PlanBuilder {
             column_indexes.push(column_index);
         }
 
-        // 声明类型门：INT 与字符串列。缺类型与其余类型点名拒绝。
+        // MS66（R6）：类型门放开到全部可键控列类型——ColumnVariant 全集
+        // （Int、String、Float、Bool、Date、Timestamp、DECIMAL、BLOB）都有
+        // 派生形态，普通二级索引列无键位门（NaN 值派生 None 不入树、不报
+        // 错）。缺登记类型仍点名拒绝（直呼构造的防御臂）。
         use crate::storage::page_format::ColumnType as SchemaColumnType;
         let declared = self.table_column_types.get(&table_name);
         for (column_name, column_index) in column_names.iter().zip(column_indexes.iter()) {
             let supported = declared
                 .and_then(|types| types.get(*column_index))
-                .is_some_and(|column_type| {
-                    matches!(
-                        column_type,
-                        SchemaColumnType::Int | SchemaColumnType::String(_)
-                    )
-                });
+                .is_some();
             if !supported {
                 return Err(PlanError::UnsupportedStatement(format!(
-                    "INDEX ON UNSUPPORTED COLUMN '{}' (only INT and string columns)",
+                    "INDEX ON UNSUPPORTED COLUMN '{}' (column type is not registered)",
                     column_name
                 )));
             }
@@ -2433,15 +2431,11 @@ impl PlanBuilder {
             )));
         }
 
-        let generation = if column_indexes.len() == 1
-            && declared
-                .and_then(|types| types.get(column_indexes[0]))
-                .is_some_and(|column_type| matches!(column_type, SchemaColumnType::String(_)))
-        {
-            0
-        } else {
-            1
-        };
+        // MS66（D5）：世代按键列类型集合赋值——全部键列 Int 走世代 1 有序
+        // 编码（键字节与既有编码逐字节一致，>4 列拒绝保持在上面的 all_int
+        // 门）；任一非 INT 键列走世代 2 哈希派生（无容量上限）。CREATE INDEX
+        // 不再产出世代 0；混型组合不加列数门（哈希形态无容量上限）。
+        let generation = if all_int { 1 } else { 2 };
 
         Ok(PhysicalPlan::CreateIndex(CreateIndexNode {
             index_name,

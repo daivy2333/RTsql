@@ -671,6 +671,9 @@ impl Value {
     /// 世代 0 只接受恰好一列，字节与 [`Self::secondary_index_key`] 相同。
     /// 世代 1 按列序拼接：整数是首字节异或 `0x80` 的大端 8 字节，字符串是
     /// 现有转义且不含键级填零。总长超过 32 字节、NULL、列数不配对或不支持的类型返回 `None`。
+    /// MS66 Iter003：世代 2 转发哈希派生形态（D1/D2，含非 INT 键列与超容量
+    /// 值共用；NULL 与 NaN 分量经 [`Self::derive_hashed_index_key`] 返回
+    /// `None`），与 [`Self::derive_index_key`] 的含非 INT 分支同型。
     pub fn derive_secondary_index_key(
         columns: &[crate::storage::page_format::ColumnType],
         values: &[Value],
@@ -681,6 +684,9 @@ impl Value {
                 return None;
             }
             return values[0].secondary_index_key(&columns[0]);
+        }
+        if generation == 2 {
+            return Self::derive_hashed_index_key(columns, values);
         }
         if generation != 1 || columns.len() != values.len() || columns.is_empty() {
             return None;

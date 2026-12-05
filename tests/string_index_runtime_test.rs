@@ -62,13 +62,6 @@ fn assert_named_index(plan: &str, index: &str) {
     );
 }
 
-fn assert_data_scan(plan: &str) {
-    assert!(
-        plan.contains("DataScan") && !plan.contains("IndexScanAll"),
-        "plan must scan without IndexScanAll, got: {plan}"
-    );
-}
-
 async fn assert_clean(db: &Database) {
     let report = check_integrity(&db.buffer_pool, &db.table_manager)
         .await
@@ -861,7 +854,9 @@ async fn default_and_overflow_row_hits_string_index() {
     assert_eq!(long[2], Value::String("short".into()));
 
     let long_sql = format!("SELECT id, name, body FROM t WHERE name = '{zs}'");
-    assert_data_scan(&explain(&db, &long_sql).await);
+    // MS66 Iter003（T10/T11 翻转）：世代 2 哈希派生无容量上限，超长等值
+    // 走索引命中且不截断。
+    assert_named_index(&explain(&db, &long_sql).await, "idx_name");
     let long_rows = query(&db, &long_sql).await;
     assert_eq!(long_rows.len(), 1);
     assert_eq!(long_rows[0][0], Value::Int(3));

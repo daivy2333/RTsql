@@ -238,6 +238,21 @@ pub struct IndexScanAllNode {
     /// 全扫语义（构造路径逐字节不变）；`Some` 时执行器消费该登记树
     /// （pipeline 按 `TableMeta.secondary_indexes` 名称解析）。
     pub index_name: Option<String>,
+    /// MS66 Iter003（D4）：二级索引等值核验输入——索引键列在基表行中的
+    /// 位置与计划期探针值（顺序与索引键列一致）。`None` = PK 树既有构造
+    /// 路径的旧形态（不核验，行为不变）。
+    pub secondary_probe: Option<SecondaryEqualityProbe>,
+}
+
+/// MS66 Iter003（D4）：二级索引等值核验的探针——键只定位候选，行值比对
+/// 裁决相等（复用 `key_columns_match`）。核验对世代统一执行，哈希派生键
+/// 下同键可有多行，按值过滤后无碰撞误增行。
+#[derive(Debug, Clone)]
+pub struct SecondaryEqualityProbe {
+    /// 索引键列在基表全宽行中的位置，顺序与索引定义一致。
+    pub column_positions: Vec<usize>,
+    /// 计划期提取的键列探针值，顺序与 `column_positions` 一致。
+    pub probe_values: Vec<Value>,
 }
 
 /// 二级索引范围扫描。

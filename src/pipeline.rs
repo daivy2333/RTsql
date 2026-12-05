@@ -3336,6 +3336,10 @@ pub(crate) fn create_executor_from_plan<'a>(
                         })?;
                     executor = executor.with_index_manager(index);
                 }
+                // MS66 Iter003（D4）：二级索引等值核验探针随计划臂注入；
+                // `None`（PK 树既有构造路径）保持不核验行为。
+                let probe = node.secondary_probe;
+                executor = executor.with_secondary_probe(probe);
                 Ok(Box::new(executor.with_projection(node.projection)) as Box<dyn Executor + Send>)
             }
 

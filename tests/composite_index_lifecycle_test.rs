@@ -206,22 +206,20 @@ async fn composite_backfill_matches_live_rows() {
         .iter()
         .find(|index| index.name == "idx_age_name")
         .expect("idx_age_name");
-    assert_eq!(index.generation, 1);
+    // MS66 Iter003（T10 翻转）：含非 INT 键列的组合按世代 2（哈希派生）登记。
+    assert_eq!(index.generation, 2);
     assert_eq!(index.column_index, age_index);
     assert_eq!(index.extra_column_indexes, vec![name_index]);
 
     let ordinals = [age_index, name_index];
     let mut expected = Vec::new();
     for row in &rows {
-        match stored_derived(&meta.columns, row, &ordinals, 1) {
+        match stored_derived(&meta.columns, row, &ordinals, 2) {
             Some(key) => expected.push(key),
             None => {
-                let name = &row[2];
                 assert!(
-                    matches!(row[1], Value::Null)
-                        || matches!(name, Value::Null)
-                        || matches!(name, Value::String(text) if text == &overlong),
-                    "only NULL and the overlong row stay out of the tree, got {row:?}"
+                    matches!(row[1], Value::Null) || matches!(&row[2], Value::Null),
+                    "only rows with a NULL index component stay out of the tree, got {row:?}"
                 );
             }
         }
@@ -229,18 +227,17 @@ async fn composite_backfill_matches_live_rows() {
     expected.sort();
     assert_eq!(
         expected.len(),
-        3,
-        "duplicate pair and the short row enter the tree"
+        4,
+        "duplicate pair, the short row and the overlong row enter the tree; only NULL components stay out"
     );
     assert_eq!(scanned_keys(&index.index).await, expected);
 
+    // MS66 Iter003（T11 翻转）：世代 2 不保序，前缀等值不走索引范围扫描，
+    // 回退扫描加过滤；行集不变。
     let age_plan = explain(&db, "SELECT id, age, name FROM t WHERE age = 10").await;
     assert!(
-        age_plan.contains("IndexRangeScan")
-            && age_plan.contains("index=idx_age_name")
-            && age_plan.contains("omitted=scan")
-            && !age_plan.contains("IndexScanAll"),
-        "a prefix equality on (age, name) is an IndexRangeScan with omitted=scan: {age_plan}"
+        !age_plan.contains("IndexRangeScan") && !age_plan.contains("IndexScanAll"),
+        "a prefix predicate on a generation-2 index stays a scan: {age_plan}"
     );
     assert_eq!(
         select_rows(
@@ -320,7 +317,9 @@ async fn new_single_column_int_index_uses_ordered_key() {
     let name = observed_index(&db, "t", "idx_name").await;
     let meta = db.get_table("t").await.expect("t");
     let (name_index, name_type) = column_at(&meta.columns, "name");
-    assert_eq!(name.generation, 0);
+    // MS66 Iter003（T10 翻转）：CREATE INDEX 不再产出世代 0——单列字符串
+    // 索引按世代 2（哈希派生）登记，条目为哈希键而非旧转义键。
+    assert_eq!(name.generation, 2);
     assert_eq!(name.column_index, name_index);
     assert!(name.extra_column_indexes.is_empty());
     let legacy_string = Value::String("a".into())
@@ -330,10 +329,14 @@ async fn new_single_column_int_index_uses_ordered_key() {
         &meta.columns,
         &[Value::Int(1), Value::Int(-7), Value::String("a".into())],
         &[name_index],
-        0,
+        2,
     )
-    .expect("generation 0 string key");
-    assert_eq!(legacy_string, derived);
+    .expect("generation 2 hashed key");
+    assert_ne!(
+        *derived.full_data(),
+        *legacy_string.full_data(),
+        "hashed keys must not reuse the legacy escape encoding"
+    );
     assert!(scanned_keys(&name.index)
         .await
         .contains(derived.full_data()));
@@ -369,14 +372,14 @@ async fn composite_update_keeps_the_other_duplicate() {
         &meta.columns,
         &[Value::Int(0), Value::Int(10), Value::String("dup".into())],
         &ordinals,
-        1,
+        2,
     )
     .expect("old key");
     let new_key = derived_key(
         &meta.columns,
         &[Value::Int(0), Value::Int(11), Value::String("dup".into())],
         &ordinals,
-        1,
+        2,
     )
     .expect("new key");
     let index = observed_index(&db, "t", "idx_age_name").await;
@@ -395,9 +398,9 @@ async fn composite_update_keeps_the_other_duplicate() {
         &meta.columns,
         &[Value::Int(0), Value::Int(10), Value::String("up".into())],
         &ordinals,
-        1,
+        2,
     )
-    .expect("key appears when NULL becomes a short string");
+    .expect("key appears when NULL becomes a value");
     assert_eq!(ids_for(&db, "t", &index.index, &appeared).await, vec![3]);
     assert_eq!(
         select_rows(&db, "SELECT id, age, name FROM t ORDER BY id").await,
@@ -430,7 +433,7 @@ async fn composite_rollback_removes_uncommitted_entry() {
         &meta.columns,
         &[Value::Int(0), Value::Int(10), Value::String("dup".into())],
         &[age_index, name_index],
-        1,
+        2,
     )
     .expect("shared key");
     assert_eq!(ids_for(&db, "t", &index.index, &key).await, vec![1]);
@@ -492,18 +495,23 @@ async fn composite_recovery_matches_live_rows() {
     let (age_index, _) = column_at(&meta.columns, "age");
     let (name_index, _) = column_at(&meta.columns, "name");
     let index = observed_index(&db, "t", "idx_age_name").await;
-    assert_eq!(index.generation, 1);
+    // MS66 Iter003（T10 翻转）：含非 INT 键列的组合按世代 2 登记。
+    assert_eq!(index.generation, 2);
     assert_eq!(index.column_index, age_index);
     assert_eq!(index.extra_column_indexes, vec![name_index]);
     let ordinals = [age_index, name_index];
     let mut expected = Vec::new();
     for row in &rows {
-        if let Some(key) = stored_derived(&meta.columns, row, &ordinals, 1) {
+        if let Some(key) = stored_derived(&meta.columns, row, &ordinals, 2) {
             expected.push(key);
         }
     }
     expected.sort();
-    assert_eq!(expected.len(), 3);
+    assert_eq!(
+        expected.len(),
+        4,
+        "only the rows with a NULL index component stay out of the tree"
+    );
     assert_eq!(scanned_keys(&index.index).await, expected);
 }
 
@@ -535,7 +543,8 @@ async fn drop_column_sees_every_index_column() {
     let before = observed_index(&db, "t", "idx_age_name").await;
     let (age_before, _) = column_at(&meta.columns, "age");
     let (name_before, _) = column_at(&meta.columns, "name");
-    assert_eq!(before.generation, 1);
+    // MS66 Iter003（T10 翻转）：含非 INT 键列的组合按世代 2 登记。
+    assert_eq!(before.generation, 2);
     assert_eq!(before.column_index, age_before);
     assert_eq!(before.extra_column_indexes, vec![name_before]);
 
@@ -559,14 +568,14 @@ async fn drop_column_sees_every_index_column() {
     assert_eq!(age_after, age_before - 1);
     assert_eq!(name_after, name_before - 1);
     let after = observed_index(&db, "t", "idx_age_name").await;
-    assert_eq!(after.generation, 1);
+    assert_eq!(after.generation, 2);
     assert_eq!(after.column_index, age_after);
     assert_eq!(after.extra_column_indexes, vec![name_after]);
     let key = derived_key(
         &meta.columns,
         &[Value::Int(1), Value::Int(10), Value::String("dup".into())],
         &[age_after, name_after],
-        1,
+        2,
     )
     .expect("key after narrowing");
     assert_eq!(ids_for(&db, "t", &after.index, &key).await, vec![1, 2]);
@@ -637,7 +646,9 @@ async fn create_index_rejects_duplicate_column_and_five_ints() {
     exec(&db, "CREATE INDEX idx_mix ON t(a, s1, s2, s3, s4)").await;
     let meta = db.get_table("t").await.expect("t");
     let mix = observed_index(&db, "t", "idx_mix").await;
-    assert_eq!(mix.generation, 1);
+    // MS66 Iter003（T10 翻转）：混型组合按世代 2（哈希派生）登记，无容量
+    // 上限——只有 NULL 分量行不入树。
+    assert_eq!(mix.generation, 2);
     assert_eq!(mix.extra_column_indexes.len(), 4);
     let mut ordinals = vec![mix.column_index];
     ordinals.extend(mix.extra_column_indexes.iter().copied());
@@ -648,11 +659,15 @@ async fn create_index_rejects_duplicate_column_and_five_ints() {
     .await;
     let mut expected = Vec::new();
     for row in &rows {
-        if let Some(key) = stored_derived(&meta.columns, row, &ordinals, 1) {
+        if let Some(key) = stored_derived(&meta.columns, row, &ordinals, 2) {
             expected.push(key);
         }
     }
     expected.sort();
-    assert_eq!(expected.len(), 1, "only the short five-column row fits");
+    assert_eq!(
+        expected.len(),
+        2,
+        "the NULL-component row stays out; hashed keys carry the rest"
+    );
     assert_eq!(scanned_keys(&mix.index).await, expected);
 }

@@ -149,12 +149,6 @@ async fn stored_id_name(db: &Database, value: &str) -> Vec<Vec<Value>> {
     rows
 }
 
-fn unsupported_column_message(column: &str) -> String {
-    format!(
-        "Plan error: Unsupported statement type: INDEX ON UNSUPPORTED COLUMN '{column}' (only INT and string columns)"
-    )
-}
-
 fn run_cli(home: &Path, name: &str, sql: &str) -> (i32, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_rtsql"))
         .args([name, sql, "--format", "json"])
@@ -375,7 +369,8 @@ async fn string_index_projection_aggregate_default_and_derived() {
     assert_named_index(&explain(&db, derived_sql).await, "idx_name");
 }
 
-/// 共享前缀、尾部零字节、30 字节索引和 31 字节扫描，以及跨过容量边界的更新。
+/// 共享前缀、尾部零字节、30 字节索引和超长等值（MS66 Iter003 起走索引），
+/// 以及跨过容量边界的更新。
 #[tokio::test]
 async fn string_index_prefix_nul_capacity_and_cross_boundary_update() {
     let (db, _dir) = open_db().await;
@@ -425,7 +420,9 @@ async fn string_index_prefix_nul_capacity_and_cross_boundary_update() {
             1,
             "{value:?} must not mix with the other long string"
         );
-        assert_data_scan(&explain(&db, &sql).await);
+        // MS66 Iter003（T10/T11 翻转）：世代 2 哈希派生无容量上限，超长
+        // 等值走索引命中且不截断。
+        assert_named_index(&explain(&db, &sql).await, "idx_name");
     }
 
     exec(
@@ -445,20 +442,10 @@ async fn string_index_prefix_nul_capacity_and_cross_boundary_update() {
     assert_named_index(
         &explain(
             &db,
-            &format!("SELECT id, name FROM t WHERE name = {}", sql_quote(&inside)),
+            &format!("SELECT id, name FROM t WHERE name = {}", sql_quote(&outside_b)),
         )
         .await,
         "idx_name",
-    );
-    assert_data_scan(
-        &explain(
-            &db,
-            &format!(
-                "SELECT id, name FROM t WHERE name = {}",
-                sql_quote(&outside_b)
-            ),
-        )
-        .await,
     );
 
     exec(&db, &format!("UPDATE t SET name = '{inside}' WHERE id = 4")).await;
@@ -474,20 +461,10 @@ async fn string_index_prefix_nul_capacity_and_cross_boundary_update() {
     assert_named_index(
         &explain(
             &db,
-            &format!("SELECT id, name FROM t WHERE name = {}", sql_quote(&inside)),
+            &format!("SELECT id, name FROM t WHERE name = {}", sql_quote(&outside_c)),
         )
         .await,
         "idx_name",
-    );
-    assert_data_scan(
-        &explain(
-            &db,
-            &format!(
-                "SELECT id, name FROM t WHERE name = {}",
-                sql_quote(&outside_c)
-            ),
-        )
-        .await,
     );
 }
 
@@ -593,11 +570,11 @@ async fn string_index_unrouted_predicates_stay_scan() {
         assert_same_outcome(saved, &outcome(&db, sql).await, sql);
         let plan = explain_outcome(&db, sql).await;
         match (saved_plan, &plan) {
+            // MS66 Iter003（T10/T11 翻转）：单列字符串索引按世代 2（哈希派生）
+            // 登记，不保序——范围谓词不走索引范围扫描，回退扫描加过滤。
             (Ok(_), Ok(text)) if sql.contains("name > 'a'") => assert!(
-                text.contains("IndexRangeScan")
-                    && text.contains("index=idx_name")
-                    && text.contains("omitted=scan"),
-                "name > 'a' must range-scan idx_name and rescan omitted keys, got: {text}"
+                !text.contains("IndexRangeScan") && !text.contains("IndexScanAll"),
+                "name > 'a' on a generation-2 index must stay a scan, got: {text}"
             ),
             (Ok(_), Ok(text)) => assert!(
                 !text.contains("IndexScanAll") && !text.contains("IndexRangeScan"),
@@ -638,8 +615,9 @@ async fn string_index_unrouted_predicates_stay_scan() {
     }
 }
 
-/// BOOLEAN、FLOAT、UNIQUE 和重名被拒绝。整数与字符串组成的索引可以建立。
-/// 只读与显式事务拒绝后仍能建索引。整数等值仍走索引。
+/// MS66 Iter003（T10 翻转）：BOOLEAN 与 FLOAT 列放开——建索引成功并按世代 2
+/// 登记。UNIQUE 修饰与库级重名仍拒绝。只读与显式事务拒绝后仍能建索引。
+/// 整数等值仍走索引。
 #[tokio::test]
 async fn string_index_rejection_readonly_and_transaction() {
     let (db, _dir) = open_db().await;
@@ -653,14 +631,32 @@ async fn string_index_rejection_readonly_and_transaction() {
     exec(&db, "INSERT INTO t VALUES (3, 'a', 30, TRUE, 1.5)").await;
     let age_before = query(&db, "SELECT id, name, age FROM t WHERE age = 25").await;
 
-    for (sql, column) in [
-        ("CREATE INDEX idx_flag ON t(flag)", "flag"),
-        ("CREATE INDEX idx_score ON t(score)", "score"),
+    for (sql, index) in [
+        ("CREATE INDEX idx_flag ON t(flag)", "idx_flag"),
+        ("CREATE INDEX idx_score ON t(score)", "idx_score"),
     ] {
-        let error = db.execute_sql(sql).await.expect_err(sql);
-        assert_eq!(error.message, unsupported_column_message(column));
-        assert_eq!(error.sqlstate.as_deref(), Some("0A000"));
+        exec(&db, sql).await;
+        let meta = db.get_table("t").await.unwrap();
+        let registered = meta
+            .secondary_indexes
+            .iter()
+            .find(|entry| entry.name == index)
+            .unwrap_or_else(|| panic!("{index} must be registered"));
+        assert_eq!(
+            registered.generation, 2,
+            "{index} on a non-INT column must register as generation 2"
+        );
     }
+    assert_eq!(
+        query(&db, "SELECT id, name FROM t WHERE flag = TRUE").await.rows.len(),
+        2,
+        "boolean equality stays correct on the gen-2 index"
+    );
+    assert_eq!(
+        query(&db, "SELECT id, name FROM t WHERE score = 2.5").await.rows.len(),
+        1,
+        "float equality stays correct on the gen-2 index"
+    );
 
     exec(&db, "CREATE INDEX idx_age ON t(age)").await;
     assert_same_query(

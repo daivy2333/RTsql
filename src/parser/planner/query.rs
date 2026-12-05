@@ -19,7 +19,7 @@ use crate::executor::{
     BoundMark, ColumnExpression, ColumnRef, DataScanNode, DistinctNode, ExpressionRef, FilterNode,
     IndexColumnBound, IndexRangeScanNode, IndexScanAllNode, IndexScanNode, JoinCondition, JoinNode,
     JoinSide, OrderByColumn, OutputColumn, PhysicalPlan, ProjectionItem, ProjectionNode,
-    RangeSentinel, ScanNode, SetOpKind, SetOperationNode, SortNode, Value,
+    RangeSentinel, ScanNode, SecondaryEqualityProbe, SetOpKind, SetOperationNode, SortNode, Value,
 };
 use crate::parser::ast::*;
 use crate::parser::error::PlanError;
@@ -2432,13 +2432,24 @@ impl PlanBuilder {
                 // 二级索引等值仍是 `IndexScanAll`，前缀和范围是 `IndexRangeScan`。
                 // `columns` 恒为基表全列，输出形状由 `projection` 决定。
                 match route {
-                    SecondaryRoute::Equality { index_name, key } => {
+                    SecondaryRoute::Equality {
+                        index_name,
+                        key,
+                        probe_positions,
+                        probe_values,
+                    } => {
+                        // MS66 Iter003（D4）：等值探针随节点下交——执行器
+                        // `search_all` 后按 `key_columns_match` 回表核验。
                         PhysicalPlan::IndexScanAll(IndexScanAllNode {
                             table_name: table_name.clone(),
                             key,
                             columns: base_schema.clone().unwrap_or_default(),
                             projection: proj_or_empty.clone(),
                             index_name: Some(index_name),
+                            secondary_probe: Some(SecondaryEqualityProbe {
+                                column_positions: probe_positions,
+                                probe_values,
+                            }),
                         })
                     }
                     SecondaryRoute::Range {
@@ -4526,6 +4537,10 @@ enum SecondaryRoute {
     Equality {
         index_name: String,
         key: Key,
+        /// MS66 Iter003（D4）：索引键列在基表行中的位置与计划期探针值
+        /// （顺序与索引键列一致），经节点字段交执行器回表核验。
+        probe_positions: Vec<usize>,
+        probe_values: Vec<Value>,
     },
     Range {
         index_name: String,
@@ -4638,6 +4653,8 @@ fn explain_index(
             route: SecondaryRoute::Equality {
                 index_name: index.name.clone(),
                 key,
+                probe_positions: positions,
+                probe_values: prefix_values,
             },
         });
     }
@@ -4667,6 +4684,20 @@ fn merge_column(
     prefix_values: &[Value],
     raw: &ColumnAtoms,
 ) -> Option<MergedColumn> {
+    // MS66 Iter003（D4/R6）：纯单值等值列只做值/列类型配对检查，不经有序
+    // 编码——有序编码的 30 字节上限只约束范围哨兵臂，等值探针在世代 2 哈希
+    // 派生下无容量上限（超容量长字符串等值由此可路由命中）。世代 0/1 的
+    // 派生仍按各自容量拒绝（`derive_secondary_index_key` 返回 None → 不路由）。
+    // NULL 与类型不配对的探针维持不路由（回退扫描，行为与既有断言一致）。
+    if raw.lowers.is_empty() && raw.uppers.is_empty() {
+        if let [value] = raw.eqs.as_slice() {
+            let column = types.get(prefix_values.len())?;
+            if probe_value_matches_column(column, value) {
+                return Some(MergedColumn::Eq(value.clone()));
+            }
+            return None;
+        }
+    }
     let mut lowers = raw.lowers.clone();
     let mut uppers = raw.uppers.clone();
     for value in &raw.eqs {
@@ -4689,6 +4720,20 @@ fn merge_column(
         }
         (lower, upper) => Some(MergedColumn::Range { lower, upper }),
     }
+}
+
+/// MS66 Iter003：等值探针值与索引键列声明类型的严格配对——探针按列声明
+/// 类型派生哈希键，存储值经写路径类型门保证同型，只有同型配对的探针才能
+/// 派生出与树内条目一致的键。NULL 保持无键行语义（不路由）；SQL 字面量
+/// 现只产 Int/String/Float/Bool，其余组合回退扫描。
+fn probe_value_matches_column(column: &ColumnType, value: &Value) -> bool {
+    matches!(
+        (column, value),
+        (ColumnType::Int, Value::Int(_))
+            | (ColumnType::String(_), Value::String(_))
+            | (ColumnType::Float, Value::Float(_))
+            | (ColumnType::Bool, Value::Bool(_))
+    )
 }
 
 fn strictest_lower(
@@ -4762,14 +4807,13 @@ fn needs_omitted_scan(generation: u8, types: &[ColumnType]) -> bool {
         && types.iter().all(|column| matches!(column, ColumnType::Int)))
 }
 
+/// MS66 Iter003（D5/D6）：范围路由判据与键列类型集合同源——全部键列为 Int
+/// 且按世代 1 有序编码入树（世代 1 是范围哨兵编码与树内字节一致的唯一
+/// 形态）。含任一非 INT 键列的索引（世代 2 哈希形态，不保序）与旧世代
+/// 全 String/混型臂随之关闭，范围谓词回退扫描加过滤（S6）。全 INT 索引的
+/// 范围路由、`omitted_scan` 补偿与渲染不变。
 fn range_order_usable(generation: u8, types: &[ColumnType]) -> bool {
-    if generation == 0 {
-        types
-            .iter()
-            .all(|column| matches!(column, ColumnType::String(_)))
-    } else {
-        generation == 1
-    }
+    generation == 1 && types.iter().all(|column| matches!(column, ColumnType::Int))
 }
 
 fn predicate_atoms(expr: &Expr) -> Result<Option<Vec<Atom>>, PlanError> {

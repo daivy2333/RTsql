@@ -95,10 +95,10 @@ pub use plan::{
     IndexScanAllNode, IndexScanNode, InsertNode, InsertSelectNode, JoinCondition, JoinNode,
     JoinSide, LimitNode, NestedLoopJoinNode, NestedLoopJoinType, OrderByColumn, OutputColumn,
     PhysicalPlan, ProjectionItem, ProjectionNode, ScalarSubqueryBinding, ScalarSubqueryFilterNode,
-    ScanNode, SemiJoinNode, SetOpKind, SetOperationNode, SortNode, SubqueryEvalNode, TruncateNode,
-    UpdateAssignment, UpdateNode, UpdateValue, UpsertAssignment, UpsertNode, UpsertValueExpr,
-    ValueParamSlot, WindowFrameBoundSpec, WindowFrameSpec, WindowFuncKind, WindowFuncSpec,
-    WindowNode,
+    ScanNode, SecondaryEqualityProbe, SemiJoinNode, SetOpKind, SetOperationNode, SortNode,
+    SubqueryEvalNode, TruncateNode, UpdateAssignment, UpdateNode, UpdateValue, UpsertAssignment,
+    UpsertNode, UpsertValueExpr, ValueParamSlot, WindowFrameBoundSpec, WindowFrameSpec,
+    WindowFuncKind, WindowFuncSpec, WindowNode,
 };
 pub use predicate::{
     ArithOp, BinaryArithExpression, CaseExpression, CastExpression, CastType, CoalesceExpression,

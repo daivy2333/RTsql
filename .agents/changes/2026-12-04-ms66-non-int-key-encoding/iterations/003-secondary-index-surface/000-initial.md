@@ -121,7 +121,65 @@ Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle �
 
 ## Act Response
 
-- Status: pending
+- Status: reported
+
+### 实际改动
+
+**T10（R6/S7 写入面：类型门放开与世代 2 派生）**
+
+- `src/parser/planner/ddl_dml.rs` `build_create_index`：声明类型门从 `Int | String(_)` 放开到「类型已登记」——`ColumnType` 全部八个变体（Int、String、Float、Bool、Date、Timestamp、DECIMAL、BLOB）都可建普通二级索引；防御臂拒绝文案改为 `INDEX ON UNSUPPORTED COLUMN '<col>' (column type is not registered)`（SQL 面现不可达：全部登记类型放行）。世代赋值改为按键列类型集合：`all_int → 1`、任一非 INT 键列 `→ 2`；CREATE INDEX 不再产出世代 0。全 INT >4 列的 `MULTI-COLUMN INDEX EXCEEDS 32-BYTE KEY` 拒绝门、修饰面拒绝矩阵与库级重名拒绝未动。
+- `src/executor/value.rs` `derive_secondary_index_key`：新增世代 2 臂，转发 `derive_hashed_index_key`（与 `derive_index_key` 含非 INT 分支同型）；世代 0/1 两臂逐字节未动。写路径六写口、恢复 `extract_index_keys`、ADD/DROP COLUMN 重建经 `SecondaryIndexMeta::derive_key` 单一派生源自动覆盖（消费点零改动）。
+- catalog 承载零格式改动：gen 2 经既有世代尾段（`generation != 0` 才写）写出与读回，重开装配走既有路径（测试断言）。
+
+**T11（R4/R5/R6 读取面：等值核验、范围关闭、超容量等值命中）**
+
+- `src/parser/planner/query.rs`：`SecondaryRoute::Equality` 增携 `probe_positions`（索引键列在基表行中的位置，即 `explain_index` 的 `positions`）与 `probe_values`（`prefix_values`）；构造 `IndexScanAllNode` 时装配 `SecondaryEqualityProbe`。`range_order_usable` 判据改为 `generation == 1 && 全部键列为 Int`（详见偏差 2）。`merge_column` 新增纯单值等值快路径：`lowers/uppers` 为空且恰一个 Eq 时只做值/列类型严格配对（`probe_value_matches_column`：Int/String/Float/Bool 同型配对，NULL 与异型不路由回退扫描），不经有序编码——30 字节有序上限只约束范围哨兵臂；多等值、带范围端点的列仍走既有 `strictest`/`secondary_range_bounds` 通道（矛盾区间、补扫判定不变）。
+- `src/executor/plan.rs`：`IndexScanAllNode` 增 `secondary_probe: Option<SecondaryEqualityProbe>`；新 struct `SecondaryEqualityProbe { column_positions, probe_values }`。`index_name: None` 的既有构造路径字段恒 `None`，行为逐字节不变。
+- `src/executor/index_scan_all.rs` `IndexScanAllExecutor`：`probe` 字段 + `with_secondary_probe`；候选循环统一为「读可见行（快照/非快照臂语义与原一致）→ 探针在场时按 `key_columns_match` 比对键列值清单 → 只返回一致行」。探针 `None` 时行为与原实现一致；核验对世代统一执行，不按碰撞可能性分支（D4）。
+- `src/pipeline.rs`：`IndexScanAll` 装配臂把 `node.secondary_probe` 注入执行器。
+- `src/executor/mod.rs`：`SecondaryEqualityProbe` 加入 `plan` re-export 清单。
+
+**测试**
+
+- 新增 `tests/non_int_secondary_index_test.rs`（5 用例）：`create_index_accepts_all_keyable_types_and_assigns_generation_two`（T10 首测：7 类非 INT 单列 + 混型组合世代 2、INT 单列/组合世代 1）、`gen2_index_survives_reopen_with_equality_and_maintenance`（close→reopen 世代读回、等值派生同源、INSERT/UPDATE/DELETE 维护）、`over_capacity_secondary_index_equality_hits`（T11/R6 首测：30 字节共享前缀的两条超长 TEXT 与 BLOB 值入树、NULL 不入树、超长等值 EXPLAIN 命中 `IndexScanAll index=idx_txt` 且不截断、BLOB 等值扫描回退结果正确）、`non_int_key_column_range_stays_scan`（T11/R5 首测：TEXT 单列与混型组合索引范围不走索引且行集与基线一致、同表全 INT 索引仍路由 `IndexRangeScan idx_n`）、`secondary_equality_collision_returns_only_matching_row`（T11/R4 首测：夹具把 B 行条目再插到 key('A') 下构造同键异值碰撞态，两值各自等值只返回探针匹配行）。
+- 既有测试期望翻转（全部属 T10/T11 行为翻转面，见偏差 4）：`string_index_sql_test`（FLOAT/BOOLEAN 建索引翻转为成功并断言世代 2、`name > 'a'` 范围翻转为扫描回退、超长等值 4 处 `assert_data_scan` 翻转为 `assert_named_index`）、`secondary_index_test`（BOOLEAN 拒绝翻转为世代 2 接受并保持既有 INT 面）、`index_range_routing_test`（`string_range_includes_overlong` 翻转为扫描回退、`composite_equality_names_index` 超长组合等值翻转为 `IndexScanAll` 命中）、`string_index_runtime_test`（5000 字符等值翻转为走索引命中；`assert_data_scan` 助手随之无引用，删除）、`composite_index_lifecycle_test`（7 个用例的世代断言 1/0→2、树内条目期望改按世代 2 哈希派生（NULL 分量行不入树、超长行入树）、混型前缀等值 EXPLAIN 翻转为扫描回退；INT 单列世代 1 与「有序编码非旧 to_key」断言保持）。
+
+### 与计划的偏差
+
+1. **`merge_column` 等值快路径（新增机制，Target 文件内）**：Plan Required behavior 要求「超容量长字符串等值走 `IndexScanAll` 并命中」，但既有 `merge_column` 把 Eq 值转成有序界经 `secondary_range_bounds` 编码——30 字节上限使超长探针、类型不配对（含 Float/Bool 字面量）在派生之前即放弃路由，世代 2 派生臂无法触及。快路径是 Required behavior 的必要机制，位于 Target 文件声明的路由区；Implementation Guidance 明确字段与形态细节由 act 决定。世代 0/1 行为经派生容量门保持（超长探针在 gen-0/gen-1 派生处返回 None → 仍不路由），既有断言面（`name = 1`、`name = NULL` 等不路由）逐项保持。
+2. **`range_order_usable` 实现为 `generation == 1 && 全部键列为 Int`，而非纯类型判据**：纯「全部键列为 Int」会把 `index_range_routing_test::legacy_int_range_stays_scan`（直呼构造 gen-0 INT 索引，期望未被列为翻转面）变为范围可路由，且 `secondary_range_bounds` 的有序编码（Int 符号翻转）与 gen-0 树内 `to_key` 字节不一致，会产生错误哨兵与错误结果——plan 未要求该类行为变化。加世代 1 合取后：gen-0 全 String 与 gen-1 混型的范围臂按 D6 关闭（受支持库不可达，D10），gen-1 全 INT 范围路由不变，gen-0 INT 形态不变；对计划臂可达状态与纯类型判据等价（T10 后 all-Int ⇒ gen 1）。
+3. **T11 先行测试 RED 现象按实际面记录（Plan 预留了该记录义务）**：碰撞用例 RED 为预期形态（等值返回两行）；超容量等值 RED 为 `DataScan`（快路径缺失）；范围用例在 T10 后大部分断言已 GREEN（世代公式已使 gen-2 不可范围路由），其 RED 只相对 T10 前基线成立。混型组合范围查询（`n > 0`）因同表全 INT `idx_n` 合法承载而整体出现 `IndexRangeScan`——非混型索引被使用；首测断言改为「混型索引不被点名使用 + 行集与基线一致」，R5/S6 的可观察面由 TEXT 单列用例（无 INT 索引可承载）锁定。
+4. **授权批内的既有期望翻转清单**：Plan 列明的三处之外，按 Risks and Notes「同批行为翻转的期望更新」处理了：`secondary_index_test::create_index_on_non_int_column_rejected`（BOOLEAN 接受）、`string_index_runtime_test::default_and_overflow_row_hits_string_index`（超长等值走索引）、`string_index_sql_test::string_index_prefix_nul_capacity_and_cross_boundary_update`（超长等值 4 处走索引）、`composite_index_lifecycle_test` 全部 7 个用例（世代/树内容/范围路由面）。翻转后的期望全部有新行为验证背书，无断言降级。
+
+### 自检发现、已修复与遗留 Minor
+
+- Gate 3（T10）：首轮验证暴露 3 处期望翻转（集合内 `secondary_index_test` BOOLEAN 拒绝、`string_index_sql_test` 类型门与范围两处），按同批翻转处理后集合全绿；`string_secondary_index_test` 直呼构造 gen-0 语义 6 用例原期望保持全绿（D5 Preserve 证明）。
+- Gate 3（T11）：首轮验证暴露 `string_index_runtime_test` 与 `string_index_sql_test` 超长等值的 `assert_data_scan` 断言（快路径使超长探针可路由），翻转为 `assert_named_index` 后全绿；行级「不串值」「计数」断言保持，构成不截断的行为证明。
+- 遗留 Minor（不阻塞，与 002 Review 已记录同类）：夹具构造的碰撞态下，二级索引按键维护原语（`update(key, rid)`/`delete(key)`）对「同键多条目」的既有歧义残余不变；本 Cycle 未在碰撞态上执行维护操作，维护语义由既有 Iteration 承载。
+- 遗留 Minor（记录性）：`probe_value_matches_column` 现只列 Int/String/Float/Bool 配对——SQL 字面量集（`value_from_sqlparser`）现不产 Date/Timestamp/DECIMAL/BLOB 值，此类等值走扫描回退且结果正确；若未来扩字面量集合，该函数是唯一需要同批放行的点（安全失败方向：不放行即回退扫描）。
+- `cargo build` 无新警告；删除的 `assert_data_scan`（string_index_runtime_test）与 `unsupported_column_message`（string_index_sql_test）均因断言翻转后无引用。
+
+### 验证命令与实际结果（全部真实运行，`--test-threads=1` 串行）
+
+- T10 先行 RED：`cargo test --test non_int_secondary_index_test` → `CREATE INDEX idx_f ON m (f) failed: Plan error: Unsupported statement type: INDEX ON UNSUPPORTED COLUMN 'f' (only INT and string columns)`（2 FAILED）。
+- T10 实现后新测试 GREEN（2 passed），随后 T11 首测 RED：碰撞用例等值返回两行（`left: [[1,1],[2,2]]`）、超容量等值 `DataScan`（快路径缺失）；范围用例断言按偏差 3 调整后锁定。
+- 写入面与世代（T10 Verification，最终代码状态）：`cargo test --test non_int_secondary_index_test --test string_index_sql_test --test secondary_index_test --test composite_index_runtime_test --test string_secondary_index_test -- --test-threads=1` → 5/5/27/8/6 全部 `ok. N passed; 0 failed`。
+- 读取面与路由（T11 Verification，最终代码状态）：`cargo test --test non_int_secondary_index_test --test index_range_routing_test --test secondary_index_equality_test --test string_index_runtime_test --test composite_index_runtime_test -- --test-threads=1` → 6/7/5/3/12 全部 `ok. N passed; 0 failed`（`secondary_index_equality_test` 含 36 秒网络面用例）。
+- 受影响邻接集（非 Verification 清单、经改动真实入口）：`composite_index_lifecycle_test` 7 passed / 0 failed（最终代码状态）。
+- Cycle 收口全档：`cargo test --lib -- --test-threads=1` → `612 passed; 0 failed; 1 ignored`（与 Iteration 002 基线一致，本 Iteration 未新增 lib 单元；固定向量与 gen-0/gen-1 单元测试未动全绿）。
+- `cargo build`：无警告输出（仅环境级 `~/.cargo/config` deprecated 提示，非本 change 引入）。
+
+### Persisted Evidence
+
+未创建（Plan 设为 `none`；无白名单触发情形，验证结论可由上述命令低成本重跑）。
+
+### Experience Candidates
+
+None（未发现 change 范围外、有证据的实质缺陷；未产生新的可复用高危操作路径——测试命令均为 Plan Context 已载明的既有形态）。
+
+### 未解决问题
+
+无阻塞。Iteration 004（ISS72 库模式 dump/restore）与 Iteration 005（收口）未展开，待 Plan Review 后由 Plan 展开。
 
 ## Plan Review
 
