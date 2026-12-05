@@ -767,16 +767,17 @@ async fn legacy_dump_with_non_integer_primary_key_restores_with_key() {
         out.stderr
     );
 
-    // 主键生效：同键第二次插入被点名拒绝（退出码非 0）。
-    let out = run_cli(&[
-        "query",
-        target.to_str().unwrap(),
-        "INSERT INTO \"nipk\" VALUES ('k1', 'y')",
-    ]);
-    assert_ne!(
-        out.code, 0,
+    // 主键生效：同键第二次插入被点名拒绝（退出码 3，原因 Duplicate key）。
+    let out = run_cli(&[target.to_str().unwrap(), "INSERT INTO \"nipk\" VALUES ('k1', 'y')"]);
+    assert_eq!(
+        out.code, 3,
         "duplicate primary key insert must fail: {:?} {}",
         out.stdout, out.stderr
+    );
+    let message = cli_error_message(&out.stderr);
+    assert!(
+        message.contains("Duplicate key"),
+        "the rejection must name the cause: {message}"
     );
 }
 
@@ -797,16 +798,17 @@ async fn legacy_dump_with_non_integer_unique_restores_with_constraint() {
         out.stderr
     );
 
-    // 约束生效：同值第二次插入被点名拒绝（退出码非 0）。
-    let out = run_cli(&[
-        "query",
-        target.to_str().unwrap(),
-        "INSERT INTO \"niuq\" VALUES (2, 'a@b.c')",
-    ]);
-    assert_ne!(
-        out.code, 0,
+    // 约束生效：同值第二次插入被点名拒绝（退出码 3，原因 Duplicate key）。
+    let out = run_cli(&[target.to_str().unwrap(), "INSERT INTO \"niuq\" VALUES (2, 'a@b.c')"]);
+    assert_eq!(
+        out.code, 3,
         "duplicate insert into the restored UNIQUE column must fail: {:?} {}",
         out.stdout, out.stderr
+    );
+    let message = cli_error_message(&out.stderr);
+    assert!(
+        message.contains("Duplicate key"),
+        "the rejection must name the cause: {message}"
     );
 }
 

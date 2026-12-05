@@ -151,7 +151,8 @@ async fn create_table_non_int_and_composite_unique_declared_and_persisted() {
 }
 
 /// S15（T7）：计划期仍拒绝面不变——FOREIGN KEY 拒绝保持；具名表级单列
-/// UNIQUE 放开后同样成功（折叠列标志既有通道）。
+/// UNIQUE 放开后同样成功，且折叠进列标志既有通道（INT 唯一列落 positional
+/// 根段，不进扩展节——显式 rid 主键使 `a` 的折叠可观测）。
 #[tokio::test]
 async fn rejection_surface_unchanged_and_named_unique_folds() {
     let dir = tempdir().unwrap();
@@ -159,8 +160,23 @@ async fn rejection_surface_unchanged_and_named_unique_folds() {
 
     expect_error(&db, "CREATE TABLE t (a INT REFERENCES x(i))", "FOREIGN KEY").await;
     to_response(
-        db.execute_sql("CREATE TABLE n (a INT, CONSTRAINT k UNIQUE (a))")
+        db.execute_sql("CREATE TABLE n (rid INTEGER PRIMARY KEY, a INT, CONSTRAINT k UNIQUE (a))")
             .await,
+    );
+
+    // 折叠断言：具名表级单列 UNIQUE 走列标志 → positional 根段；扩展节为空
+    //（扩展节只登记非 INT 单列与组合登记项）。
+    let rows = db
+        .table_manager
+        .catalog()
+        .scan_tables()
+        .await
+        .unwrap();
+    let n = rows.iter().find(|r| r.table_name == "n").unwrap();
+    assert_eq!(n.unique_roots.len(), 1, "n: folded named UNIQUE takes the positional channel");
+    assert!(
+        n.unique_constraints.is_empty(),
+        "n: folded named UNIQUE must not register in the extended section"
     );
 
     db.wal_buffer.as_ref().unwrap().shutdown().await;
@@ -467,6 +483,94 @@ async fn six_write_ports_enforce_non_int_and_composite_unique() {
         other => panic!("CALL write duplicate must fail, got {other:?}"),
     }
     expect_count(&db, "wr", 1).await;
+
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// Review F1（AG1/S5×S8）：FLOAT 声明的唯一键列在 DO UPDATE 臂按既有
+/// 「FLOAT 列整数值无损升格」规则就地升格——单列唯一：整数写入成功且值
+/// 为浮点；改到已占用值点名 `Duplicate key` 且零副作用。
+#[tokio::test]
+async fn float_unique_column_int_literal_promoted_in_do_update() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    to_response(
+        db.execute_sql("CREATE TABLE f (id INTEGER PRIMARY KEY, ratio FLOAT UNIQUE)")
+            .await,
+    );
+    // 占位值：普通 INSERT 通道已有升格（1 → 1.0，既有行为）。
+    expect_affected(&db, "INSERT INTO f VALUES (1, 1)", 1).await;
+    expect_affected(&db, "INSERT INTO f VALUES (2, NULL)", 1).await;
+
+    // DO UPDATE 以整数字面量写 FLOAT 唯一列：升格后过键位门 → 成功且值为浮点。
+    expect_affected(
+        &db,
+        "INSERT INTO f VALUES (2, 9.9) ON CONFLICT (id) DO UPDATE SET ratio = 2",
+        1,
+    )
+    .await;
+    let scalar = query_scalar(&db, "SELECT ratio FROM f WHERE id = 2").await;
+    assert_eq!(scalar, serde_json::json!(2.0), "promoted int must store as Float");
+
+    // 改到已占用值（1 → 1.0 与行 1 碰撞）：点名拒绝、零副作用。
+    expect_error(
+        &db,
+        "INSERT INTO f VALUES (2, 9.9) ON CONFLICT (id) DO UPDATE SET ratio = 1",
+        "Duplicate key",
+    )
+    .await;
+    expect_count(&db, "f", 2).await;
+    let scalar = query_scalar(&db, "SELECT ratio FROM f WHERE id = 2").await;
+    assert_eq!(scalar, serde_json::json!(2.0), "rejected DO UPDATE must leave the row intact");
+
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// Review F1（AG1/S5×S8）：含 FLOAT 分量的组合 UNIQUE 同面——整数写入组合
+/// 分量成功且值为浮点；改到已占用组合点名 `Duplicate key` 且零副作用。
+#[tokio::test]
+async fn composite_float_component_int_literal_promoted_in_do_update() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    to_response(
+        db.execute_sql("CREATE TABLE c (rid INTEGER PRIMARY KEY, a INT, b FLOAT, UNIQUE(a, b))")
+            .await,
+    );
+    expect_affected(&db, "INSERT INTO c VALUES (1, 10, 1)", 1).await;
+    expect_affected(&db, "INSERT INTO c VALUES (2, 20, NULL)", 1).await;
+
+    // DO UPDATE 以整数字面量写 FLOAT 分量：升格后 (20, 2.0) 不碰撞 → 成功。
+    expect_affected(
+        &db,
+        "INSERT INTO c VALUES (2, 30, 9.9) ON CONFLICT (rid) DO UPDATE SET b = 2",
+        1,
+    )
+    .await;
+    let scalar = query_scalar(&db, "SELECT b FROM c WHERE rid = 2").await;
+    assert_eq!(scalar, serde_json::json!(2.0), "promoted int component must store as Float");
+
+    // 改到已占用组合 (10, 1.0)：点名拒绝、零副作用。
+    expect_error(
+        &db,
+        "INSERT INTO c VALUES (2, 30, 9.9) ON CONFLICT (rid) DO UPDATE SET a = 10, b = 1",
+        "Duplicate key",
+    )
+    .await;
+    expect_count(&db, "c", 2).await;
+    let scalar = query_scalar(&db, "SELECT a FROM c WHERE rid = 2").await;
+    assert_eq!(
+        scalar,
+        serde_json::json!(20),
+        "rejected DO UPDATE must leave column a intact"
+    );
+    let scalar = query_scalar(&db, "SELECT b FROM c WHERE rid = 2").await;
+    assert_eq!(
+        scalar,
+        serde_json::json!(2.0),
+        "rejected DO UPDATE must leave column b intact"
+    );
 
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }

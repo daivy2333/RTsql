@@ -140,6 +140,8 @@ Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle �
 
 - Status: reported
 
+（本 Response 为 Cycle 000 的最新完整快照：上轮 T7/T8/T9 实施 + 用户 2026-12-05 批准的 Plan Review Follow-up 修复（F1/F2），不保留逐轮历史。）
+
 ### 实际改动
 
 **T7 catalog 扩展唯一约束节、TableMeta 多列承载与计划期放开**
@@ -163,30 +165,46 @@ Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle �
 - `src/cli/lifecycle.rs`：`create_table_sql` 的 UNIQUE 渲染门放开（列级 UNIQUE 一律渲染），表级组合登记渲染为 `UNIQUE ("a", "b")`；无扩展登记的表输出逐字节不变。
 - `tests/fixtures/legacy/README.md`：legacy 样本的预期结论随 D10 翻转更新（非整数主键与 `UNIQUE` 两份 dump 现恢复成功且约束生效；`NOT NULL` 一条仍失败）。
 
+**Review Follow-up 修复（用户 2026-12-05 批准，本套快照的增量）**
+
+- **F1（AG1/S5×S8）**：`src/executor/upsert.rs` 的 `apply_do_update` 在唯一条目预检循环入口、`gate_unique_values` 之前，对 FLOAT 声明的键列（单列唯一列与组合分量）按既有「FLOAT 列整数值无损升格」规则就地升格 `Value::Int(n) → Value::Float(n as f64)`，与同函数主键位升格、`InsertExecutor` 的 `coerced`、`UpdateExecutor` Step 4 同型；升格后的值进入键位门、碰撞预检（`search_all` + 回表核验）、CHECK 求值与序列化。旧行存量值已是 Float，升格只触及赋值改写列。
+  - 先行测试 `tests/non_int_unique_constraint_test.rs` 新增两例：`float_unique_column_int_literal_promoted_in_do_update`（FLOAT 单列唯一：DO UPDATE 整数写入成功且值为 2.0；改到已占用值 `Duplicate key` 且零副作用）、`composite_float_component_int_literal_promoted_in_do_update`（含 FLOAT 分量的组合 UNIQUE 同面，双列改写 `(a, b) = (10, 1)` 命中已占用组合）。**RED 实测**：两例分别以 `key column 'ratio' expects FLOAT, got Int` / `key column 'b' expects FLOAT, got Int` 失败（与 Review 探针 P1/P5 现象一致）→ 修复后 **GREEN**。
+- **F2（AG2）**：`tests/legacy_compat_test.rs` 两条翻转用例（`legacy_dump_with_non_integer_primary_key_restores_with_key`、`legacy_dump_with_non_integer_unique_restores_with_constraint`）的 CLI 调用改为与同文件既有用例一致的 `[db, sql]` 形式（去掉无此子命令的 `"query"` 实参），断言由恒真的 `assert_ne!(code, 0)` 收紧为 `assert_eq!(code, 3)` + `cli_error_message` 点名 `Duplicate key`。修正后应当即 GREEN——**实测立即 GREEN（16 passed, 0 failed），无产品缺陷**，与 Review 的 legacy 夹具回放结论吻合。
+- **Minor 顺手处理**（Review Minor 第 1 条，改动同一测试文件）：`rejection_surface_unchanged_and_named_unique_folds` 补上测试名声称的折叠断言——夹具改用显式 `rid INTEGER PRIMARY KEY` 使 `a` 的折叠可观测，断言 `unique_roots` 恰 1 项（折叠走列标志 → positional 通道）且 `unique_constraints` 为空（不进扩展节）。行为本已正确，断言即绿。
+
 ### 与计划的偏差及原因
 
-1. **恢复执行**：本 Cycle 的实施在上一轮 Act 中途停下（实现与先行测试已落在工作区、未提交、Act Response 未填）。本次按恢复处理：先建立基线（新测试文件 9 用例全绿、`cargo test --lib` 绿），再逐文件审阅 diff，补自检发现的两处缺陷，最后重跑全部验证收口。首测的 RED 观察沿用上一轮已记录的事实（计划期点名拒绝、dump 无 UNIQUE 渲染），本次未重跑 RED 面。
-2. **计划外格式改动回退**：本轮执行 `cargo fmt` 时，rustfmt 沿模块树把 4 个本 Cycle 未触碰的文件（`alter_table.rs`/`index_scan.rs`/`nested_loop_join.rs`/`system_scan.rs`）一并重排，并在已触碰文件引入格式改动。按「只修改需求需要的内容」与 Gate 3「diff 无计划外修改」，这些格式改动全部回退（逐文件比对确认语义逐字节不变）；最终 diff 只含语义改动：28 个源文件 + 1 份 fixture README + 1 个新测试文件。
+1. **恢复执行**：本 Cycle 的实施在上一轮 Act 中途停下（实现与先行测试已落在工作区、未提交、Act Response 未填）。该轮按恢复处理：先建立基线，再逐文件审阅 diff，补自检发现的两处缺陷，最后重跑全部验证收口。首测的 RED 观察沿用上一轮已记录的事实（计划期点名拒绝、dump 无 UNIQUE 渲染），该轮未重跑 RED 面。
+2. **计划外格式改动回退**：上一轮执行 `cargo fmt` 时，rustfmt 沿模块树把 4 个本 Cycle 未触碰的文件（`alter_table.rs`/`index_scan.rs`/`nested_loop_join.rs`/`system_scan.rs`）一并重排，并在已触碰文件引入格式改动。按「只修改需求需要的内容」与 Gate 3「diff 无计划外修改」，这些格式改动全部回退（逐文件比对确认语义逐字节不变）。
 3. **Gate 3 自检修复的两处缺陷**（均在计划范围内：容量面属 T8 键派生的执行依据内补齐；目录窄化面计划 Risks 已列为 T7 交互点）：全 INT 组合键越 32 字节键容量时 `derive_index_key` 返回 `None`，写路径把它当作 NULL 豁免 → 5 列及以上的组合 `UNIQUE` 声明后静默不生效（修复：越容量改走哈希形态，并保留「值与列类型不符 → 不可派生」的既有语义）；`ALTER TABLE DROP COLUMN` 后扩展唯一约束节的键列序号未随目录窄化平移 → 重开库时该节因列序号越界被整节读空，约束静默消失（修复：目录窄化发布点按删列序号平移，引用被删列的条目整体剔除——DDL 门已拒绝删键列）。
-4. **legacy fixture README 的期望更新提前到本 Cycle**：T13（Iteration 004）名义承载「legacy fixture 期望更新」，但 design D10 显式点名 `tests/fixtures/legacy/README.md` 的三条范围外 restore 文案；本 Cycle 改了行为而 README 仍写旧结论会与新断言矛盾，故随 T9 一并更新。差分白名单与全量回归仍留在 Iteration 004。
+4. **legacy fixture README 的期望更新提前到本 Cycle**：T13（Iteration 004）名义承载「legacy fixture 期望更新」，但 design D10 显式点名 `tests/fixtures/legacy/README.md` 的三条范围外 restore 文案；改了行为而 README 仍写旧结论会与新断言矛盾，故随 T9 一并更新。差分白名单与全量回归仍留在 Iteration 004。
 5. **既有测试期望翻转**（计划内，D10）：`tests/cli_test.rs` 的 `non_integer_unique_stock_dump_roundtrips_with_the_constraint`（原「不渲染 UNIQUE」翻转为渲染并生效）、`multi_table_restore_reports_the_partial_apply`（夹具改用仍被点名拒绝的 FOREIGN KEY，承载「靠后语句拒绝、部分生效」同一语义）、`tests/planner_test.rs` 的主键与 UNIQUE 拒绝面翻转、`tests/legacy_compat_test.rs` 两条 restore 期望翻转、其余夹具随 `create_table_with_constraints` 签名变化补参数。
+6. **本轮（Follow-up 修复）无新偏差**：F1 修复落在 T8 Targets（`upsert.rs` DO UPDATE 臂）与既有 FLOAT 升格规则内；F2 属测试调用形式修正（Review 已定位）；顺手 Minor 限同一测试文件。折叠断言夹具增补显式 `rid` 主键列是为使折叠可观测的最小改动，断言面与测试名声称的语义一致。
 
 ### 自检发现、已修复内容与遗留 Minor 问题
 
-- 已修复：上述两处静默失效缺陷（先行测试 RED → GREEN，见偏差 3）。
-- 已修复：clippy 对本 diff 的三处新增告警——`catalog.rs` 的 `manual_contains`、`recovery.rs` 的 `unused_enumerate_index` 与唯一判重桶的 `type_complexity`（加类型别名 `UniqueDuplicateBuckets`）、`create_table_with_constraints` 因计划要求增尾参触发的 `too_many_arguments`（按项目既有约定加 `#[allow(clippy::too_many_arguments)]`，同文件另有同款先例）。改动文件零新增告警，其余告警均为既有基线。
-- 遗留 Minor（记录不处理，均不阻塞 Acceptance）：表级 UNIQUE 的列名比较沿用「标识符小写后与列名逐字比对」的既有约定（MS23 单列 UNIQUE 同款）——列名以大写引号声明时，表级 UNIQUE（含组合）计划期点名 `ColumnNotFound`，列级 UNIQUE 不受影响；改该约定会触及 MS23 既有判定面，本 Cycle 未动。扩展节列序号的越界校验由打开期 `open_or_init` 承担（打开即点名 Internal error），恢复重建路径未再重复校验——两者读同一节同一形态。
+- 已修复（上轮）：偏差 3 的两处静默失效缺陷（先行测试 RED → GREEN）；clippy 三处新增告警（`catalog.rs` `manual_contains`、`recovery.rs` `unused_enumerate_index` 与 `type_complexity` 类型别名 `UniqueDuplicateBuckets`、`create_table_with_constraints` 的 `too_many_arguments` 按项目既有约定加 allow）。
+- 已修复（本轮）：F1（DO UPDATE 臂 FLOAT 唯一键列升格，先行测试 RED → GREEN）、F2（两条用例调用形式与断言收紧，修正后即 GREEN）、Review Minor 第 1 条（折叠断言补齐）。
+- 本轮 Gate 3 全量 diff 自检：改动仅 `upsert.rs` 升格循环 + 三个测试文件的上述条目，无计划外修改；`cargo clippy --all-targets` 改动文件零新增告警；先行测试 RED/GREEN 均因目标原因失败/通过（RED 是键位门升格缺失，非夹具错误；GREEN 的碰撞分支以 `Duplicate key` 与零副作用双断言锁定）。
+- 遗留 Minor（记录不处理，均不阻塞 Acceptance）：表级 UNIQUE 的列名比较沿用「标识符小写后与列名逐字比对」的既有约定（MS23 同款）——列名以大写引号声明时，表级 UNIQUE（含组合）计划期点名 `ColumnNotFound`，列级 UNIQUE 不受影响。扩展节列序号的越界校验由打开期 `open_or_init` 承担（打开即点名 Internal error），恢复重建路径未再重复校验——两者读同一节同一形态。`tests/fixtures/legacy/README.md` 的 `NOT NULL` 条目在新旧两个缩进层级各出现一次、引导句「三份范围外 dump」实际只剩一份（Review Minor 第 2 条，本轮未触及该文件）。Plan Context 把扩展节非空下限写作 `4 + n×7` 的笔误（Review 已判为 Plan 错误，实际 `4 + n×11`，不影响判别结论，留 Plan 处置）。`CatalogUniqueConstraint.generation` 恒写 0 无读取方（D5 预留格式字段）。唯一条目维护仍用按键原语 `update(key, rid)`/`delete(key)`，仅夹具构造的碰撞态下有歧义（Iteration 001 复核记录的残余同类）。
 
 ### 验证命令与实际结果
 
-- 新测试文件：`cargo test --test non_int_unique_constraint_test -- --test-threads=1` → **11 passed, 0 failed**（T7/T8/T9 的 9 个用例 + 2 个自检回归用例）。
-- T7 Verification：`cargo test --test non_int_unique_constraint_test --test constraint_enforcement_test --test catalog_durability_test --test ddl_crash_recovery_test -- --test-threads=1` → 11 + 28 + 4 + 6 = **49 passed, 0 failed**。
-- T8 Verification：`cargo test --test non_int_unique_constraint_test --test upsert_test --test constraint_enforcement_test --test non_int_primary_key_test --test update_index_maintenance_test -- --test-threads=1` → 11 + 28 + 17 + 11 + 36 = **103 passed, 0 failed**。
-- T9 Verification：`cargo test --test non_int_unique_constraint_test --test non_int_pk_recovery_test --test non_int_pk_persistence_test --test recovery_replay_convergence_test --test recovery_tail_persistence_test --test wal_recovery_large_test --test ddl_crash_recovery_test --test cli_test --test check_command_test -- --test-threads=1` → 11 + 11 + 162（2 ignored 既有）+ 6 + 2 + 3 + 3 + 4 + 7 = **209 passed, 0 failed**。
-- 受影响既有测试批（期望翻转与目录窄化面）：`cargo test --test planner_test --test legacy_compat_test --test executor_test --test datetime_type_test --test keyless_eq_routing_test --test sort_merge_join_test --test alter_table_test --test ddl_layout_publication_test -- --test-threads=1` → 22 + 16 + 18 + 39 + 14 + 16 + 122 + 15 = **262 passed, 0 failed**。
-- Cycle 收口全档：`cargo test --lib -- --test-threads=1` → **612 passed, 0 failed, 1 ignored**（基线 608 + 本 Cycle 新增 catalog 扩展节单元 4 个）。
-- 静态检查：`cargo clippy --all-targets` 改动文件零新增告警；`cargo build` 零警告。
-- 真实 CLI 端到端（`target/debug/rtsql`，最终代码态）：dump 输出含 `"email" TEXT UNIQUE` 与 `UNIQUE ("a", "b")` → `restore` exit 0 → 重复列级插入 exit 3（Duplicate key）、重复组合插入 exit 3 → NULL 列级与组合插入 exit 0 → `check` 输出 `check ok: 8 pages scanned, no corruption found`、exit 0。
+本轮实际运行（Review Follow-up Decision 指定的验证集，全部串行 `--test-threads=1`）：
+
+- 先行测试 RED（修复前）：`cargo test --test non_int_unique_constraint_test -- float_unique_column_int_literal_promoted_in_do_update composite_float_component_int_literal_promoted_in_do_update` → 2 failed，文案 `Execution error: key column 'ratio' expects FLOAT, got Int` / `key column 'b' expects FLOAT, got Int`。
+- T8 Verification：`cargo test --test non_int_unique_constraint_test --test upsert_test --test constraint_enforcement_test --test non_int_primary_key_test --test update_index_maintenance_test -- --test-threads=1` → 13 + 36 + 28 + 17 + 11 = **105 passed, 0 failed**（修复后，新测试文件含 2 个 F1 用例）。
+- `cargo test --test legacy_compat_test -- --test-threads=1` → **16 passed, 0 failed**（F2 修正后即 GREEN）。
+- Cycle 收口全档：`cargo test --lib -- --test-threads=1` → **612 passed, 0 failed, 1 ignored**。
+- 真实 CLI 探针（`target/debug/rtsql` 本轮 `cargo build` 后实跑）：
+  - P1 `f FLOAT UNIQUE`：`DO UPDATE SET f = 2` → affected_rows 1、**exit 0**、`SELECT` 见 `f = 2.0`（Float）；两行夹具下改到已占用值（2.0 被行 1 占用）→ `Execution error: Duplicate key`、**exit 3**、行数 2 与行 2 值 NULL 均不变（零副作用）。
+  - P5 `UNIQUE(a, b)`（b FLOAT）：`DO UPDATE SET b = 2` → affected_rows 1、**exit 0**、b = 2.0；组合碰撞分支 `SET a = 10, b = 1`（(10, 1.0) 已占用）→ `Duplicate key`、**exit 3**、(20, 2.0) 不变。
+- 静态检查：`cargo clippy --all-targets` 改动三文件（`upsert.rs`、`non_int_unique_constraint_test.rs`、`legacy_compat_test.rs`）零告警；`cargo build` 零警告。
+
+沿用结论（来源与覆盖判断）：
+
+- T7/T9 Verification 批未重跑（Review Follow-up Decision 未要求）。本轮 lib 改动仅 `apply_do_update` 唯一预检循环内的 FLOAT 键列升格（DO UPDATE 运行路径专属）：两批中能到达该路径的成员（`upsert_test`、`constraint_enforcement_test`、`non_int_unique_constraint_test`、`non_int_primary_key_test`、`update_index_maintenance_test`）已在本轮 T8 批重跑全绿；其余成员（catalog 编解码、恢复重建、dump/restore、check 面）覆盖路径与该函数不相交，覆盖未变化。来源：上轮 Act Response「验证命令与实际结果」节（HEAD `81f65a8` 运行，T7 批 49、T9 批 209、受影响既有批 262），本轮工作区相对该基点的 lib 增量仅 `upsert.rs` 一处。
+- 真实 CLI dump → restore → check 端到端（上轮，最终代码态的 dump/restore/check 面）沿用——本轮改动不触及该面，且本轮 CLI 探针直接经真实入口复验了被改路径。
 
 ### Persisted Evidence
 
@@ -194,16 +212,16 @@ Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle �
 
 ### Experience Candidates
 
-- Issue 候选：None 新增——本轮自检发现的两处缺陷都在当前 change 范围内，已在本 Cycle 修复并由先行测试钉住，不构成范围外缺陷。
-- Runbook 候选：None——本轮命令均为既有测试命令与既有 runbook 配方（崩溃模拟 `in-process-crash-simulation.md`），无新的高风险可重复操作路径。
+- Issue 候选：None 新增——F1 在当前 change 范围内（T8 Targets），已在本 Cycle 修复并由先行测试钉住，不构成范围外缺陷；F2 是测试自身调用形式错误，非产品缺陷。
+- Runbook 候选：None——本轮命令均为既有测试命令与既有探针配方（Review Evidence 节的 P1/P5 面重复）。
 
 ### 未解决问题
 
 - 二级索引面（CREATE INDEX 类型门放开、世代 2 派生、等值回表核验）——Iteration 003（T10、T11）。
 - 差分白名单同步、legacy fixture 剩余期望项、全量回归收口——Iteration 004（T13、T14）。
-- MS66 范围内的库模式 `dump`/`restore` 入口（ISS72，用户 2026-12-05 裁定并入 MS66）：当前 change 的 Iteration Plan 未含该项（tasks.md 记「执行方式留给变更规划」），随 Iteration 003/004 增补或另立 change 待用户指示——MS65 以 MS66 为硬前置，此项影响 MS66 交付时点。
+- MS66 范围内的库模式 `dump`/`restore` 入口（ISS72，用户 2026-12-05 裁定并入 MS66）：已在 tasks.md 的 Map 列为 Iteration 004，收口顺延为 005。
 - 用户文档（`README.md`/`README.zh-CN.md` 第 342 行的存量兼容段落仍写「非 `INT` `UNIQUE` 列不被强制、导出不渲染 `UNIQUE`」「非整数 `PRIMARY KEY` 范围外拒绝」）——按 Iteration 004 Non-goals 属 docs-maintainer 按用户指令处理，本 Cycle 未改。
-- 遗留 Minor 两条（见自检节）。
+- 遗留 Minor 五条（见自检节）。
 
 ## Plan Review
 

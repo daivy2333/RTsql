@@ -605,8 +605,18 @@ impl UpsertExecutor {
         }
 
         // 唯一列碰撞预检（改值分支；镜像 `update.rs`）。MS66 Iter002
-        // （D4/D7/R8）：按键列清单派生 + search_all + 回表核验。
+        // （D4/D7/R8）：按键列清单派生 + search_all + 回表核验。MS66
+        // Iter002 Review F1：FLOAT 键列（单列与组合分量）Int 值先就地
+        // 升格——键位门、碰撞预检与后续 CHECK/序列化都按升格后值裁决
+        //（镜像上方 PK 位；旧行存量值已是 Float，升格只触及赋值改写列）。
         for entry in self.table_meta.unique_indexes.iter() {
+            for &col_idx in &entry.columns {
+                if matches!(self.schema[col_idx], ColumnType::Float) {
+                    if let Value::Int(n) = values[col_idx] {
+                        values[col_idx] = Value::Float(n as f64);
+                    }
+                }
+            }
             let old_key =
                 super::insert::derive_unique_key(&self.table_meta, &entry.columns, &old_values);
             let new_key =
