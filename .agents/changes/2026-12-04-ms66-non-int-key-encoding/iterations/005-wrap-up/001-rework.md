@@ -185,3 +185,47 @@ T14-R2 批次表（runbook m19 续跑序；批计划按执行时 `ls tests/*.rs 
 **未解决问题**
 
 - 无阻塞。`update.rs:548` 保持项与 fmt 既有漂移见上，均不阻塞 Acceptance；Iteration 005 完成与收口由 Plan Review 判定。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+以下为本轮独立阅读增量 `f6ce36a..e0397c7` 与相关上下文代码的核对结论；Act 已运行且覆盖未失效的验证结论按来源沿用（见 Evidence），未重跑。
+
+1. **重点①（新原语与既有 `delete_exact`/`delete` 语义对照）——一致，PASS。** 精确性：`delete_exact_rebalancing_from_leaf`（btree.rs:1412-1461）叶臂与既有 `delete_exact_from_page` 叶臂（:1293-1341）逐字节同构——`find_all_matches` + rid 精确匹配 + `delete_slot(idx)`，缺失 `KeyNotFound`；同键他行条目与反向映射不动（IndexManager 层 D5 条件清理与 `delete_exact` 相同，index_manager.rs:626-629 对照 :576-582）。内层沿 `equality_candidate_children_indexed` 候选集合下探、首命中子树返回（:1483-1506 `Ok(None) => return` / `KeyNotFound => continue`），与 `delete_exact` 首命中契约一致且 `(key, rid)` 在树中唯一，先命中即唯一命中。重平衡完整性：欠载检查（`< MIN_KEYS`）复用 `handle_leaf_underflow`，合并由产出方（`merge_leaves` :658-670 / `merge_internal_nodes` :928-940）恰一次释放并在父分隔键移除（锚点写）之后发恰一次完成标记，`handle_child_merge` 公共下游不释放（B-2 契约注释 :719-727 未动）；合并传播尾部与 `delete_from_internal`（:692-700）同构（`new_root` 直传 / `handle_child_merge`），根收缩 `shrink_root` 不发标记、由调用方在目录锚之后发（:830-835）。IndexManager 层（:598-645）镜像 `delete()`（:502-548）发布序逐项核实：gate → old_root 读取 → 结构变更 → 暂停点 `AfterStructureChangeBeforeRootPublish` → 根发布 → D5 条件清理同单元 → 块外 `sync_root_to_catalog` → `complete_free_release(&[old_root], &anchors)`；`KeyNotFound` 经 `?` 传播时跳过清理与发布，与既有 `delete_exact` 一致。锚点写先于完成标记（MS35 R3）成立。
+2. **重点②（四调用点切换行为面）——一致，PASS。** 四处 diff 均为原语名替换 + 注释点名（delete.rs:295、update.rs:208、upsert.rs:926、table_manager.rs:2166），`(key, rid)` 参数逐字节不变；T15 碰撞态定位核验（回表值核验、exact 定位在位）发生在上游定位阶段且未被触碰，删除原语自身的 `(key, rid)` 槽匹配语义不变。二级/唯一通道零改动经全仓盘点核实：delete.rs:309、update.rs:620/625、upsert.rs:796/804（`sindex.index`）/upsert.rs:947、table_manager.rs:2173、transaction/manager.rs:497-508 仍为非重平衡 `delete_exact`；恢复重放 recovery.rs:1478 与放弃回滚 manager.rs（rekey/回插/仅删/回退各臂）仍为 `delete`；UPSERT 容忍臂 upsert.rs:936-937 仍 `search`+`delete`——全部与 Act 声明一致。`delete_exact` 本体与 ：557-558 契约注释零改动（numstat：index_manager.rs 58/0 纯新增，btree.rs 167/0 纯新增——「机制本体零改动」在文件级证实）。
+3. **重点③（`update.rs:546-550` 键位 NULL exact 臂保持 `delete_exact`）——读码裁定：非阻塞的实质性残留，不构成 Acceptance gap。** 偏差原因：**Plan 遗漏**（父 Cycle 根因清单不完整）——`git show bd87561` 证实该臂的 `delete_exact` 同为 Iteration 001 T15 切换引入，是 PK 通道收窄的第五个调用点，父 Cycle 归因与 rework Task Definition 均只列四点；Act 按执行基约束四点切换并透明报告观察项，**无 Act 偏离**。后果裁定：该臂（UPDATE 将 PK 列赋 NULL 且 exact 定位——gc_test S7 `UPDATE t SET id = NULL` 形态证明可达）行级语义正确（exact 定位下条目必在位，删除恰为本行条目，KeyNotFound 面不变）；不重平衡的后果限于该窄路径欠载叶不合并不释放——相对 master（该臂原为重平衡 `delete`）失去重平衡，属本缺陷家族的残留不一致；但 (a) 不违反任何既有 Acceptance：A-T14 全量每批 0 failed、经 SQL 删除断言页结构的用例（IPO 两文件）走 DELETE 通道且 GREEN、差分与行级断言对结构行为不敏感；(b) 触发条件窄（NULL 赋值 + exact 定位）；(c) 读取正确性与数据可见性不受影响，仅该路径空间回收延迟，后续相邻删除仍可经 `handle_leaf_underflow` 触发合并回收。处置：修复它不是达到本 Iteration 原有 Acceptance 的必要条件（iteration-planning › Review 分类 判断问题），且 tasks.md Map 约束「Iteration 005 只承载白名单、fixture 与全量回归，不混入功能改动」——不创建 `002-rework`（不以返工名义扩大收口 Iteration），作为 Issue 候选报告并列入下方 Recorder 处置清单，由用户决定登记或以最小 fix-batch 承载。
+4. **重点④（覆盖对账与沿用判断抽查）——成立。** 批次算术复算：B01–B07（77，沿用）+ B08（11）+ B09–B17（12×7+11×3=105）= 193，与 `ls tests/*.rs` 实际 193 一致；本 Cycle 新跑合计复算 612+89+(83+97+275+105+138+156+141+160+97)=1953/0/1，与批次表一致；B00 612/1 与 Cycle 000 B00 交叉印证沿用前提。「行级语义不变」与实际 diff 的关系核实：修复为纯增量（新原语 + 调用点替换），叶臂槽级语义与错误面逐字节保持，行级断言面（affected rows、行集、错误面）对新增的结构行为不敏感——声明与 diff 一致；定向集 130/0 零翻转作为生效前提成立。**定向抽查补充**：释放通道断言面全仓盘点为 8 个测试文件（`release_completion_limit|promote_free_releases`），逐一定性后沿用判断不受影响——`btree_merge_test` 直驱 `BTree::delete`（机制本体未触碰）；`gc_test` 的 SQL DELETE 用例为单行根叶形态（无兄弟，不触发合并，:585-606）且其释放断言走存储级链通道（:743-753，不经 delete 原语）；`free_page_lifecycle_test` 无 DELETE 面（grep = 0，Act 声明核实）；其余（storage/overflow_page/write_failure_state/release_path_bounded_read）不经 delete 原语且都在新跑批次 GREEN。
+5. **非阻塞 Minor（文档精度，偏差原因：Plan 遗漏）**：父 Cycle 沿用判断中「全仓库唯一的库级页结构断言用例是 IPO 两文件」表述过窄——实际 8 文件含释放通道断言（见 Findings 4 定性）。结论不受影响（沿用判断经逐文件定性后保持成立），仅记录精度偏差，不追责、不修改已冻结的父 Cycle。
+6. **Act 自检声明独立核对一致**：guard 显式 drop 后 modify（:1431-1435 对照既有 ：1308-1314 模式）；非 KeyNotFound 错误立即传播（两处 `Err(e) => return Err(e)`）；根叶欠载无父链不重平衡（:1455-1458），与 `delete` 同型；`node.rs` 委托重构等价（唯一实质改动为 push 行携带子索引，候选序列不变，子索引约定与 `sibling_ids` 的 child_index 语义一致——node.rs:1218-1255 对照 btree.rs:78-106）。fmt 既有漂移为仓库现状，非本次引入，不处理。
+
+**Evidence**
+
+- 独立读码：增量 diff `f6ce36a..e0397c7`（numstat：btree.rs 167/0、index_manager.rs 58/0、node.rs 11/1、executor 三文件与 table_manager.rs 各 ≤5/2）；`delete_exact` 家族（btree.rs:1287-1341）、新原语全文（:1343-1508）、`delete` 机制本体（:453-575、:631-676、:678-757、:817-839、:903-946）、`equality_candidate_children_indexed`（node.rs:1218-1255）、`sibling_ids`/`find_child_position`（btree.rs:46-106）、`IndexManager::delete`/`delete_exact`/`delete_exact_rebalancing`（index_manager.rs:502-645）、五调用点及未触碰面 grep 全量盘点、`LeafNode::delete`/`delete_slot`/`remove_separator` 语义（node.rs:305-335、:998-1004）、update.rs:516-562 上下文与 `bd87561` 切换 diff。
+- 沿用 Act Response（`e0397c7`）验证结论，覆盖未失效、无重跑触发情形：IPO First test 1 passed、IPO 全文件+stack_overflow 全绿、lib 612/0/1、定向集 130/0、B00/B08/B09–B17 1953/0/1、对账 0/0/0（批次表与算术复算一致，B00 与 Cycle 000 交叉印证）。
+- 沿用父 Cycle Review（`f6ce36a`）归因实测：master 同命令 GREEN、分支三次同点失败、测试文件 diff 为空。
+
+**Follow-up Decision**
+
+`accepted`：A-R1（IPO R1/R2 经真实 SQL 入口成立，RED→GREEN 闭合）、A-R2（全量分批每批 0 failed、覆盖对账 0/0/0、批次表完整可复算）、A-R3（T13 保持面——修复不触 tests/，相关测试文件经 B08/B09–B17 新跑或按沿用判断保持 GREEN）全部满足；无阻塞 finding，无 Acceptance gap。Act 无实质偏差；唯一实质性发现（`update.rs:546-550` 键位 NULL exact 臂重平衡残留）非达到既有 Acceptance 的必要条件，按 iteration-planning 记录 finding 并报告为 Issue 候选，不创建 `002-rework`、不以返工名义扩大收口 Iteration。**Iteration 005 完成（Iteration Map 已尽），change 具备收尾条件——最终收尾由 `docs-maintainer` 按用户指令执行，本 Review 不收尾、不动主仓库、不实施代码。**
+
+Recorder 处置清单（全部只交接、不登记，登记与关闭由 `experience-recorder` 按用户指令处理）：
+
+1. **Issue 候选 1（本缺陷：Iteration 001 T15 将 PK 通道切换 `delete_exact` 丢失 PK 树重平衡）**——已由本 Cycle T14-R1 修复并经全量回归闭合，待登记后关闭；登记材料指向本 Cycle Review、design D12 与父 Cycle 归因实测。
+2. **Issue 候选 2（B06 `explicit_tx_test:615` 偶发首跑失败、复核通过）**——待独立分诊（本续跑未重跑 B06，现场信息见 Cycle 000 Act Response）。
+3. **Issue 候选（前序）**：Iteration 000 报告、T15 已修复的碰撞定位候选——已修复待关闭（Iteration 000 Review 已注明）。
+4. **Issue 候选（本轮新增）**：`src/executor/update.rs:546-550` 键位 NULL exact 臂保持非重平衡 `delete_exact`——PK 通道重平衡恢复的第五调用点残留（bd87561 切换、D12 修复范围外），非阻塞、无测试覆盖、行级语义正确；由用户决定登记为 Issue 或并入后续最小 fix-batch 承载。
+
+**Iteration Plan Update**
+
+None（accepted，Iteration Plan 不变。）
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None（Iteration 005 为 Map 最后一个 Iteration，随本 Cycle accepted 即完成；无后继 Iteration。）
