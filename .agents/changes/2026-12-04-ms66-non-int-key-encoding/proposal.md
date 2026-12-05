@@ -215,3 +215,4 @@
 - 旧库兼容不承担：沿用用户 2026-11-29「当前没有在用的库」的裁定。
 - 并入本阶段与本变更：用户 2026-12-05 裁定库模式入口并入本阶段、不另立阶段；原话「开始审计，并把iss72正式计划到当前change」。
 - 入口形态与语义（A6–A10）：plan 按本阶段范围「可观察行为与 CLI 一致、CLI 复用同一实现」给出的默认方案，用户 2026-12-05 批准，原话「批准」。
+- Issue 候选 4（`src/executor/update.rs:546-550` 键位 NULL exact 臂未切 `delete_exact_rebalancing`——D12 第五调用点残留，Cycle 001 Review 报告并列入 Recorder 处置清单第 4 项「由用户决定」）并入本 change 收口 Iteration 以 rework Cycle 002 承载：用户 2026-12-05 goal 指令「继续规划实施 ms66，要求遵守各种规范，中途发现的 iss 直接在当前 change 规划 iter 承载」直接覆盖该「由用户决定」项——本轮执行中发现的实质缺陷并入当前 change、不另建 fix-batch、不延后。

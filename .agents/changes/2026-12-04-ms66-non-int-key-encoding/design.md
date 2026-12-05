@@ -127,12 +127,13 @@ NULL：任一键列分量为 NULL 时不派生键，保持现有无键行与 `UN
 ### D12 PK 通道精确删除恢复重平衡（rework，Iteration 005）
 
 - 背景：T15/D7 为消除哈希派生键碰撞下的歧义删除，把 PK 通道四个调用点（`DELETE` 单行与全表、`UPDATE` exact 臂、`UPSERT` values 臂、放弃回收）从重平衡 `delete` 切到 `delete_exact`；而 `delete_exact` 沿用 MS21 为二级/唯一通道设定的「不重平衡、不改根」契约（`BTree::delete_exact` 删槽后恒 `Ok(None)`），PK 树因此失去欠载合并与页释放——IPO R1/R2 在真实 SQL 入口失败（`merged_index_page_enters_the_allocatable_set_once`），master 同点 GREEN（归因本 change 引入）。
-- 决定：PK 通道新增「重平衡的精确删除」原语。`BTree` 层：槽级精确删除语义不变（`(key, rid)` 缺失 `KeyNotFound`、同键他行条目与其反向映射不动、候选子树集合下探保持），删除叶欠载时复用既有 `handle_leaf_underflow`（兄弟富余再分配 / `merge_leaves` 合并，释放与释放完成标记仍由合并产出方恰一次发出），根收缩经 MergeInfo 传播返回 new_root。`IndexManager` 层：镜像 `delete()` 的发布序——write_gate 内 btree 调用 → 写暂停点（结构变更后、根发布前）→ 新根发布 → `sync_root_to_catalog` → 有根变更时 `complete_free_release(&[old_root], &anchors)` → row_to_key 条件清理（D5 逻辑保持）。四个 PK 调用点切换到新原语；二级/唯一通道继续走非重平衡 `delete_exact`，可观察行为不变。
+- 决定：PK 通道新增「重平衡的精确删除」原语。`BTree` 层：槽级精确删除语义不变（`(key, rid)` 缺失 `KeyNotFound`、同键他行条目与其反向映射不动、候选子树集合下探保持），删除叶欠载时复用既有 `handle_leaf_underflow`（兄弟富余再分配 / `merge_leaves` 合并，释放与释放完成标记仍由合并产出方恰一次发出），根收缩经 MergeInfo 传播返回 new_root。`IndexManager` 层：镜像 `delete()` 的发布序——write_gate 内 btree 调用 → 写暂停点（结构变更后、根发布前）→ 新根发布 → `sync_root_to_catalog` → 有根变更时 `complete_free_release(&[old_root], &anchors)` → row_to_key 条件清理（D5 逻辑保持）。五个 PK 调用点切换到新原语（第五点为 UPDATE 键位 NULL exact 臂，rework Cycle 002 补齐，见本决定末段）；二级/唯一通道继续走非重平衡 `delete_exact`，可观察行为不变。
 - 理由：恢复且仅恢复被本 change 改变的通道的基线行为——T15 的碰撞正确性与 IPO 的空间回收/归属不变量同时成立，二级/唯一的 MS21 既有契约不受扰动。
 - 备选与否决理由：
   - `delete_exact` 本体直接重平衡（二级/唯一树一并开始合并）：改变 MS21 起已接受的「不重平衡不改根」契约，扩大可观察行为变化与回归面，超出「恢复被本 change 改变的通道」的必要范围。
   - 调用点按候选数分流（单候选取 `delete`、多候选取 `delete_exact`）：每次删除多一遍全候选枚举；同一通道两种结构行为（碰撞态欠载不合并）；分流与在位守卫逻辑在四个调用点复制。
   - 仅修 `DELETE` 一点：UPDATE/UPSERT/放弃回收三点同源回归不修，同一缺陷经其他入口复现；恢复歧义 `delete` 会重新引入 T15 要消除的碰撞误删风险。
+- rework Cycle 002 补齐（2026-12-05）：T15 的切换实际覆盖五个 PK 调用点——第五点是 `src/executor/update.rs:546-550` 键位赋 NULL 的 exact 臂（UPDATE 将 PK 列赋 NULL 且 exact 定位，gc_test S7 形态可达）；Cycle 001 修复只切换四点，该臂残留非重平衡 `delete_exact`。裁定（Cycle 001 Review）：行级语义正确、KeyNotFound 面不变、不违反任何既有 Acceptance，后果限于该窄路径欠载叶不合并不释放——相对 master（该臂原为重平衡 `delete`）失去重平衡，属 D12 缺陷家族的残留不一致。按用户 goal 指令「中途发现的 iss 直接在当前 change 规划 iter 承载」（该指令直接覆盖 Review 处置清单第 4 项的「由用户决定」），该臂切 `delete_exact_rebalancing`，五个 PK 调用点全部收拢到 D12 原语；先行 RED 用例经真实 SQL 入口构造（`UPDATE … SET <PK 列> = NULL` 诱发欠载合并，断言 `release_completion_limit() > 0` 与 IPO R1/R2，`tests/index_page_ownership_test.rs` 新增用例，IPO 夹具与断言通道同构）。被替代方案与否决理由：另建最小 fix-batch change、仅登记 Issue 延后——均被用户指令排除（点名当前 change 规划 iter 承载、不延后）；不修——同族四点已修，残留不一致。验证按受影响回归集默认档：单调用点原语替换，D12 机制与四调用点已被 Cycle 001 全量档覆盖（1953 passed / 0 failed），已过批次按定向集零翻转沿用。
 
 ## 风险
 
