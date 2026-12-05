@@ -851,7 +851,21 @@ impl TableMeta {
             })
             .await?;
             let values = deserialize_row(&bytes, &schema, &self.defaults)?;
-            if values[self.pk_index].to_key().is_none() {
+            // MS66（T5）：键控判定按显式性分支——显式主键（含非 INT 类型）经
+            // 统一派生入口派生，可派生即为键控链头（回收走索引链语义，既有多
+            // 版本回收对其成立）；隐式首列主键通道保持 `to_key`（A1/S17）。
+            // NULL 键位 / NaN 不可派生 → 无键链头，语义不变。
+            let pk_value = &values[self.pk_index];
+            let keyed = if self.explicit_primary_key {
+                crate::executor::Value::derive_index_key(
+                    std::slice::from_ref(&self.columns[self.pk_index].1),
+                    std::slice::from_ref(pk_value),
+                )
+                .is_some()
+            } else {
+                pk_value.to_key().is_some()
+            };
+            if !keyed {
                 heads.push(slot.row_id);
             }
         }

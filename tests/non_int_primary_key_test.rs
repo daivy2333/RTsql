@@ -685,6 +685,138 @@ async fn concurrent_same_key_inserts_one_success_one_duplicate() {
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }
 
+/// R4/S2/S12（T15）：碰撞态下单行与全表 UPDATE/DELETE 按探测值定位核验。
+/// 夹具经条目移植构造 key('B') 指向两行（'A' 行条目移植到 key('B') 下，
+/// 再把 'B' 原条目重插到等值块首位——`search` 的二分等值命中因此落在
+/// 'A' 行，首候选定位与 WHERE 值无关的缺陷由此确定性可达）：
+/// UPDATE/DELETE WHERE code='B' 只作用值匹配的 B 行；全表形态每行恰处理
+/// 一次；条目维护只作用本行条目。
+#[tokio::test]
+async fn collision_state_update_delete_locate_by_probe_value() {
+    use rtsql::executor::Value;
+    use rtsql::storage::page_format::ColumnType;
+
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    exec_ok(&db, "CREATE TABLE t (code TEXT PRIMARY KEY, v INT)").await;
+    expect_affected(&db, "INSERT INTO t VALUES ('A', 1)", 1).await;
+    expect_affected(&db, "INSERT INTO t VALUES ('B', 2)", 1).await;
+
+    // 构造碰撞：'A' 行条目移植到 key('B') 下——移植条目按树插入位次落在
+    // 既有等值条目之后，等值块序变 [rb, ra]（`search` 的二分等值命中落在
+    // 位置 1 = 'A' 行，首候选定位与 WHERE 值无关的缺陷由此确定性可达）。
+    let table = db.get_table("t").await.unwrap();
+    let string_column = [ColumnType::String(255)];
+    let key_a = Value::derive_index_key(
+        &string_column,
+        &[Value::String("A".to_string())],
+    )
+    .expect("key('A')");
+    let key_b = Value::derive_index_key(
+        &string_column,
+        &[Value::String("B".to_string())],
+    )
+    .expect("key('B')");
+    let rid_a = table
+        .index_manager
+        .search(key_a.as_bytes())
+        .await
+        .unwrap()
+        .expect("'A' must be indexed");
+    let rid_b = table
+        .index_manager
+        .search(key_b.as_bytes())
+        .await
+        .unwrap()
+        .expect("'B' must be indexed");
+    table
+        .index_manager
+        .delete_exact(key_a.as_bytes(), rid_a)
+        .await
+        .unwrap();
+    table
+        .index_manager
+        .insert(key_b.as_bytes(), rid_a)
+        .await
+        .unwrap();
+    // 夹具前置：key('B') 等值块 = [rid_b, rid_a]，search 首候选 = 'A' 行。
+    assert_eq!(
+        table
+            .index_manager
+            .search_all(key_b.as_bytes())
+            .await
+            .unwrap(),
+        vec![rid_b, rid_a],
+        "夹具前置：key('B') 必须指向两行且 rid_b 在首位"
+    );
+    assert_eq!(
+        table.index_manager.search(key_b.as_bytes()).await.unwrap(),
+        Some(rid_a),
+        "夹具前置：search 首候选必须是 'A' 行（定位核验缺陷的确定性形态）"
+    );
+
+    // 全行读（不经等值路由，避开定位面）：碰撞态基线 {A:1, B:2}。
+    async fn rows_by_code(db: &Database) -> Vec<(String, i64)> {
+        let mut rows = match to_response(db.execute_sql("SELECT code, v FROM t").await) {
+            Response::QueryResult { rows } => rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().expect("code").to_string(),
+                        r[1].as_i64().expect("v"),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            other => panic!("Expected QueryResult, got {other:?}"),
+        };
+        rows.sort();
+        rows
+    }
+
+    // 单行 UPDATE 只更新值匹配的 B 行（A 行 v 不变）。
+    expect_affected(&db, "UPDATE t SET v = 9 WHERE code = 'B'", 1).await;
+    assert_eq!(
+        rows_by_code(&db).await,
+        vec![("A".to_string(), 1), ("B".to_string(), 9)],
+        "UPDATE WHERE code='B' 必须只更新 B 行"
+    );
+
+    // 单行 DELETE 只删 B 行（A 行可查、A 行条目在位）。
+    expect_affected(&db, "DELETE FROM t WHERE code = 'B'", 1).await;
+    assert_eq!(
+        rows_by_code(&db).await,
+        vec![("A".to_string(), 1)],
+        "DELETE WHERE code='B' 必须只删 B 行"
+    );
+    assert_eq!(
+        table
+            .index_manager
+            .search_all(key_b.as_bytes())
+            .await
+            .unwrap(),
+        vec![rid_a],
+        "A 行条目必须在位（条目不误删）"
+    );
+
+    // 同值可重插：key('B') 下候选行值为 'A'，值核验不判重复。
+    expect_affected(&db, "INSERT INTO t VALUES ('B', 5)", 1).await;
+
+    // 全表 UPDATE（无 WHERE）：两行各恰一次。
+    expect_affected(&db, "UPDATE t SET v = 0", 2).await;
+    assert_eq!(
+        rows_by_code(&db).await,
+        vec![("A".to_string(), 0), ("B".to_string(), 0)],
+        "全表 UPDATE 必须每行恰处理一次"
+    );
+
+    // 全表 DELETE（无 WHERE）：清两行。
+    expect_affected(&db, "DELETE FROM t", 2).await;
+    expect_count(&db, "t", 0).await;
+
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
 /// S16（T3）：取消 TEXT 键写入后索引自洽——既有键可查、被取消键可重插、
 /// 完整性无 Error（夹具镜像 index_write_atomicity_test 先例）。
 #[tokio::test]

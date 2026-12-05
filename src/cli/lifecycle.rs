@@ -1226,7 +1226,14 @@ pub(crate) fn create_table_sql(table: &CatalogRow, columns: &[CatalogColumnRow])
             // MS61 Iteration 001 (T5-d/S27): AUTOINCREMENT 表在 PK 之后追加
             // 声明——restore 重放该 DDL 经 planner 消费臂重建标记，往返闭合。
             // 非自增表输出逐字节不变。
-            if col.column_name == table.pk_column && matches!(col.column_type, ColumnType::Int) {
+            // MS66（T6/S10）：渲染门按 catalog `explicit_primary_key` 判据——
+            // 显式主键列一律渲染 PRIMARY KEY（含非 INT 类型；T2 已放开计划期
+            // 建表面，restore 重放与运行期唯一性由已交付写路径强制）。隐式
+            // 通道（explicit=false）保持 INTEGER 形态渲染，输出逐字节不变
+            // （AUTOINCREMENT 门序保证非 INT 主键不可能带 AUTOINCREMENT）。
+            if col.column_name == table.pk_column
+                && (table.explicit_primary_key || matches!(col.column_type, ColumnType::Int))
+            {
                 part.push_str(" PRIMARY KEY");
                 if table.auto_increment {
                     part.push_str(" AUTOINCREMENT");

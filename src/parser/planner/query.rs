@@ -3792,7 +3792,7 @@ impl PlanBuilder {
     /// Traversal mirrors `has_pk_equality` (Eq legs + AND recursion; OR is
     /// conservative `false`). A leg whose non-key side is not an
     /// `Expr::Value` (column-column, unary negation) is not a literal leg.
-    /// Conversion failures propagate like `extract_pk_from_where`.
+    /// Conversion failures propagate like `extract_pk_probe_from_where`.
     fn has_non_keyable_pk_literal_leg(
         &self,
         table_name: &str,
@@ -3919,9 +3919,9 @@ impl PlanBuilder {
         }
     }
 
-    /// MS16 Iteration 000 (I046): `extract_pk_from_where` 判定门（design D1
-    /// 门 1）——键列已知非 Int 时跳过索引键提取（视同 None），键位等值
-    /// 流入下方非 PK 臂；类型未知或 Int 时保持原提取行为。
+    /// MS16 Iteration 000 (I046): 键位等值提取判定门（design D1 门 1）——
+    /// 键列已知非 Int 时跳过索引键提取（视同 None），键位等值流入下方非
+    /// PK 臂；类型未知或 Int 时保持原提取行为。
     fn extract_pk_probe_from_where_gated(
         &self,
         table_name: &str,
@@ -3972,7 +3972,7 @@ impl PlanBuilder {
         Ok(Some(candidates.remove(0).route))
     }
 
-    /// Extract primary key from WHERE clause
+    /// Extract primary key (location key + probe value) from WHERE clause.
     ///
     /// Only supports: pk_column = value
     ///
@@ -3980,84 +3980,14 @@ impl PlanBuilder {
     /// 非 INT 主键为哈希派生键；INT 主键字节与 `to_key` 逐字节一致；隐式
     /// 首列主键通道与类型未注册（派生表别名等）形态回退 `to_key` 既有行为
     /// （可键控性由 `pk_type_known_non_int` 门先行分流）。
-    pub(crate) fn extract_pk_from_where(
-        &self,
-        table_name: &str,
-        expr: &Expr,
-    ) -> Result<Option<crate::storage::page_format::Key>, PlanError> {
-        // Get primary key column name
-        let pk_column = match self.primary_keys.get(table_name) {
-            Some(pk) => pk.clone(),
-            None => return Ok(None),
-        };
-
-        // 键列声明类型已注册且（显式主键或 INT 列）时按统一派生入口派生。
-        let derivable_type = match self.primary_key_types.get(table_name) {
-            Some(ct)
-                if self.explicit_primary_keys.contains(table_name)
-                    || matches!(ct, crate::storage::page_format::ColumnType::Int) =>
-            {
-                Some(ct.clone())
-            }
-            _ => None,
-        };
-
-        // Check for binary operation: column = value or value = column
-        if let Expr::BinaryOp {
-            left,
-            op: sqlparser::ast::BinaryOperator::Eq,
-            right,
-        } = expr
-        {
-            // Case 1: column = value
-            if let Expr::Identifier(ident) = left.as_ref() {
-                if ident.value.to_lowercase() == pk_column {
-                    if let Expr::Value(v) = right.as_ref() {
-                        // MS31 Iteration 001：参数占位位在计划期无值——不提取
-                        // 定位键（回落既有扫描路径，谓词在执行期按参数值求值）。
-                        if is_placeholder_value(v) {
-                            return Ok(None);
-                        }
-                        let value = value_from_sqlparser(v)?;
-                        return Ok(match &derivable_type {
-                            Some(ct) => Value::derive_index_key(
-                                std::slice::from_ref(ct),
-                                std::slice::from_ref(&value),
-                            ),
-                            None => value.to_key(),
-                        });
-                    }
-                }
-            }
-
-            // Case 2: value = column
-            if let Expr::Identifier(ident) = right.as_ref() {
-                if ident.value.to_lowercase() == pk_column {
-                    if let Expr::Value(v) = left.as_ref() {
-                        if is_placeholder_value(v) {
-                            return Ok(None);
-                        }
-                        let value = value_from_sqlparser(v)?;
-                        return Ok(match &derivable_type {
-                            Some(ct) => Value::derive_index_key(
-                                std::slice::from_ref(ct),
-                                std::slice::from_ref(&value),
-                            ),
-                            None => value.to_key(),
-                        });
-                    }
-                }
-            }
-        }
-
-        // Unsupported WHERE clause
-        Ok(None)
-    }
-
-    /// MS66（D4/T4）：`extract_pk_from_where` 的定位键加探测值形态——
-    /// SELECT 计划臂构造 `IndexScanNode.pk_probe`，执行器据此回表核验。
-    /// 门与派生与 [`Self::extract_pk_from_where`] 完全一致。
-    fn extract_pk_probe_from_where(
+    ///
+    /// MS66（D4/T4）：SELECT 计划臂构造 `IndexScanNode.pk_probe`，执行器据此
+    /// 回表核验。MS66（T15）：DML 计划臂（build_update/build_delete）同源
+    /// 消费——定位键 + 探测值携带进 `UpdateNode`/`DeleteNode`，执行器定位
+    /// 核验只作用值匹配行。MS31 Iteration 001：参数占位位在计划期无值——
+    /// 不提取（回落扫描/点名拒绝路径）。原仅派生定位键的形态已被本函数
+    /// 取代（键派生与门完全一致，T15 清理孤儿）。
+    pub(crate) fn extract_pk_probe_from_where(
         &self,
         table_name: &str,
         expr: &Expr,

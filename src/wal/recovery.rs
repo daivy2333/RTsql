@@ -3,6 +3,7 @@
 //! 负责启动时重放 WAL，恢复未完成事务
 
 use super::{GroupVerdict, WalError, WalReader, WalRecord};
+use crate::executor::Value;
 use crate::storage::data::{SecondaryIndexMeta, TableMeta};
 use crate::storage::page_format::{
     deserialize_row, overflow, ColumnType, RowId, SlottedPage, SlottedPageRef, MAX_PAGE_SLOTS,
@@ -103,12 +104,15 @@ type PreScanPage = crate::storage::Result<(u32, Vec<(overflow::TupleRef, RowId)>
 /// 对齐 MS21 Iter002）。
 type RebuildScanPage =
     crate::storage::Result<(u32, Vec<(RowId, VersionHeader, overflow::TupleRef)>)>;
-/// 重建扫描 slot 表：rid → (header, PK 键, 唯一列键, 二级列键)。
+/// 重建扫描 slot 表：rid → (header, PK 键, PK 完整值, 唯一列键, 二级列键)。
+/// MS66（D8/T5）：PK 完整值供跨链主键判重按 `Value::equals` 比对——哈希派生
+/// 键下键字节相同不等于值相同。
 type RebuildSlots = HashMap<
     RowId,
     (
         VersionHeader,
         Option<Vec<u8>>,
+        Option<Value>,
         Vec<Option<Vec<u8>>>,
         Vec<Option<Vec<u8>>>,
     ),
@@ -357,11 +361,15 @@ async fn redo_tuple_at_row_id(
 
 /// 从已序列化的 tuple bytes 提取 PK 的 B-Tree 键。
 ///
-/// 复用 executor 的 `deserialize_tuple`，按 `TableMeta.pk_index` 选列，
-/// 调用 `Value::to_key()` 得到 `Option<Vec<u8>>`。None 表示该 PK 类型
-/// 不支持索引（String/Float/Bool/Null）——T8-R2 起无键版本按 tuple 原始
-/// 字节入 keyless 桶追踪（重放路径）；仅 `redo_count == 0` 的既有路径
-/// （对重放记录不可达）保留 RedoFailed 语义。
+/// 复用 executor 的 `deserialize_row`，按 `TableMeta.pk_index` 选列后经
+/// [`extract_pk_key_for_value`] 派生。None 表示该行无键（NULL 键位、隐式
+/// 通道非 Int 值、显式主键不可派生值如 NaN）——T8-R2 起无键版本按 tuple
+/// 原始字节入 keyless 桶追踪（重放路径）。
+///
+/// MS66（D8/T5）：显式主键按统一派生入口派生（非 INT 主键为哈希派生键），
+/// 恢复链与运行期同源——显式非 INT 主键行 redo 不再落 keyless 桶、不再对
+/// 可派生类型报 `PK extraction failed`；隐式首列主键通道保持 `to_key` 语义
+/// （判据同运行期 `derive_pk_key_legacy`，A1/S17）。
 fn extract_pk_key(table_meta: &Arc<TableMeta>, tuple_data: &[u8]) -> Option<Vec<u8>> {
     let schema: Vec<_> = table_meta
         .columns
@@ -372,7 +380,21 @@ fn extract_pk_key(table_meta: &Arc<TableMeta>, tuple_data: &[u8]) -> Option<Vec<
     // 读回同源（PK 列恒在存活前缀，overlay 对 PK 派生无行为差异）。
     let values = deserialize_row(tuple_data, &schema, &table_meta.defaults).ok()?;
     let pk_value = values.get(table_meta.pk_index)?;
-    pk_value.to_key().map(|k| k.as_bytes().to_vec())
+    extract_pk_key_for_value(table_meta, pk_value)
+}
+
+/// MS66（D8/T5）：主键键派生的显式性分支——显式主键（`TableMeta
+/// .explicit_primary_key`）按统一派生入口按声明类型派生；隐式首列主键通道
+/// 保持 `to_key`。与运行期 `executor::insert::derive_pk_key_legacy` 同判据
+/// 同入口，键派生单一来源（Invariants）。
+fn extract_pk_key_for_value(table_meta: &TableMeta, pk_value: &Value) -> Option<Vec<u8>> {
+    let key = if table_meta.explicit_primary_key {
+        let column = &table_meta.columns[table_meta.pk_index].1;
+        Value::derive_index_key(std::slice::from_ref(column), std::slice::from_ref(pk_value))
+    } else {
+        pk_value.to_key()
+    }?;
+    Some(key.as_bytes().to_vec())
 }
 
 /// MS23 Iter001 (2.8/D9)：一次 tuple 反序列化同时提取 PK 键与各唯一列键
@@ -383,7 +405,8 @@ fn extract_pk_key(table_meta: &Arc<TableMeta>, tuple_data: &[u8]) -> Option<Vec<
 /// 行的索引键派生单一来源（键派生规则零变化，仅可见性）。
 ///
 /// 二级键与 `table_meta.secondary_indexes` 逐位对齐。每个位置用该索引记录的
-/// 世代和完整列序。主键和唯一列仍用 `to_key`。
+/// 世代和完整列序。主键按显式性分支经统一派生入口派生（MS66 D8/T5）；唯一
+/// 列仍用 `to_key`。
 ///
 /// 提取结果：`(PK 键, 唯一列键向量, 二级列键向量)`。唯一列与传入列序号表
 /// 逐位对齐，二级列与表上的二级索引逐位对齐，不可键控位为 `None`。
@@ -394,6 +417,37 @@ pub(crate) fn extract_index_keys(
     unique_cols: &[usize],
     tuple_data: &[u8],
 ) -> ExtractedIndexKeys {
+    match extract_index_keys_with_pk_value(table_meta, unique_cols, tuple_data) {
+        Some((pk, _pk_value, uniques, secondaries)) => (pk, uniques, secondaries),
+        None => (
+            None,
+            vec![None; unique_cols.len()],
+            vec![None; table_meta.secondary_indexes.len()],
+        ),
+    }
+}
+
+/// MS66（D8/T5）：重建派生结果——`(PK 键, PK 完整值, 唯一列键向量, 二级列
+/// 键向量)`，各位语义同 [`ExtractedIndexKeys`]；PK 完整值供跨链主键判重按
+/// `Value::equals` 比对。
+pub(crate) type ExtractedIndexKeysWithPkValue = (
+    Option<Vec<u8>>,
+    Option<Value>,
+    Vec<Option<Vec<u8>>>,
+    Vec<Option<Vec<u8>>>,
+);
+
+/// MS66（D8/T5）：重建专用派生形态——同一次反序列化兼提存活版本的 PK 完整
+/// 值，供 `rebuild_pk_indexes` 跨链主键判重按 `Value::equals` 比对（哈希派生
+/// 键下键字节相同不等于值相同，键字节判重会把碰撞值误判为跨链重复）。
+/// PK 键经 [`extract_pk_key_for_value`] 显式性分支派生；唯一列仍 INT
+/// `to_key` 精确字节（Iteration 002 扩唯一约束时再动）；二级列同既有派生。
+/// 反序列化失败返回 `None`（调用方整组 None，容忍语义不变）。
+pub(crate) fn extract_index_keys_with_pk_value(
+    table_meta: &Arc<TableMeta>,
+    unique_cols: &[usize],
+    tuple_data: &[u8],
+) -> Option<ExtractedIndexKeysWithPkValue> {
     let schema: Vec<_> = table_meta
         .columns
         .iter()
@@ -401,39 +455,30 @@ pub(crate) fn extract_index_keys(
         .collect();
     // MS21 Iter003 (T3-a/D9): width-aware + DEFAULT overlay——ADD COLUMN
     // 后对尾列建索引时，窄行按声明 DEFAULT 派生键（与运行期扫描/回填
-    // 同源，恢复两态一致）。反序列化失败仍整组 None（容忍语义不变）。
-    match deserialize_row(tuple_data, &schema, &table_meta.defaults) {
-        Ok(values) => {
-            let pk = values
-                .get(table_meta.pk_index)
+    // 同源，恢复两态一致）。
+    let values = deserialize_row(tuple_data, &schema, &table_meta.defaults).ok()?;
+    let pk = values.get(table_meta.pk_index);
+    let pk_key = pk.and_then(|v| extract_pk_key_for_value(table_meta, v));
+    let pk_value = pk.cloned();
+    let uniques = unique_cols
+        .iter()
+        .map(|i| {
+            values
+                .get(*i)
                 .and_then(|v| v.to_key())
-                .map(|k| k.as_bytes().to_vec());
-            let uniques = unique_cols
-                .iter()
-                .map(|i| {
-                    values
-                        .get(*i)
-                        .and_then(|v| v.to_key())
-                        .map(|k| k.as_bytes().to_vec())
-                })
-                .collect();
-            let secondaries = table_meta
-                .secondary_indexes
-                .iter()
-                .map(|index| {
-                    index
-                        .derive_key(&schema, &values)
-                        .map(|key| key.as_bytes().to_vec())
-                })
-                .collect();
-            (pk, uniques, secondaries)
-        }
-        Err(_) => (
-            None,
-            vec![None; unique_cols.len()],
-            vec![None; table_meta.secondary_indexes.len()],
-        ),
-    }
+                .map(|k| k.as_bytes().to_vec())
+        })
+        .collect();
+    let secondaries = table_meta
+        .secondary_indexes
+        .iter()
+        .map(|index| {
+            index
+                .derive_key(&schema, &values)
+                .map(|key| key.as_bytes().to_vec())
+        })
+        .collect();
+    Some((pk_key, pk_value, uniques, secondaries))
 }
 
 /// R-T0b-R7 (D10)：重放前对每张目录表扫描数据页链，构建磁盘版本多映射。
@@ -1473,7 +1518,9 @@ impl RecoveryManager {
     ///    提交副本 commit_tx_id = None，以 create_tx ∈ committed_tx_ids 判定
     ///    （重放只写已提交编码，R7）。墓碑：创作者 ∈ committed_tx_ids →
     ///    提交删除，整行不建条目；否则视为未提交删除，继续回溯。
-    ///    同键第二条目 → 显式报错（K05 判重职责自 redo 移至此处）；
+    ///    同值第二条目 → 显式报错（K05 判重职责自 redo 移至此处；MS66
+    ///    D8/T5 起按完整 PK 值 `Value::equals` 判重——哈希派生键下碰撞值
+    ///    两行都建条目，同值跨链才报错）；
     /// 4. 批量 insert 新索引 → 换入 → `update_table_root` 持久化新根
     ///    （重建根与数据页自洽；后续运行期 split 经 R5 上下文可达）；
     /// 5. 旧树洞容忍收集 + free（失败 warn + 放弃，先例 drop_table）。
@@ -1681,8 +1728,15 @@ impl RecoveryManager {
                             table_name, rid, e
                         ))
                     })?;
-                    let (key, ukeys, skeys) = extract_index_keys(&meta, &unique_cols, &tuple_bytes);
-                    slots.insert(rid, (vh, key, ukeys, skeys));
+                    let (key, pk_value, ukeys, skeys) =
+                        extract_index_keys_with_pk_value(&meta, &unique_cols, &tuple_bytes)
+                            .unwrap_or((
+                                None,
+                                None,
+                                vec![None; unique_cols.len()],
+                                vec![None; meta.secondary_indexes.len()],
+                            ));
+                    slots.insert(rid, (vh, key, pk_value, ukeys, skeys));
                 }
                 page_id = if next_page == 0 {
                     None
@@ -1693,8 +1747,12 @@ impl RecoveryManager {
 
             // 3. 链尾回溯：不被指向的 slot 为链尾，new→old 取首个存活版本
             //    （PK 判重 + 逐唯一列判重，跨链重复显式点名表列；MS21 Iter002
-            //    D8：二级索引非唯一——不做跨链判重，重复键多行全建条目）
-            let mut entries: HashMap<Vec<u8>, RowId> = HashMap::new();
+            //    D8：二级索引非唯一——不做跨链判重，重复键多行全建条目）。
+            //    MS66（D8/T5）：PK 跨链判重按完整 PK 值（`Value::equals`）——
+            //    哈希派生键下两个不同值的碰撞键字节相同，键字节判重会把碰撞
+            //    值误判为跨链重复、恢复失败；同值跨链仍是真实重复，保持
+            //    `RedoFailed`。INT 主键键值一一对应，判重面与逐字节键判重一致。
+            let mut entries: HashMap<Vec<u8>, Vec<(Value, RowId)>> = HashMap::new();
             let mut unique_entries: Vec<HashMap<Vec<u8>, RowId>> =
                 (0..unique_cols.len()).map(|_| HashMap::new()).collect();
             let mut secondary_entries: Vec<Vec<(Vec<u8>, RowId)>> = (0..new_secondary_indexes
@@ -1715,7 +1773,7 @@ impl RecoveryManager {
                 }
                 let mut rid = tail_rid;
                 loop {
-                    let (vh, key, ukeys, skeys) = &slots[&rid];
+                    let (vh, key, pk_value, ukeys, skeys) = &slots[&rid];
                     if vh.is_deleted() {
                         if committed_tx_ids.contains(&vh.create_tx_id()) {
                             break; // 提交删除：整行不建条目
@@ -1725,14 +1783,18 @@ impl RecoveryManager {
                         || committed_tx_ids.contains(&vh.create_tx_id())
                     {
                         // 首个「已提交 ∧ 非墓碑」版本 = 该键的存活版本
-                        if let Some(key) = key {
-                            if entries.contains_key(key) {
+                        if let (Some(key), Some(pk_value)) = (key, pk_value) {
+                            let per_key = entries.entry(key.clone()).or_default();
+                            if per_key
+                                .iter()
+                                .any(|(stored, _)| stored.equals(pk_value))
+                            {
                                 return Err(WalError::RedoFailed(format!(
                                     "index rebuild: table '{}' duplicate PK across chains",
                                     table_name
                                 )));
                             }
-                            entries.insert(key.clone(), rid);
+                            per_key.push((pk_value.clone(), rid));
                         }
                         for (j, ukey) in ukeys.iter().enumerate() {
                             if let Some(ukey) = ukey {
@@ -1762,13 +1824,15 @@ impl RecoveryManager {
 
             // 4. 写入新索引（PK + 唯一 + 二级）→ 整表 swap → 持久化新根
             //    （PK + 逐唯一 + 逐二级）
-            for (key, rid) in &entries {
-                new_index.insert(key, *rid).await.map_err(|e| {
-                    WalError::RedoFailed(format!(
-                        "index rebuild insert into '{}' failed: {}",
-                        table_name, e
-                    ))
-                })?;
+            for (key, per_key) in &entries {
+                for (_pk_value, rid) in per_key {
+                    new_index.insert(key, *rid).await.map_err(|e| {
+                        WalError::RedoFailed(format!(
+                            "index rebuild insert into '{}' failed: {}",
+                            table_name, e
+                        ))
+                    })?;
+                }
             }
             for (j, (_, uindex)) in new_unique_indexes.iter().enumerate() {
                 for (key, rid) in &unique_entries[j] {

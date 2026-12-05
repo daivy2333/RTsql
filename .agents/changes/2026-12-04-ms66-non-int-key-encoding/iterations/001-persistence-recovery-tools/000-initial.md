@@ -131,3 +131,70 @@ Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle �
 - 旧库静默错读风险不变（用户 2026-12-04 裁定不承担兼容）：旧版本建的含非 INT 键列索引的库不在支持范围。
 - `keyless_chain_heads` 修复方向是把显式非 INT 主键行从无键链头改为键控链头——回收覆盖面从「保守多保留」回到正常语义；若回归测试暴露回收边界用例失败，按 S12/S11 边界定位，不扩大改动。
 - `tests/support/index_key_encoding.rs` 评估用原型仍不进入产品库。
+
+## Act Response
+
+- Status: reported
+
+### 实际改动
+
+**T5 恢复与放弃回收按统一派生重建索引**
+
+- `src/wal/recovery.rs`：`extract_pk_key` 改经新增的 `extract_pk_key_for_value` 显式性分支（显式主键按 `Value::derive_index_key` 按声明类型派生，隐式通道保持 `to_key`，判据同运行期 `derive_pk_key_legacy`）——redo Insert/Update/Delete 三臂与 `build_pk_version_maps` 预扫经同一入口，可派生类型不再落 keyless 桶、不再报 `PK extraction failed`；`extract_index_keys` 重构为委托新增的 `extract_index_keys_with_pk_value`（同一次反序列化兼提 PK 键与 PK 完整值，类型别名 `ExtractedIndexKeysWithPkValue` 镜像既有 `ExtractedIndexKeys`），事务管理器回滚通道（`restore_tombstone_index_entries`/`read_prev_index_keys`）签名与语义零变化；`rebuild_pk_indexes` 跨链主键判重由键字节 `HashMap<Vec<u8>, RowId>` 改为按键字节分组、按完整 PK 值 `Value::equals` 判重（`HashMap<Vec<u8>, Vec<(Value, RowId)>>`）——碰撞值两行都建条目，同值跨链仍 `RedoFailed "duplicate PK across chains"`（错误文案逐字节不变）；INT 主键键值一一对应，判重面与逐字节键判重一致。唯一列判重（INT 精确字节）与二级重建路径未动；`derive_old_row_id`、MS37 扫描跳过报出、WAL/页格式未动。
+- `src/storage/data/table_manager.rs` `keyless_chain_heads`：键控判定按显式性分支（显式主键可派生即为键控链头，隐式保持 `to_key`；NULL/NaN 不可派生仍归无键链头）——放弃回收对显式非 INT 主键行走索引链语义（Iteration 000 遗留 Minor 第一条收口）。
+- 首测：新增 `tests/non_int_pk_recovery_test.rs`（`non_int_pk_survives_crash_recovery`、`rebuilt_index_keeps_both_rows_and_value_delete_targets_matching_row`、`gc_reclaims_old_versions_of_explicit_text_pk_rows`；崩溃模拟按 runbook 配方 `wal_buffer.shutdown()` + drop）。RED：前两用例在等值命中断言失败（恢复后等值漏行、重建缺条目），第三用例改前即绿（钉住回收稳定结果，见偏差 4）。GREEN 后 3 passed。
+
+**T6 关闭重开与 dump/restore 保持非 INT 主键**
+
+- `src/cli/lifecycle.rs` `create_table_sql`：PRIMARY KEY 渲染门改 `table.explicit_primary_key || matches!(col.column_type, ColumnType::Int)`——显式主键列一律渲染（含非 INT 类型），隐式通道（explicit=false）与 INTEGER 形态输出逐字节不变；AUTOINCREMENT 追加逻辑随 PK 门不变；UNIQUE 渲染门（Int only）未动。
+- 首测：新增 `tests/non_int_pk_persistence_test.rs`（`close_reopen_keeps_non_int_pk`、`dump_restore_roundtrip_keeps_non_int_pk`；后者经 `CARGO_BIN_EXE_rtsql` 真二进制完成 dump 断言 DDL 含 `"code" TEXT PRIMARY KEY` → new → restore → 重复插入退出码非零且文案含 Duplicate → 等值命中 `rows [[2]]` → `rtsql check` exit 0）。RED：dump 用例失败（输出 `"code" TEXT` 无 PRIMARY KEY），close_reopen 改前即绿（见偏差 4）。GREEN 后 2 passed。
+
+**T15 碰撞态下 UPDATE/DELETE 定位与条目维护按探测值核验**
+
+- `src/executor/plan.rs`：`UpdateNode`/`DeleteNode` 新增 `pk_probe: Option<Value>`（构造点仅 ddl_dml 两处；tests 均为 rest-pattern 不受扰）。
+- `src/parser/planner/query.rs`：`extract_pk_probe_from_where` 改 `pub(crate)` 供 DML 臂消费；原「仅派生定位键」的 `extract_pk_from_where` 生产调用面归零后删除（门与派生与探测值形态逐字节一致，孤儿清理），相关注释引用同步改指探测值提取；`extract_pk_probe_from_where_gated` 注释同步去旧名。
+- `src/parser/planner/ddl_dml.rs` `build_update`/`build_delete`：定位键提取改 `extract_pk_probe_from_where`（定位键 + 探测值），提取不可得维持既有点名拒绝文案逐字节；节点携带 `pk_probe`。
+- `src/pipeline.rs`：Update/Delete 执行器装配注入 `.with_pk_probe(node.pk_probe)`；顺手更正 Iteration 000 Plan Review 指名的 `register_system_catalog` 注释旧函数名（Minor finding 3 的约定动作）。
+- `src/executor/update.rs`：新增 `pk_probe` 字段与 `with_pk_probe` 装配器；单行定位拆为 `update_row(key, probe)`——探测值在位走 `search_all` 全候选 + `read_visible_row_values`/`pk_value_matches` 回表核验只接受值匹配行（无匹配维持 `KeyNotFound`），探测值缺席保持 `search` 首候选逐字节（直呼构造行为不变）；主体拆为 `update_row_at(key, old_row_id, exact)`——`exact` 时 PK 条目维护经新增单点 `reindex_pk_entry` 走 `delete_exact(key, old_row_id)` + `insert`（非赋值臂、同键换指臂、rekey 异键臂与 rekey-None 臂的删除均按本行 rid 精确执行；rekey-None exact 臂单独 `delete_exact`），非 exact 保持既有 `update`/`delete` 歧义原语逐字节；全表臂改为按枚举条目自身 rid 直接进入 `update_row_at`（不按 key 重查），每行恰一次。旧行快照求值、门序、WAL、唯一/二级维护、DML 根事务回滚面未动（回滚兼容性经读码核对 + 回归绿证实，见自检）。
+- `src/executor/delete.rs`：同型改造——`pk_probe` 字段与装配器、`delete_row(key, probe)` 探测核验定位（无匹配 → affected 0 既有零副作用面）、`delete_row_at(key, row_id)` 承载既有墓碑/登记/链指针/`delete_exact` 清理序（逐字节未动），全表臂按条目自身 rid 处理。
+- 首测：`tests/non_int_primary_key_test.rs` 追加 `collision_state_update_delete_locate_by_probe_value`（条目移植构造 key('B') 等值块 [rb, ra]、`search` 首候选确定性落在 'A' 行，夹具前置双断言锁定；单行 UPDATE/DELETE 只作用值匹配行、A 行条目在位、B 值可重插、全表 UPDATE 两行各恰一次、全表 DELETE 清两行）。RED：UPDATE 断言失败 `[("A", 9), ("B", 2)]`（首候选误更新 'A' 行）。GREEN 后全文件 17 passed。
+
+### 与计划的偏差及原因
+
+1. **T5 碰撞态重建夹具形态调整**（计划 Risks 授权「夹具写法由 act 决定，判据是重建后两行都在」）：计划文本「移植 'B' 条目到 key('A') 下 → redo 重建」的组合不可同时成立——重建只信任数据页、从元组按统一派生键重建，移植的索引条目不进重建输入，诚实元组下重建必然产出诚实键（移植碰撞态被重建抹平）。夹具改为：移植后 `close()` 落盘（移植树页随 checkpoint 持久）→ 重开消费盘上树保持碰撞态 → 该会话写入新行产生 WAL 记录 → 崩溃 → 下次打开触发 redo 重建。计划的可观察判据全部保持：重建后各行都在、按值删除只删指定行、剩余行可查、同值可重插、重复拒绝。
+2. **碰撞判重的可验证面**：跨链判重的「碰撞值误报 `duplicate PK across chains`」在诚实元组下不可构造（不同值必得不同派生键），「同值跨链仍 RedoFailed」的非 INT 形态亦无诚实构造通道（运行期重复拒绝使同值行无法经 WAL 产生，直写 WAL 需伪造记录格式、越出测试边界）。实现按 `Value::equals` 承载，其 INT 形态（同键字节 ⇔ 同值）与逐字节键判重行为完全一致，由既有恢复回归集（22 用例含 INT 主键库）锁定；非 INT 碰撞/同值面以读码核对记录，非测试构造。
+3. **T15 碰撞夹具移植方向调整**：计划文本「条目移植构造 key('A') 指向两行 → UPDATE/DELETE WHERE code='B'」不可执行——移植 'B' 条目到 key('A') 后 key('B') 无候选，WHERE code='B' 的计划期派生键为 key('B')，探测核验无从命中该行（修复前后 affected 恒 0 / KeyNotFound，断言「只更新 B 行」无法成立）。等价调整为移植 **'A' 条目到 key('B') 下**——key('B') 指向两行且 `search` 二分等值命中确定性落在移植条目（'A' 行，等值块序 [rb, ra]），计划全部 SQL 文本与断言逐字保持（只更新 B 行、A 行 v 不变、只删 B 行、A 行可查、条目在位、B 值可重插、全表两行各恰一次）。夹具前置以 `search_all` 序 + `search` 首候选双断言锁定。属执行依据内的等价验证调整（Task Definition 的断言与目标行为未变），非实质。
+4. **两个改前即绿的首测用例**（runbook「改前即通过，测试用于钉住」纪律）：`gc_reclaims_old_versions_of_explicit_text_pk_rows`——`keyless_chain_heads` 分类修复在纯显式 TEXT 主键表的可观察回收面上与现状一致（修复前无键链经 keyless 臂、修复后经索引臂，净回收量相同，既有判据 `commit_tx_id` 规则不变），用例钉住回收稳定结果；`close_reopen_keeps_non_int_pk`——重开臂（catalog 持久 PK 树根 + 计划期注册）由 Iteration 000 已交付路径承载，用例钉住 S10 重开臂。RED 观察完整落在其余四个用例的计划断言点上。
+5. **`extract_pk_from_where` 孤儿清理**：DML 臂改用探测值提取后该函数生产调用面归零（仅余自身定义），按「清理由本次改动产生的孤儿」删除（其门与派生即探测值形态的子集，行为无变化）；`has_non_keyable_pk_literal_leg` 注释、`extract_pk_probe_from_where_gated` 注释、ddl_dml 注释同步改指现名。计划的 Targets 包含 query.rs「探测值提取对 DML 臂的可用形态」，清理是该改造的直接后果。
+
+### 自检发现、已修复内容与遗留 Minor 问题
+
+- 已修复：lib 全量首跑未按串行纪律执行（并行下 `storage::file_storage::tests::contiguous_flush_encrypted_pages_roundtrip` 偶发失败，单跑即绿）——按验证纪律以 `--test-threads=1` 重跑全绿（608 passed），此后全部验证串行；clippy 对本 diff 新增两处发现并修复（`extract_index_keys_with_pk_value` 复杂返回类型加类型别名、新测试文件 `&dir.path()` 双引用），改动文件零新增警告（`cargo build` 零警告；clippy 基线对照经 `git stash` 核对，其余告警均为既有）。
+- 回滚兼容性核实（exact 条目维护不破坏 DML 根事务回滚）：`abort_cleanup_versions` A 趟按 `find_key_by_row_id(new_rid)`（exact 路径 `insert` 已设反向映射）分桶，非 rekey 快路径 `update(key, prev)` 还原面与现状一致；rekey-to-NULL 臂（无反向映射）经 B 趟墓碑还原通道按 prev 元组派生旧键回插——读码核对（`transaction/manager.rs:337-535`）+ `update_index_maintenance_test` 等回滚回归全绿证实。
+- 遗留 Minor（记录不处理，均不阻塞 Acceptance）：`update_row_at` 签名后遗留一个空行（表面，Plan Review 终审）；碰撞态 + 事务中止组合下回滚仍走 `update`/`delete` 歧义原语——`IndexManager` 原语签名与 B-Tree 语义属 Forbidden，诚实输入不可达（碰撞需夹具构造后中止），与 T15 已修复面同族；偏差 2 所述非 INT 同值跨链恢复拒绝面无诚实测试构造通道。
+
+### 验证命令与实际结果
+
+- T5 首测：`cargo test --test non_int_pk_recovery_test -- --test-threads=1`：RED（2 failed：等值漏行/重建缺条目断言）→ GREEN（3 passed）。
+- T5 Verification（实现后与 Cycle 收口各一次，均绿）：`cargo test --test non_int_pk_recovery_test --test recovery_replay_convergence_test --test recovery_tail_persistence_test --test wal_recovery_large_test --test ddl_crash_recovery_test -- --test-threads=1` → 3+6+3+3+7 = **22 passed, 0 failed**。
+- T6 首测：`cargo test --test non_int_pk_persistence_test -- --test-threads=1`：RED（dump 用例失败：DDL 无 PRIMARY KEY）→ GREEN（2 passed）。
+- T6 Verification（实现后与 Cycle 收口各一次，均绿）：`cargo test --test non_int_pk_persistence_test --test cli_test --test check_command_test -- --test-threads=1` → **11 passed + 162 passed（2 ignored 既有）+ 2 passed**。
+- T15 首测：`cargo test --test non_int_primary_key_test collision_state_update_delete_locate_by_probe_value -- --test-threads=1`：夹具前置首轮校准（等值块插入位次实测为 upper-bound，修正移植序列后前置断言过）→ RED（UPDATE 后 `[("A", 9), ("B", 2)]` ≠ 期望 `[("A", 1), ("B", 9)]`，首候选误更新）→ GREEN。
+- T15 Verification（实现后与 Cycle 收口各一次，均绿）：`cargo test --test non_int_primary_key_test --test update_index_maintenance_test --test keyless_eq_routing_test -- --test-threads=1` → **17 + 14 + 11 = 42 passed, 0 failed**。
+- Cycle 收口最终代码态全档：组一/组二/组三如上（22 + 175 + 42，全部 0 failed）；`cargo test --lib -- --test-threads=1` → **608 passed, 0 failed, 1 ignored**（与 Iteration 000 基线一致）。
+- 构建与静态检查：`cargo build` 零警告；`cargo clippy --all-targets` 改动文件零新增 lint（基线经 `git stash` 对照核对）。
+- 真实 CLI 端到端：`dump_restore_roundtrip_keeps_non_int_pk` 以真二进制（`CARGO_BIN_EXE_rtsql`）完成 `rtsql dump` → `rtsql new` → `rtsql restore` → 重复插入退出码非零（文案含 "Duplicate"）→ 等值查询命中 `rows [[2]]` → `rtsql check` exit 0。
+
+### Persisted Evidence
+
+省略（Plan 设为 `none`；全部验证可低成本重跑，无白名单情形）。
+
+### Experience Candidates
+
+- Issue 候选：None 新增——Iteration 000 报告的「碰撞态下 UPDATE/DELETE 定位与 PK 条目 `update` 原语值无关性」Issue 候选已由本 Cycle T15 修复（证据：本 Response 实际改动 T15 节与 `collision_state_update_delete_locate_by_probe_value` RED→GREEN）；其登记与关闭由 experience-recorder 按用户指令处理。
+- Runbook 候选：None（本轮命令均为既有测试命令执行，无可登记的高风险可重复操作路径）。
+
+### 未解决问题
+
+- 唯一约束与组合 UNIQUE——Iteration 002；二级索引面——Iteration 003；差分白名单/legacy fixture/全量回归——Iteration 004（`extract_pk_from_where` 删除后若有差分用例按名引用将随 T13 面更新）。
+- 非 INT 同值跨链的恢复拒绝面、碰撞态+中止组合的回滚歧义（见自检遗留 Minor）——诚实输入不可达，留待真实损坏态或后续需要时处置。

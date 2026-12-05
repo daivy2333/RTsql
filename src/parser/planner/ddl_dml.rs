@@ -2523,16 +2523,22 @@ impl PlanBuilder {
         if let Some(where_expr) = selection.as_ref() {
             reject_parameterized_key_clause("UPDATE", where_expr)?;
         }
-        let key = match selection.as_ref() {
-            None => None,
-            Some(where_expr) => Some(
-                self.extract_pk_from_where(&table_name, where_expr)?
-                    .ok_or_else(|| {
-                        PlanError::ParseError(
-                            "UPDATE requires primary key equality in WHERE clause".into(),
-                        )
-                    })?,
-            ),
+        // MS66（T15/D4）：定位键 + 探测值提取（`extract_pk_probe_from_where`
+        // ——与原定位键提取同门同派生）——执行器据探测值回表核验，碰撞态下
+        // 只作用值匹配行。提取不可得（无定位键/不可派生/一般谓词）维持既有
+        // 点名拒绝面逐字节。
+        let (key, pk_probe) = match selection.as_ref() {
+            None => (None, None),
+            Some(where_expr) => {
+                let Some((key, probe)) =
+                    self.extract_pk_probe_from_where(&table_name, where_expr)?
+                else {
+                    return Err(PlanError::ParseError(
+                        "UPDATE requires primary key equality in WHERE clause".into(),
+                    ));
+                };
+                (Some(key), Some(probe))
+            }
         };
         // Only support single column update
         // change 2026-10-03-practical-core-gaps T8：单赋值限制解除——逐赋值
@@ -2639,6 +2645,7 @@ impl PlanBuilder {
         Ok(PhysicalPlan::Update(UpdateNode {
             table_name,
             key,
+            pk_probe,
             assignments: parsed_assignments,
             checks,
         }))
@@ -2671,19 +2678,26 @@ impl PlanBuilder {
         if let Some(where_expr) = selection.as_ref() {
             reject_parameterized_key_clause("DELETE", where_expr)?;
         }
-        let key = match selection.as_ref() {
-            None => None,
-            Some(where_expr) => Some(
-                self.extract_pk_from_where(&table_name, where_expr)?
-                    .ok_or_else(|| {
-                        PlanError::ParseError(
-                            "DELETE requires primary key equality in WHERE clause".into(),
-                        )
-                    })?,
-            ),
+        // MS66（T15/D4）：定位键 + 探测值提取（与 UPDATE 同型，见上方注释）。
+        let (key, pk_probe) = match selection.as_ref() {
+            None => (None, None),
+            Some(where_expr) => {
+                let Some((key, probe)) =
+                    self.extract_pk_probe_from_where(&table_name, where_expr)?
+                else {
+                    return Err(PlanError::ParseError(
+                        "DELETE requires primary key equality in WHERE clause".into(),
+                    ));
+                };
+                (Some(key), Some(probe))
+            }
         };
 
-        Ok(PhysicalPlan::Delete(DeleteNode { table_name, key }))
+        Ok(PhysicalPlan::Delete(DeleteNode {
+            table_name,
+            key,
+            pk_probe,
+        }))
     }
 }
 

@@ -6,8 +6,8 @@ use crate::storage::page_format::{
     compute_tuple_size, deserialize_row, serialize_tuple, ColumnType,
 };
 use crate::storage::{
-    read_tuple_from_data_page, write_tuple_to_data_page, BufferPool, PageId, Result, StorageError,
-    TableMeta,
+    read_tuple_from_data_page, write_tuple_to_data_page, BufferPool, PageId, Result, RowId,
+    StorageError, TableMeta,
 };
 use crate::transaction::{TransactionManager, VersionHeader};
 use crate::wal::{WALBuffer, WalRecord};
@@ -52,6 +52,10 @@ pub struct UpdateExecutor {
     /// 定位键；`None` ＝ 无 WHERE 全表形态（change 2026-10-04-external-review-gaps
     /// T6——`scan_all` 枚举 + 逐行复用既有单行逻辑）
     key: Option<Vec<u8>>,
+    /// MS66（T15/D4）：键位等值探测值。`Some` 时定位走 `search_all` 全候选 +
+    /// 回表按键位值核验，只作用值匹配行；`None` ＝ 直呼构造的旧形态（首候选
+    /// 定位，行为不变）。
+    pk_probe: Option<Value>,
     /// 赋值清单（change 2026-10-03-practical-core-gaps T9：多列化——语句序，
     /// 字面量臂与表达式臂按同一旧行快照消费）
     assignments: Vec<UpdateAssignment>,
@@ -85,6 +89,7 @@ impl UpdateExecutor {
             buffer_pool,
             tx_manager,
             key,
+            pk_probe: None,
             assignments,
             tx_id,
             schema,
@@ -92,6 +97,13 @@ impl UpdateExecutor {
             wal_buffer,
             checks: Vec::new(),
         }
+    }
+
+    /// MS66（T15/D4）：装配键位等值探测值（pipeline 计划臂从
+    /// `UpdateNode.pk_probe` 注入；直呼构造缺省 `None`，行为不变）。
+    pub fn with_pk_probe(mut self, probe: Option<Value>) -> Self {
+        self.pk_probe = probe;
+        self
     }
 
     /// MS63（D7）：装配目标表 CHECK 约束编译产物（pipeline 计划臂调用；
@@ -111,20 +123,24 @@ impl Executor for UpdateExecutor {
 
         self.executed = true;
 
-        // change 2026-10-04-external-review-gaps T6：单行形态（Some）走既有
-        // 定位路径；全表形态（None）以 `scan_all()` 枚举**语句开始时点**的
-        // 全部索引键（与单行同源的可见性快照），逐行复用既有单行逻辑，行数
-        // 汇总为 affected_rows。语句中途失败沿 DML 根事务包裹整体回滚。
+        // change 2026-10-04-external-review-gaps T6：单行形态（Some）走定位
+        // 路径（MS66 T15：探测值在位时定位核验只作用值匹配行）；全表形态
+        // （None）以 `scan_all()` 枚举**语句开始时点**的全部索引条目（与单行
+        // 同源的可见性快照），按**条目自身 rid** 逐行应用——不按键重查（碰撞
+        // 键的第二个条目按键重查会重复定位首候选行，同行重复处理、他行漏处
+        // 理），行数汇总为 affected_rows。语句中途失败沿 DML 根事务包裹整体
+        // 回滚。
         match self.key.take() {
             Some(key) => {
-                let affected = self.update_row(&key).await?;
+                let probe = self.pk_probe.take();
+                let affected = self.update_row(&key, probe.as_ref()).await?;
                 Ok(Some(ExecResult::AffectedRows(affected)))
             }
             None => {
                 let entries = self.table_meta.index_manager.scan_all().await?;
                 let mut affected = 0u64;
-                for (key, _rid) in entries {
-                    affected += self.update_row(&key).await?;
+                for (key, rid) in entries {
+                    affected += self.update_row_at(&key, rid, true).await?;
                 }
                 Ok(Some(ExecResult::AffectedRows(affected)))
             }
@@ -133,15 +149,88 @@ impl Executor for UpdateExecutor {
 }
 
 impl UpdateExecutor {
-    /// 既有单行更新路径逐字节承载（T6 提取共享——禁止复制门序）：定位、
-    /// 旧行快照求值、per 赋值门序、版本写与唯一/二级索引维护、键位三分支。
-    /// 成功恒影响 1 行；定位未命中维持 `KeyNotFound`。
-    async fn update_row(&mut self, key: &[u8]) -> Result<u64> {
-        // Step 1: Search index for key → get old RowId
-        let old_row_id = match self.table_meta.index_manager.search(key).await? {
-            Some(id) => id,
-            None => return Err(StorageError::KeyNotFound),
+    /// 单行定位（MS66 T15）：探测值在位——`search_all` 全候选 + 回表按键位
+    /// 值核验（`pk_value_matches`），只接受值匹配行，无匹配维持 `KeyNotFound`
+    /// （既有定位未命中错误面）；探测值缺席——既有 `search` 首候选定位逐字节
+    /// （直呼构造行为不变）。
+    async fn update_row(&mut self, key: &[u8], probe: Option<&Value>) -> Result<u64> {
+        let old_row_id = match probe {
+            Some(probe) => {
+                let mut located = None;
+                for row_id in self.table_meta.index_manager.search_all(key).await? {
+                    let Some(values) = super::insert::read_visible_row_values(
+                        &self.buffer_pool,
+                        row_id,
+                        &self.schema,
+                        &self.table_meta.defaults,
+                    )
+                    .await?
+                    else {
+                        continue; // 墓碑 / 不可读槽
+                    };
+                    let Some(stored) = values.get(self.table_meta.pk_index) else {
+                        continue;
+                    };
+                    if super::insert::pk_value_matches(stored, probe) {
+                        located = Some(row_id);
+                        break;
+                    }
+                }
+                located.ok_or(StorageError::KeyNotFound)?
+            }
+            None => match self.table_meta.index_manager.search(key).await? {
+                Some(id) => id,
+                None => return Err(StorageError::KeyNotFound),
+            },
         };
+        // 定位核验在位时条目维护按核验后的行身份执行（`delete_exact` 精确
+        // 删本行条目，歧义 `update`/`delete` 原语在共享派生键下可能作用他行）。
+        self.update_row_at(key, old_row_id, probe.is_some()).await
+    }
+
+    /// MS66（T15）：PK 条目维护单点——`exact`（定位核验在位 / 全表枚举自身
+    /// rid）走 `delete_exact(key, old_row_id)` + `insert(new_key, new_row_id)`，
+    /// 只作用本行条目；直呼构造旧形态保持既有歧义原语逐字节：同键 `update`
+    /// 换指、异键 `delete` + `insert`（delete 先于 insert 的反向映射次序约束
+    /// 不变）。
+    async fn reindex_pk_entry(
+        &self,
+        key: &[u8],
+        old_row_id: RowId,
+        new_key: &[u8],
+        new_row_id: RowId,
+        exact: bool,
+    ) -> Result<()> {
+        if exact {
+            self.table_meta
+                .index_manager
+                .delete_exact(key, old_row_id)
+                .await?;
+            self.table_meta
+                .index_manager
+                .insert(new_key, new_row_id)
+                .await?;
+        } else if new_key == key {
+            self.table_meta
+                .index_manager
+                .update(key, new_row_id)
+                .await?;
+        } else {
+            self.table_meta.index_manager.delete(key).await?;
+            self.table_meta
+                .index_manager
+                .insert(new_key, new_row_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 既有单行更新路径逐字节承载（T6 提取共享——禁止复制门序）：旧行快照
+    /// 求值、per 赋值门序、版本写与唯一/二级索引维护、键位分支。成功恒影响
+    /// 1 行。MS66（T15）：`exact` 为真时 PK 条目维护按本行 rid 精确执行——
+    /// 全表形态按枚举条目自身 rid 处理，每行恰一次；诚实输入（键值一一对应）
+    /// 下精确维护与歧义原语的终态条目一致，受影响行数与错误面不变。
+    async fn update_row_at(&mut self, key: &[u8], old_row_id: RowId, exact: bool) -> Result<u64> {
 
         // Step 2 (T9 前移): Read old tuple from data page (M20 closure form,
         // .to_vec() for WAL ownership)。表达式右值对旧行快照求值的输入——
@@ -414,10 +503,18 @@ impl UpdateExecutor {
             .position(|(name, _)| name == &self.table_meta.pk_column);
         let pk_assigned = pk_col_idx.is_some_and(|idx| assigned_cols.contains(&idx));
         if !pk_assigned {
-            self.table_meta
-                .index_manager
-                .update(key, new_row_id)
-                .await?;
+            // 条目随行指向新版本。MS66（T15）：定位核验在位（exact）——按
+            // 本行 rid 精确维护（`delete_exact` + `insert`，共享派生键下他行
+            // 条目不受扰）；直呼构造旧形态（`update` 快路径）逐字节保持。
+            if exact {
+                self.reindex_pk_entry(key, old_row_id, key, new_row_id, true)
+                    .await?;
+            } else {
+                self.table_meta
+                    .index_manager
+                    .update(key, new_row_id)
+                    .await?;
+            }
         } else {
             // MS66（D1）：新键按统一派生入口派生（INT 主键字节不变，非 INT
             // 主键为哈希派生键；隐式首列主键通道保持 `to_key` 语义，A1/S17）。
@@ -426,18 +523,22 @@ impl UpdateExecutor {
                 &values[pk_col_idx.unwrap()],
             );
             match new_key {
-                None => self.table_meta.index_manager.delete(key).await?,
-                Some(k) if k.as_bytes() == key => {
-                    self.table_meta
-                        .index_manager
-                        .update(key, new_row_id)
-                        .await?
+                // 键位置 NULL：删旧条目（无键版本不入索引，恢复重建两态一致
+                // ——I037，unchanged）。
+                None => {
+                    if exact {
+                        self.table_meta
+                            .index_manager
+                            .delete_exact(key, old_row_id)
+                            .await?;
+                    } else {
+                        self.table_meta.index_manager.delete(key).await?;
+                    }
                 }
                 Some(k) => {
-                    self.table_meta.index_manager.delete(key).await?;
-                    self.table_meta
-                        .index_manager
-                        .insert(k.as_bytes(), new_row_id)
+                    // 同键换指 / rekey：exact 走精确维护；旧形态按既有歧义
+                    // 原语逐字节（delete 先于 insert 的反向映射次序约束不变）。
+                    self.reindex_pk_entry(key, old_row_id, k.as_bytes(), new_row_id, exact)
                         .await?;
                 }
             }

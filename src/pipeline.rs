@@ -3426,6 +3426,9 @@ pub(crate) fn create_executor_from_plan<'a>(
                         tx_id.expect("DML Update requires a transaction id"),
                         db.wal_buffer.clone(),
                     )
+                    // MS66（T15/D4）：键位等值探测值注入——定位核验只作用值
+                    // 匹配行（直呼构造缺省 `None`，行为不变）。
+                    .with_pk_probe(node.pk_probe)
                     // MS63（D7）：计划期编译的 CHECK 约束产物装配进求值门。
                     .with_checks(node.checks),
                 ) as Box<dyn Executor + Send>)
@@ -3434,15 +3437,19 @@ pub(crate) fn create_executor_from_plan<'a>(
             PhysicalPlan::Delete(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
-                Ok(Box::new(DeleteExecutor::new(
-                    table_meta,
-                    db.buffer_pool.clone(),
-                    db.transaction_manager.clone(),
-                    // T6：`None` ＝ 无 WHERE 全表形态。
-                    node.key.as_ref().map(|k| k.as_bytes().to_vec()),
-                    tx_id.expect("DML Delete requires a transaction id"),
-                    db.wal_buffer.clone(),
-                )) as Box<dyn Executor + Send>)
+                Ok(Box::new(
+                    DeleteExecutor::new(
+                        table_meta,
+                        db.buffer_pool.clone(),
+                        db.transaction_manager.clone(),
+                        // T6：`None` ＝ 无 WHERE 全表形态。
+                        node.key.as_ref().map(|k| k.as_bytes().to_vec()),
+                        tx_id.expect("DML Delete requires a transaction id"),
+                        db.wal_buffer.clone(),
+                    )
+                    // MS66（T15/D4）：键位等值探测值注入（同 UPDATE 臂）。
+                    .with_pk_probe(node.pk_probe),
+                ) as Box<dyn Executor + Send>)
             }
 
             PhysicalPlan::CreateTable(_) | PhysicalPlan::DropTable(_) => {
@@ -4982,7 +4989,7 @@ async fn register_table(
 /// 列）。pk 传空串（`has_pk_equality` 取 `""`，无 Identifier 等于空串 →
 /// 恒 false → 无 PK 等值索引路由）、not_null 全 false；不注册 defaults/
 /// unique/secondary/explicit pk → 无二级索引路由、无
-/// `extract_pk_from_where_gated` IndexScan。行值构建在执行器侧
+/// `extract_pk_probe_from_where_gated` IndexScan。行值构建在执行器侧
 /// `SystemScanExecutor`（列序以本清单为准）。
 fn register_system_catalog(builder: &mut PlanBuilder, name: &str) {
     use crate::storage::page_format::ColumnType as CatalogColumnType;

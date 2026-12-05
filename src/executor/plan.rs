@@ -444,13 +444,19 @@ pub struct UpdateAssignment {
 
 /// 更新节点（change 2026-10-03-practical-core-gaps T8：多列赋值 + 值表达式
 /// 右值；定位行语义不变——主键等值 WHERE。change 2026-10-04-external-review-gaps
-/// T6：`key` 为 `None` 时为无 WHERE 全表形态——执行器枚举全部索引键逐行应用）。
+/// T6：`key` 为 `None` 时为无 WHERE 全表形态——执行器枚举全部索引条目按条目
+/// 自身 rid 逐行应用）。
 #[derive(Debug, Clone)]
 pub struct UpdateNode {
     /// 表名
     pub table_name: String,
     /// 主键（定位行）；`None` ＝ 无 WHERE 全表形态
     pub key: Option<Key>,
+    /// MS66（T15/D4）：键位等值探测值。`Some` 时执行器 `search_all` 取全部
+    /// 候选 RowId 并回表按键位值核验，只作用值匹配行（哈希派生键下同键可有
+    /// 多行，首候选定位会误更新共享派生键的他行）；`None` ＝ 直呼构造的旧
+    /// 形态（首候选定位，行为不变）。
+    pub pk_probe: Option<Value>,
     /// 赋值清单（语句序）
     pub assignments: Vec<UpdateAssignment>,
     /// MS63（D6/D7）：目标表 CHECK 约束编译产物。执行器对赋值落位、coerce
@@ -459,13 +465,16 @@ pub struct UpdateNode {
     pub checks: Vec<CompiledCheck>,
 }
 
-/// 删除节点（T6：`key` 为 `None` 时为无 WHERE 全表形态）
+/// 删除节点（T6：`key` 为 `None` 时为无 WHERE 全表形态——执行器枚举全部
+/// 索引条目按条目自身 rid 逐行应用）
 #[derive(Debug, Clone)]
 pub struct DeleteNode {
     /// 表名
     pub table_name: String,
     /// 主键（定位行）；`None` ＝ 无 WHERE 全表形态
     pub key: Option<Key>,
+    /// MS66（T15/D4）：键位等值探测值（同 [`UpdateNode::pk_probe`]）。
+    pub pk_probe: Option<Value>,
 }
 
 /// 列定义
