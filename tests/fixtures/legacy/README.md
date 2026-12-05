@@ -51,8 +51,8 @@
   更新本行与用例中的参考值常量。
 - `legacy_dump.sql`：恢复到当前空库成功，行数据等价；恢复出的库可再次导出并
   保持等价。
-- 三份范围外 dump 的预期结论随 MS66 行为翻转更新（非整数主键与非整数
-  `UNIQUE` 已放开，见 D10）：
+- 三份非整数键 dump 中两份已随 MS66 放开恢复成功（见 D10），仅 `NOT NULL`
+  一份仍恢复失败：
   - 非整数主键 → **恢复成功**（退出码 0），主键生效——同键第二次插入被点名
     拒绝。翻转自原「恢复失败，`NON-INTEGER PRIMARY KEY`」（第 1 条 / 共 2 条）
   - 非整数 `UNIQUE` → **恢复成功**（退出码 0），约束随建表语句生效——同值
@@ -61,7 +61,6 @@
   - `NOT NULL` 含 `NULL` → 恢复失败，退出码 **3**，错误文本点名原因并定位到
     语句（`statement k of n failed: … ; statement: …`）：
     `Execution error: NOT NULL constraint violation: column 's'`（第 3 条 / 共 3 条）
-  - `NOT NULL` 含 `NULL` → `Execution error: NOT NULL constraint violation: column 's'`（第 3 条 / 共 3 条）
 
 ### G2 代际样本（`legacy_g2.db`）
 
@@ -198,5 +197,9 @@ cp $F/legacy_g2.db tests/fixtures/legacy/legacy_g2.db
   `t` 1 行种子 + 132 行恢复），避开 ISS23 记录的栈溢出触发面
   （`ALTER TABLE DROP COLUMN` 的完成路径，与本场景无关）。
 - **不覆盖**：加密旧库的专项断言（当前构建打开旧构建的加密库已顺带验证可行，
-  但不作为独立断言项）；`dump` 对非整数 `UNIQUE` 列无条件渲染 `UNIQUE` 导致的
-  「旧库 → dump → 新库 restore」被拒（既有行为，见 change design D9）。
+  但不作为独立断言项）。原已知限制——`dump` 对非整数 `UNIQUE` 列无条件渲染
+  `UNIQUE` 导致「旧库 → dump → 新库 restore」被拒（MS36 change design D9）——
+  已随 MS66 放开（见 MS66 change design D10）：该流程现恢复成功（退出码 0）
+  且 `UNIQUE` 约束生效，由
+  `legacy_dump_with_non_integer_unique_restores_with_constraint` 断言，不再
+  属于「不覆盖」项。

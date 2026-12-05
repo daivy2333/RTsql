@@ -273,40 +273,53 @@ async fn exact_write_compare_reopen_and_overflow() {
 }
 
 // ===========================================================================
-// MS61 Iteration 000 T4（R5-S9，ISS53）：DECIMAL 主键计划期点名拒绝。病灶：
-// PK 类型门为 DECIMAL/BLOB 开了例外，主键声明不生效（to_key() 为 None、
-// 重复可插）。修复前 RED：两类主键建表成功。「BLOB/DECIMAL 值无键」的
-// to_key() 事实仍真，只是不可达于显式主键——单元断言保留。
+// MS61 Iteration 000 T4（R5-S9，ISS53）→ MS66 翻正（2026-12-04 change D10）：
+// DECIMAL 主键从计划期点名拒绝翻转为「接受且派生键强制」。MS61 病灶：PK
+// 类型门为 DECIMAL/BLOB 开了例外，主键声明不生效（to_key() 为 None、重复
+// 可插），当年以计划期拒绝修复。MS66 放开非 INT 主键，键派生走新基座函数
+// （不经 to_key()）。防护意图保留：接受必须伴随唯一性强制——同键第二次
+// 插入被点名拒绝且零副作用。「BLOB/DECIMAL 值无键」的 to_key() 事实仍真，
+// 值层单元断言保留。
 // ===========================================================================
 #[tokio::test]
 async fn decimal_primary_key_is_rejected() {
     assert_eq!(Value::decimal(150, 2).to_key(), None);
     let (db, _dir) = open_db("pk.db").await;
 
-    // 列级形态。
-    let err = db
-        .execute_sql("CREATE TABLE t (d DECIMAL(10,2) PRIMARY KEY)")
+    // 列级形态：建表成功（MS66 放开），唯一性强制生效。
+    db.execute_sql("CREATE TABLE t (d DECIMAL(10,2) PRIMARY KEY)")
         .await
-        .expect_err("DECIMAL primary key must be rejected");
+        .expect("DECIMAL primary key must be accepted");
+    db.execute_sql("INSERT INTO t VALUES (1.5)").await.unwrap();
+    let err = db
+        .execute_sql("INSERT INTO t VALUES (1.5)")
+        .await
+        .expect_err("duplicate DECIMAL primary key must be rejected");
     assert!(
-        err.message.contains("NON-INTEGER PRIMARY KEY"),
+        err.message.contains("Duplicate key"),
         "{}",
         err.message
     );
-    // 建表零副作用：表不存在。
-    assert!(db.execute_sql("SELECT * FROM t").await.is_err());
+    // 拒绝零副作用：重复行未落入（ISS53 病灶「重复可插」不再成立）。
+    let got = rows(db.execute_sql("SELECT COUNT(*) FROM t").await.unwrap());
+    assert_eq!(got, [vec![serde_json::json!(1)]]);
 
-    // 表级形态。
-    let err = db
-        .execute_sql("CREATE TABLE t (d DECIMAL(10,2), PRIMARY KEY(d))")
+    // 表级形态：同面。
+    db.execute_sql("CREATE TABLE t2 (d DECIMAL(10,2), PRIMARY KEY(d))")
         .await
-        .expect_err("DECIMAL table-level primary key must be rejected");
+        .expect("DECIMAL table-level primary key must be accepted");
+    db.execute_sql("INSERT INTO t2 VALUES (1.5)").await.unwrap();
+    let err = db
+        .execute_sql("INSERT INTO t2 VALUES (1.5)")
+        .await
+        .expect_err("duplicate DECIMAL table-level primary key must be rejected");
     assert!(
-        err.message.contains("NON-INTEGER PRIMARY KEY"),
+        err.message.contains("Duplicate key"),
         "{}",
         err.message
     );
-    assert!(db.execute_sql("SELECT * FROM t").await.is_err());
+    let got = rows(db.execute_sql("SELECT COUNT(*) FROM t2").await.unwrap());
+    assert_eq!(got, [vec![serde_json::json!(1)]]);
 
     db.close().await.unwrap();
 }
@@ -471,38 +484,54 @@ async fn byte_aliases_declare_blob() {
     assert!(db.execute_sql("SELECT * FROM bad").await.is_err());
 }
 
-// MS61 Iteration 000 T4（R6-S10，ISS53）：BLOB 主键计划期点名拒绝——
-// 改写自旧「可达」合同测试（病灶见上方 DECIMAL 用例注释）。
+// MS61 Iteration 000 T4（R6-S10，ISS53）→ MS66 翻正（2026-12-04 change
+// D10）：BLOB 主键从计划期点名拒绝翻转为「接受且派生键强制」——病灶与防护
+// 意图见上方 DECIMAL 用例注释。
 #[tokio::test]
 async fn blob_primary_key_is_rejected() {
     let (db, _dir) = open_db("blob-pk.db").await;
 
-    // 列级形态。
-    let err = db
-        .execute_sql("CREATE TABLE t (b BLOB PRIMARY KEY)")
+    // 列级形态：建表成功（MS66 放开），唯一性强制生效。
+    db.execute_sql("CREATE TABLE t (b BLOB PRIMARY KEY)")
         .await
-        .expect_err("BLOB primary key must be rejected");
+        .expect("BLOB primary key must be accepted");
+    db.execute_sql("INSERT INTO t VALUES (X'ABCD')")
+        .await
+        .unwrap();
+    let err = db
+        .execute_sql("INSERT INTO t VALUES (X'ABCD')")
+        .await
+        .expect_err("duplicate BLOB primary key must be rejected");
     assert!(
-        err.message.contains("NON-INTEGER PRIMARY KEY"),
+        err.message.contains("Duplicate key"),
         "{}",
         err.message
     );
-    // 建表零副作用：表不存在。
-    assert!(db.execute_sql("SELECT * FROM t").await.is_err());
+    // 拒绝零副作用：重复行未落入。
+    let got = rows(db.execute_sql("SELECT COUNT(*) FROM t").await.unwrap());
+    assert_eq!(got, [vec![serde_json::json!(1)]]);
 
-    // 表级形态。
-    let err = db
-        .execute_sql("CREATE TABLE t (b BLOB, PRIMARY KEY(b))")
+    // 表级形态：同面。
+    db.execute_sql("CREATE TABLE t2 (b BLOB, PRIMARY KEY(b))")
         .await
-        .expect_err("BLOB table-level primary key must be rejected");
+        .expect("BLOB table-level primary key must be accepted");
+    db.execute_sql("INSERT INTO t2 VALUES (X'ABCD')")
+        .await
+        .unwrap();
+    let err = db
+        .execute_sql("INSERT INTO t2 VALUES (X'ABCD')")
+        .await
+        .expect_err("duplicate BLOB table-level primary key must be rejected");
     assert!(
-        err.message.contains("NON-INTEGER PRIMARY KEY"),
+        err.message.contains("Duplicate key"),
         "{}",
         err.message
     );
-    assert!(db.execute_sql("SELECT * FROM t").await.is_err());
+    let got = rows(db.execute_sql("SELECT COUNT(*) FROM t2").await.unwrap());
+    assert_eq!(got, [vec![serde_json::json!(1)]]);
 
-    // 「BLOB 值无键」事实保留：值层 to_key 仍为 None，只是不可达于显式主键。
+    // 「BLOB 值无键」事实保留：值层 to_key 仍为 None（MS66 键派生走新基座
+    // 函数，不经 to_key）。
     let blob = Value::Blob(vec![0x68, 0x69]);
     assert_eq!(blob.to_key(), None);
     assert_eq!(

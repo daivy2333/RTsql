@@ -107,7 +107,91 @@ Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle �
 
 ## Act Response
 
-- Status: pending
+- Status: blocked
+
+### 实际改动（T13 全部完成）
+
+1. `tests/decimal_blob_test.rs`——`decimal_primary_key_is_rejected` 与 `blob_primary_key_is_rejected` 两用例翻正（计划 Required behavior (a)）：
+   - 列级与表级两形态均断言建表成功（`expect`），随后同键第二次插入断言被点名拒绝（`err.message.contains("Duplicate key")`，与 `non_int_primary_key_test` 的重复断言同源），并断言拒绝零副作用（`SELECT COUNT(*)` 仍为 1——ISS53 病灶「重复可插」不再成立，防护意图保留）。
+   - 值层断言原样保留：decimal 用例首行 `Value::decimal(150,2).to_key() == None`；blob 用例尾部 `blob.to_key() == None` 与 `secondary_index_key(ColumnType::Blob) == None`。
+   - 两用例注释更新为「MS61/ISS53 计划期拒绝 → MS66 接受且派生键强制（防护意图：接受必须伴随唯一性强制）」。文件内其余 6 用例零改动。
+2. `tests/fixtures/legacy/README.md`——三处同步（计划 Required behavior (b)）：
+   - `:54-55` 引导句改为「三份非整数键 dump 中两份已随 MS66 放开恢复成功（见 D10），仅 `NOT NULL` 一份仍恢复失败」；
+   - 删除旧式重复条目（原 `:64` 短条），保留新式详条（退出码 3 + `statement k of n` 定位）——Iteration 002 Plan Review 记录的两处清理闭合；
+   - `:199-204` 已知限制条更新为当前行为：`dump` 渲染非整数 `UNIQUE` 后「旧库 → dump → 新库 restore」已随 MS66 放开、恢复成功且约束生效（引用 MS66 change design D10 与锁定用例 `legacy_dump_with_non_integer_unique_restores_with_constraint`），不再列入「不覆盖」。样本来源、再生步骤、G1/G2 结构记录未动。
+3. `tests/sql_differential_test.rs`——Q11 组纯追加（计划 Required behavior (c)）：`const Q11_SEED`（TEXT PRIMARY KEY 表 `nk` 非空键 3 + NULL 键 2；TEXT UNIQUE 表 `nu` 非空键 3 + UNIQUE 列 NULL 2，全部语句两引擎都接受，经 execute 面灌入）+ `const Q11`（12 条计数/单行聚合五件套/等值/IS NULL/IS NOT NULL/GROUP BY/跨表 JOIN 查询）+ `q11_non_int_keys` 测试函数；子集纪律注释齐全（NULL 键分歧候选、重复键拒绝形态排除、DATE/TIMESTAMP、可空排序键、裸除法排除）。`KNOWN_DIVERGENCES` 零新增（`ORD-NULL-ORDERING` 未动），归一化与 diff 机制未动。
+
+`src/` 零改动（`git status`：仅上述 3 个 tests 文件）。保持拒绝面清单（FOREIGN KEY、ADD COLUMN 带约束、ALTER TABLE ADD CONSTRAINT、AUTOINCREMENT 非 INT、INT 键值型面、NOT NULL）相关文件零触碰。
+
+### 与计划的偏差
+
+- T13 无偏差。翻正实跑确认：翻正前 RED 现场复测 2 failed / 0 passed（两用例均因建表成功返回 `AffectedRows` 而失败，与 D10「接受且派生键强制」一致）；翻正后 GREEN 8 passed。
+- Q11 首跑零分歧、白名单零新增——「无分歧」分支成立，注释已记录首跑结论（2026-12-05，`--test-threads=1`）。
+- T14 按计划执行至 B08 阻塞（见阻塞交接）：批计划与参考值一致（执行时实测 193 文件 ⇒ 17 个文件批：前 11 批各 11 + 后 6 批各 12，+ B00 = 18 批；批内无重复）。
+
+### 自检发现
+
+- Gate 3（T13）：翻正断言完整覆盖计划要求（接受 + Duplicate 点名 + 零副作用 + 值层保持）；Q11 为纯追加；无新增警告；测试不因错误原因通过（重复断言必须命中 Error，行数断言防「拒绝但已插入」）。无 Critical/Important 遗留。
+- B06 首跑 `explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 失败（`tests/explicit_tx_test.rs:615`，回滚后行集 `[[1,a],[1,a]]` vs 期望 `[[1,a]]`）；单测复核与整批复核均通过，按 runbook 通过处理并注明首跑失败（Issue 候选 2，见 Experience Candidates）。
+
+### 阻塞交接（T14 / Gate 5）
+
+- **发现偏差的位置**：task T14「每批退出码 0 且 `test result:` 摘要 failed = 0」；步骤 B08；Gate 4（T14 验证未满足）→ Gate 5 阻塞。
+- **Plan 预期 vs 实际**：Plan 预期 18 批全部 0 failed（依据：Iterations 000–004 各面定向回归全绿、差分子集零分歧、`index_page_ownership_test` 自 MS42 未改且 MS52 2026-11-17 全量通过）。实际：B08 首跑 `index_page_ownership_test::merged_index_page_enters_the_allocatable_set_once` 失败（`tests/index_page_ownership_test.rs:290`，症状：删除 200 行种子中的 150 行后 `release_completion_limit()` 仍为 0——「删除必须至少释放一个合并页」不成立）；单测隔离复核失败、整批复核同点失败——同一验证点 3 次失败，确定性复现（非偶发、非批内顺序依赖），按公共规则 › 三次失败 与派发指令「任一批非 0 failed 即停止后续批」停止，B09–B17 未执行。
+- **影响**：Acceptance A-T14 未满足（193 文件全量档缺 B08 复核补齐与其后 9 批；已执行且通过的批次为 B00–B07 + B08 未过）；change 收尾（docs-maintainer）不能开始。
+- **归因上下文（只读定向审计，供 Plan 分诊）**：
+  - 该测试文件自 MS42（`8333458`）未改，与 master 完全一致（`git diff master HEAD -- tests/index_page_ownership_test.rs` 为空）；最近一次记录在案的全量通过为 MS52 2026-11-17。
+  - master 侧 `c421b4a`（2026-11-24，MS55「记下分隔槽与数据槽可移除字节为 0，保持现有槽格式」）在该次全量之后改过 `src/storage/btree/index_manager.rs`（+72 行），且该提交已在本分支基座内——master 先在回归为主要假设。
+  - 本 change 分支对 `index_manager.rs` 的 diff 仅 12 行且不触及 merge/release/free_page/allocate 路径；但分支对 `src/executor/delete.rs`、`src/storage/data/table_manager.rs` 等 28 个 `src/` 文件有键编码相关改动，分支引入假设未排除。
+  - 区分两个假设需在主仓库 master 复跑该单测——超出本派发「不触碰主仓库」边界，未执行。
+- **任务状态盘点**：T13 完成（Gate 3、Gate 4 通过）；T14 部分完成——B00–B07 共 8 批通过（B06 经复核通过）、B08 三次失败阻塞、B09–B17 共 9 批未开始。
+- **修改文件与工作区状态**：仅 T13 的 3 个 tests 文件修改（本 Response 一并写入）；测试自身临时产物随用例清理，仓库无其他改动。已通过 Gate：T13 Gate 3/4；T14 无 Gate 通过（未完成）。
+- **Persisted Evidence**：none required——失败可低成本复现（见恢复条件中的单测命令，秒级），症状与逐批计数已完整记录于本 Response；未创建 evidence/ 目录。
+- **恢复条件（交用户/Plan）**：
+  1. 用户授权后在主仓库 master 复跑 `cargo test --test index_page_ownership_test merged_index_page_enters_the_allocatable_set_once -- --test-threads=1` 判定归因（master 失败 ⇒ 先在回归；master 通过 ⇒ 本 change 引入）。
+  2. 归因本 change ⇒ 返回 Plan：收口 Iteration 不承载功能修复，需新执行依据（replan Cycle 或新 change/Iteration）。
+  3. 归因 master 先在 ⇒ 作为范围外实质缺陷按 Issue 处置（`experience-recorder` 登记）；本 change A-T14 的完成判据（全量每批 0 failed）如何对待该测试由 Plan 重新裁定后，Act 从 B08 复核补齐起继续（不重跑已通过批次）。
+  4. 另：B06 偶发失败（候选 2）建议由 Recorder 独立分诊，不阻塞本 change。
+
+### 验证命令与实际结果
+
+- T13 翻正 RED（变更前现场，翻正前实跑）：`cargo test --test decimal_blob_test primary_key -- --test-threads=1` → `2 failed; 0 passed`（两用例 panic 原因均为建表成功 `AffectedRows`）。
+- T13 翻正 GREEN：`cargo test --test decimal_blob_test -- --test-threads=1` → `8 passed; 0 failed`。
+- Q11 首跑：`cargo test --test sql_differential_test q11 -- --test-threads=1` → `1 passed; 0 failed`（12 条查询零分歧，白名单零新增）。
+- T13 验证集：`cargo test --test decimal_blob_test --test sql_differential_test --test legacy_compat_test -- --test-threads=1` → decimal_blob `8 passed; 0 failed`；sql_differential `14 passed; 0 failed`（13 + q11）；legacy_compat `16 passed; 0 failed`。
+- README 人工目视（一句话）：读 `:50-65` 与 `:195-204`——引导句计数正确（两份恢复成功、仅 NOT NULL 一份失败）、NOT NULL 仅剩详条一处无重复、已知限制条描述当前行为并引用 D10 与锁定用例，样本来源/再生步骤/G1/G2 未动。
+- T14 全量回归（runbook m19，`CARGO_TERM_COLOR=never`、`-j 2`、无注入 `CARGO_TARGET_DIR`、批内 `--test-threads=1`、批间串行；计数管道 `grep -E "^test result: "`）：
+
+| 批 | 目标数 | 退出码 | passed | failed | ignored | 备注 |
+|---|---|---|---|---|---|---|
+| B00 | lib+bins（2 目标） | 0 | 612 | 0 | 1 | bins 0 用例；ignored = lib 1 |
+| B01 | 11 | 0 | 148 | 0 | 0 | |
+| B02 | 11 | 0 | 95 | 0 | 0 | |
+| B03 | 11 | 0 | 300 | 0 | 2 | cli_test 162/0/2（126.69s）；ignored = `calibration_recovery_time`、`diagnostic_wal_parse` |
+| B04 | 11 | 0 | 130 | 0 | 0 | |
+| B05 | 11 | 0 | 109 | 0 | 0 | |
+| B06 首跑 | 7/11 | 101 | 128 | 1 | 0 | explicit_tx_test 首跑失败；其后 4 目标未执行 |
+| B06 单测复核 | 1 | 0 | 1 | 0 | 0 | 通过 |
+| B06 整批复核 | 11 | 0 | 183 | 0 | 0 | 复核通过按通过处理（首跑失败已注明） |
+| B07 | 11 | 0 | 92 | 0 | 0 | |
+| B08 首跑 | 2/11 | 101 | 5 | 1 | 0 | index_page_ownership_test 失败；其后 9 目标未执行 |
+| B08 单测复核 | 1 | 非 0 | 0 | 1 | 0 | 仍失败 |
+| B08 整批复核 | 2/11 | 101 | 5 | 1 | 0 | 同点失败 → 三次失败规则停止 |
+| B09–B17 | 105 | 未执行 | — | — | — | 阻塞即停（派发指令） |
+
+- 覆盖对账（部分）：批计划生成时 duplicate 0、extra 0；已完整执行文件 77（B01–B07）+ 部分执行 2（B08 前两目标）；**missing 114**（B08 余 9 + B09–B17 共 105）——A-T14 未满足的直接口径。已通过批次小计：**1669 passed / 0 failed / 3 ignored**。
+- 目标数与摘要行数口径：18 批计划 = 193 文件 + lib/bins 两目标；每文件批一次调用各产出与批内目标数相同的摘要行（B00 产出 2 行）。总数归因待全量完成后由最终批次表承载（本 change 新增 6 文件 + Q11 使 sql_differential 13→14；旧基线 MS52 已失效，按 runbook 以实际结果归因）。
+
+### Experience Candidates
+
+- **Issue 候选 1（阻塞缺陷本身，范围外）**：`index_page_ownership_test::merged_index_page_enters_the_allocatable_set_once`（IPO R1 库级形态）在分支 HEAD 确定性失败——200 行种子删除 150 行后无任何合并页释放（`release_completion_limit()` 保持 0）；3 次独立运行同点失败（B08 首跑 / 单测隔离 / 整批复核）。测试自 MS42 未改、MS52 2026-11-17 全量通过，master `c421b4a`（2026-11-24）晚于该次全量改过 `index_manager.rs`。归因 master 先在 vs 本 change 引入未定（见阻塞交接）。证据：本 Response 阻塞交接与 `/tmp/ms66_b08.log`、`/tmp/ms66_b08_rerun.log`。建议：需新执行依据或新 change，返回 Plan 分诊。
+- **Issue 候选 2（偶发，范围外）**：`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` B06 首跑失败（回滚后残留 update 版本行 `[[1,a],[1,a]]` vs `[[1,a]]`，`tests/explicit_tx_test.rs:615`），单测复核与整批复核均通过——单次偶发观察，可能为 MVCC 可见性竞态或环境噪声。证据：`/tmp/ms66_b06.log`。建议交 `experience-recorder` 独立分诊（单次偶发可能不达 Issue 门槛，由 Recorder/用户裁定）。
+
+### 未解决问题
+
+- T14 全量回归未完成（B08 阻塞、B09–B17 未执行），A-T14 未满足。
+- B08 失败归因（master 先在 vs 本 change 引入）未定——需要主仓库侧一次复跑（用户授权）或 Plan 另行裁定分诊路径。
+- 用户文档同步（`README.md`/`README.zh-CN.md` 存量兼容段落）保持 Non-goals：`docs-maintainer` 按用户指令处理。
 
 ## Plan Review
 
