@@ -261,6 +261,8 @@ Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle �
 
 验证：T8 Verification 命令、`cargo test --test legacy_compat_test -- --test-threads=1`、`cargo test --lib -- --test-threads=1`；真实 CLI 复跑 P1 与 P5，应 exit 0。Act 修复后把 Act Response 覆盖为最新完整快照，再改为 `reported`。Minor finding 可在改动同一文件时顺手处理，不作为完成条件。
 
+用户 2026-12-05 审计本 Review，原话「批准」；修复目标与验证按上述执行。
+
 **Next Cycle**
 
 None
