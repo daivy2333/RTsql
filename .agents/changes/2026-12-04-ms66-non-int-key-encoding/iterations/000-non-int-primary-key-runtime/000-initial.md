@@ -234,4 +234,46 @@ Step 5 审查通过；RTM 无 Missing，无 Simplified；设计闭合；Cycle �
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查范围：`git diff master...HEAD` 全量 diff（src 12 文件 + tests 2 文件）逐块阅读；Act Response 声明逐项与代码核对；关键常量与向量独立复算。不重复运行 act 已实际运行且覆盖未变化的验证（来源：本 Cycle Act Response「验证命令与实际结果」节；本轮只做只读核对）。
+
+1. **Act 声明与代码一致性——全部属实**：
+   - T1：`derive_index_key` 布局（标签 `0x01` + 15 保留 + FNV-1a 128 于 `key_bytes[16..]`）、FNV 偏移基/素数常量与四个固定向量、TEXT 'ab' 带标签分量的布局哈希，经 Python 独立复算逐项吻合（含 `0x28f3cdf7a14ff78c1bf56fc016539088`）；`canonical_key_bytes` 与 D3 表一致（`-0.0` 归一、NaN → None、DECIMAL 规范形 + scale）；`key_columns_match` 按 `Value::equals` 逐列。`InvalidKeyValue` 变体与 Display 与声明一致（`src/storage/error.rs`）。
+   - T2：计划期「必须 INTEGER」门已删除，AUTOINCREMENT 门显式承载 INTEGER only（`ddl_dml.rs`，文案与次序不变）；`create_table_with_constraints` 的 PK 树建立经读码证实无条件（`table_manager.rs:1263` 一带）——「无需改动」声明成立。
+   - T3：六写口显式性分支、`gate_pk_value`（expected = 声明类型名，INT 文案逐字节）、`pk_duplicate_exists`（不可读/墓碑候选判重复）、`delete.rs` 早退（`:147-149`）保证 `delete_exact` 的 rid 恒有值、`alter_drop_column` 两腿派生化、`resolve_conflict_target` 放开——与声明一致。
+   - T4：`pk_probe` 链路（`plan.rs` → `pipeline.rs:3294` 注入 → `index_scan.rs` search_all 核验臂）、`pk_type_known_non_int` 前提改「不可派生」、探测值提取与门一致——与声明一致。碰撞测试经 lib 条目移植构造碰撞态，路由正确性由同夹具形状的 EXPLAIN 断言锁定。
+2. **偏差分类**（全部非阻塞，不影响 Acceptance）：
+   - 偏差 1（T2 唯一性断言移至 T3）：**Plan 遗漏**——T2 First test 把 T3 的写路径行为并入断言；act 按任务边界拆分正确。
+   - 偏差 2（三项范围内修复：`alter_drop_column` 重写腿、`resolve_conflict_target`、隐式通道扩散回归）：**Plan 遗漏**——Targets 已列 `table_manager.rs` 调用点但未列明三处交互；均先测后改、RED→GREEN、范围在 T3 Targets 内。
+   - 偏差 3（`keyless_eq_routing_test` 未改写）：**Plan 错误**——计划预期与夹具事实不符；本轮独立核对该文件夹具（隐式键列与 lib 直建 `explicit=false`，`tests/keyless_eq_routing_test.rs:155`），旧分流预期在新前提下成立，act 逐条核对后不改写是正确处置。
+   - 偏差 4（UPDATE coerce 移到键位门前）：**Plan 遗漏**——既有门序与统一门的交互未列明；INT coerce 恒等、错误面保持（`key_type_conformance_test` 绿）。
+   - 偏差 5（不可读候选保持 search 命中语义）：**Plan 遗漏**——D4 字面与 MS21 2.6 REPLACE 清理契约的冲突未在设计中裁决；语义选择有锁定测试，已作为文档化语义记录在 Act Response。
+   - 偏差 6（RED 为编译失败）：静态类型语言新 API 的预期形态，非实质。
+3. **Minor finding（非阻塞，不要求当前 Cycle 修复）**：
+   - `src/pipeline.rs:4985` 注释仍引用旧名 `extract_pk_from_where_gated`（本 diff 将函数更名为 `extract_pk_probe_from_where_gated` 后未同步）——文档陈旧；T15 触碰 pipeline.rs 时顺手更正，或留 Iteration 004 T13。
+   - UPDATE rekey None 臂 `delete(key)` 与全表臂按 key 重查的值无关性：与 Issue 候选同类，已并入 T15 执行依据（见 Next Iteration），不在本 Cycle 修复。
+4. **Act 报告的 Issue 候选判定**（碰撞态下 UPDATE/DELETE 定位与 PK 条目 `update` 原语值无关性）：**实质缺陷**——读码证实单行定位 `search(key)` 首候选（`update.rs:141`、`delete.rs:141`）、全表臂按 key 重查（`update.rs:124-128`）、`update(key, rid)` 原语按键字节（`index_manager.rs:724`），碰撞态下可产生错行更新/删除与漏处理。**不阻塞本 Iteration Acceptance**：S2 边界只覆盖等值查询与唯一性判定（已核验），S13 预置条件无碰撞，S12（含「重复派生键下删除只删指定条目」）属 Iteration 001 验收。诚实 SQL 在 FNV-1a 128 下不可构造碰撞（夹具/损坏态可达）。**处置**：按用户 goal「中途发现的 iss 直接在当前 change 规划 iter 承载」并入 Iteration 001（新 task T15，写入其执行依据；S12 使 DELETE 定位核验成为 001 的必要条件，UPDATE 定位与全表臂为同类缺陷同机制承载）。登记与否由 experience-recorder 按用户指令处理，本轮只报告不登记。
+5. **覆盖核对**：断言旧拒绝面的既有测试（`planner_test` 三处、`legacy_compat_test.rs:770`、`decimal_blob_test` 四处、`cli_test` dump 用例、fixtures README、差分白名单）不在 Iteration 000 验证清单内，属 T13（Iteration 004）——与计划一致，非 Acceptance gap；其中 `test_dump_pk_rendering_matches_enforced_semantics` 夹具为隐式直建表，经核对在 001 渲染门改造下期望保持。
+
+**Evidence**
+
+- diff：`git diff master...HEAD -- src/ tests/`（18 文件，逐块阅读）。
+- 独立复算：FNV-1a 128 偏移基/素数/向量与布局哈希（Python，逐项吻合）。
+- 读码核对：`src/executor/{value,insert,update,upsert,delete,index_scan,plan}.rs`、`src/storage/{error.rs,data/table_manager.rs,btree/index_manager.rs}`、`src/parser/planner/{ddl_dml,query}.rs`、`src/pipeline.rs`、`tests/non_int_primary_key_test.rs`（16 用例与 RTM 命名一致）、`tests/keyless_eq_routing_test.rs`（夹具前提核对）。
+- 沿用验证结论（来源：本 Cycle Act Response，覆盖未变化）：lib 608 绿；受影响回归集 8 文件串行全绿；真实 CLI 端到端（含 EXPLAIN 哈希键）通过。
+
+**Follow-up Decision**
+
+接受（`accepted`）：既有 Acceptance（S1、S2、S5/S8 主键部分、S9、S13、S14、S15 主键部分、S16、S17）全部满足且经独立代码核对，无 Acceptance gap；六项偏差全部非实质（Plan 遗漏/Plan 错误各归位，act 处置正确）；两个 Minor finding 不阻塞且已有承载位置（pipeline.rs 注释随 T15，值无关定位并入 T15）；Issue 候选按用户 goal 并入 Iteration 001（T15），tasks.md 与 Iteration 001 Cycle 执行依据已落笔。修复仍受当前执行依据约束的有限修复情形不存在——无需当前 Cycle 修复。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`../../001-persistence-recovery-tools/000-initial.md`（Iteration 001：非 INT 主键的持久化、恢复与工具面——T5、T6、T15；Plan Context: ready）
+

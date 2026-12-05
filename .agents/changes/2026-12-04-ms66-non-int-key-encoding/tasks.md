@@ -20,6 +20,7 @@
 | T11 | 二级索引等值回表核验，含非 INT 键列的索引不做范围 | R4、R5、R6 | S6、S7 |
 | T13 | 差分白名单、legacy fixture 与断言旧拒绝面的既有测试更新 | R9、R10 | S15 |
 | T14 | 全量回归与收口验证 | 全部 | 全部 |
+| T15 | 碰撞态下 UPDATE/DELETE 定位与条目维护按探测值核验（承载 Iteration 000 Cycle 000 报告的 Issue 候选，用户 goal 指令并入当前 change 规划 iter） | R4 | S2、S12 |
 
 ## Iteration Plan
 
@@ -34,11 +35,11 @@
 
 ### Iteration 001: 非 INT 主键的持久化、恢复与工具面
 
-- Tasks: T5, T6
+- Tasks: T5, T6, T15
 - Depends on: Iteration 000
-- Stable result: 非 INT 主键在关闭重开、崩溃恢复与 dump/restore 后保持唯一性与等值命中；放弃回收与 `truncate_table` 走统一派生。
-- Verification boundary: 进程内崩溃模拟（runbook `in-process-crash-simulation.md`）与重开测试；`rtsql dump` → `rtsql restore` 往返；`rtsql check` 无新 finding；受影响回归集（`recovery_replay_convergence_test`、`recovery_tail_persistence_test`、`wal_recovery_large_test`、`ddl_crash_recovery_test`、`cli_test`、`check_command_test`）串行全绿。收尾验证按默认档。
-- Diagnostic boundary: WAL 恢复的派生与重建、`build_pk_version_maps` 分桶、放弃回收的三条通道、`create_table_sql` 渲染。
+- Stable result: 非 INT 主键在关闭重开、崩溃恢复与 dump/restore 后保持唯一性与等值命中；放弃回收与 `truncate_table` 走统一派生；碰撞态（夹具构造）下 UPDATE/DELETE 按探测值定位与核验，只作用匹配行。
+- Verification boundary: 进程内崩溃模拟（runbook `in-process-crash-simulation.md`）与重开测试；`rtsql dump` → `rtsql restore` 往返；`rtsql check` 无新 finding；碰撞态 UPDATE/DELETE 定位核验测试；受影响回归集（`recovery_replay_convergence_test`、`recovery_tail_persistence_test`、`wal_recovery_large_test`、`ddl_crash_recovery_test`、`cli_test`、`check_command_test`、`update_index_maintenance_test`）串行全绿。收尾验证按默认档。
+- Diagnostic boundary: WAL 恢复的派生与重建（含 `rebuild_pk_indexes` 跨链判重）、`build_pk_version_maps` 分桶、放弃回收的三条通道、`create_table_sql` 渲染、计划面 `UpdateNode`/`DeleteNode` 的探测值定位链。
 - Non-goals: 唯一约束、二级索引、旧世代索引处理。
 
 ### Iteration 002: 非 INT 单列 UNIQUE 与组合 UNIQUE
@@ -72,6 +73,7 @@
 ## 平衡与拆分审计
 
 - Iteration 000 与 001 拆开：运行期（写路径与计划面）与崩溃恢复是不同故障域，验证方式分别是语句级测试与崩溃模拟，拆开后失败时排查范围不重叠。
+- T15 并入 Iteration 001：碰撞态定位核验的机制属计划面/写执行器（Iteration 000 故障域），但其验收锚点是 S12「重复派生键下删除只删指定条目」，该场景在本 Iteration 经恢复重建构造碰撞态；且用户 goal 指令要求中途发现的 Issue 并入当前 change 规划 iter 承载。机制修复与恢复验收同 Iteration 交付，避免 S12 在缺失定位核验时必然失败的半态。
 - Iteration 002 单列与组合 `UNIQUE` 合并：两者共用 catalog 扩展唯一约束节与同一套多列键派生，拆开会重复改同一段序列化与恢复代码；拆分信号记在条目里。
 - Iteration 003 独立：二级索引的世代与范围关闭是索引面独有的故障域，与主键和唯一约束的写路径无耦合。
 - Iteration 004 只承载白名单、fixture 与全量回归，不混入功能改动。
@@ -84,7 +86,7 @@
 | R1 非 INT 单列主键 | T2、T3、T4、T5、T6 | `create_table_text_primary_key_accepted`（Iteration 000） |
 | R2 非 INT 单列 UNIQUE | T7、T8、T9 | `non_int_unique_duplicate_rejected_side_effect_free`（Iteration 002） |
 | R3 组合 UNIQUE | T7、T8、T9 | `composite_unique_duplicate_and_null_semantics`（Iteration 002） |
-| R4 派生键与回表核验 | T1、T3、T4、T11 | `hashed_key_collision_equality_returns_only_matching_row`（Iteration 000） |
+| R4 派生键与回表核验 | T1、T3、T4、T11、T15 | `hashed_key_collision_equality_returns_only_matching_row`（Iteration 000） |
 | R5 范围谓词回退 | T11 | `non_int_key_column_range_stays_scan`（Iteration 003） |
 | R6 二级索引超容量值入树 | T10、T11 | `over_capacity_secondary_index_equality_hits`（Iteration 003） |
 | R7 持久化、恢复、check、dump/restore | T5、T6、T9 | `non_int_pk_survives_crash_recovery`（Iteration 001） |
