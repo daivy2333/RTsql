@@ -269,18 +269,47 @@ None required（无 Gate 5 命中；Split signal 未触发——波次处置在 
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
+独立阅读增量 `4f9ca00..5b02a76`（31 文件，+4147/-218）与相关上下文代码，Act Response 声明与代码逐项一致。派发指定的六个重点核对结论：
+
+1. **FK 门五写口覆盖与门语义（①）**：`ForeignKeyGate::gate_row`（`src/executor/foreign_key.rs:56-99`）——NULL 豁免（任一 FK 列 NULL 跳整条 FK，复合部分 NULL 同豁免，A3）→ `gate_unique_values` 同型类型门（变体不符 `KeyTypeMismatch`、NaN `InvalidKeyValue`；NULL 分支在豁免后为不可达防御臂）→ 父索引解析（显式单列 PK → PK 树，其余按登记 UNIQUE 条目键列清单匹配）→ `search_all` + `read_visible_row_values` 回表 `key_columns_match` 存在性反演（命中即过、不可读候选保持键命中即存在——`unique_duplicate_exists` 同款宽容方向，M2 已留档）→ 全不匹配 `ForeignKeyViolation` 23503。声明↔父清单长度失配 Internal（:65-71，直呼构造不静默放行）。接线：Insert 门在 CHECK 门后 serialize 前（`insert.rs:586-594`）——INSERT / INSERT … SELECT / CALL `write_row` 经既有归一通道同门覆盖三口；Upsert `insert_row` 门（DO NOTHING 不经本臂，REPLACE 删后插入共用）+ `apply_do_update` 仅 SET 触及 FK 列时对合并行门（`upsert.rs:483-490`/`:740-752`）；Update 仅 FK 列被赋值时对赋值后行门（`update.rs:709-723`）。`write_row_execution_error` 扩臂 `CheckViolation | ForeignKeyViolation`（pipeline.rs:2251-2255）与 `storage_error_sqlstate` 23503/2BP01 单点映射（:2226-2230）逐字在位。
+2. **父侧两段纪律与四入口（②③）**：检查段先于任何写——DELETE 单行（定位→读值→`check_parent_mutation`→`delete_row_at`→处置）与全表（先物化全部可读行值→检查→删除循环→处置）两形态（delete.rs `delete_row_with_reference_check`/`delete_all_with_reference_check`）；UPDATE 单行（预演→检查→写→处置）与全表（先全部读值+预演+检查→既有更新循环→处置在全部父行写之后）同构；REPLACE 入口 phase 1（逐行 prepare+仲裁+冲突行值物化，零写）→ `check_parent_mutation` → 处置段 → phase 2 既有 `delete_conflict_row`/`insert_row` 逐字节（upsert.rs FK 分支）；DO UPDATE 处置段在全部父行改键写之后（CASCADE 子值改写过 D8 门的前提）。RESTRICT/NO ACTION 在检查段拒绝零副作用（处置段同名形态为不可达防御臂 Internal）。`processed` 去重单点在波次循环（`dispose_parent_mutation` :446，自引用/环终止——测试 r1/r2 两行互引环用例见证）；UPDATE 改键判定按 per-FK 投影值变化过滤（D9，`check_parent_mutation` :293-308）；顶层删除行预播种 `processed` 防波次重入。预演（`preview_assigned_row`/`preview_do_update_row`）与写路径的 coerce 差异只出现在写路径必然报错的形态（coerce 失败/类型失配 → 语句失败回滚），无可持久化的错误行为。
+3. **D4 catalog 尾段与旧行兼容（④）**：FK 节为新末节、仅非空写出（无 FK 表字节面逐字节不变）；`parse_foreign_key_section` 边界检查、UTF-8、action 编码越界返回 None（调用方整节读空），count/col_count 不预分配；`parse_ext_auto_fk_forms` 候选序「无前缀 ext 恰好耗尽 → ext 前缀+FK → FK-only」保持旧行优先序——旧 ext 行 ext 恰好耗尽即返回（FK 尝试在 ext 成功后不再改变结果），旧自增+ext 行经无前缀形态失败后落自增前缀候选，各分支语义与 MS66 内联判别逐分支一致（偏差 8 函数化如实）。越界序号 open 侧 Internal 守卫（子列按本表列数、父列按父表列行数缓存）为 ext 唯一节先例同型。
+4. **自检修复 4 项诚实性与正确性（⑤）**：波次双登记修复属实（`dispose_references` 不触碰 `processed`，去重单点移至波次循环——代码与自检描述一致）；`LocateOutcome` 三态属实（快照无快照语义 + 既有删除序已清 PK 条目 → 重查按键值核验失败即 `DeletedThisStatement` 跳过，正确性闭合）；`converged_meta` 恢复属实（与 `4f9ca00` 版逐字节 diff 仅 FK 块新增，`generation: s.generation` 原文在位）；缩进恢复属实（UNIQUE 折叠块尾形态与 `4f9ca00` 逐字节一致——既有非 fmt-clean 现场恢复原状，非新引入异常）。
+5. **T6 先行测试 RED 未独立观察（⑥，Act 偏离·流程偏差）**：定性为**记录性偏差，非阻塞**。依据：（a）读码对照——`4f9ca00` 现场 delete.rs/update.rs/upsert.rs 无任何 FK 逻辑（本 Cycle diff 全部为新增 FK 分支），T6 三个测试的断言面（RESTRICT 拒绝 23503 + 精确约束名 `c_pid_fkey` 等 + 前后行数零副作用 + CASCADE 子值同步 + SET NULL 置 NULL）锁定的是该现场不存在的行为，RED 形态在读码上被强制成立（T4/T5 GREEN 是 T6 测试可运行的前提，其 RED/GREEN 均按计划观察点独立观察）；（b）GREEN 因目标原因成立——断言精确到 sqlstate/约束名/副作用计数，不可能经既有路径偶然通过；（c）批次 A/B/D 回归（既有 DELETE/UPDATE/UPSERT 面）全绿交叉见证无假绿；（d）Act 如实记录（偏差第 1 条），TDD 纪律的证明目的（测试可失败且锁定目标行为）由本 Review 的读码对照等效补齐。不构成 Acceptance gap，不要求返工。
+6. **Issue 候选（陈旧断言）核实成立**：`tests/non_int_primary_key_test.rs:150-152` 断言 `ALTER TABLE k_int ADD CONSTRAINT ck CHECK (v > 0)` 报错含 "ALTER TABLE ADD CONSTRAINT"，与 Iteration 000（`254a4e6`）交付的 `ADD CONSTRAINT … CHECK` 放开直接矛盾；Act 的 stash 实测（`4f9ca00` 上同样失败）结论沿用（来源 Act Response「验证」节，工作区自 Act 运行后无变化——HEAD `5b02a76` 干净）。**落位**：与 Iteration 004 T13「旧拒绝面断言翻正」（alter_table_test、planner_test 同类）同一故障域，写入交接清单由 T13 承载（不新增 Iteration）；登记由后续 experience-recorder 按用户指令处理，本 Review 只报告。
+
+其他核对：声明矩阵（附加库前缀/父表存在含自引用语句内判定/登记面唯一目标/列数类型族一致/SET DEFAULT 与 characteristics 能力名拒绝/重名共享命名空间）逐条在位；`ADD CONSTRAINT` FK（ddl_dml.rs:2500-2501）与 `ADD COLUMN` FK（:2184-2186）保持拒绝未动；DROP COLUMN FK 键列双通道（计划期 `InvalidQuery` + 执行臂防御复检 2BP01，窄化事务开启之前）逐字实现；`referencing_foreign_keys` 按子表名+约束名排序确定性；`narrowed_meta` FK 平移对「被删列即 FK 列」形态不可达的前提由计划臂+执行臂双通道拒绝成立（自引用两同面拒绝），注释已载明；`drop_table`/`truncate_table` 依赖拒绝挂点在 catalog 删除/页触碰之前零副作用；依赖拒绝渲染（T7）可写口覆盖完整。
+
+**Minor findings（不修复，留档）**：
+- M4：`src/dump_restore.rs::render_table_body` 内 `action_sql` 闭包定义后立即 `let _ = action_sql;` 丢弃（:398-410 附近）——本次改动产生的死代码孤儿（编辑遗留），无行为影响。按 Surgical Changes 应清理；建议随 Iteration 002 T9 渲染区同文件工作自然修订，或由 T13/收口面承载，不阻塞本 Cycle。
+- M5：`tests/cli_test.rs` 等测试文件机械补参的 `Vec::new(),)` 换行缩进形态（多处）——既有代码非 fmt-clean 纪律下的表面形态，与既有现场一致，不值得独立整理。
+
 **Acceptance Gaps**
+
+无（本节按模板无 gap 时删除——S8–S17 全部满足：T4–T7 四先行测试 RED→GREEN 真实运行、7 用例全绿、五批回归 + lib 612 + 受影响追加面全 0 failed，验证结论按来源沿用〔Act Response「验证」节；工作区自 Act 运行后 HEAD `5b02a76` 无变化，git 只读核对〕；S15 可见性、Split signal 未触发在 Response 在案）。
 
 **Evidence**
 
+- 独立读码：`src/executor/foreign_key.rs` 全文；delete/update/upsert/insert/pipeline/catalog/table_manager/dump_restore/alter_table/plan/error/ddl_dml/planner-mod 增量 diff；`tests/foreign_key_test.rs` T6 三用例断言面全文；`tests/non_int_primary_key_test.rs:150-152`。
+- 沿用结论（来源注明）：Act「验证」节全部批次（7 FK + 批 A–E + lib 612 + 追加面）；Act stash 实测（陈旧断言在 `4f9ca00` 同样失败）；Iter000 accepted Review 的骨架结论。
+- 对照基线：`4f9ca00` 的 delete/update/upsert（无 FK 逻辑）、`converged_meta`、UNIQUE 折叠块缩进。
+
 **Follow-up Decision**
+
+`accepted`：无阻塞 Acceptance 的 finding。偏差 8 项中 2–8 为非实质形态差异（理由在案、行为语义不变）；偏差 1（T6 RED 时序）为记录性流程偏差，等效证据已由本 Review 读码对照补齐（Findings 第 5 条）。既有 Acceptance 全部满足，无需当前 Cycle 修复，无需 rework/replan。Minor M4 清理随 Iteration 002 T9 同文件工作自然承载；Issue 候选（陈旧断言）与 M1/M2/M3 留档项按上文落位。Iteration 001 完成。
 
 **Iteration Plan Update**
 
+（无——`accepted` 不调整 Map。）
+
 **Next Cycle**
 
+None
+
 **Next Iteration**
+
+`iterations/002-rename-to/000-initial.md`（T8–T10：ALTER TABLE RENAME TO——依赖 001 的 FK 目录面已交付，RENAME 一次覆盖全部文本改写面）
