@@ -5,7 +5,7 @@
 //!   R1-S1 建索引与存量行索引化        create_index_backfills_existing_rows_equivalently
 //!   R1-S2 干净重开后索引可用          create_index_usable_after_clean_reopen
 //!   R1-S3 崩溃恢复两态一致            create_index_consistent_across_crash_recovery
-//!   R1-S4 非字符串非 INT 列拒绝       create_index_on_non_int_column_rejected
+//!   R1-S4 非字符串非 INT 列拒绝       create_index_on_boolean_column_accepted_as_generation_two（MS66 Iter003 T10 翻转：放开为世代 2）
 //!   R1-S5 重复索引名拒绝              create_index_duplicate_name_rejected
 //!   R1-S6 UNIQUE 拒绝、两列整数索引可建 create_unique_and_composite_index_rejected
 //!   R1-S7 表或列不存在拒绝            create_index_missing_table_or_column_rejected
@@ -195,9 +195,10 @@ async fn create_index_consistent_across_crash_recovery() {
     );
 }
 
-/// R1-S4：INT 与字符串以外的列点名拒绝，零副作用。
+/// R1-S4（MS66 Iter003 T10 翻转）：BOOLEAN 列放开——CREATE INDEX 成功并按
+/// 世代 2 登记，等值行为正确；既有 INT 索引面零影响。
 #[tokio::test]
-async fn create_index_on_non_int_column_rejected() {
+async fn create_index_on_boolean_column_accepted_as_generation_two() {
     let (db, _dir) = open_db().await;
     seed_dup_table(&db).await;
     exec_ok(
@@ -206,12 +207,31 @@ async fn create_index_on_non_int_column_rejected() {
         "create flags",
     )
     .await;
-    expect_plan_error(
-        to_response(db.execute_sql("CREATE INDEX idx_flag ON flags(flag)").await),
-        "unsupported column",
-        "Unsupported statement type",
+    exec_ok(&db, "INSERT INTO flags VALUES (1, TRUE)", "insert flag row").await;
+    exec_ok(&db, "INSERT INTO flags VALUES (2, FALSE)", "insert false row").await;
+    exec_ok(
+        &db,
+        "CREATE INDEX idx_flag ON flags(flag)",
+        "create flag index",
+    )
+    .await;
+    let meta = db.get_table("flags").await.expect("flags table");
+    let registered = meta
+        .secondary_indexes
+        .iter()
+        .find(|index| index.name == "idx_flag")
+        .expect("idx_flag registered");
+    assert_eq!(
+        registered.generation, 2,
+        "non-INT key column must register as generation 2"
     );
-    // 零副作用：合法建索引仍可用
+    let true_rows = query_rows(
+        to_response(db.execute_sql("SELECT id FROM flags WHERE flag = TRUE").await),
+        "flag = TRUE",
+    );
+    assert_eq!(true_rows.len(), 1, "boolean equality returns only TRUE rows");
+
+    // 既有 INT 索引面零影响
     exec_ok(&db, "CREATE INDEX idx_age ON t(age)", "create after reject").await;
     exec_ok(&db, "INSERT INTO t VALUES (5, 25, 'e')", "insert").await;
     let rows = query_rows(

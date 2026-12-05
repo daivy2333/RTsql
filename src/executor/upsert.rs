@@ -166,7 +166,19 @@ impl UpsertExecutor {
             }
         }
 
-        if matches!(self.schema[self.pk_index], ColumnType::Int)
+        // MS66（D7/S9/R8）：显式主键键位门按声明类型裁决——NULL 放行；值
+        // 变体不符 KeyTypeMismatch（expected = 声明类型名，INT 主键文案逐
+        // 字节保持）；Float NaN 以 InvalidKeyValue 点名。先于仲裁与任何写入。
+        //
+        // A1/S17：隐式首列主键通道保持既有语义——Int 首列既有门逐字节，
+        // 非 INT 首列无键行（重复合法）。
+        if self.table_meta.explicit_primary_key {
+            super::insert::gate_pk_value(
+                &self.table_meta,
+                &self.schema[self.pk_index],
+                &coerced[self.pk_index],
+            )?;
+        } else if matches!(self.schema[self.pk_index], ColumnType::Int)
             && !matches!(coerced[self.pk_index], Value::Int(_) | Value::Null)
         {
             return Err(StorageError::KeyTypeMismatch {
@@ -180,74 +192,153 @@ impl UpsertExecutor {
     }
 
     /// 冲突仲裁搜索（design D5 步骤 2）：`All` 仲裁 PK（先）与逐唯一索引列
-    /// （按序），`Column(idx)` 只仲裁该列。无键值（NULL / 非 Int）不参与仲裁，
-    /// 与 INSERT 的无键行语义一致；唯一列的非 NULL 无键值以 `KeyTypeMismatch`
+    /// （按序），`Column(idx)` 只仲裁该列。无键值（NULL）不参与仲裁，与
+    /// INSERT 的无键行语义一致；唯一列的非 NULL 无键值以 `KeyTypeMismatch`
     /// 点名拒绝（MS23 F1 守卫同型）。
+    ///
+    /// MS66（D4）：PK 仲裁改 `search_all` + 逐候选回表核验（`Value::equals`
+    /// 比对键位值）——哈希碰撞下同键不同值不构成冲突。调用方 `prepare_row`
+    /// 键位门已裁决变体与 NaN，此处的派生键必为 `Some`。
     async fn arbitrate(&self, row: &[Value]) -> Result<Vec<RowId>> {
         match &self.arbiter {
             ConflictArbiter::All => {
                 let mut hits = Vec::new();
-                if let Some(key) = row[self.pk_index].to_key() {
-                    if let Some(rid) = self.table_meta.index_manager.search(key.as_bytes()).await? {
+                if let Some(key) =
+                    super::insert::derive_pk_key_legacy(&self.table_meta, &row[self.pk_index])
+                {
+                    for rid in self
+                        .table_meta
+                        .index_manager
+                        .search_all(key.as_bytes())
+                        .await?
+                    {
+                        // 不可读/墓碑候选保持修复前 search 命中语义：作为冲突
+                        // 候选交冲突处理（REPLACE 容忍臂清理契约，MS21 2.6）。
+                        let Some(values) = super::insert::read_visible_row_values(
+                            &self.buffer_pool,
+                            rid,
+                            &self.schema,
+                            &self.table_meta.defaults,
+                        )
+                        .await?
+                        else {
+                            hits.push(rid);
+                            continue;
+                        };
+                        if values.get(self.pk_index).is_some_and(|stored| {
+                                super::insert::pk_value_matches(stored, &row[self.pk_index])
+                        }) {
+                            hits.push(rid);
+                        }
+                    }
+                }
+                for entry in &self.table_meta.unique_indexes {
+                    // MS66 Iter002（D4/D7/R8）：按键列清单派生 + search_all
+                    // 全候选 + 回表核验仲裁（NULL 豁免；键位类型不符/NaN 由
+                    // 键位门点名拒绝）。
+                    let Some(key) =
+                        super::insert::gate_unique_values(&self.table_meta, &entry.columns, row)?
+                    else {
+                        continue;
+                    };
+                    let probe: Vec<Value> = entry.columns.iter().map(|&i| row[i].clone()).collect();
+                    for rid in entry.index.search_all(key.as_bytes()).await? {
+                        let Some(values) = super::insert::read_visible_row_values(
+                            &self.buffer_pool,
+                            rid,
+                            &self.schema,
+                            &self.table_meta.defaults,
+                        )
+                        .await?
+                        else {
+                            // 不可读候选按冲突处理（PK 臂同款语义）。
+                            hits.push(rid);
+                        continue;
+                    };
+                        let stored: Vec<Value> =
+                            entry.columns.iter().map(|&i| values[i].clone()).collect();
+                        if crate::executor::key_columns_match(&stored, &probe) {
                         hits.push(rid);
                     }
                 }
-                for (col_idx, uindex) in &self.table_meta.unique_indexes {
-                    let value = &row[*col_idx];
-                    if value.is_null() {
-                        continue;
-                    }
-                    let Some(key) = value.to_key() else {
-                        return Err(StorageError::KeyTypeMismatch {
-                            column: self.table_meta.columns[*col_idx].0.clone(),
-                            expected: "INT".to_string(),
-                            actual: key_value_type_name(value).to_string(),
-                        });
-                    };
-                    if let Some(rid) = uindex.search(key.as_bytes()).await? {
-                        hits.push(rid);
-                    }
                 }
                 Ok(hits)
             }
             ConflictArbiter::Column(idx) => {
                 let idx = *idx;
                 if idx == self.pk_index {
-                    return Ok(match row[idx].to_key() {
-                        Some(key) => self
+                    if let Some(key) =
+                        super::insert::derive_pk_key_legacy(&self.table_meta, &row[idx])
+                    {
+                        let mut hits = Vec::new();
+                        for rid in self
                             .table_meta
                             .index_manager
-                            .search(key.as_bytes())
+                            .search_all(key.as_bytes())
                             .await?
-                            .into_iter()
-                            .collect(),
-                        None => Vec::new(),
-                    });
+                        {
+                            let Some(values) = super::insert::read_visible_row_values(
+                                &self.buffer_pool,
+                                rid,
+                                &self.schema,
+                                &self.table_meta.defaults,
+                            )
+                            .await?
+                            else {
+                                // 不可读候选按冲突处理（修复前 search 命中语义）。
+                                hits.push(rid);
+                                continue;
+                            };
+                            if values.get(idx).is_some_and(|stored| {
+                                super::insert::pk_value_matches(stored, &row[idx])
+                            }) {
+                                hits.push(rid);
+                            }
+                        }
+                        return Ok(hits);
+                    }
+                    return Ok(Vec::new());
                 }
-                let uindex = self
+                let entry = self
                     .table_meta
                     .unique_indexes
                     .iter()
-                    .find(|(col_idx, _)| *col_idx == idx)
-                    .map(|(_, uindex)| uindex.clone())
+                    .find(|entry| entry.columns.as_slice() == [idx])
                     .ok_or_else(|| {
                         StorageError::Internal(format!(
                             "ON CONFLICT target column '{}' carries no UNIQUE index",
                             self.table_meta.columns[idx].0
                         ))
                     })?;
-                let value = &row[idx];
-                if value.is_null() {
+                // MS66 Iter002（D4/D7/R8）：单列唯一目标按声明类型派生 +
+                // search_all 全候选 + 回表核验（PK Column 臂同款仲裁面）。
+                let Some(key) =
+                    super::insert::gate_unique_values(&self.table_meta, &entry.columns, row)?
+                else {
                     return Ok(Vec::new());
-                }
-                let Some(key) = value.to_key() else {
-                    return Err(StorageError::KeyTypeMismatch {
-                        column: self.table_meta.columns[idx].0.clone(),
-                        expected: "INT".to_string(),
-                        actual: key_value_type_name(value).to_string(),
-                    });
                 };
-                Ok(uindex.search(key.as_bytes()).await?.into_iter().collect())
+                let probe: Vec<Value> = entry.columns.iter().map(|&i| row[i].clone()).collect();
+                let mut hits = Vec::new();
+                for rid in entry.index.search_all(key.as_bytes()).await? {
+                    let Some(values) = super::insert::read_visible_row_values(
+                        &self.buffer_pool,
+                        rid,
+                        &self.schema,
+                        &self.table_meta.defaults,
+                    )
+                    .await?
+                    else {
+                        // 不可读候选按冲突处理（PK 臂同款语义）。
+                        hits.push(rid);
+                        continue;
+                    };
+                    let stored: Vec<Value> =
+                        entry.columns.iter().map(|&i| values[i].clone()).collect();
+                    if crate::executor::key_columns_match(&stored, &probe) {
+                        hits.push(rid);
+                    }
+                }
+                Ok(hits)
             }
         }
     }
@@ -263,31 +354,45 @@ impl UpsertExecutor {
     /// 以既有 DuplicateKey 拒绝」）。REPLACE 恒 `All` 仲裁，冲突行已删、
     /// 条目已清，预检自然放行。无键行（`to_key()` 为 `None`）跳过。
     async fn insert_row(&self, row_values: &[Value]) -> Result<()> {
-        if let Some(key) = row_values[self.pk_index].to_key() {
-            if self
-                .table_meta
-                .index_manager
-                .search(key.as_bytes())
-                .await?
-                .is_some()
+        // MS66（D4）：PK 预检 search_all + 回表核验（与 INSERT 同一辅助函数；
+        // prepare_row 键位门已裁决变体与 NaN）。
+        if let Some(key) =
+            super::insert::derive_pk_key_legacy(&self.table_meta, &row_values[self.pk_index])
+        {
+            if super::insert::pk_duplicate_exists(
+                &self.table_meta,
+                &self.buffer_pool,
+                &key,
+                &row_values[self.pk_index],
+            )
+            .await?
             {
                 return Err(StorageError::DuplicateKey);
             }
         }
 
-        for (col_idx, uindex) in &self.table_meta.unique_indexes {
-            let value = &row_values[*col_idx];
-            if value.is_null() {
+        for entry in &self.table_meta.unique_indexes {
+            // MS66 Iter002（D4/D7/R8）：按键列清单派生 + search_all + 回表
+            // 核验预检（NULL 豁免；类型不符/NaN 键位门点名拒绝）。
+            let Some(key) =
+                super::insert::gate_unique_values(&self.table_meta, &entry.columns, row_values)?
+            else {
                 continue;
-            }
-            let Some(key) = value.to_key() else {
-                return Err(StorageError::KeyTypeMismatch {
-                    column: self.table_meta.columns[*col_idx].0.clone(),
-                    expected: "INT".to_string(),
-                    actual: key_value_type_name(value).to_string(),
-                });
             };
-            if uindex.search(key.as_bytes()).await?.is_some() {
+            let probe: Vec<Value> = entry
+                .columns
+                .iter()
+                .map(|&i| row_values[i].clone())
+                .collect();
+            if super::insert::unique_duplicate_exists(
+                &self.table_meta,
+                &self.buffer_pool,
+                entry,
+                &key,
+                &probe,
+            )
+            .await?
+            {
                 return Err(StorageError::DuplicateKey);
             }
         }
@@ -355,16 +460,21 @@ impl UpsertExecutor {
             .record_version(self.tx_id, &self.table_meta.name, row_id)
             .await;
 
-        if let Some(key) = row_values[self.pk_index].to_key() {
+        if let Some(key) =
+            super::insert::derive_pk_key_legacy(&self.table_meta, &row_values[self.pk_index])
+        {
             self.table_meta
                 .index_manager
                 .insert(key.as_bytes(), row_id)
                 .await?;
         }
 
-        for (col_idx, uindex) in &self.table_meta.unique_indexes {
-            if let Some(key) = row_values[*col_idx].to_key() {
-                uindex.insert(key.as_bytes(), row_id).await?;
+        for entry in &self.table_meta.unique_indexes {
+            // MS66 Iter002（D4）：按键列清单派生维护（NULL 不入索引）。
+            if let Some(key) =
+                super::insert::derive_unique_key(&self.table_meta, &entry.columns, row_values)
+            {
+                entry.index.insert(key.as_bytes(), row_id).await?;
             }
         }
 
@@ -408,12 +518,6 @@ impl UpsertExecutor {
         // 旧行快照：`Old` 右值与唯一列旧值均取自赋值前状态（SQLite 同型——
         // 全部右值对原行求值）。
         let old_values = values.clone();
-        let unique_old_values: Vec<Value> = self
-            .table_meta
-            .unique_indexes
-            .iter()
-            .map(|(col_idx, _)| values[*col_idx].clone())
-            .collect();
         // 二级索引旧键在赋值前派生。没有二级索引时不读行。
         let old_secondary_keys: Vec<Option<crate::storage::page_format::Key>> = self
             .table_meta
@@ -454,9 +558,24 @@ impl UpsertExecutor {
         }
 
         // 键位门 + rekey 碰撞预检（赋值触及键列时；旧键派生自冲突行自身）。
-        let old_key = old_values[self.pk_index].to_key();
+        // MS66：FLOAT 列 Int 值先升格（键位门按升格后值裁决，与 INSERT 同型）；
+        // 门按声明类型裁决（NULL 放行、变体不符 KeyTypeMismatch、NaN
+        // InvalidKeyValue）；碰撞预检 search_all + 回表核验（D4）。
+        let old_key =
+            super::insert::derive_pk_key_legacy(&self.table_meta, &old_values[self.pk_index]);
         if touched_columns.contains(&self.pk_index) {
-            if matches!(self.schema[self.pk_index], ColumnType::Int)
+            if matches!(self.schema[self.pk_index], ColumnType::Float) {
+                if let Value::Int(n) = values[self.pk_index] {
+                    values[self.pk_index] = Value::Float(n as f64);
+                }
+            }
+            if self.table_meta.explicit_primary_key {
+                super::insert::gate_pk_value(
+                    &self.table_meta,
+                    &self.schema[self.pk_index],
+                    &values[self.pk_index],
+                )?;
+            } else if matches!(self.schema[self.pk_index], ColumnType::Int)
                 && !matches!(values[self.pk_index], Value::Int(_) | Value::Null)
             {
                 return Err(StorageError::KeyTypeMismatch {
@@ -465,39 +584,61 @@ impl UpsertExecutor {
                     actual: key_value_type_name(&values[self.pk_index]).to_string(),
                 });
             }
-            if let Some(new_key) = values[self.pk_index].to_key() {
+            if let Some(new_key) =
+                super::insert::derive_pk_key_legacy(&self.table_meta, &values[self.pk_index])
+            {
                 let unchanged = old_key
                     .as_ref()
                     .is_some_and(|k| k.as_bytes() == new_key.as_bytes());
                 if !unchanged
-                    && self
-                        .table_meta
-                        .index_manager
-                        .search(new_key.as_bytes())
-                        .await?
-                        .is_some()
+                    && super::insert::pk_duplicate_exists(
+                        &self.table_meta,
+                        &self.buffer_pool,
+                        &new_key,
+                        &values[self.pk_index],
+                    )
+                    .await?
                 {
                     return Err(StorageError::DuplicateKey);
                 }
             }
         }
 
-        // 唯一列碰撞预检（改值分支；镜像 `update.rs`）。
-        for (pos, (u_col_idx, uindex)) in self.table_meta.unique_indexes.iter().enumerate() {
-            let old_v = &unique_old_values[pos];
-            let new_v = &values[*u_col_idx];
-            if old_v == new_v || new_v.is_null() {
-                continue;
+        // 唯一列碰撞预检（改值分支；镜像 `update.rs`）。MS66 Iter002
+        // （D4/D7/R8）：按键列清单派生 + search_all + 回表核验。MS66
+        // Iter002 Review F1：FLOAT 键列（单列与组合分量）Int 值先就地
+        // 升格——键位门、碰撞预检与后续 CHECK/序列化都按升格后值裁决
+        //（镜像上方 PK 位；旧行存量值已是 Float，升格只触及赋值改写列）。
+        for entry in self.table_meta.unique_indexes.iter() {
+            for &col_idx in &entry.columns {
+                if matches!(self.schema[col_idx], ColumnType::Float) {
+                    if let Value::Int(n) = values[col_idx] {
+                        values[col_idx] = Value::Float(n as f64);
+                    }
+                }
             }
-            let Some(new_key) = new_v.to_key() else {
-                return Err(StorageError::KeyTypeMismatch {
-                    column: self.table_meta.columns[*u_col_idx].0.clone(),
-                    expected: "INT".to_string(),
-                    actual: key_value_type_name(new_v).to_string(),
-                });
-            };
-            if uindex.search(new_key.as_bytes()).await?.is_some() {
+            let old_key =
+                super::insert::derive_unique_key(&self.table_meta, &entry.columns, &old_values);
+            let new_key =
+                super::insert::gate_unique_values(&self.table_meta, &entry.columns, &values)?;
+            match (&old_key, &new_key) {
+                (Some(o), Some(n)) if o.as_bytes() == n.as_bytes() => continue,
+                (_, None) => continue,
+                (_, Some(new_k)) => {
+                    let probe: Vec<Value> =
+                        entry.columns.iter().map(|&i| values[i].clone()).collect();
+                    if super::insert::unique_duplicate_exists(
+                        &self.table_meta,
+                        &self.buffer_pool,
+                        entry,
+                        new_k,
+                        &probe,
+                    )
+                    .await?
+                    {
                 return Err(StorageError::DuplicateKey);
+            }
+        }
             }
         }
 
@@ -574,7 +715,8 @@ impl UpsertExecutor {
                     .await?;
             }
         } else {
-            match values[self.pk_index].to_key() {
+            // MS66（D1）：新键按统一派生入口派生。
+            match super::insert::derive_pk_key_legacy(&self.table_meta, &values[self.pk_index]) {
                 None => {
                     if let Some(old_key) = old_key.as_ref() {
                         self.table_meta
@@ -608,26 +750,31 @@ impl UpsertExecutor {
             }
         }
 
-        // 唯一索引四分支维护（镜像 `update.rs`）。
-        for (pos, (u_col_idx, uindex)) in self.table_meta.unique_indexes.iter().enumerate() {
-            let old_v = &unique_old_values[pos];
-            let new_v = &values[*u_col_idx];
-            let old_key = old_v.to_key();
-            let new_key = new_v.to_key();
-            if old_v == new_v {
+        // 唯一索引四分支维护（镜像 `update.rs`）。MS66 Iter002（D4）：按键
+        // 列清单派生新旧键维护（同键换指 / 新键豁免仅删 / 改值删旧插新）。
+        for entry in self.table_meta.unique_indexes.iter() {
+            let old_key =
+                super::insert::derive_unique_key(&self.table_meta, &entry.columns, &old_values);
+            let new_key =
+                super::insert::derive_unique_key(&self.table_meta, &entry.columns, &values);
+            let unchanged = matches!(
+                (&old_key, &new_key),
+                (Some(o), Some(n)) if o.as_bytes() == n.as_bytes()
+            );
+            if unchanged {
                 if let Some(k) = new_key {
-                    uindex.update(k.as_bytes(), new_row_id).await?;
+                    entry.index.update(k.as_bytes(), new_row_id).await?;
                 }
-            } else if new_v.is_null() {
+            } else if new_key.is_none() {
                 if let Some(k) = old_key {
-                    uindex.delete(k.as_bytes()).await?;
+                    entry.index.delete(k.as_bytes()).await?;
                 }
             } else {
                 if let Some(k) = old_key {
-                    uindex.delete(k.as_bytes()).await?;
+                    entry.index.delete(k.as_bytes()).await?;
                 }
                 if let Some(k) = new_key {
-                    uindex.insert(k.as_bytes(), new_row_id).await?;
+                    entry.index.insert(k.as_bytes(), new_row_id).await?;
                 }
             }
         }
@@ -689,9 +836,15 @@ impl UpsertExecutor {
                     self.table_meta.narrowing.ensure_readable()?;
                     let values = deserialize_row(&tuple, &self.schema, &self.table_meta.defaults)?;
                     let mut keys = Vec::new();
-                    for (col_idx, uindex) in &self.table_meta.unique_indexes {
-                        if let Some(key) = values[*col_idx].to_key() {
-                            keys.push((uindex.clone(), key.as_bytes().to_vec()));
+                    for entry in &self.table_meta.unique_indexes {
+                        // MS66 Iter002（D4）：按键列清单派生提取（NULL 无条
+                        // 目自然跳过）。
+                        if let Some(key) = super::insert::derive_unique_key(
+                            &self.table_meta,
+                            &entry.columns,
+                            &values,
+                        ) {
+                            keys.push((entry.index.clone(), key.as_bytes().to_vec()));
                         }
                     }
                     // MS21 Iter002 (T2-d/D7)：同趟兼提二级列键（调用方以
@@ -761,9 +914,17 @@ impl UpsertExecutor {
         }
 
         // 索引条目清理在链指针之后——放弃窗口落在链指针之前时，条目仍在位。
+        // MS66（D7）：PK 条目按统一派生入口派生键，并以 delete_exact 只删
+        // 本冲突行条目（哈希碰撞下同键多行，歧义 delete 原语禁用，镜像
+        // `DeleteExecutor` 升级）。MS66 rework（D12）：走重平衡变体。
         if let Some(values) = &old_values {
-            if let Some(key) = values[self.pk_index].to_key() {
-                self.table_meta.index_manager.delete(key.as_bytes()).await?;
+            if let Some(key) =
+                super::insert::derive_pk_key_legacy(&self.table_meta, &values[self.pk_index])
+            {
+                self.table_meta
+                    .index_manager
+                    .delete_exact_rebalancing(key.as_bytes(), rid)
+                    .await?;
             }
         } else if let Some(key) = &hit_pk_key {
             // MS21 Iter000 (design D2)：容忍臂对齐 `DeleteExecutor`——slot
@@ -833,9 +994,12 @@ impl Executor for UpsertExecutor {
                         }
                         // MS21 Iter000 (design D2)：仲裁命中的 PK 键穿入冲突
                         // 删除——slot 不可读容忍臂据此按键清理条目。
-                        let hit_pk_key = prepared[self.pk_index]
-                            .to_key()
-                            .map(|k| k.as_bytes().to_vec());
+                        // MS66（D1）：按统一派生入口派生。
+                        let hit_pk_key = super::insert::derive_pk_key_legacy(
+                            &self.table_meta,
+                            &prepared[self.pk_index],
+                        )
+                        .map(|k| k.as_bytes().to_vec());
                         for rid in deleted {
                             self.delete_conflict_row(rid, hit_pk_key.clone()).await?;
                         }

@@ -3,7 +3,7 @@
 //! 与终端只经四个接缝交互（design D1）：脚本化输入通道、输出汇 trait、
 //! 交互标志与信号源；管道 stdin 与单元测试共用同一个循环。
 
-use super::lifecycle::create_table_sql;
+use crate::dump_restore::create_table_sql;
 use super::{
     execute_statement, render_error, rollback_session, AttachSession, CliStreams, ExitStatus,
     OutputKind, StatementContext, StatementFailure,
@@ -778,8 +778,8 @@ async fn emit_user_tables(
 
 /// `.schema`（design D10 / S14）：不带参数输出主库与各附加库（按别名字典序）
 /// 全部用户表的 DDL，每表一行；带参数只输出该表——`别名.表名` 取附加库里
-/// 的表，否则取主库的表。DDL 复用 `lifecycle::create_table_sql`，与
-/// `rtsql schema` 的输出逐字相同，末尾带分号。
+/// 的表，否则取主库的表。DDL 复用核心 `dump_restore::create_table_sql`
+/// （MS66 Iteration 004 T16 下沉），与 `rtsql schema` 的输出逐字相同，末尾带分号。
 async fn meta_schema(
     ctx: &StatementContext<'_>,
     name: Option<&str>,

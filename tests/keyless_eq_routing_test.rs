@@ -155,6 +155,7 @@ async fn text_primary_key_equality_reaches_keyless_rows() {
             false,
             false,
             Vec::new(),
+            Vec::new(),
         )
         .await
         .unwrap();

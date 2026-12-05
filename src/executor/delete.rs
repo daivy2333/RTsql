@@ -1,6 +1,6 @@
 //! Delete executor - delete by key
 
-use crate::executor::{ExecResult, Executor};
+use crate::executor::{ExecResult, Executor, Value};
 use crate::storage::btree::IndexManager;
 use crate::storage::page_format::{deserialize_row, ColumnType};
 use crate::storage::{
@@ -18,6 +18,10 @@ pub struct DeleteExecutor {
     /// 定位键；`None` ＝ 无 WHERE 全表形态（change 2026-10-04-external-review-gaps
     /// T6——`scan_all` 枚举 + 逐行复用既有单行逻辑）
     key: Option<Vec<u8>>,
+    /// MS66（T15/D4）：键位等值探测值。`Some` 时定位走 `search_all` 全候选 +
+    /// 回表按键位值核验，只删值匹配行；`None` ＝ 直呼构造的旧形态（首候选
+    /// 定位，行为不变）。
+    pk_probe: Option<Value>,
     tx_id: u64,
     executed: bool,
     wal_buffer: Option<Arc<WALBuffer>>,
@@ -37,10 +41,18 @@ impl DeleteExecutor {
             buffer_pool,
             tx_manager,
             key,
+            pk_probe: None,
             tx_id,
             executed: false,
             wal_buffer,
         }
+    }
+
+    /// MS66（T15/D4）：装配键位等值探测值（pipeline 计划臂从
+    /// `DeleteNode.pk_probe` 注入；直呼构造缺省 `None`，行为不变）。
+    pub fn with_pk_probe(mut self, probe: Option<Value>) -> Self {
+        self.pk_probe = probe;
+        self
     }
 
     /// MS23 Iteration 001 (2.7/D7): extract the deleted row's UNIQUE column
@@ -86,9 +98,13 @@ impl DeleteExecutor {
         self.table_meta.narrowing.ensure_readable()?;
         let values = deserialize_row(&tuple, &schema, &self.table_meta.defaults)?;
         let mut keys = Vec::new();
-        for (col_idx, uindex) in &self.table_meta.unique_indexes {
-            if let Some(key) = values[*col_idx].to_key() {
-                keys.push((uindex.clone(), key.as_bytes().to_vec()));
+        for entry in &self.table_meta.unique_indexes {
+            // MS66 Iter002（D4）：按键列清单派生提取（NULL 无条目自然跳过；
+            // INT 单列派生与 to_key 逐字节一致）。
+            if let Some(key) =
+                super::insert::derive_unique_key(&self.table_meta, &entry.columns, &values)
+            {
+                keys.push((entry.index.clone(), key.as_bytes().to_vec()));
             }
         }
         let mut secondary_keys = Vec::new();
@@ -110,21 +126,23 @@ impl Executor for DeleteExecutor {
 
         self.executed = true;
 
-        // change 2026-10-04-external-review-gaps T6：单行形态（Some）走既有
-        // 定位路径；全表形态（None）以 `scan_all()` 枚举**语句开始时点**的
-        // 全部索引键（与单行同源的可见性快照），逐行复用既有单行逻辑（含
-        // 未命中零副作用臂贡献 0），行数汇总为 affected_rows。语句中途失败
-        // 沿 DML 根事务包裹整体回滚。
+        // change 2026-10-04-external-review-gaps T6：单行形态（Some）走定位
+        // 路径（MS66 T15：探测值在位时定位核验只删值匹配行）；全表形态
+        // （None）以 `scan_all()` 枚举**语句开始时点**的全部索引条目（与单行
+        // 同源的可见性快照），按**条目自身 rid** 逐行应用——不按键重查（碰撞
+        // 键的第二个条目按键重查会重复定位首候选行），行数汇总为
+        // affected_rows。语句中途失败沿 DML 根事务包裹整体回滚。
         match self.key.take() {
             Some(key) => {
-                let affected = self.delete_row(&key).await?;
+                let probe = self.pk_probe.take();
+                let affected = self.delete_row(&key, probe.as_ref()).await?;
                 Ok(Some(ExecResult::AffectedRows(affected)))
             }
             None => {
                 let entries = self.table_meta.index_manager.scan_all().await?;
                 let mut affected = 0u64;
-                for (key, _rid) in entries {
-                    affected += self.delete_row(&key).await?;
+                for (key, rid) in entries {
+                    affected += self.delete_row_at(&key, Some(rid)).await?;
                 }
                 Ok(Some(ExecResult::AffectedRows(affected)))
             }
@@ -133,14 +151,56 @@ impl Executor for DeleteExecutor {
 }
 
 impl DeleteExecutor {
-    /// 既有单行删除路径逐字节承载（T6 提取共享——禁止复制墓碑/索引清理序）：
-    /// 定位、未命中零副作用早退、墓碑写、版本登记、链指针补写、PK/唯一/二级条目
-    /// 清理、WAL。返回实际删除行数（命中 1 / 未命中 0）。
-    async fn delete_row(&mut self, key: &[u8]) -> Result<u64> {
-        // Search for row_id before deleting
-        let row_id = self.table_meta.index_manager.search(key).await?;
+    /// 全宽列声明类型序（探测核验读回行值的反序列化输入；仅探测臂消费）。
+    fn schema(&self) -> Vec<ColumnType> {
+        self.table_meta
+            .columns
+            .iter()
+            .map(|(_, ct)| ct.clone())
+            .collect()
+    }
 
-        // 未命中键零副作用早退（MS21 Iter001 D16）：search 未命中时返回
+    /// 单行定位（MS66 T15）：探测值在位——`search_all` 全候选 + 回表按键位
+    /// 值核验（`pk_value_matches`），只接受值匹配行，无匹配维持未命中零副
+    /// 作用（affected 0）；探测值缺席——既有 `search` 首候选定位逐字节
+    /// （直呼构造行为不变）。
+    async fn delete_row(&mut self, key: &[u8], probe: Option<&Value>) -> Result<u64> {
+        let row_id = match probe {
+            Some(probe) => {
+                let schema = self.schema();
+                let mut located = None;
+                for row_id in self.table_meta.index_manager.search_all(key).await? {
+                    let Some(values) = super::insert::read_visible_row_values(
+                        &self.buffer_pool,
+                        row_id,
+                        &schema,
+                        &self.table_meta.defaults,
+                    )
+                    .await?
+                    else {
+                        continue; // 墓碑 / 不可读槽
+                    };
+                    let Some(stored) = values.get(self.table_meta.pk_index) else {
+                        continue;
+                    };
+                    if super::insert::pk_value_matches(stored, probe) {
+                        located = Some(row_id);
+                        break;
+                    }
+                }
+                located
+            }
+            None => self.table_meta.index_manager.search(key).await?,
+        };
+        self.delete_row_at(key, row_id).await
+    }
+
+    /// 既有单行删除路径逐字节承载（T6 提取共享——禁止复制墓碑/索引清理序）：
+    /// 未命中零副作用早退、墓碑写、版本登记、链指针补写、PK/唯一/二级条目
+    /// 清理、WAL。返回实际删除行数（命中 1 / 未命中 0）。MS66（T15）：全表
+    /// 形态按枚举条目自身 rid 直接进入本路径，每行恰一次。
+    async fn delete_row_at(&mut self, key: &[u8], row_id: Option<RowId>) -> Result<u64> {
+        // 未命中键零副作用早退（MS21 Iter001 D16）：定位未命中时返回
         // affected 0，不触碰墓碑/唯一/PK 条目/WAL。此前无条件
         // `index_manager.delete` 会以「首个 ≥」插入位误删邻近条目；键大于
         // 全部键时上抛 KeyNotFound 误报。命中路径逐字节不变。
@@ -225,7 +285,16 @@ impl DeleteExecutor {
         }
 
         // 索引条目清理在链指针之后——放弃窗口落在链指针之前时，条目仍在位。
-        self.table_meta.index_manager.delete(key).await?;
+        // MS66（D7）：改用 delete_exact(key, rid) 只删本行条目——哈希派生键
+        // 下同键可有多行（碰撞），歧义 `delete` 原语可能误删同键他行条目。
+        // INT 主键键值一一对应，删除的条目与修复前逐字节相同。
+        // MS66 rework（D12）：PK 通道走重平衡变体，欠载叶恢复既有合并释放。
+        if let Some(rid) = row_id {
+            self.table_meta
+                .index_manager
+                .delete_exact_rebalancing(key, rid)
+                .await?;
+        }
 
         // MS23 Iteration 001 (2.7/D7): 删 PK 条目同区逐唯一列移除条目——
         // 不移除则残留条目使后续同值插入假阳性 DuplicateKey。

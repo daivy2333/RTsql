@@ -2,7 +2,7 @@
 
 use crate::diagnostics::{record_stage, stage_instant, Module};
 use crate::executor::apply_projection;
-use crate::executor::{ExecResult, Executor};
+use crate::executor::{key_columns_match, ExecResult, Executor, SecondaryEqualityProbe, Value};
 use crate::storage::btree::IndexManager;
 use crate::storage::page_format::{deserialize_row, ColumnType, RowId};
 use crate::storage::{read_tuple_from_data_page, BufferPool, Result, TableMeta};
@@ -21,6 +21,9 @@ pub struct IndexScanAllExecutor {
     /// (the `new()` default) keeps the PK-tree search — every pre-existing
     /// construction path is byte-for-byte unchanged.
     index: Option<Arc<IndexManager>>,
+    /// MS66 Iter003 (D4)：二级索引等值核验探针。`None`（`new()` 缺省）保持
+    /// 既有直接返回行为；`Some` 时每个可见候选按键列值清单核验后才返回。
+    probe: Option<SecondaryEqualityProbe>,
     row_ids: Vec<RowId>,
     current_idx: usize,
     initialized: bool,
@@ -46,6 +49,7 @@ impl IndexScanAllExecutor {
             snapshot,
             projection: Vec::new(),
             index: None,
+            probe: None,
             row_ids: Vec::new(),
             current_idx: 0,
             initialized: false,
@@ -64,6 +68,14 @@ impl IndexScanAllExecutor {
     /// name against `TableMeta.secondary_indexes` before calling this.
     pub fn with_index_manager(mut self, index: Arc<IndexManager>) -> Self {
         self.index = Some(index);
+        self
+    }
+
+    /// MS66 Iter003（D4）：装配二级索引等值核验探针（pipeline 计划臂从
+    /// `IndexScanAllNode.secondary_probe` 注入；直呼构造缺省 `None`，行为
+    /// 不变）。核验对世代统一执行，不按碰撞可能性分支。
+    pub fn with_secondary_probe(mut self, probe: Option<SecondaryEqualityProbe>) -> Self {
+        self.probe = probe;
         self
     }
 }
@@ -96,26 +108,15 @@ impl Executor for IndexScanAllExecutor {
             self.current_idx += 1;
 
             // MVCC visibility check (reuse IndexScanExecutor logic)
-            if let Some(ref snapshot) = self.snapshot {
+            let values_opt = if let Some(ref snapshot) = self.snapshot {
                 // M36 closure path; MS21 Iter003 (T3-a/D9): width-aware
                 // read-back + DEFAULT overlay so ADD COLUMN narrow rows
                 // materialize at full schema width.
-                let values_opt = self
-                    .buffer_pool
+                self.buffer_pool
                     .find_visible_version(row_id, snapshot, |bytes| {
                         deserialize_row(bytes, &self.schema, &self.table_meta.defaults)
                     })
-                    .await?;
-
-                match values_opt {
-                    Some(values) => {
-                        return Ok(Some(ExecResult::Row(apply_projection(
-                            &self.projection,
-                            values,
-                        ))))
-                    }
-                    None => continue, // all versions invisible: skip to next RowId
-                }
+                    .await?
             } else {
                 // M36 closure path; MS21 Iter003 (T3-a/D9): width-aware
                 // read-back + DEFAULT overlay.
@@ -123,11 +124,30 @@ impl Executor for IndexScanAllExecutor {
                     deserialize_row(bytes, &self.schema, &self.table_meta.defaults)
                 })
                 .await?;
-                return Ok(Some(ExecResult::Row(apply_projection(
-                    &self.projection,
-                    values,
-                ))));
+                Some(values)
+            };
+            let Some(values) = values_opt else {
+                continue; // all versions invisible: skip to next RowId
+            };
+
+            // MS66 Iter003 (D4)：候选回表核验——键列值清单与探针按
+            // `key_columns_match` 比对，只返回一致的行（哈希派生键下同键
+            // 可有多行，碰撞值由此不误增；`None` 保持既有行为）。
+            if let Some(probe) = &self.probe {
+                let stored: Vec<Value> = probe
+                    .column_positions
+                    .iter()
+                    .filter_map(|&position| values.get(position).cloned())
+                    .collect();
+                if !key_columns_match(&stored, &probe.probe_values) {
+                    continue;
+                }
             }
+
+            return Ok(Some(ExecResult::Row(apply_projection(
+                &self.projection,
+                values,
+            ))));
         }
 
         Ok(None) // All RowIds processed

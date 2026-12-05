@@ -1,12 +1,12 @@
 # MS66 非 INT 键编码
 
-- Status: ready
-- Outcome: 字符串等非 INT 类型可以作主键和唯一键，组合 `UNIQUE` 可用。声明了键的列一定有唯一性检查，主键等值查询走索引。
+- Status: completed（2026-12-05。change `2026-12-04-ms66-non-int-key-encoding` 已收尾归档，全文在 git 历史中（收尾合并提交的第二父即 change 全文）。Iteration 000–004 各一个 Cycle、Review Result 均 accepted；Iteration 005 三个 Cycle——000-initial rework-required，001-rework、002-rework 修复后 accepted，无 replan。交付：TEXT 等全部可键控类型可作单列主键与单列/组合 UNIQUE，键统一走单一派生入口——全 INT 键列保持现有字节编码，含非 INT 键列用 32 字节派生键（1 字节形状标签 + 15 字节保留 + FNV-1a 128 位稳定哈希），索引等值与唯一性判定一律回表按 `Value::equals` 核验；声明了键的列一定有唯一性检查，主键等值查询走索引，INT 键字节表示不变；INSERT/UPSERT/UPDATE/INSERT … SELECT/CALL `write_row` 六写口与崩溃恢复、放弃回收共用同一派生；`CREATE INDEX` 放开全部可键控类型——含非 INT 键列的索引按世代 2 派生、超容量值入树，只做等值不做范围；NaN 作键值以 `InvalidKeyValue` 点名拒绝；ISS72 库模式入口 `Database::dump_sql`/`restore_sql` 交付——导出渲染下沉核心模块，导出文本与 `rtsql dump` 逐字节一致（含断链告警），恢复按 CLI 语义进空库，CLI `dump`/`restore`/`schema` 转调同一实现、可观察行为不变；与 SQLite 的差分白名单与 legacy fixture 随行为翻正同步。过程中发现并修复 T15 切换 `delete_exact` 丢失 PK 树重平衡的缺陷：001-rework 引入新原语 `delete_exact_rebalancing`（design D12），002-rework 补齐第五调用点（update.rs 键位 NULL exact 臂，T14-R3）。design 决议 D1–D12 随 change 归档。验证走真实入口（语句级测试、崩溃模拟夹具、CLI 真二进制往返、库 API 用例）；收尾验证按全量档分批串行回归 18 批（B00–B17）0 failed，193 文件对账 0/0/0）
+- Outcome: 非 INT 可键控类型可以作主键和唯一键，单列与组合 `UNIQUE` 可用，主键等值查询走索引；`CREATE INDEX` 放开全部可键控类型，含非 INT 键列的索引只做等值不做范围；库模式 `dump`/`restore` 入口可用。声明了键的列一定有唯一性检查。
 - Rationale: 依赖方 ewf 的编号是文本，唯一性作用域是项目、ref、条目类型与编号的组合；数据库层目前只对 INT 单列强制唯一，唯一性只能由应用层校验（I107，依赖方 P1）。它是 2026-11-29 分析里解开「非 INTEGER 主键、非 INT 列 UNIQUE、组合 UNIQUE」三条点名拒绝的共同前提，当时判定为存储层工程，两条路线的工作量都没有估算。用户 2026-12-04 裁定依赖方需求全部纳入。单独成阶段是因为它的故障域与其他阶段无关：改动面在 B-Tree 键编码、节点布局与磁盘格式、恢复时的索引重建和完整性校验，验证走格式往返、关闭重开与恢复；它触及磁盘格式这类跨模块公共面，收尾验证预计按全量档。预计是本批最重的阶段。它是 MS65 的硬前置：用户 2026-12-04 裁定 MS65 的外键与 `ADD COLUMN` 带约束纳入 TEXT 键，键编码工作提前到本阶段。库模式的 `dump`/`restore` 入口（ISS72）并入本阶段，用户 2026-12-05 裁定不另立阶段：它与本阶段同属 `dump`/`restore` 工具面，共用往返验证；依赖方的能力清单把 `dump`/`restore` 往返归在它的第一个里程碑，本阶段是四个未完成阶段里唯一开工的，并入后最早交付。
 - Dependencies: None
 - Scope: 键编码方案的裁定及其在 B-Tree 节点与磁盘格式上的落地；非 INT 类型的单列主键与 `UNIQUE`；组合 `UNIQUE`；主键等值查询走索引；恢复时的索引重建、`rtsql check` 的完整性校验、`rtsql dump` 与 `rtsql restore`；库模式的 `dump`/`restore` 入口——库使用者在关闭 `cli` feature 时也能经库接口导出与导入，可观察行为与 CLI 一致，CLI 复用同一实现；与 SQLite 差分测试白名单的同步。在需求阶段裁定：键编码路线——哈希键加碰撞检测可以保持 32 字节定长键，变长键需要改键宽；非 INT 键支持的类型清单，默认先做 TEXT；DECIMAL 与 BLOB 主键「声明了却不生效」的现状如何统一；现有字符串二级索引「完整键编码不超过 32 字节才入树」的限制如何随方案处置；旧库文件兼容，默认沿用用户 2026-11-29「当前没有在用的库」的裁定，不承担；库面入口的形态，以及 CLI 现行语义在库面是否原样保留（ISS72 登记时未评估）。
 - Non-goals: 全文与空间索引；跨库；性能承诺；键编码之外的索引能力扩展，例如新的访问路径或连接算法。
 - Stable result: 主键、唯一键与二级索引在非 INT 类型上共用同一套键编码；MS65 的外键与 ADD COLUMN 带约束以此为基础。依赖方的文本编号唯一性可以交给数据库；依赖方可经库接口完成 `dump`/`restore` 往返。
-- Related changes: None
+- Related changes: `2026-12-04-ms66-non-int-key-encoding`（已完成收尾并归档，全文在 git 历史中）
 - Consumes: I107、ISS72
 - Split signals: 路线裁定要改节点布局并需要独立的迁移设计时，先拆出键编码与节点布局的基础阶段，唯一性与计划期放开后交付；组合 `UNIQUE` 能用现有组合索引的键编码承载时，先单独交付；类型清单裁定为多种类型且各自的键编码需要分别设计时，按类型拆分；库面入口需要独立设计，或本阶段当前变更收尾前承载不了时，拆为本阶段下的独立变更。

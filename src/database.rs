@@ -1614,6 +1614,35 @@ impl Database {
             .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))
     }
 
+    /// MS66 Iteration 004（T16/A6）：库模式导出入口——`sql` 与 `rtsql dump`
+    /// 标准输出逐字节一致（catalog 表序、视图不进、CREATE + INSERT 逐条各带
+    /// 行尾换行）；断链告警随返回值交付（`warnings`，按表序），库入口本身
+    /// 不产生 I/O 副作用。实现下沉核心模块（`dump_restore`，不受 `cli`
+    /// feature 门控），CLI 子命令转调同一实现（R13）。`SqlError` 仅作错误
+    /// 通道：错误文案与 CLI stderr 同形同源，`sqlstate` 不作承诺（现状 dump
+    /// 错误无分类）。
+    pub async fn dump_sql(&self) -> std::result::Result<crate::dump_restore::DumpOutput, SqlError> {
+        crate::dump_restore::dump_sql_output(self).await
+    }
+
+    /// MS66 Iteration 004（T17/A9）：库模式导入入口——按 CLI restore 语义
+    /// 恢复空库：空库前置（基表任一行即非空，视图不计）→ 整段解析（失败零
+    /// 执行）→ 逐条 plan/execute auto-commit（首个失败即停，此前语句保持已
+    /// 提交）。错误面（A9）：非空目标 message 与 CLI 文案同一构造
+    /// （path 取 db 自身 `path()`）、解析失败单层 `Parse error:` 前缀、第 k
+    /// 条失败 `statement k of n failed ...`（auto-commit 语境注记）；
+    /// `sqlstate` 携带失败语句的分类——execute 失败转发既有
+    /// `SqlError.sqlstate`（Some/None 如实），plan 失败无分类 → `None`。
+    /// 实现下沉核心模块，CLI 子命令转调同一实现（R13）。
+    pub async fn restore_sql(&self, sql_text: &str) -> std::result::Result<(), SqlError> {
+        if let Err(failure) = crate::dump_restore::ensure_restore_empty(self).await {
+            return Err(failure.into_sql_error());
+        }
+        crate::dump_restore::restore_replay(self, sql_text)
+            .await
+            .map_err(crate::dump_restore::RestoreFailure::into_sql_error)
+    }
+
     /// MS62 T5：停写备份——停写窗口（写闸门 + 会话闸门 + quiesce）内产出
     /// 单一 `.db` 完整字节副本并返回窗口内逐基表行数取样（[`BackupSummary`]）。
     ///

@@ -1206,6 +1206,16 @@ impl<'a> InternalNodeRef<'a> {
     /// 左右子树 + 非空即跳过常规路由」的重复发射与边界子树漏发）。每个子
     /// 树恰访一次，结果无重复。
     pub fn equality_candidate_children(&self, key: &Key) -> Vec<u32> {
+        self.equality_candidate_children_indexed(key)
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect()
+    }
+
+    /// 同一候选集合，附每棵子树在父节点子指针数组中的索引（0 = 最左孩子，
+    /// child(j) = get_child_page_id(j-1)）。欠载重平衡路径需要该索引以
+    /// `sibling_ids` 在父节点内定位兄弟页（MS66 design D12）。
+    pub fn equality_candidate_children_indexed(&self, key: &Key) -> Vec<(u32, usize)> {
         let count = self.key_count();
 
         // lo：首个 sep >= key（binary lower bound，0..=count）
@@ -1239,7 +1249,7 @@ impl<'a> InternalNodeRef<'a> {
                 self.get_child_page_id(j - 1)
                     .unwrap_or_else(|| self.leftmost_child())
             };
-            out.push(pid);
+            out.push((pid, j));
         }
         out
     }

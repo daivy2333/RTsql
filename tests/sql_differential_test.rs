@@ -677,6 +677,69 @@ async fn q10_rows_frames() {
     diff_group(&eng, 10, Q10).await;
 }
 
+/// Q11 非 INT 键面（MS66 Iteration 005 T13）：TEXT PRIMARY KEY 表与 TEXT
+/// UNIQUE 表上的等值/计数/聚合比较。种子 DDL + 插入经 execute 面灌入两
+/// 引擎（Q11_SEED 全部语句两引擎都接受），再走共享 diff 通道。
+/// 子集纪律（追加）：键列 NULL 形态进子集——SQLite 非 INTEGER PRIMARY KEY
+/// 允许 NULL 且 NULL 互不冲突（quirk），RTsql NULL 键为无键行（accepted、
+/// 不入索引）；NULL 键行的行数/等值可见性是本组预期分歧候选，结果分歧按
+/// 白名单协议登记四字段条目，`suspected-product-defect` 分类按 proposal A4
+/// 分诊报告、不得静默白名单。重复键拒绝形态不进子集（双侧都拒绝，由
+/// non_int_primary_key_test / non_int_unique_constraint_test 定向承载）；
+/// 排除 DATE/TIMESTAMP 类型列、可空排序键（`ORD-NULL-ORDERING` 同源面——
+/// ORDER BY 一律用非空列或经 IS NOT NULL 过滤的键列）、裸除法。
+/// 首跑结论（2026-12-05，`--test-threads=1`）：Q11 零分歧，白名单零新增。
+const Q11_SEED: &[&str] = &[
+    "CREATE TABLE nk (k TEXT PRIMARY KEY, v INT)",
+    "INSERT INTO nk VALUES ('a', 1)",
+    "INSERT INTO nk VALUES ('b', 2)",
+    "INSERT INTO nk VALUES ('c', 3)",
+    "INSERT INTO nk VALUES (NULL, 4)",
+    "INSERT INTO nk VALUES (NULL, 5)",
+    "CREATE TABLE nu (k TEXT UNIQUE, v INT)",
+    "INSERT INTO nu VALUES ('x', 1)",
+    "INSERT INTO nu VALUES ('y', 2)",
+    "INSERT INTO nu VALUES ('z', 3)",
+    "INSERT INTO nu VALUES (NULL, 4)",
+    "INSERT INTO nu VALUES (NULL, 5)",
+];
+
+/// Q11 查询清单：计数（COUNT(*) vs COUNT(k)）、单行聚合五件套（COUNT/
+/// COUNT DISTINCT/MIN/MAX——NULL 键不计入）、等值与 IS NULL/IS NOT NULL
+/// 可见性、键列 GROUP BY（非空过滤后）、跨表 JOIN（含 NULL 键行配对）。
+const Q11: &[&str] = &[
+    "SELECT COUNT(*) FROM nk",
+    "SELECT COUNT(k) FROM nk",
+    "SELECT COUNT(*), COUNT(k), COUNT(DISTINCT k), MIN(k), MAX(k) FROM nk",
+    "SELECT v FROM nk WHERE k = 'b'",
+    "SELECT v FROM nk WHERE k IS NULL ORDER BY v",
+    "SELECT k, v FROM nk WHERE k IS NOT NULL ORDER BY k, v",
+    "SELECT COUNT(*) FROM nu",
+    "SELECT COUNT(k) FROM nu",
+    "SELECT COUNT(*), COUNT(k), COUNT(DISTINCT k), MIN(k), MAX(k) FROM nu",
+    "SELECT v FROM nu WHERE k IS NULL ORDER BY v",
+    "SELECT k, COUNT(*) FROM nu WHERE k IS NOT NULL GROUP BY k ORDER BY k",
+    "SELECT nk.v, nu.v FROM nk JOIN nu ON nk.v = nu.v ORDER BY nk.v",
+];
+
+#[tokio::test]
+async fn q11_non_int_keys() {
+    let eng = build_engines().await;
+    for (i, stmt) in Q11_SEED.iter().enumerate() {
+        match to_response(eng.rt.execute_sql(stmt).await) {
+            Response::QueryResult { .. } | Response::AffectedRows { .. } => {}
+            Response::Error { message, .. } => {
+                panic!("Q11 seed stmt #{i} failed on RTsql: {message}\n{stmt}")
+            }
+            other => panic!("Q11 seed stmt #{i}: unexpected response {other:?}"),
+        }
+        if let Err(e) = eng.sq.execute(stmt, []) {
+            panic!("Q11 seed stmt #{i} failed on SQLite: {e}\n{stmt}");
+        }
+    }
+    diff_group(&eng, 11, Q11).await;
+}
+
 // ---------------------------------------------------------------------------
 // 等价变换（D-3：普通函数生成变体，RTsql 内部互比 + 逐变体跨引擎差分）
 // ---------------------------------------------------------------------------

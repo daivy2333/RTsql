@@ -6,8 +6,8 @@ use crate::storage::page_format::{
     compute_tuple_size, deserialize_row, serialize_tuple, ColumnType,
 };
 use crate::storage::{
-    read_tuple_from_data_page, write_tuple_to_data_page, BufferPool, PageId, Result, StorageError,
-    TableMeta,
+    read_tuple_from_data_page, write_tuple_to_data_page, BufferPool, PageId, Result, RowId,
+    StorageError, TableMeta,
 };
 use crate::transaction::{TransactionManager, VersionHeader};
 use crate::wal::{WALBuffer, WalRecord};
@@ -52,6 +52,10 @@ pub struct UpdateExecutor {
     /// 定位键；`None` ＝ 无 WHERE 全表形态（change 2026-10-04-external-review-gaps
     /// T6——`scan_all` 枚举 + 逐行复用既有单行逻辑）
     key: Option<Vec<u8>>,
+    /// MS66（T15/D4）：键位等值探测值。`Some` 时定位走 `search_all` 全候选 +
+    /// 回表按键位值核验，只作用值匹配行；`None` ＝ 直呼构造的旧形态（首候选
+    /// 定位，行为不变）。
+    pk_probe: Option<Value>,
     /// 赋值清单（change 2026-10-03-practical-core-gaps T9：多列化——语句序，
     /// 字面量臂与表达式臂按同一旧行快照消费）
     assignments: Vec<UpdateAssignment>,
@@ -85,6 +89,7 @@ impl UpdateExecutor {
             buffer_pool,
             tx_manager,
             key,
+            pk_probe: None,
             assignments,
             tx_id,
             schema,
@@ -92,6 +97,13 @@ impl UpdateExecutor {
             wal_buffer,
             checks: Vec::new(),
         }
+    }
+
+    /// MS66（T15/D4）：装配键位等值探测值（pipeline 计划臂从
+    /// `UpdateNode.pk_probe` 注入；直呼构造缺省 `None`，行为不变）。
+    pub fn with_pk_probe(mut self, probe: Option<Value>) -> Self {
+        self.pk_probe = probe;
+        self
     }
 
     /// MS63（D7）：装配目标表 CHECK 约束编译产物（pipeline 计划臂调用；
@@ -111,20 +123,24 @@ impl Executor for UpdateExecutor {
 
         self.executed = true;
 
-        // change 2026-10-04-external-review-gaps T6：单行形态（Some）走既有
-        // 定位路径；全表形态（None）以 `scan_all()` 枚举**语句开始时点**的
-        // 全部索引键（与单行同源的可见性快照），逐行复用既有单行逻辑，行数
-        // 汇总为 affected_rows。语句中途失败沿 DML 根事务包裹整体回滚。
+        // change 2026-10-04-external-review-gaps T6：单行形态（Some）走定位
+        // 路径（MS66 T15：探测值在位时定位核验只作用值匹配行）；全表形态
+        // （None）以 `scan_all()` 枚举**语句开始时点**的全部索引条目（与单行
+        // 同源的可见性快照），按**条目自身 rid** 逐行应用——不按键重查（碰撞
+        // 键的第二个条目按键重查会重复定位首候选行，同行重复处理、他行漏处
+        // 理），行数汇总为 affected_rows。语句中途失败沿 DML 根事务包裹整体
+        // 回滚。
         match self.key.take() {
             Some(key) => {
-                let affected = self.update_row(&key).await?;
+                let probe = self.pk_probe.take();
+                let affected = self.update_row(&key, probe.as_ref()).await?;
                 Ok(Some(ExecResult::AffectedRows(affected)))
             }
             None => {
                 let entries = self.table_meta.index_manager.scan_all().await?;
                 let mut affected = 0u64;
-                for (key, _rid) in entries {
-                    affected += self.update_row(&key).await?;
+                for (key, rid) in entries {
+                    affected += self.update_row_at(&key, rid, true).await?;
                 }
                 Ok(Some(ExecResult::AffectedRows(affected)))
             }
@@ -133,15 +149,89 @@ impl Executor for UpdateExecutor {
 }
 
 impl UpdateExecutor {
-    /// 既有单行更新路径逐字节承载（T6 提取共享——禁止复制门序）：定位、
-    /// 旧行快照求值、per 赋值门序、版本写与唯一/二级索引维护、键位三分支。
-    /// 成功恒影响 1 行；定位未命中维持 `KeyNotFound`。
-    async fn update_row(&mut self, key: &[u8]) -> Result<u64> {
-        // Step 1: Search index for key → get old RowId
-        let old_row_id = match self.table_meta.index_manager.search(key).await? {
-            Some(id) => id,
-            None => return Err(StorageError::KeyNotFound),
+    /// 单行定位（MS66 T15）：探测值在位——`search_all` 全候选 + 回表按键位
+    /// 值核验（`pk_value_matches`），只接受值匹配行，无匹配维持 `KeyNotFound`
+    /// （既有定位未命中错误面）；探测值缺席——既有 `search` 首候选定位逐字节
+    /// （直呼构造行为不变）。
+    async fn update_row(&mut self, key: &[u8], probe: Option<&Value>) -> Result<u64> {
+        let old_row_id = match probe {
+            Some(probe) => {
+                let mut located = None;
+                for row_id in self.table_meta.index_manager.search_all(key).await? {
+                    let Some(values) = super::insert::read_visible_row_values(
+                        &self.buffer_pool,
+                        row_id,
+                        &self.schema,
+                        &self.table_meta.defaults,
+                    )
+                    .await?
+                    else {
+                        continue; // 墓碑 / 不可读槽
+                    };
+                    let Some(stored) = values.get(self.table_meta.pk_index) else {
+                        continue;
+                    };
+                    if super::insert::pk_value_matches(stored, probe) {
+                        located = Some(row_id);
+                        break;
+                    }
+                }
+                located.ok_or(StorageError::KeyNotFound)?
+            }
+            None => match self.table_meta.index_manager.search(key).await? {
+                Some(id) => id,
+                None => return Err(StorageError::KeyNotFound),
+            },
         };
+        // 定位核验在位时条目维护按核验后的行身份执行（`delete_exact` 精确
+        // 删本行条目，歧义 `update`/`delete` 原语在共享派生键下可能作用他行）。
+        self.update_row_at(key, old_row_id, probe.is_some()).await
+    }
+
+    /// MS66（T15）：PK 条目维护单点——`exact`（定位核验在位 / 全表枚举自身
+    /// rid）走 `delete_exact_rebalancing(key, old_row_id)`（MS66 rework D12：
+    /// 重平衡变体，欠载叶恢复合并释放）+ `insert(new_key, new_row_id)`，
+    /// 只作用本行条目；直呼构造旧形态保持既有歧义原语逐字节：同键 `update`
+    /// 换指、异键 `delete` + `insert`（delete 先于 insert 的反向映射次序约束
+    /// 不变）。
+    async fn reindex_pk_entry(
+        &self,
+        key: &[u8],
+        old_row_id: RowId,
+        new_key: &[u8],
+        new_row_id: RowId,
+        exact: bool,
+    ) -> Result<()> {
+        if exact {
+            self.table_meta
+                .index_manager
+                .delete_exact_rebalancing(key, old_row_id)
+                .await?;
+            self.table_meta
+                .index_manager
+                .insert(new_key, new_row_id)
+                .await?;
+        } else if new_key == key {
+            self.table_meta
+                .index_manager
+                .update(key, new_row_id)
+                .await?;
+        } else {
+            self.table_meta.index_manager.delete(key).await?;
+            self.table_meta
+                .index_manager
+                .insert(new_key, new_row_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 既有单行更新路径逐字节承载（T6 提取共享——禁止复制门序）：旧行快照
+    /// 求值、per 赋值门序、版本写与唯一/二级索引维护、键位分支。成功恒影响
+    /// 1 行。MS66（T15）：`exact` 为真时 PK 条目维护按本行 rid 精确执行——
+    /// 全表形态按枚举条目自身 rid 处理，每行恰一次；诚实输入（键值一一对应）
+    /// 下精确维护与歧义原语的终态条目一致，受影响行数与错误面不变。
+    async fn update_row_at(&mut self, key: &[u8], old_row_id: RowId, exact: bool) -> Result<u64> {
 
         // Step 2 (T9 前移): Read old tuple from data page (M20 closure form,
         // .to_vec() for WAL ownership)。表达式右值对旧行快照求值的输入——
@@ -182,55 +272,26 @@ impl UpdateExecutor {
             resolved.push((col_idx, raw));
         }
 
-        // Step 4 (T9): per-assignment 门序（语句序）——NOT NULL → 键列类型门
-        // （含 rekey 碰撞预检）→ 日期族 coerce。既有单列门序与错误面文本
-        // 逐字节承载；任何写入前（预检类失败零副作用）。
+        // Step 4 (T9): per-assignment 门序（语句序）——NOT NULL → coerce
+        // （日期族/DECIMAL/BLOB/FLOAT 键位升格，键位门按对齐后值裁决）→
+        // 键列类型门（含 rekey 碰撞预检）。既有单列门序与错误面文本承载；
+        // INT 主键的 coerce 为恒等、门序可观察行为不变（MS66 注：键位门从
+        // coerce 前移到 coerce 后，是统一派生按声明类型裁决值变体的前提）；
+        // 任何写入前（预检类失败零副作用）。
         for (col_idx, raw) in resolved.iter_mut() {
             let column_name = self.table_meta.columns[*col_idx].0.clone();
 
-            // MS23-T02: SET 目标列为 NOT NULL 时拒绝置 NULL——先于键列门
-            // （既有顺序）；表达式臂对求值结果强制。
+            // MS23-T02: SET 目标列为 NOT NULL 时拒绝置 NULL——先于 coerce 与
+            // 键列门；表达式臂对求值结果强制。
             if matches!(*raw, Value::Null) && self.table_meta.not_null[*col_idx] {
                 return Err(StorageError::NullConstraintViolation {
                     column: column_name,
                 });
             }
 
-            // MS16 Iteration 000 (design D3): SET 目标列为键列时，新值类型必须
-            // 与键列声明类型同族——Int 键列只接受 Int/NULL。NULL 放行走既有
-            // I037 删旧键分支。
-            if column_name == self.table_meta.pk_column {
-                let pk_declared_int =
-                    matches!(self.table_meta.columns[*col_idx].1, ColumnType::Int);
-                if pk_declared_int && !matches!(*raw, Value::Int(_) | Value::Null) {
-                    return Err(StorageError::KeyTypeMismatch {
-                        column: self.table_meta.pk_column.clone(),
-                        expected: "INT".to_string(),
-                        actual: key_value_type_name(raw).to_string(),
-                    });
-                }
-
-                // MS16 Iteration 001 (design D4): rekey 碰撞预检——新值可键控且
-                // 新键与旧键字节不同时，任何写入之前以新键查索引，命中即拒绝
-                // （与 INSERT 先查后写同一模式，拒绝零副作用）。同键字节相等
-                // 走既有 update 路径，不做预检。
-                if let Some(new_key) = raw.to_key() {
-                    if new_key.as_bytes() != key
-                        && self
-                            .table_meta
-                            .index_manager
-                            .search(new_key.as_bytes())
-                            .await?
-                            .is_some()
-                    {
-                        return Err(StorageError::DuplicateKey);
-                    }
-                }
-            }
-
             // MS13 T4（决策 2）：SET 目标列为日期族时强制解析/拒绝（同族值/
-            // Null 原样、String 强制解析、其余 InvalidDateTime）。既有顺序：
-            // 键列门之后、唯一碰撞预检之前。
+            // Null 原样、String 强制解析、其余 InvalidDateTime）。MS66：先于
+            // 键位门——键位门按 coerce 对齐后的值裁决。
             *raw = crate::executor::datetime::coerce_datetime_write(
                 raw,
                 &self.table_meta.columns[*col_idx].1,
@@ -240,16 +301,60 @@ impl UpdateExecutor {
                 &self.table_meta.columns[*col_idx].1,
                 &self.table_meta.columns[*col_idx].0,
             )?;
+            // MS24 Iteration 000 (1.3/D3)：FLOAT 列整数值无损升格（键位门
+            // 按升格后值裁决；下方 assigned_cols 一般类型门的升格对已升格值
+            // 恒等）。
+            if matches!(self.table_meta.columns[*col_idx].1, ColumnType::Float) {
+                if let Value::Int(n) = *raw {
+                    *raw = Value::Float(n as f64);
+                }
+            }
+
+            // MS66（D7/S9/R8）：SET 目标列为键列时按声明类型裁决——NULL 放行
+            // （走既有 I037 删旧键分支）；值变体不符 KeyTypeMismatch（expected
+            // = 声明类型名，INT 主键文案逐字节保持）；NaN 以 InvalidKeyValue
+            // 点名。派生成功且新键与定位键字节不同时，任何写入之前 search_all
+            // + 回表核验（MS16 Iteration 001 D4 的碰撞核验升级，拒绝零副作用）；
+            // 同键字节相等走既有 update 路径，不做预检。
+            //
+            // A1/S17：隐式首列主键通道保持既有语义——Int 首列既有门逐字节，
+            // 非 INT 首列无键行（重复合法），派生一律 `to_key`。
+            if column_name == self.table_meta.pk_column {
+                let declared = self.table_meta.columns[*col_idx].1.clone();
+                let new_key = if self.table_meta.explicit_primary_key {
+                    super::insert::gate_pk_value(&self.table_meta, &declared, raw)?
+                } else {
+                    if matches!(declared, ColumnType::Int)
+                        && !matches!(*raw, Value::Int(_) | Value::Null)
+                    {
+                        return Err(StorageError::KeyTypeMismatch {
+                            column: self.table_meta.pk_column.clone(),
+                            expected: "INT".to_string(),
+                            actual: key_value_type_name(raw).to_string(),
+                        });
+                    }
+                    raw.to_key()
+                };
+                if let Some(new_key) = new_key {
+                    if new_key.as_bytes() != key
+                        && super::insert::pk_duplicate_exists(
+                            &self.table_meta,
+                            &self.buffer_pool,
+                            &new_key,
+                            raw,
+                        )
+                        .await?
+                    {
+                        return Err(StorageError::DuplicateKey);
+                    }
+                }
+            }
         }
 
-        // MS23 Iteration 001 (2.6/D7): 唯一列旧值快照——改值前捕获，供碰撞
-        // 预检与四分支维护使用（无唯一列的表零开销，不快照）。
-        let unique_old_values: Vec<Value> = self
-            .table_meta
-            .unique_indexes
-            .iter()
-            .map(|(col_idx, _)| values[*col_idx].clone())
-            .collect();
+        // MS23 Iteration 001 (2.6/D7) + MS66 Iter002（D4）：赋值前旧行快照
+        // ——唯一条目的旧键派生（与四分支维护）都从该全行快照按键列清单
+        // 取值（Step 5 就地改写 `values`，快照即旧键唯一来源）。
+        let old_row_snapshot: Vec<Value> = values.clone();
 
         // 二级索引旧键在赋值前派生。没有二级索引时不读行。
         let old_secondary_keys: Vec<Option<crate::storage::page_format::Key>> = self
@@ -277,21 +382,41 @@ impl UpdateExecutor {
         // 非 Int 值——2.4 INT 门只约束声明面，Plan Review F1）以
         // KeyTypeMismatch 点名拒绝，先于 Step 4-6 写入（修复前该形态
         // 写入损坏值后维护区 unwrap panic）。
-        for (pos, (u_col_idx, uindex)) in self.table_meta.unique_indexes.iter().enumerate() {
-            let old_v = &unique_old_values[pos];
-            let new_v = &values[*u_col_idx];
-            if old_v == new_v || new_v.is_null() {
+        // MS23 Iteration 001 (2.6/D7) + MS66 Iter002（D4/D7/R8）：唯一条目
+        // 碰撞预检——改值分支（新键非豁免且异于旧键）派生新键 + `search_all`
+        // 全候选 + 回表核验，命中即 DuplicateKey。位于任何写入（Step 6 数据
+        // 页/WAL/版本链/索引）之前，原行保持零副作用；同键分支不预检——条目
+        // 在本行名下，search_all 会误报自碰撞。键位类型不符 `KeyTypeMismatch`
+        // （expected = 声明类型，D7）、NaN `InvalidKeyValue`（R8）先于写入
+        // 点名拒绝。
+        for entry in self.table_meta.unique_indexes.iter() {
+            let new_key =
+                super::insert::gate_unique_values(&self.table_meta, &entry.columns, &values)?;
+            let old_key = super::insert::derive_unique_key(
+                &self.table_meta,
+                &entry.columns,
+                &old_row_snapshot,
+            );
+            match (old_key, new_key) {
+                (Some(old_k), Some(new_k)) if old_k.as_bytes() == new_k.as_bytes() => {
                 continue;
             }
-            let Some(new_key) = new_v.to_key() else {
-                return Err(StorageError::KeyTypeMismatch {
-                    column: self.table_meta.columns[*u_col_idx].0.clone(),
-                    expected: "INT".to_string(),
-                    actual: key_value_type_name(new_v).to_string(),
-                });
-            };
-            if uindex.search(new_key.as_bytes()).await?.is_some() {
+                (_, None) => continue,
+                (_, Some(new_k)) => {
+                    let probe: Vec<Value> =
+                        entry.columns.iter().map(|&i| values[i].clone()).collect();
+                    if super::insert::unique_duplicate_exists(
+                        &self.table_meta,
+                        &self.buffer_pool,
+                        entry,
+                        &new_k,
+                        &probe,
+                    )
+                    .await?
+                    {
                 return Err(StorageError::DuplicateKey);
+            }
+        }
             }
         }
 
@@ -395,57 +520,85 @@ impl UpdateExecutor {
             .position(|(name, _)| name == &self.table_meta.pk_column);
         let pk_assigned = pk_col_idx.is_some_and(|idx| assigned_cols.contains(&idx));
         if !pk_assigned {
-            self.table_meta
-                .index_manager
-                .update(key, new_row_id)
-                .await?;
+            // 条目随行指向新版本。MS66（T15）：定位核验在位（exact）——按
+            // 本行 rid 精确维护（`delete_exact` + `insert`，共享派生键下他行
+            // 条目不受扰）；直呼构造旧形态（`update` 快路径）逐字节保持。
+            if exact {
+                self.reindex_pk_entry(key, old_row_id, key, new_row_id, true)
+                    .await?;
+            } else {
+                self.table_meta
+                    .index_manager
+                    .update(key, new_row_id)
+                    .await?;
+            }
         } else {
-            let new_key = values[pk_col_idx.unwrap()].to_key();
+            // MS66（D1）：新键按统一派生入口派生（INT 主键字节不变，非 INT
+            // 主键为哈希派生键；隐式首列主键通道保持 `to_key` 语义，A1/S17）。
+            let new_key = super::insert::derive_pk_key_legacy(
+                &self.table_meta,
+                &values[pk_col_idx.unwrap()],
+            );
             match new_key {
-                None => self.table_meta.index_manager.delete(key).await?,
-                Some(k) if k.as_bytes() == key => {
-                    self.table_meta
-                        .index_manager
-                        .update(key, new_row_id)
-                        .await?
+                // 键位置 NULL：删旧条目（无键版本不入索引，恢复重建两态一致
+                // ——I037，unchanged）。
+                None => {
+                    if exact {
+                        // MS66 rework（D12）：PK 通道走重平衡变体，欠载叶恢复
+                        // 既有合并释放（T14-R3 第五调用点补齐）。
+                        self.table_meta
+                            .index_manager
+                            .delete_exact_rebalancing(key, old_row_id)
+                            .await?;
+                    } else {
+                        self.table_meta.index_manager.delete(key).await?;
+                    }
                 }
                 Some(k) => {
-                    self.table_meta.index_manager.delete(key).await?;
-                    self.table_meta
-                        .index_manager
-                        .insert(k.as_bytes(), new_row_id)
+                    // 同键换指 / rekey：exact 走精确维护；旧形态按既有歧义
+                    // 原语逐字节（delete 先于 insert 的反向映射次序约束不变）。
+                    self.reindex_pk_entry(key, old_row_id, k.as_bytes(), new_row_id, exact)
                         .await?;
                 }
             }
         }
 
-        // MS23 Iteration 001 (2.6/D7): 唯一索引四分支维护（数据写入后，与
-        // PK 维护同区）——
-        // 1/2. SET 非该列或同值：条目随行指向新版本（NULL 无条目自然跳过）；
-        // 3.   SET 该列为非 NULL 新值：delete 旧条目 + insert 新条目
+        // MS23 Iteration 001 (2.6/D7) + MS66 Iter002（D4）：唯一条目四分支
+        // 维护（数据写入后，与 PK 维护同区）——按键列清单派生新旧键：
+        // 1/2. 键值不变（逐列相等 → 派生键逐字节相等）：条目随行指向新版本
+        //      （NULL 无条目自然跳过）；
+        // 3.   键值变更为非 NULL 新键：delete 旧条目 + insert 新条目
         //      （delete 先于 insert——row_to_key 反向映射次序约束与 PK
-        //      rekey 同型；碰撞与键控性已在写入前预检拒绝，新值此处必有
+        //      rekey 同型；碰撞与键控性已在写入前预检拒绝，新键此处必有
         //      键，if-let 为防御形态——Plan Review F1 修复移除 unwrap）；
-        // 4.   SET 该列 NULL：删旧条目（NULL 不入索引，镜像 I037 PK 分支）。
-        for (pos, (u_col_idx, uindex)) in self.table_meta.unique_indexes.iter().enumerate() {
-            let old_v = &unique_old_values[pos];
-            let new_v = &values[*u_col_idx];
-            let old_key = old_v.to_key();
-            let new_key = new_v.to_key();
-            if old_v == new_v {
+        // 4.   新键豁免（任一键列 NULL）：删旧条目（NULL 不入索引，镜像
+        //      I037 PK 分支）。
+        for entry in self.table_meta.unique_indexes.iter() {
+            let old_key = super::insert::derive_unique_key(
+                &self.table_meta,
+                &entry.columns,
+                &old_row_snapshot,
+            );
+            let new_key =
+                super::insert::derive_unique_key(&self.table_meta, &entry.columns, &values);
+            let unchanged = matches!(
+                (&old_key, &new_key),
+                (Some(o), Some(n)) if o.as_bytes() == n.as_bytes()
+            );
+            if unchanged {
                 if let Some(k) = new_key {
-                    uindex.update(k.as_bytes(), new_row_id).await?;
+                    entry.index.update(k.as_bytes(), new_row_id).await?;
                 }
-            } else if new_v.is_null() {
+            } else if new_key.is_none() {
                 if let Some(k) = old_key {
-                    uindex.delete(k.as_bytes()).await?;
+                    entry.index.delete(k.as_bytes()).await?;
                 }
             } else {
                 if let Some(k) = old_key {
-                    uindex.delete(k.as_bytes()).await?;
+                    entry.index.delete(k.as_bytes()).await?;
                 }
                 if let Some(k) = new_key {
-                    uindex.insert(k.as_bytes(), new_row_id).await?;
+                    entry.index.insert(k.as_bytes(), new_row_id).await?;
                 }
             }
         }

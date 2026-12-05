@@ -1339,4 +1339,171 @@ impl BTree {
             Err(StorageError::KeyNotFound)
         }
     }
+
+    /// MS66 rework（design D12）：PK 通道专用的重平衡精确删除。
+    ///
+    /// 槽级语义与 `delete_exact` 一致：`(key, row_id)` 精确匹配，缺失返回
+    /// `KeyNotFound`，同键他行条目不动，沿等值候选子树集合下探到达每条
+    /// 重复条目。差别只在删除叶欠载（`key_count() < MIN_KEYS`）时复用
+    /// `delete` 的既有重平衡机制——兄弟富余再分配，否则 `merge_leaves`
+    /// 合并（被合并页由产出方恰一次释放并发出恰一次完成标记），合并沿
+    /// 父链经 `handle_child_merge` 传播，根收缩以 `Some(new_root)` 返回。
+    /// 二级/唯一通道继续走非重平衡的 `delete_exact`（MS21 契约不变）。
+    pub fn delete_exact_rebalancing(
+        &mut self,
+        key: &[u8],
+        row_id: RowId,
+    ) -> Result<Option<PageId>> {
+        let key_obj = Key::new(key);
+        let merge_info = self.delete_exact_rebalancing_from_page(
+            self.root_page_id,
+            &key_obj,
+            &row_id,
+            None,
+            None,
+        )?;
+        if let Some(mi) = merge_info {
+            if let Some(nr) = mi.new_root {
+                self.root_page_id = nr;
+            }
+            Ok(mi.new_root)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn delete_exact_rebalancing_from_page(
+        &self,
+        page_id: PageId,
+        key: &Key,
+        row_id: &RowId,
+        parent_page_id: Option<PageId>,
+        child_index_in_parent: Option<usize>,
+    ) -> Result<Option<MergeInfo>> {
+        let guard = self.loader.load_page(page_id)?;
+        let is_leaf = {
+            let d = guard.page_data();
+            ensure_index_page_intact(&d, page_id.0, self.root_page_id.0)?;
+            d[0] == LEAF_NODE
+        };
+        drop(guard);
+
+        if is_leaf {
+            self.delete_exact_rebalancing_from_leaf(
+                page_id,
+                key,
+                row_id,
+                parent_page_id,
+                child_index_in_parent,
+            )
+        } else {
+            self.delete_exact_rebalancing_from_internal(
+                page_id,
+                key,
+                row_id,
+                parent_page_id,
+                child_index_in_parent,
+            )
+        }
+    }
+
+    /// 槽级精确删除 + 欠载检查，尾部与 `delete_from_leaf` 同构
+    /// （`handle_leaf_underflow` 复用，无父链（根叶）欠载不重平衡）。
+    fn delete_exact_rebalancing_from_leaf(
+        &self,
+        page_id: PageId,
+        key: &Key,
+        row_id: &RowId,
+        parent_page_id: Option<PageId>,
+        child_index_in_parent: Option<usize>,
+    ) -> Result<Option<MergeInfo>> {
+        let guard = self.loader.load_page(page_id)?;
+        let data_guard = guard.page_data();
+        ensure_index_page_intact(&data_guard, page_id.0, self.root_page_id.0)?;
+
+        let leaf_ref = LeafNodeRef::new(&data_guard);
+        let matches = leaf_ref.find_all_matches(key);
+        let target_idx = matches
+            .iter()
+            .find(|idx| leaf_ref.get_row_id(**idx) == Some(*row_id))
+            .copied();
+
+        drop(data_guard);
+        drop(guard);
+
+        if let Some(idx) = target_idx {
+            let guard2 = self.loader.load_page(page_id)?;
+            guard2.modify_page(|page_mut| {
+                let mut leaf = LeafNode::from_page(page_mut)?;
+                leaf.delete_slot(idx)?;
+                Ok::<(), StorageError>(())
+            })?;
+        } else {
+            return Err(StorageError::KeyNotFound);
+        }
+
+        let guard = self.loader.load_page(page_id)?;
+        let underflow = {
+            let d = guard.page_data();
+            LeafNodeRef::new(&d).key_count() < MIN_KEYS
+        };
+        drop(guard);
+
+        if !underflow {
+            return Ok(None);
+        }
+        let parent_id = match parent_page_id {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+        let child_index = child_index_in_parent.unwrap();
+        self.handle_leaf_underflow(page_id, child_index, parent_id)
+    }
+
+    /// 等值候选子树集合下探 + 合并传播，传播尾部与 `delete_from_internal`
+    /// 同构（`handle_child_merge` 复用）。候选子树附父内子索引
+    /// （`equality_candidate_children_indexed`），删除叶的父链上下文沿实际
+    /// 下探路径传递，不沿叶链回退（ISS05/B1 结论）。
+    fn delete_exact_rebalancing_from_internal(
+        &self,
+        page_id: PageId,
+        key: &Key,
+        row_id: &RowId,
+        parent_page_id: Option<PageId>,
+        child_index_in_parent: Option<usize>,
+    ) -> Result<Option<MergeInfo>> {
+        let candidates = {
+            let guard = self.loader.load_page(page_id)?;
+            let data_guard = guard.page_data();
+            ensure_index_page_intact(&data_guard, page_id.0, self.root_page_id.0)?;
+            let internal = InternalNodeRef::new(&data_guard);
+            internal.equality_candidate_children_indexed(key)
+        };
+
+        for (child, child_index) in candidates {
+            match self.delete_exact_rebalancing_from_page(
+                PageId(child as u64),
+                key,
+                row_id,
+                Some(page_id),
+                Some(child_index),
+            ) {
+                Ok(None) => return Ok(None),
+                Ok(Some(mi)) => {
+                    if mi.new_root.is_some() {
+                        return Ok(Some(mi));
+                    }
+                    return self.handle_child_merge(
+                        page_id,
+                        mi,
+                        parent_page_id,
+                        child_index_in_parent,
+                    );
+                }
+                Err(StorageError::KeyNotFound) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StorageError::KeyNotFound)
+    }
 }

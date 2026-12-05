@@ -1242,8 +1242,17 @@ async fn execute_ctas_routed(
         .table_manager
         // MS61 Iteration 001：CTAS 无 AUTOINCREMENT 声明面（列清单 + query
         // 混合形态已计划期拒绝）——恒 false。MS63：CTAS 表约束维持既有
-        // 拒绝（design D8），无 CHECK 声明面——空清单。
-        .create_table_with_constraints(&node.table_name, columns, &pk, false, false, Vec::new())
+        // 拒绝（design D8），无 CHECK 声明面——空清单。MS66：无组合 UNIQUE
+        // 声明面——空清单。
+        .create_table_with_constraints(
+            &node.table_name,
+            columns,
+            &pk,
+            false,
+            false,
+            Vec::new(),
+            Vec::new(),
+        )
         .await
     {
         return Err(SqlError {
@@ -3294,6 +3303,7 @@ pub(crate) fn create_executor_from_plan<'a>(
                         node.key.as_bytes().to_vec(),
                         snapshot,
                     )
+                    .with_pk_probe(node.pk_probe)
                     .with_projection(node.projection),
                 ) as Box<dyn Executor + Send>)
             }
@@ -3326,6 +3336,10 @@ pub(crate) fn create_executor_from_plan<'a>(
                         })?;
                     executor = executor.with_index_manager(index);
                 }
+                // MS66 Iter003（D4）：二级索引等值核验探针随计划臂注入；
+                // `None`（PK 树既有构造路径）保持不核验行为。
+                let probe = node.secondary_probe;
+                executor = executor.with_secondary_probe(probe);
                 Ok(Box::new(executor.with_projection(node.projection)) as Box<dyn Executor + Send>)
             }
 
@@ -3425,6 +3439,9 @@ pub(crate) fn create_executor_from_plan<'a>(
                         tx_id.expect("DML Update requires a transaction id"),
                         db.wal_buffer.clone(),
                     )
+                    // MS66（T15/D4）：键位等值探测值注入——定位核验只作用值
+                    // 匹配行（直呼构造缺省 `None`，行为不变）。
+                    .with_pk_probe(node.pk_probe)
                     // MS63（D7）：计划期编译的 CHECK 约束产物装配进求值门。
                     .with_checks(node.checks),
                 ) as Box<dyn Executor + Send>)
@@ -3433,15 +3450,19 @@ pub(crate) fn create_executor_from_plan<'a>(
             PhysicalPlan::Delete(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
-                Ok(Box::new(DeleteExecutor::new(
-                    table_meta,
-                    db.buffer_pool.clone(),
-                    db.transaction_manager.clone(),
-                    // T6：`None` ＝ 无 WHERE 全表形态。
-                    node.key.as_ref().map(|k| k.as_bytes().to_vec()),
-                    tx_id.expect("DML Delete requires a transaction id"),
-                    db.wal_buffer.clone(),
-                )) as Box<dyn Executor + Send>)
+                Ok(Box::new(
+                    DeleteExecutor::new(
+                        table_meta,
+                        db.buffer_pool.clone(),
+                        db.transaction_manager.clone(),
+                        // T6：`None` ＝ 无 WHERE 全表形态。
+                        node.key.as_ref().map(|k| k.as_bytes().to_vec()),
+                        tx_id.expect("DML Delete requires a transaction id"),
+                        db.wal_buffer.clone(),
+                    )
+                    // MS66（T15/D4）：键位等值探测值注入（同 UPDATE 臂）。
+                    .with_pk_probe(node.pk_probe),
+                ) as Box<dyn Executor + Send>)
             }
 
             PhysicalPlan::CreateTable(_) | PhysicalPlan::DropTable(_) => {
@@ -4693,12 +4714,13 @@ fn register_table_schema(
     // MS24 Iteration 000 (D1): 传递 per-column 声明 DEFAULT，
     // 子集 INSERT / DEFAULT 关键字填充在计划期消费。
     builder.set_table_defaults(key, table_meta.defaults.clone());
-    // MS24 Iteration 001 (D4): 传递承载唯一索引的列位（升序），
-    // ON CONFLICT 冲突目标只仲裁 INT 声明 PK 或这些列。
-    let unique_columns: Vec<usize> = table_meta
+    // MS24 Iteration 001 (D4) + MS66（D6）：传递承载唯一约束的键列清单
+    //（positional 单列 = 单元素清单），ON CONFLICT 冲突目标只仲裁声明 PK
+    // 或单列条目（组合组件列不自动合格）。
+    let unique_columns: Vec<Vec<usize>> = table_meta
         .unique_indexes
         .iter()
-        .map(|(col_pos, _)| *col_pos)
+        .map(|entry| entry.columns.clone())
         .collect();
     builder.set_table_unique_columns(key, unique_columns);
     // MS21 Iter002 (T2-c/D14)：传递逐列声明类型，CREATE INDEX 的 INT-only
@@ -4981,7 +5003,7 @@ async fn register_table(
 /// 列）。pk 传空串（`has_pk_equality` 取 `""`，无 Identifier 等于空串 →
 /// 恒 false → 无 PK 等值索引路由）、not_null 全 false；不注册 defaults/
 /// unique/secondary/explicit pk → 无二级索引路由、无
-/// `extract_pk_from_where_gated` IndexScan。行值构建在执行器侧
+/// `extract_pk_probe_from_where_gated` IndexScan。行值构建在执行器侧
 /// `SystemScanExecutor`（列序以本清单为准）。
 fn register_system_catalog(builder: &mut PlanBuilder, name: &str) {
     use crate::storage::page_format::ColumnType as CatalogColumnType;

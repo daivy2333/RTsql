@@ -142,6 +142,23 @@ pub struct CatalogRow {
     /// 尾段之后、自增标记之前，仅非空写出——无约束表字节面与旧版逐字节
     /// 一致；缺段（旧行）读空，截断/损坏条目整节读空（不 reject 行）。
     pub checks: Vec<StoredCheck>,
+    /// MS66 Iteration 002（D5）：扩展唯一约束登记清单（声明序）——非 INT
+    /// 单列 UNIQUE 与组合 UNIQUE 逐项携带自己的键列清单。节追加在自增标记
+    /// 之后成为新末节，仅非空写出；缺段（旧行）读空，截断/损坏条目整节
+    /// 读空（不 reject 行，自增标记不误读——非空节至少 `4 + n×11` 字节，
+    /// 与旧 1 字节自增尾不歧义）。
+    pub unique_constraints: Vec<CatalogUniqueConstraint>,
+}
+
+/// MS66 Iteration 002（D5）：一条扩展唯一约束登记——树根、世代与键列清单
+/// （升序列号）。positional 单列唯一不走本节（`unique_roots` 旧段），本节
+/// 只承载非 INT 单列与组合登记。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogUniqueConstraint {
+    pub root: u32,
+    pub generation: u8,
+    /// 键列序号（升序）。单列项 = 单元素清单。
+    pub columns: Vec<u32>,
 }
 
 /// One row in the `__columns` SlottedPage.
@@ -430,9 +447,10 @@ impl Catalog {
             kind: CatalogKind::View,
             view_sql: Some(sql.to_string()),
             explicit_primary_key: false,
-            // 视图行不是基表——无自增面、无约束面。
+            // 视图行不是基表——无自增面、无约束面、无唯一约束登记。
             auto_increment: false,
             checks: Vec::new(),
+            unique_constraints: Vec::new(),
         };
         self.insert_table(&meta, columns).await
     }
@@ -506,6 +524,19 @@ impl Catalog {
                     return Ok(None);
                 }
                 row.column_count = new_count;
+                // MS66（D5）：扩展唯一约束节的键列序号随目录窄化平移——删列
+                // 后其后的键列序号递减；引用被删列的条目整体剔除（DDL 门已
+                // 拒绝删键列，此处为防御形态）。不平移会留下越界序号：重开
+                // 时该节被整节读空，约束静默失效。
+                row.unique_constraints
+                    .retain(|entry| !entry.columns.contains(&removed));
+                for entry in &mut row.unique_constraints {
+                    for column in &mut entry.columns {
+                        if *column > removed {
+                            *column -= 1;
+                        }
+                    }
+                }
                 for entry in &mut row.secondary_indexes {
                     if entry.column_index > removed {
                         entry.column_index -= 1;
@@ -731,6 +762,47 @@ impl Catalog {
                     )));
                 }
                 row.unique_roots[ordinal] = new_root;
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+    }
+
+    /// MS66 Iteration 002 (D5): update the Nth extended UNIQUE constraint
+    /// root of an existing row in `__tables` (`ordinal` = position in the
+    /// row's extended-constraints section, the same order the section is
+    /// serialized in). Same deserialize→mutate→serialize shape as
+    /// [`Self::update_unique_index_root`]. Errors if the ordinal is out of
+    /// range (internal inconsistency: a constraint only exists when the row
+    /// carries its registration).
+    ///
+    /// No-op if the table does not exist.
+    pub async fn update_unique_constraint_root(
+        &self,
+        name: &str,
+        ordinal: usize,
+        new_root: u32,
+    ) -> Result<Option<PageId>> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                if ordinal >= row.unique_constraints.len() {
+                    return Err(StorageError::Internal(format!(
+                        "update_unique_constraint_root: ordinal {} out of range for table '{}' ({})",
+                        ordinal,
+                        name,
+                        row.unique_constraints.len()
+                    )));
+                }
+                row.unique_constraints[ordinal].root = new_root;
                 Ok(Some(serialize_catalog_row(&row)))
             },
         )
@@ -1364,6 +1436,10 @@ fn collapse_newest_same_name(rows: Vec<(u16, CatalogRow)>) -> Vec<CatalogRow> {
 ///           explicit_primary_key. ]
 ///         [ MS63 Iter000 appended, only when checks is non-empty:
 ///           u32 count | count × (u16 name_len | name | u16 expr_len | expr) ]
+///         [ MS61 trailing u8 auto_increment: 1 written, 0 not ]
+///         [ MS66 Iter002 appended, only when unique_constraints is non-empty:
+///           u32 count | count × (u32 root | u8 generation | u16 col_count |
+///           col_count × u32 column) ]
 pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
     let name_bytes = row.table_name.as_bytes();
     let pk_bytes = row.pk_column.as_bytes();
@@ -1386,6 +1462,16 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
             .map(|c| 2 + c.name.len() + 2 + c.expr.len())
             .sum::<usize>()
     };
+    // MS66（D5）：扩展唯一约束节仅非空写出，每项 4 + 1 + 2 + 4×col_count。
+    let unique_constraints_bytes: usize = if row.unique_constraints.is_empty() {
+        0
+    } else {
+        4 + row
+            .unique_constraints
+            .iter()
+            .map(|c| 4 + 1 + 2 + 4 * c.columns.len())
+            .sum::<usize>()
+    };
     let total = 2
         + name_bytes.len()
         + 4
@@ -1404,7 +1490,8 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
         + 1
         + secondary_generation_tail_len(&row.secondary_indexes)
         + checks_bytes
-        + usize::from(row.auto_increment);
+        + usize::from(row.auto_increment)
+        + unique_constraints_bytes;
     let mut buf = Vec::with_capacity(total);
     buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
     buf.extend_from_slice(name_bytes);
@@ -1456,6 +1543,18 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
     // 低位，插入会误读。
     if row.auto_increment {
         buf.push(1);
+    }
+    // MS66（D5）：扩展唯一约束节在自增标记之后行末写出（仅非空）。
+    if !row.unique_constraints.is_empty() {
+        buf.extend_from_slice(&(row.unique_constraints.len() as u32).to_le_bytes());
+        for constraint in &row.unique_constraints {
+            buf.extend_from_slice(&constraint.root.to_le_bytes());
+            buf.push(constraint.generation);
+            buf.extend_from_slice(&(constraint.columns.len() as u16).to_le_bytes());
+            for column in &constraint.columns {
+                buf.extend_from_slice(&column.to_le_bytes());
+            }
+        }
     }
     debug_assert_eq!(buf.len(), total);
     buf
@@ -1570,6 +1669,58 @@ fn parse_check_section(data: &[u8]) -> Option<(Vec<StoredCheck>, usize)> {
             .to_string();
         off += expr_len;
         parsed.push(StoredCheck { name, expr });
+    }
+    Some((parsed, off))
+}
+
+/// MS66 Iteration 002（D5）：扩展唯一约束节解析——`u32 count | count ×
+/// (u32 root | u8 generation | u16 col_count | col_count × u32 column)`。
+/// 返回 `(条目清单, 消费字节数)`；任一条目越界或任一列号 ≥ `column_count`
+/// 返回 `None`（调用方整节读空/回退约束节判别——写者只写合法列号，文本
+/// 字节冒充的条目几乎必然越界，判别据此闭合）。count 与 col_count 均不预
+/// 分配容量（不可信输入，`unique_roots`/约束节读取同纪律）。
+fn parse_unique_constraint_section(
+    data: &[u8],
+    column_count: u32,
+) -> Option<(Vec<CatalogUniqueConstraint>, usize)> {
+    if data.len() < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let mut off = 4usize;
+    let mut parsed = Vec::new();
+    for _ in 0..count {
+        if data.len() < off + 7 {
+            return None;
+        }
+        let root = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+        off += 4;
+        let generation = data[off];
+        off += 1;
+        let col_count = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if data.len() < off + col_count * 4 {
+            return None;
+        }
+        let mut columns = Vec::new();
+        for _ in 0..col_count {
+            let column = u32::from_le_bytes([
+                data[off],
+                data[off + 1],
+                data[off + 2],
+                data[off + 3],
+            ]);
+            if column >= column_count {
+                return None;
+            }
+            columns.push(column);
+            off += 4;
+        }
+        parsed.push(CatalogUniqueConstraint {
+            root,
+            generation,
+            columns,
+        });
     }
     Some((parsed, off))
 }
@@ -1739,15 +1890,21 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
     } else {
         false
     };
-    // MS61 Iteration 001（T5-b）/ MS63（D5）：读取顺序 = kind →
-    // explicit_primary_key（既有）→ 世代尾段（既有推断逻辑，返回消费偏移）
-    // → 约束节（剩余 ≥4 字节判为约束节；条目解析失败整节读空、消费全部
-    // 剩余字节——自增标记不误读）→ 剩余恰 1 字节读为自增标记（缺失或剩余
-    // 0 读 false；字节值非 1 同样读 false）；剩余恰 1 字节且无约束节形态
-    // → 旧自增标记（旧行）；0 字节 → 两者皆无。五形态互不歧义（旧行尾段
-    // 至多 1 字节，非空约束节至少 8 字节）。
+    // MS61 Iteration 001（T5-b）/ MS63（D5）/ MS66 Iter002（D5）：读取顺序 =
+    // kind → explicit_primary_key（既有）→ 世代尾段（既有推断逻辑，返回消费
+    // 偏移）→ 剩余 ≥4 字节的判别（优先序保护新末节）：先按扩展唯一约束节
+    // 整体解析（恰好耗尽才认——扩展节行不被约束节的贪婪解析吞掉），未耗尽
+    // 或失败再按约束节解析（条目解析失败整节读空、不读自增——R11/S13 兼容
+    // 语义）；约束节解析成功后剩余字节读为「自增标记 + 扩展唯一约束节」：
+    // 恰 1 字节 → 旧自增标记（旧行，无扩展节）；≥4 字节 → 先按扩展节整体
+    // 解析（无自增行节即行末），失败且首字节为自增标记 1 时按「标记 + 节」
+    // 再试（两种成功形态都要求恰好耗尽）；仍失败或剩余 2–3 字节 → 皆读空/
+    // false（损坏不 reject 行）。各写者形态互不歧义：旧行尾段至多 1 字节；
+    // 非空扩展节至少 4 + n×11 字节；约束节条目含文本长度字段，与扩展节的
+    // 全量程小整数条目形态在实际数据面上不相交。
     let mut auto_increment = false;
     let mut checks: Vec<StoredCheck> = Vec::new();
+    let mut unique_constraints: Vec<CatalogUniqueConstraint> = Vec::new();
     if kind_consumed > 0 {
         let tail_start = kind_consumed + 1;
         if kind_rest.len() > tail_start {
@@ -1755,18 +1912,64 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
             let consumed = read_secondary_generation_tail(&mut secondary_indexes, tail_rest);
             let after_tail = &tail_rest[consumed..];
             if after_tail.len() >= 4 {
-                match parse_check_section(after_tail) {
-                    Some((parsed, section_consumed)) => {
+                // MS66（D5）：三形态依次判别——(a) 仅扩展节（自增 false 行），
+                // (b) 自增标记 + 扩展节（首字节 1），各要求节恰好耗尽；写者
+                // 的扩展节行不被约束节贪婪解析吞掉、约束节行不被前两形态误
+                // 认（计数/长度字段字节面互斥 + 列号 < column_count 校验）。
+                // (c) 都不成立时按约束节解析（既有语义；条目解析失败整节读
+                // 空、不读自增——R11/S13 兼容），其后的剩余字节读为「自增
+                // 标记 + 扩展节」：恰 1 字节 → 旧自增标记（旧行，无扩展节）；
+                // ≥4 字节 → 先按扩展节整体解析（无自增行节即行末），失败且
+                // 首字节为 1 时按「标记 + 节」再试（均要求恰好耗尽）；仍失败
+                // 或剩余 2–3 字节 → 皆读空/false（损坏不 reject 行）。
+                // (a) 仅扩展节 / (b) 自增标记 + 扩展节：任一恰好耗尽即成立；
+                // 两形态都不成立才落 (c) 约束节解析（含其后的自增 + 扩展节）。
+                let ext_only = parse_unique_constraint_section(after_tail, column_count)
+                    .filter(|(_, c)| *c == after_tail.len())
+                    .map(|(parsed, _)| parsed);
+                let ext_with_auto = if ext_only.is_none()
+                    && after_tail[0] == 1
+                    && after_tail.len() >= 5
+                {
+                    parse_unique_constraint_section(&after_tail[1..], column_count)
+                        .filter(|(_, c)| *c == after_tail.len() - 1)
+                        .map(|(parsed, _)| parsed)
+                } else {
+                    None
+                };
+                if let Some(parsed) = ext_only {
+                    unique_constraints = parsed;
+                } else if let Some(parsed) = ext_with_auto {
+                    auto_increment = true;
+                    unique_constraints = parsed;
+                } else if let Some((parsed, section_consumed)) = parse_check_section(after_tail) {
                         checks = parsed;
                         let rest = &after_tail[section_consumed..];
                         if rest.len() == 1 {
                             auto_increment = rest[0] == 1;
+                    } else if rest.len() >= 4 {
+                        if let Some((parsed, section_consumed)) =
+                            parse_unique_constraint_section(rest, column_count)
+                        {
+                            if section_consumed == rest.len() {
+                                unique_constraints = parsed;
+                            }
+                        } else if rest[0] == 1 && rest.len() >= 5 {
+                            if let Some((parsed, section_consumed)) =
+                                parse_unique_constraint_section(&rest[1..], column_count)
+                            {
+                                if section_consumed == rest.len() - 1 {
+                                    auto_increment = true;
+                                    unique_constraints = parsed;
                         }
                     }
-                    // 截断/损坏条目：整节读空，自增标记不读（R11/S13 兼容
-                    // 语义，不 reject 行）。
-                    None => {}
                 }
+                    }
+                    // 剩余 2–3 字节 / 解析失败：扩展节与自增标记皆缺省（不
+                    // reject 行）。
+                }
+                // 三形态都不成立：截断/损坏——整节读空、自增标记不读（不
+                // reject 行）。
             } else if after_tail.len() == 1 {
                 auto_increment = after_tail[0] == 1;
             }
@@ -1787,6 +1990,7 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
         explicit_primary_key,
         auto_increment,
         checks,
+        unique_constraints,
     })
 }
 
@@ -2460,6 +2664,7 @@ mod tests {
             explicit_primary_key: false,
             auto_increment: false,
             checks: Vec::new(),
+            unique_constraints: Vec::new(),
         }
     }
 
@@ -2943,6 +3148,99 @@ mod tests {
         let back = deserialize_catalog_row(&bytes).unwrap();
         assert_eq!(row, back);
         assert_eq!(back.unique_roots, vec![41, 42]);
+    }
+
+    // ===========================================================================
+    // MS66 Iteration 002 (D5): 扩展唯一约束节
+    // ===========================================================================
+
+    /// 非空扩展节往返：root / generation / 逐列清单逐字段读回（单列与组合
+    /// 形态），且与 checks、自增标记共存时互不串位。
+    #[test]
+    fn extended_unique_constraints_roundtrip_all_fields() {
+        let mut row = sample_row();
+        row.auto_increment = true;
+        row.checks = vec![StoredCheck {
+            name: "c".to_string(),
+            expr: "a > 0".to_string(),
+        }];
+        row.unique_constraints = vec![
+            CatalogUniqueConstraint {
+                root: 101,
+                generation: 0,
+                columns: vec![1],
+            },
+            CatalogUniqueConstraint {
+                root: 202,
+                generation: 3,
+                columns: vec![0, 1],
+            },
+        ];
+        let bytes = serialize_catalog_row(&row);
+        let back = deserialize_catalog_row(&bytes).unwrap();
+        assert_eq!(back.unique_constraints, row.unique_constraints);
+        assert!(back.auto_increment, "auto marker must survive the section");
+        assert_eq!(back.checks.len(), 1, "checks must survive the section");
+        assert_eq!(back, row);
+    }
+
+    /// 缺段降级：无扩展节的行（含自增标记、含约束节的形态）读空——旧行
+    /// 兼容读不 reject。
+    #[test]
+    fn row_without_extended_section_reads_empty() {
+        let mut row = sample_row();
+        row.auto_increment = true;
+        let bytes = serialize_catalog_row(&row);
+        let back = deserialize_catalog_row(&bytes).unwrap();
+        assert!(back.unique_constraints.is_empty());
+        assert!(back.auto_increment);
+
+        let mut legacy = sample_row();
+        legacy.unique_constraints = Vec::new();
+        let bytes = serialize_catalog_row(&legacy);
+        let back = deserialize_catalog_row(&bytes).unwrap();
+        assert!(back.unique_constraints.is_empty());
+        assert!(!back.auto_increment);
+    }
+
+    /// 截断条目：整节读空且自增标记不误读（首字节 1 不再被当成标记——
+    /// 损坏形态不 reject 行，自增面不假真）。
+    #[test]
+    fn truncated_extended_section_reads_empty_and_auto_not_misread() {
+        let mut row = sample_row();
+        row.unique_constraints = vec![CatalogUniqueConstraint {
+            root: 101,
+            generation: 0,
+            columns: vec![1],
+        }];
+        let mut bytes = serialize_catalog_row(&row);
+        // 截掉节内条目的一部分（保住 u32 count 头）。
+        bytes.truncate(bytes.len() - 4);
+        let back = deserialize_catalog_row(&bytes).unwrap();
+        assert!(
+            back.unique_constraints.is_empty(),
+            "truncated entry must degrade the whole section to empty"
+        );
+        assert!(!back.auto_increment, "auto marker must not be misread");
+    }
+
+    /// 自增标记 + 扩展节共存形态往返：标记在前、节在后，读回两者各自
+    /// 正确（写序判别的核心形态）。
+    #[test]
+    fn auto_increment_and_extended_section_coexist_roundtrip() {
+        let mut row = sample_row();
+        row.auto_increment = true;
+        row.unique_constraints = vec![CatalogUniqueConstraint {
+            root: 55,
+            generation: 0,
+            columns: vec![0, 1],
+        }];
+        let bytes = serialize_catalog_row(&row);
+        let back = deserialize_catalog_row(&bytes).unwrap();
+        assert_eq!(back, row, "both marker and section must roundtrip");
+        assert!(back.auto_increment);
+        assert_eq!(back.unique_constraints.len(), 1);
+        assert_eq!(back.unique_constraints[0].columns, vec![0, 1]);
     }
 
     /// 旧格式兼容：无尾随段的行（旧版写入）读为空 unique_roots。

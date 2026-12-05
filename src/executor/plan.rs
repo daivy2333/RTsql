@@ -217,6 +217,10 @@ pub struct IndexScanNode {
     pub columns: Vec<String>,
     /// MS10-T01 Iter001: 输出投影（空 = 恒等，产出全 schema 行）
     pub projection: Vec<usize>,
+    /// MS66（D4）：键位等值的探测值——执行器 `search_all` 取全部候选后按
+    /// `Value::equals` 回表核验，只返回键位值与探测值相等的行（哈希派生键
+    /// 下同键可有多行）。`None` = 直呼构造的旧形态（单候选返回，不核验）。
+    pub pk_probe: Option<Value>,
 }
 
 /// 非唯一索引扫描节点（返回所有匹配行）
@@ -234,6 +238,21 @@ pub struct IndexScanAllNode {
     /// 全扫语义（构造路径逐字节不变）；`Some` 时执行器消费该登记树
     /// （pipeline 按 `TableMeta.secondary_indexes` 名称解析）。
     pub index_name: Option<String>,
+    /// MS66 Iter003（D4）：二级索引等值核验输入——索引键列在基表行中的
+    /// 位置与计划期探针值（顺序与索引键列一致）。`None` = PK 树既有构造
+    /// 路径的旧形态（不核验，行为不变）。
+    pub secondary_probe: Option<SecondaryEqualityProbe>,
+}
+
+/// MS66 Iter003（D4）：二级索引等值核验的探针——键只定位候选，行值比对
+/// 裁决相等（复用 `key_columns_match`）。核验对世代统一执行，哈希派生键
+/// 下同键可有多行，按值过滤后无碰撞误增行。
+#[derive(Debug, Clone)]
+pub struct SecondaryEqualityProbe {
+    /// 索引键列在基表全宽行中的位置，顺序与索引定义一致。
+    pub column_positions: Vec<usize>,
+    /// 计划期提取的键列探针值，顺序与 `column_positions` 一致。
+    pub probe_values: Vec<Value>,
 }
 
 /// 二级索引范围扫描。
@@ -440,13 +459,19 @@ pub struct UpdateAssignment {
 
 /// 更新节点（change 2026-10-03-practical-core-gaps T8：多列赋值 + 值表达式
 /// 右值；定位行语义不变——主键等值 WHERE。change 2026-10-04-external-review-gaps
-/// T6：`key` 为 `None` 时为无 WHERE 全表形态——执行器枚举全部索引键逐行应用）。
+/// T6：`key` 为 `None` 时为无 WHERE 全表形态——执行器枚举全部索引条目按条目
+/// 自身 rid 逐行应用）。
 #[derive(Debug, Clone)]
 pub struct UpdateNode {
     /// 表名
     pub table_name: String,
     /// 主键（定位行）；`None` ＝ 无 WHERE 全表形态
     pub key: Option<Key>,
+    /// MS66（T15/D4）：键位等值探测值。`Some` 时执行器 `search_all` 取全部
+    /// 候选 RowId 并回表按键位值核验，只作用值匹配行（哈希派生键下同键可有
+    /// 多行，首候选定位会误更新共享派生键的他行）；`None` ＝ 直呼构造的旧
+    /// 形态（首候选定位，行为不变）。
+    pub pk_probe: Option<Value>,
     /// 赋值清单（语句序）
     pub assignments: Vec<UpdateAssignment>,
     /// MS63（D6/D7）：目标表 CHECK 约束编译产物。执行器对赋值落位、coerce
@@ -455,13 +480,16 @@ pub struct UpdateNode {
     pub checks: Vec<CompiledCheck>,
 }
 
-/// 删除节点（T6：`key` 为 `None` 时为无 WHERE 全表形态）
+/// 删除节点（T6：`key` 为 `None` 时为无 WHERE 全表形态——执行器枚举全部
+/// 索引条目按条目自身 rid 逐行应用）
 #[derive(Debug, Clone)]
 pub struct DeleteNode {
     /// 表名
     pub table_name: String,
     /// 主键（定位行）；`None` ＝ 无 WHERE 全表形态
     pub key: Option<Key>,
+    /// MS66（T15/D4）：键位等值探测值（同 [`UpdateNode::pk_probe`]）。
+    pub pk_probe: Option<Value>,
 }
 
 /// 列定义
@@ -570,6 +598,12 @@ pub struct CreateTableNode {
     /// 建表计划期已逐条编译验证）。执行器透传 `create_table_with_constraints`
     /// → `TableMeta.checks`。plan 节点只携带文本，不携带编译产物。
     pub checks: Vec<crate::storage::catalog::StoredCheck>,
+    /// MS66 Iteration 002（D5/D6）：建表声明的组合 UNIQUE 约束键列名清单
+    ///（声明序；列名小写归一，计划期已验证列存在）。执行器透传
+    /// `create_table_with_constraints`，承载面按列名解析序号、建专属树并
+    /// 登记 catalog 扩展唯一约束节。单列表级 UNIQUE 已折叠为列标志，不经
+    /// 本字段。
+    pub unique_constraints: Vec<Vec<String>>,
 }
 
 /// CTAS 节点（MS20 T4）：`CREATE TABLE <name> AS <SELECT>` 物化到主库

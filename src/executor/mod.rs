@@ -95,10 +95,10 @@ pub use plan::{
     IndexScanAllNode, IndexScanNode, InsertNode, InsertSelectNode, JoinCondition, JoinNode,
     JoinSide, LimitNode, NestedLoopJoinNode, NestedLoopJoinType, OrderByColumn, OutputColumn,
     PhysicalPlan, ProjectionItem, ProjectionNode, ScalarSubqueryBinding, ScalarSubqueryFilterNode,
-    ScanNode, SemiJoinNode, SetOpKind, SetOperationNode, SortNode, SubqueryEvalNode, TruncateNode,
-    UpdateAssignment, UpdateNode, UpdateValue, UpsertAssignment, UpsertNode, UpsertValueExpr,
-    ValueParamSlot, WindowFrameBoundSpec, WindowFrameSpec, WindowFuncKind, WindowFuncSpec,
-    WindowNode,
+    ScanNode, SecondaryEqualityProbe, SemiJoinNode, SetOpKind, SetOperationNode, SortNode,
+    SubqueryEvalNode, TruncateNode, UpdateAssignment, UpdateNode, UpdateValue, UpsertAssignment,
+    UpsertNode, UpsertValueExpr, ValueParamSlot, WindowFrameBoundSpec, WindowFrameSpec,
+    WindowFuncKind, WindowFuncSpec, WindowNode,
 };
 pub use predicate::{
     ArithOp, BinaryArithExpression, CaseExpression, CastExpression, CastType, CoalesceExpression,
@@ -122,6 +122,7 @@ pub use truncate::TruncateExecutor;
 pub use update::UpdateExecutor;
 pub use upsert::UpsertExecutor;
 pub(crate) use value::{from_decimal_text, from_hex_text};
+pub(crate) use value::key_columns_match;
 pub use value::{
     BoundMark, ColumnType, IndexColumnBound, RangeSentinel, SecondaryRangeBounds, Value, ValueError,
 };

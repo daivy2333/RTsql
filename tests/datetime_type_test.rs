@@ -496,6 +496,7 @@ async fn date_pk_equality_routing_fallback() {
                 false,
                 false,
                 Vec::new(),
+                Vec::new(),
             )
             .await
             .unwrap();

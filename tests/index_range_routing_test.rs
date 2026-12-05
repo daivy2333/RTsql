@@ -275,11 +275,18 @@ async fn composite_equality_names_index() {
             "full-key equality must name idx_a_name, got: {plan}"
         );
     }
-    for sql in [&overlong, &overlong_swapped] {
+    // MS66 Iter003（T10/T11 翻转）：混型组合按世代 2（哈希派生）登记，
+    // 超容量字面量可派生——等值走 IndexScanAll 命中且不截断。
+    for (sql, id) in [(&overlong, 3), (&overlong_swapped, 3)] {
         let plan = explain(&db, sql).await;
         assert!(
-            !plan.contains("IndexScanAll"),
-            "an overlong composite literal is not IndexScanAll, got: {plan}"
+            plan.contains("IndexScanAll") && plan.contains("index=idx_a_name"),
+            "an overlong composite literal routes to idx_a_name, got: {plan}"
+        );
+        assert_eq!(
+            query(&db, sql).await.rows.len(),
+            1,
+            "the overlong row is returned through the index ({sql}, id {id})"
         );
     }
     assert_same_rows(
@@ -299,7 +306,9 @@ async fn composite_equality_names_index() {
     );
 }
 
-/// 字符串范围补上超长且谓词成立的行，NULL 不凭补扫返回。
+/// MS66 Iter003（T10/T11 翻转）：单列字符串索引按世代 2（哈希派生）登记，
+/// 不保序——范围谓词不走索引范围扫描，回退扫描加过滤；结果与基线一致，
+/// 超长且谓词成立的行仍返回，NULL 不凭补扫返回。
 #[tokio::test]
 async fn string_range_includes_overlong() {
     let dir = tempdir().unwrap();
@@ -334,10 +343,8 @@ async fn string_range_includes_overlong() {
     );
     let plan = explain(&db, sql).await;
     assert!(
-        plan.contains("IndexRangeScan")
-            && plan.contains("index=idx_name")
-            && plan.contains("omitted=scan"),
-        "string range rescans omitted keys, got: {plan}"
+        !plan.contains("IndexRangeScan") && !plan.contains("IndexScanAll"),
+        "range on a generation-2 index must stay a scan, got: {plan}"
     );
 }
 

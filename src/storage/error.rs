@@ -98,6 +98,12 @@ pub enum StorageError {
         actual: String,
     },
 
+    /// MS66（D7）：键位值不可作键的点名拒绝——当前仅 NaN（D3 规范字节为
+    /// `None`）。`column` 点名键列，`reason` 携带拒绝原因。SQLSTATE 面不变
+    /// （与 `KeyTypeMismatch` 同为无映射）。
+    #[error("invalid key value for column '{column}': {reason}")]
+    InvalidKeyValue { column: String, reason: String },
+
     /// MS24 Iteration 000 (D3/ISS04)：一般写入类型门——非键列写入值变体与
     /// 列声明类型不一致时点名拒绝（列名、期望类型、实际类型）。
     #[error("column '{column}' expects {expected}, got {actual}")]

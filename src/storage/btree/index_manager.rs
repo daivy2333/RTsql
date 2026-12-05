@@ -37,6 +37,11 @@ pub enum CatalogRootSlot {
     /// the table's registration list — creation order, the same order the
     /// section is serialized in the catalog row.
     Secondary { table: String, ordinal: usize },
+    /// MS66 Iteration 002 (D5): the Nth extended UNIQUE constraint root
+    /// (`__tables` row extended-constraints section `[ordinal]`). `ordinal`
+    /// is the position in the table's extended registration list — section
+    /// order, the same order the section is serialized in the catalog row.
+    UniqueConstraint { table: String, ordinal: usize },
 }
 
 /// MS34 Iteration 000（ISS20 / D4）：写侧暂停点位置。
@@ -321,6 +326,11 @@ impl IndexManager {
                         .update_secondary_index_root(&table, ordinal, new_root.0 as u32)
                         .await
                 }
+                CatalogRootSlot::UniqueConstraint { table, ordinal } => {
+                    catalog
+                        .update_unique_constraint_root(&table, ordinal, new_root.0 as u32)
+                        .await
+                }
             };
         }
         Ok(None)
@@ -573,6 +583,64 @@ impl IndexManager {
             Ok::<(), StorageError>(())
         })
         .await??;
+        Ok(())
+    }
+
+    /// MS66 rework (design D12): PK-channel exact single-entry delete with
+    /// underflow rebalancing — `(key, row_id)` slot semantics and the D5
+    /// conditional reverse-map cleanup are byte-identical to `delete_exact`
+    /// (missing pair → `KeyNotFound`, sibling same-key entries untouched);
+    /// the structural tail mirrors `delete()`: pause point
+    /// `AfterStructureChangeBeforeRootPublish` → root publish → catalog
+    /// anchor → `complete_free_release(&[old_root], &anchors)` (MS35 R3:
+    /// anchor write precedes the completion mark). Secondary/unique indexes
+    /// keep the non-rebalancing `delete_exact` (MS21 contract).
+    pub async fn delete_exact_rebalancing(&self, key: &[u8], row_id: RowId) -> Result<()> {
+        let sync_loader = self.sync_loader.clone();
+        let key_vec = key.to_vec();
+        let root_page_id = self.root_page_id.clone();
+        let row_to_key = self.row_to_key.clone();
+        let write_gate = self.write_gate.clone();
+        let write_pause = self.write_pause.clone();
+
+        let (new_root, old_root) = tokio::task::spawn_blocking(move || {
+            let _gate = write_gate.lock().unwrap();
+
+            let old_root = PageId(root_page_id.load(Ordering::Acquire));
+            let mut btree = BTree::from_root(old_root, sync_loader);
+            let new_root = btree.delete_exact_rebalancing(&key_vec, row_id)?;
+
+            // MS34（ISS20 / D1–D3）：结构变更已生效、根页 id 尚未发布。
+            pause_at(
+                &write_pause,
+                WritePausePosition::AfterStructureChangeBeforeRootPublish,
+            );
+
+            // 根页 id 发布（D1/D3）：与结构变更同单元。
+            if let Some(new_root_id) = new_root {
+                root_page_id.store(new_root_id.0, Ordering::Release);
+            }
+
+            // Reverse mapping (D5): clear the rid's entry only when it still
+            // names this key — in the same write unit as the structural change.
+            let mut map = row_to_key.write().unwrap();
+            if map.get(&row_id).map(|k| k.as_slice()) == Some(key_vec.as_slice()) {
+                map.remove(&row_id);
+            }
+
+            Ok::<(Option<PageId>, PageId), StorageError>((new_root, old_root))
+        })
+        .await??;
+
+        if let Some(new_root_id) = new_root {
+            let anchor = self.sync_root_to_catalog(new_root_id).await?;
+            let anchors: Vec<PageId> = anchor.into_iter().collect();
+            // MS35（`free-page-lifecycle` R3）：缩根释放的锚点写 = 目录 root
+            // 更新，此刻已发出 ⇒ 释放完成标记（旧根页）。
+            self.sync_loader
+                .complete_free_release(&[old_root], &anchors);
+        }
+
         Ok(())
     }
 

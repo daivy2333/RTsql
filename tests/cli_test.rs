@@ -1566,12 +1566,14 @@ fn multi_table_restore_reports_the_partial_apply() {
     assert_eq!(out.code, Some(0), "new b failed: {}", out.stderr);
 
     let sql_file = dir.path().join("partial.sql");
+    // MS66 Iter002：TEXT UNIQUE 不再是计划期拒绝面——夹具改用仍被点名拒绝
+    // 的 FOREIGN KEY 形态承载同一语义（靠后语句拒绝、部分生效）。
     std::fs::write(
         &sql_file,
         "CREATE TABLE \"kept\" (\"id\" INTEGER PRIMARY KEY);\n\
          INSERT INTO \"kept\" VALUES (1);\n\
-         CREATE TABLE \"later\" (\"id\" INTEGER PRIMARY KEY, \"email\" TEXT UNIQUE);\n\
-         INSERT INTO \"later\" VALUES (1, 'a@b.c');\n",
+         CREATE TABLE \"later\" (\"id\" INTEGER REFERENCES x(i));\n\
+         INSERT INTO \"later\" VALUES (1);\n",
     )
     .unwrap();
 
@@ -1589,7 +1591,7 @@ fn multi_table_restore_reports_the_partial_apply() {
         out.stderr
     );
     assert!(
-        out.stderr.contains("UNIQUE (INT columns only)"),
+        out.stderr.contains("FOREIGN KEY"),
         "error must name the rejected constraint: {:?}",
         out.stderr
     );
@@ -1683,6 +1685,7 @@ async fn test_dump_pk_rendering_matches_enforced_semantics() {
                 false,
                 false,
                 Vec::new(),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -1696,6 +1699,7 @@ async fn test_dump_pk_rendering_matches_enforced_semantics() {
                 "id",
                 false,
                 false,
+                Vec::new(),
                 Vec::new(),
             )
             .await
@@ -1790,11 +1794,11 @@ async fn test_dump_pk_rendering_matches_enforced_semantics() {
     );
 }
 
-/// 存量非整数 UNIQUE：目录标志为真，但该列不建唯一索引。
-/// dump / schema 不渲染 UNIQUE，dump → restore 往返保留重复值，
-/// 新库再插入相同 email 仍然成功。
+/// 存量非整数 UNIQUE：MS66 Iter002 起约束声明、持久并在写路径强制——
+/// dump / schema 渲染 UNIQUE（D10 翻转），dump → restore 往返后约束生效，
+/// 新库再插入相同 email 退出码非零。
 #[tokio::test]
-async fn non_integer_unique_stock_dump_roundtrips_without_the_constraint() {
+async fn non_integer_unique_stock_dump_roundtrips_with_the_constraint() {
     let dir = fixture();
     let stock = dir.path().join("stock.db");
     {
@@ -1816,17 +1820,20 @@ async fn non_integer_unique_stock_dump_roundtrips_without_the_constraint() {
                 false,
                 false,
                 Vec::new(),
+                Vec::new(),
             )
             .await
             .unwrap();
         db.close().await.unwrap();
     }
 
+    // MS66 Iter002：种子数据改用不同 email——重复种子行现在会被写路径
+    // 唯一门拒绝（T8 生效面），约束由随后 restore 往返断言。
     let out = run_cli(
         dir.path(),
         &[
             stock.to_str().unwrap(),
-            "INSERT INTO s VALUES (1, 'a@b.c'), (2, 'a@b.c')",
+            "INSERT INTO s VALUES (1, 'a@b.c'), (2, 'z@b.c')",
         ],
     );
     assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);
@@ -1835,13 +1842,8 @@ async fn non_integer_unique_stock_dump_roundtrips_without_the_constraint() {
     assert_eq!(dump.code, Some(0), "stderr: {}", dump.stderr);
     assert!(
         dump.stdout
-            .contains("CREATE TABLE \"s\" (\"id\" INTEGER PRIMARY KEY, \"email\" TEXT);"),
-        "dump must omit UNIQUE on the non-integer column: {:?}",
-        dump.stdout
-    );
-    assert!(
-        !dump.stdout.contains("UNIQUE"),
-        "dump must not render UNIQUE: {:?}",
+            .contains("CREATE TABLE \"s\" (\"id\" INTEGER PRIMARY KEY, \"email\" TEXT UNIQUE);"),
+        "dump must render UNIQUE on the non-integer column: {:?}",
         dump.stdout
     );
 
@@ -1850,13 +1852,8 @@ async fn non_integer_unique_stock_dump_roundtrips_without_the_constraint() {
     assert!(
         schema
             .stdout
-            .contains("CREATE TABLE \"s\" (\"id\" INTEGER PRIMARY KEY, \"email\" TEXT);"),
-        "schema must omit UNIQUE on the non-integer column: {:?}",
-        schema.stdout
-    );
-    assert!(
-        !schema.stdout.contains("UNIQUE"),
-        "schema must not render UNIQUE: {:?}",
+            .contains("CREATE TABLE \"s\" (\"id\" INTEGER PRIMARY KEY, \"email\" TEXT UNIQUE);"),
+        "schema must render UNIQUE on the non-integer column: {:?}",
         schema.stdout
     );
 
@@ -1894,8 +1891,8 @@ async fn non_integer_unique_stock_dump_roundtrips_without_the_constraint() {
     let parsed: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
     assert_eq!(
         parsed["rows"],
-        serde_json::json!([[1, "a@b.c"], [2, "a@b.c"]]),
-        "both duplicate emails must survive restore: {:?}",
+        serde_json::json!([[1, "a@b.c"], [2, "z@b.c"]]),
+        "both emails must survive restore: {:?}",
         out.stdout
     );
 
@@ -1906,10 +1903,10 @@ async fn non_integer_unique_stock_dump_roundtrips_without_the_constraint() {
             "INSERT INTO \"s\" VALUES (3, 'a@b.c')",
         ],
     );
-    assert_eq!(
+    assert_ne!(
         out.code,
         Some(0),
-        "a further duplicate email must succeed: stdout {:?} stderr {}",
+        "a further duplicate email must be rejected: stdout {:?} stderr {}",
         out.stdout,
         out.stderr
     );
@@ -5355,6 +5352,7 @@ async fn legacy_bool_pk_dump_form_restores() {
                 "pk",
                 false,
                 false,
+                Vec::new(),
                 Vec::new(),
             )
             .await

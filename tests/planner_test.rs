@@ -174,31 +174,33 @@ fn test_build_create_table() {
     }
 }
 
-/// change 2026-10-03-practical-core-gaps T2（R4）：显式 PRIMARY KEY 仅接受
-/// INTEGER 声明类型——五类型 × 列级/表级矩阵计划期点名拒绝（错误携带能力
-/// 名 "NON-INTEGER PRIMARY KEY"）；INT/INTEGER 声明形态与隐式主键（无
-/// 声明）不受检查波及。
+/// MS66 Iter000 T2 起显式主键放开可键控类型——五类型 × 列级/表级矩阵建表
+/// 成功（原「仅 INTEGER」点名拒绝随之移除）；AUTOINCREMENT 的 INTEGER-only
+/// 门不受影响（见 autoincrement_declaration_is_position_and_type_checked）。
+/// INTEGER 声明全形态与隐式主键（无 PK 声明）保持既有可达。
 #[test]
-fn test_create_table_non_integer_primary_key_rejected() {
-    // 五类型 × 两形态（列级 / 表级）拒绝矩阵。
+fn test_create_table_explicit_primary_key_types_accepted() {
+    // 可键控类型 × 两形态（列级 / 表级）接受矩阵（原拒绝矩阵翻转）。
     for ty in ["FLOAT", "TEXT", "BOOLEAN", "DATE", "TIMESTAMP"] {
         let column_level = format!("CREATE TABLE s (name {ty} PRIMARY KEY, v INT)");
         let stmts = parse_sql(&column_level).unwrap();
         let mut builder = PlanBuilder::new();
-        let err = builder.build_plan(&stmts[0]).unwrap_err();
-        assert!(
-            err.to_string().contains("NON-INTEGER PRIMARY KEY"),
-            "column-level {ty} must be rejected, got: {err}"
-        );
+        match builder.build_plan(&stmts[0]).unwrap() {
+            PhysicalPlan::CreateTable(node) => {
+                assert_eq!(node.primary_key, Some("name".to_string()), "{ty}");
+            }
+            other => panic!("column-level {ty} must be accepted, got {other:?}"),
+        }
 
         let table_level = format!("CREATE TABLE s (name {ty}, v INT, PRIMARY KEY(name))");
         let stmts = parse_sql(&table_level).unwrap();
         let mut builder = PlanBuilder::new();
-        let err = builder.build_plan(&stmts[0]).unwrap_err();
-        assert!(
-            err.to_string().contains("NON-INTEGER PRIMARY KEY"),
-            "table-level {ty} must be rejected, got: {err}"
-        );
+        match builder.build_plan(&stmts[0]).unwrap() {
+            PhysicalPlan::CreateTable(node) => {
+                assert_eq!(node.primary_key, Some("name".to_string()), "{ty}");
+            }
+            other => panic!("table-level {ty} must be accepted, got {other:?}"),
+        }
     }
 
     // INTEGER 声明全形态保持可达（含 INT 别名拼写，经 convert_data_type 归一）。
@@ -977,19 +979,21 @@ fn test_create_table_dialect_specific_rejected() {
 }
 
 /// MS61 Iteration 001（S14）：AUTOINCREMENT 位置/类型校验——顺序固定：
-/// `id TEXT PRIMARY KEY AUTOINCREMENT` 先落 PK 类型门（NON-INTEGER PRIMARY
-/// KEY），`id INT AUTOINCREMENT`（未声明 PK）报 AUTOINCREMENT
-/// (INTEGER PRIMARY KEY columns only)。
+/// MS66 Iter000 T2 起非 INTEGER 显式主键放开——TEXT PK 不再落 PK 类型门，
+/// AUTOINCREMENT 的 INTEGER-only 门成为该形态的第一拒绝点；`id INT
+/// AUTOINCREMENT`（未声明 PK）报 AUTOINCREMENT (INTEGER PRIMARY KEY columns
+/// only)。
 #[test]
 fn autoincrement_declaration_is_position_and_type_checked() {
-    // 形态 1：TEXT PRIMARY KEY AUTOINCREMENT —— 类型门在前
+    // 形态 1：TEXT PRIMARY KEY AUTOINCREMENT —— AUTOINCREMENT INTEGER-only 门
     let stmts = parse_sql("CREATE TABLE t (id TEXT PRIMARY KEY AUTOINCREMENT)").unwrap();
     match PlanBuilder::new().build_plan(&stmts[0]) {
         Err(e) => assert!(
-            e.to_string().contains("NON-INTEGER PRIMARY KEY"),
-            "TEXT PK + AUTOINCREMENT 必须先报 NON-INTEGER PRIMARY KEY，实际: {e}"
+            e.to_string()
+                .contains("AUTOINCREMENT (INTEGER PRIMARY KEY columns only)"),
+            "TEXT PK + AUTOINCREMENT 必须报 AUTOINCREMENT INTEGER-only，实际: {e}"
         ),
-        Ok(plan) => panic!("Expected NON-INTEGER PRIMARY KEY rejection, got {:?}", plan),
+        Ok(plan) => panic!("Expected AUTOINCREMENT rejection, got {:?}", plan),
     }
 
     // 形态 2：AUTOINCREMENT 列未声明 PRIMARY KEY —— 位置校验
@@ -1181,9 +1185,10 @@ fn test_create_table_table_level_primary_key_still_works() {
 // MS23 Iteration 001 — UNIQUE DDL 策略面（R4）
 // ===========================================================================
 
-/// MS23 2.4（R4-S1）：非 INT 列级 UNIQUE 建表点名拒绝（×5 类型矩阵）
+/// MS66 Iter002（D5/D6）：非 INT 列级 UNIQUE 建表放开（×5 类型矩阵）——
+/// 原点名拒绝移除，列标志照常携带进 CreateTableNode（承载面登记扩展节）。
 #[test]
-fn test_create_table_non_int_column_unique_rejected() {
+fn test_create_table_non_int_column_unique_accepted() {
     let cases = [
         ("CREATE TABLE t (code VARCHAR(10) UNIQUE)", "String"),
         ("CREATE TABLE t (f FLOAT UNIQUE)", "Float"),
@@ -1194,13 +1199,16 @@ fn test_create_table_non_int_column_unique_rejected() {
     for (sql, ty) in cases {
         let stmts = parse_sql(sql).unwrap();
         let mut builder = PlanBuilder::new();
-        let result = builder.build_plan(&stmts[0]);
-        match result {
-            Err(e) => assert!(
-                e.to_string().contains("UNIQUE") && e.to_string().contains("INT"),
-                "{ty} 列 UNIQUE 必须点名仅支持 INT，实际: {e}"
-            ),
-            Ok(plan) => panic!("Expected UNIQUE rejection for {ty}, got {:?}", plan),
+        match builder.build_plan(&stmts[0]).unwrap() {
+            PhysicalPlan::CreateTable(node) => {
+                let col = node
+                    .columns
+                    .iter()
+                    .find(|c| c.constraints.iter().any(|c| matches!(c, ColumnConstraint::Unique)))
+                    .unwrap_or_else(|| panic!("{ty} UNIQUE column must carry the flag"));
+                assert_eq!(col.name, node.columns[0].name, "{ty}");
+            }
+            other => panic!("{ty} column-level UNIQUE must be accepted, got {other:?}"),
         }
     }
 }
@@ -1233,20 +1241,24 @@ fn test_create_table_table_level_single_column_unique_maps_to_column_flag() {
     }
 }
 
-/// MS23 2.4（R4-S3）：表级组合 UNIQUE 点名拒绝
+/// MS66 Iter002（D5/D6）：表级组合 UNIQUE 放开——列名清单携带进
+/// CreateTableNode（MS23 2.4 的点名拒绝随之移除）。
 #[test]
-fn test_create_table_composite_unique_rejected() {
+fn test_create_table_composite_unique_carried_into_plan() {
     let sql = "CREATE TABLE t (a INT, b INT, UNIQUE (a, b))";
     let stmts = parse_sql(sql).unwrap();
     let mut builder = PlanBuilder::new();
     let result = builder.build_plan(&stmts[0]);
 
     match result {
-        Err(e) => assert!(
-            e.to_string().contains("UNIQUE"),
-            "组合 UNIQUE 必须点名拒绝，实际: {e}"
-        ),
-        Ok(plan) => panic!("Expected composite UNIQUE rejection, got {:?}", plan),
+        Ok(PhysicalPlan::CreateTable(node)) => {
+            assert_eq!(
+                node.unique_constraints,
+                vec![vec!["a".to_string(), "b".to_string()]],
+                "composite UNIQUE must ride the plan node column-name lists"
+            );
+        }
+        other => panic!("composite UNIQUE must be accepted, got {other:?}"),
     }
 }
 
@@ -1275,20 +1287,35 @@ fn test_create_table_pk_column_unique_accepted() {
     }
 }
 
-/// MS23 2.4（R4-S1 表级面）：表级单列 UNIQUE 指向非 INT 列同样点名拒绝
+/// MS66 Iter002（D5/D6）：表级单列 UNIQUE 指向非 INT 列放开——折叠列标志
+/// 既有通道自动覆盖非 INT 列（承载面登记扩展节）。
 #[test]
-fn test_create_table_table_level_single_column_unique_non_int_rejected() {
+fn test_create_table_table_level_single_column_unique_non_int_maps_to_flag() {
     let sql = "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(10), UNIQUE (name))";
     let stmts = parse_sql(sql).unwrap();
     let mut builder = PlanBuilder::new();
-    let result = builder.build_plan(&stmts[0]);
+    let plan = builder.build_plan(&stmts[0]).unwrap();
 
-    match result {
-        Err(e) => assert!(
-            e.to_string().contains("UNIQUE") && e.to_string().contains("INT"),
-            "表级单列 UNIQUE 指向非 INT 列必须点名拒绝，实际: {e}"
-        ),
-        Ok(plan) => panic!("Expected non-INT UNIQUE rejection, got {:?}", plan),
+    match plan {
+        PhysicalPlan::CreateTable(node) => {
+            let name = node
+                .columns
+                .iter()
+                .find(|c| c.name == "name")
+                .expect("column 'name' must exist");
+            assert!(
+                name.constraints
+                    .iter()
+                    .any(|c| matches!(c, ColumnConstraint::Unique)),
+                "table-level UNIQUE(name) must map onto the non-INT column: {:?}",
+                name.constraints
+            );
+            assert!(
+                node.unique_constraints.is_empty(),
+                "single-column UNIQUE folds to the flag, not a composite entry"
+            );
+        }
+        other => panic!("Expected CreateTable, got {other:?}"),
     }
 }
 
@@ -1594,8 +1621,8 @@ fn setup_builder_upsert() -> PlanBuilder {
             None,
         ],
     );
-    // score 列承载唯一索引（MS23 unique_indexes 的列位序）
-    builder.set_table_unique_columns("users", vec![2]);
+    // score 列承载唯一索引（MS66 起为键列清单形态，单列 = 单元素清单）
+    builder.set_table_unique_columns("users", vec![vec![2]]);
     builder
 }
 
@@ -1706,9 +1733,10 @@ fn on_conflict_non_unique_column_target_rejected() {
     }
 }
 
-/// 非 INT 声明 PK 列目标点名拒绝（`to_key` 仅 Int 产键，无索引条目可仲裁）。
+/// MS66 Iter000 T3：非 INT 声明 PK 列目标同样可仲裁（统一派生入口为其建立
+/// 索引条目，计划注册按声明类型路由）——原「非 INT PK 目标点名拒绝」翻转。
 #[test]
-fn on_conflict_non_int_pk_target_rejected() {
+fn on_conflict_non_int_pk_target_arbitrable() {
     let mut builder = PlanBuilder::new();
     builder.register_table("kv", vec!["k".into(), "v".into()], "k");
     builder.set_pk_column_type("kv", rtsql::storage::ColumnType::String(100));
@@ -1718,12 +1746,14 @@ fn on_conflict_non_int_pk_target_rejected() {
     let result = builder.build_plan(&stmts[0]);
 
     match result {
-        Err(e) => assert!(
-            e.to_string()
-                .contains("does not match any PRIMARY KEY or UNIQUE constraint"),
-            "非 INT 声明 PK 目标必须点名拒绝，实际: {e}"
-        ),
-        Ok(plan) => panic!("Expected non-INT-PK-target rejection, got {:?}", plan),
+        Ok(PhysicalPlan::Upsert(node)) => {
+            assert!(
+                matches!(node.arbiter, rtsql::executor::ConflictArbiter::Column(0)),
+                "TEXT PK target must resolve to the column arbiter, got {:?}",
+                node.arbiter
+            );
+        }
+        other => panic!("non-INT PK target must be arbitrable, got {other:?}"),
     }
 }
 

@@ -597,9 +597,12 @@ impl PlanBuilder {
     }
 
     /// MS24 Iteration 001 (D4): resolve an explicit single-column conflict
-    /// target. Only an INT declared PK column or a UNIQUE index column is
-    /// arbitrable — `to_key` yields a key for Int values only, so a non-INT
-    /// declared PK has no index entry to arbitrate against.
+    /// target. Only a PK column or the sole column of a single-column UNIQUE
+    /// entry is arbitrable.
+    /// MS66（T3）：非 INT 声明主键同样可仲裁——统一派生入口为其建立索引条目，
+    /// 执行器仲裁按 `search_all` + 回表值核验裁决冲突（不再依赖 `to_key`
+    /// 仅 Int 的前提）。MS66 Iter002（T7/D6）：单列 UNIQUE 不再限 INT——
+    /// 非 INT 单列条目同样可仲裁；组合条目的组件列不自动合格。
     fn resolve_conflict_target(&self, table_name: &str, column: &str) -> Result<usize, PlanError> {
         let table_name_lower = table_name.to_lowercase();
         let table_columns = self.tables.get(&table_name_lower).ok_or_else(|| {
@@ -615,16 +618,13 @@ impl PlanBuilder {
             .get(&table_name_lower)
             .map(|s| s.as_str())
             .unwrap_or("");
-        let is_int_pk = !pk.is_empty()
-            && pk == column.to_lowercase()
-            && self.primary_key_types.get(&table_name_lower)
-                == Some(&crate::storage::page_format::ColumnType::Int);
+        let is_pk = !pk.is_empty() && pk == column.to_lowercase();
         let is_unique = self
             .table_unique_columns
             .get(&table_name_lower)
-            .is_some_and(|cols| cols.contains(&pos));
+            .is_some_and(|entries| entries.iter().any(|cols| cols.as_slice() == [pos]));
 
-        if is_int_pk || is_unique {
+        if is_pk || is_unique {
             Ok(pos)
         } else {
             Err(conflict_target_mismatch())
@@ -1486,28 +1486,25 @@ impl PlanBuilder {
         // Extract primary key
         let primary_key = self.extract_primary_key(columns, constraints)?;
 
-        // change 2026-10-03-practical-core-gaps T2 (R4/D2): an explicit
-        // PRIMARY KEY declaration must be INTEGER — non-INTEGER explicit PKs
-        // were accepted but never enforced (keyless-row semantics), violating
-        // the honest-constraint face. Rejected at plan time via the existing
-        // UnsupportedConstraint channel. Implicit first-column PK (no
-        // declaration) and every pre-existing table are untouched.
-        if let Some(pk_col) = primary_key.as_deref() {
-            if let Some(pk_def) = column_defs.iter().find(|c| c.name == pk_col) {
-                // MS61 D4（ISS53）: Decimal/Blob 例外已删除——BLOB 值 to_key()
-                // 为 None、DECIMAL 不产索引键，主键声明过去不生效（重复可插）。
-                // 主键仅接受 INTEGER 声明类型，与既有五类型拒绝矩阵同面。
-                if pk_def.data_type != ColumnType::Int {
-                    return Err(PlanError::UnsupportedConstraint("NON-INTEGER PRIMARY KEY"));
-                }
-            }
-        }
+        // MS66（R1/S15，design D5）：显式主键声明类型为全部可键控类型
+        // （Int、String、Date、Timestamp、Bool、Float、Decimal、Blob——
+        // `ColumnType` 全部变体）时建表成功，PK 树照常建立；键派生与唯一性
+        // 由运行期统一派生入口承载（T1 `derive_index_key`）。2026-10-03 T2
+        // 的「必须 INTEGER」计划期门随之删除——非 INTEGER 显式主键在 MS66
+        // 起真实生效。隐式首列主键通道（A1）不受影响。
+        let pk_declared_type = primary_key.as_deref().and_then(|pk_col| {
+            column_defs
+                .iter()
+                .find(|c| c.name == pk_col)
+                .map(|c| c.data_type.clone())
+        });
 
-        // MS61 Iteration 001（R7/S14）：AUTOINCREMENT 位置校验——PK 类型门
-        // 之后（顺序固定：`id TEXT PRIMARY KEY AUTOINCREMENT` 先落上面的
-        // NON-INTEGER PRIMARY KEY 门）。声明 AUTOINCREMENT 的列必须就是显式
-        // 声明的主键列；`id INT AUTOINCREMENT`（未声明 PK）在此拒绝。隐式
-        // 首列主键表不满足——create 路径的 PK 必须显式声明。
+        // MS61 Iteration 001（R7/S14）：AUTOINCREMENT 位置校验——声明
+        // AUTOINCREMENT 的列必须就是显式声明的主键列；`id INT AUTOINCREMENT`
+        // （未声明 PK）在此拒绝。隐式首列主键表不满足——create 路径的 PK
+        // 必须显式声明。MS66（S15）：主键类型门删除后，AUTOINCREMENT 的
+        // 「INTEGER only」前提在本门显式承载——主键列声明类型非 INT 时以
+        // 既有文案点名拒绝（错误面与次序不变）。
         let auto_increment_column = column_defs.iter().find_map(|col| {
             col.constraints
                 .iter()
@@ -1515,7 +1512,9 @@ impl PlanBuilder {
                 .then(|| col.name.clone())
         });
         if let Some(ai_col) = &auto_increment_column {
-            if primary_key.as_deref() != Some(ai_col.as_str()) {
+            if primary_key.as_deref() != Some(ai_col.as_str())
+                || !matches!(pk_declared_type, Some(ColumnType::Int))
+            {
                 return Err(PlanError::UnsupportedConstraint(
                     "AUTOINCREMENT (INTEGER PRIMARY KEY columns only)",
                 ));
@@ -1602,26 +1601,16 @@ impl PlanBuilder {
             }
         }
 
-        // MS23 Iteration 001 (2.4/D6): UNIQUE 策略面——仅 INT 非 PK 列强制。
-        // (a) 列级 UNIQUE：非 PK 列且声明类型非 INT 点名拒绝；PK 列声明的
-        //     UNIQUE 消费为 PK 索引既有唯一性（承载面不建第二索引），不拒绝。
-        // (b) 表级 UNIQUE{is_primary: false}：多列（组合）点名拒绝；单列按
-        //     列级同规则映射为该列 Unique 标志（to_schema_column 折叠后
-        //     catalog 持久化与 dump/schema 渲染自动正确）。
-        for col in &column_defs {
-            let declared_unique = col
-                .constraints
-                .iter()
-                .any(|c| matches!(c, ColumnConstraint::Unique));
-            if declared_unique
-                && primary_key.as_deref() != Some(col.name.as_str())
-                && col.data_type != ColumnType::Int
-            {
-                return Err(PlanError::UnsupportedConstraint(
-                    "UNIQUE (INT columns only)",
-                ));
-            }
-        }
+        // MS23 Iteration 001 (2.4/D6) + MS66 Iteration 002（D5/D6）：UNIQUE
+        // 策略面——
+        // (a) 列级 UNIQUE：PK 列声明的 UNIQUE 消费为 PK 索引既有唯一性
+        //     （承载面不建第二索引），不拒绝；非 PK 列不再限 INT——INT 列
+        //     走旧 positional 段，非 INT 列由承载面登记进扩展节。
+        // (b) 表级 UNIQUE{is_primary: false}：单列按列级同规则映射为该列
+        //     Unique 标志（to_schema_column 折叠后 catalog 持久化与
+        //     dump/schema 渲染自动正确）；组合约束不再拒绝——列名清单携带
+        //     进 CreateTableNode，由承载面登记进扩展节。
+        let mut unique_constraints: Vec<Vec<String>> = Vec::new();
         for constraint in constraints {
             if let sqlparser::ast::TableConstraint::Unique {
                 is_primary: false,
@@ -1630,9 +1619,18 @@ impl PlanBuilder {
             } = constraint
             {
                 if unique_cols.len() > 1 {
-                    return Err(PlanError::UnsupportedConstraint(
-                        "composite UNIQUE (single-column UNIQUE only)",
-                    ));
+                    let columns: Vec<String> = unique_cols
+                        .iter()
+                        .map(|ident| ident.value.to_lowercase())
+                        .collect();
+                    for col_name in &columns {
+                        column_defs
+                            .iter()
+                            .find(|c| c.name == *col_name)
+                            .ok_or_else(|| PlanError::ColumnNotFound(col_name.clone()))?;
+                    }
+                    unique_constraints.push(columns);
+                    continue;
                 }
                 let target = unique_cols[0].value.to_lowercase();
                 let is_pk = primary_key.as_deref() == Some(target.as_str());
@@ -1640,22 +1638,11 @@ impl PlanBuilder {
                     .iter_mut()
                     .find(|c| c.name == target)
                     .ok_or_else(|| PlanError::ColumnNotFound(target.clone()))?;
-                if !is_pk {
-                    if col_def.data_type != ColumnType::Int {
-                        return Err(PlanError::UnsupportedConstraint(
-                            "UNIQUE (INT columns only)",
-                        ));
-                    }
-                    if !col_def
-                        .constraints
-                        .iter()
-                        .any(|c| matches!(c, ColumnConstraint::Unique))
-                    {
+                if !is_pk && !col_def.constraints.iter().any(|c| matches!(c, ColumnConstraint::Unique)) {
                         col_def.constraints.push(ColumnConstraint::Unique);
                     }
                 }
             }
-        }
 
         Ok(PhysicalPlan::CreateTable(CreateTableNode {
             table_name,
@@ -1663,6 +1650,7 @@ impl PlanBuilder {
             primary_key,
             auto_increment_column,
             checks,
+            unique_constraints,
         }))
     }
 
@@ -2395,21 +2383,19 @@ impl PlanBuilder {
             column_indexes.push(column_index);
         }
 
-        // 声明类型门：INT 与字符串列。缺类型与其余类型点名拒绝。
+        // MS66（R6）：类型门放开到全部可键控列类型——ColumnVariant 全集
+        // （Int、String、Float、Bool、Date、Timestamp、DECIMAL、BLOB）都有
+        // 派生形态，普通二级索引列无键位门（NaN 值派生 None 不入树、不报
+        // 错）。缺登记类型仍点名拒绝（直呼构造的防御臂）。
         use crate::storage::page_format::ColumnType as SchemaColumnType;
         let declared = self.table_column_types.get(&table_name);
         for (column_name, column_index) in column_names.iter().zip(column_indexes.iter()) {
             let supported = declared
                 .and_then(|types| types.get(*column_index))
-                .is_some_and(|column_type| {
-                    matches!(
-                        column_type,
-                        SchemaColumnType::Int | SchemaColumnType::String(_)
-                    )
-                });
+                .is_some();
             if !supported {
                 return Err(PlanError::UnsupportedStatement(format!(
-                    "INDEX ON UNSUPPORTED COLUMN '{}' (only INT and string columns)",
+                    "INDEX ON UNSUPPORTED COLUMN '{}' (column type is not registered)",
                     column_name
                 )));
             }
@@ -2445,15 +2431,11 @@ impl PlanBuilder {
             )));
         }
 
-        let generation = if column_indexes.len() == 1
-            && declared
-                .and_then(|types| types.get(column_indexes[0]))
-                .is_some_and(|column_type| matches!(column_type, SchemaColumnType::String(_)))
-        {
-            0
-        } else {
-            1
-        };
+        // MS66（D5）：世代按键列类型集合赋值——全部键列 Int 走世代 1 有序
+        // 编码（键字节与既有编码逐字节一致，>4 列拒绝保持在上面的 all_int
+        // 门）；任一非 INT 键列走世代 2 哈希派生（无容量上限）。CREATE INDEX
+        // 不再产出世代 0；混型组合不加列数门（哈希形态无容量上限）。
+        let generation = if all_int { 1 } else { 2 };
 
         Ok(PhysicalPlan::CreateIndex(CreateIndexNode {
             index_name,
@@ -2526,16 +2508,22 @@ impl PlanBuilder {
         if let Some(where_expr) = selection.as_ref() {
             reject_parameterized_key_clause("UPDATE", where_expr)?;
         }
-        let key = match selection.as_ref() {
-            None => None,
-            Some(where_expr) => Some(
-                self.extract_pk_from_where(&table_name, where_expr)?
-                    .ok_or_else(|| {
-                        PlanError::ParseError(
-                            "UPDATE requires primary key equality in WHERE clause".into(),
-                        )
-                    })?,
-            ),
+        // MS66（T15/D4）：定位键 + 探测值提取（`extract_pk_probe_from_where`
+        // ——与原定位键提取同门同派生）——执行器据探测值回表核验，碰撞态下
+        // 只作用值匹配行。提取不可得（无定位键/不可派生/一般谓词）维持既有
+        // 点名拒绝面逐字节。
+        let (key, pk_probe) = match selection.as_ref() {
+            None => (None, None),
+            Some(where_expr) => {
+                let Some((key, probe)) =
+                    self.extract_pk_probe_from_where(&table_name, where_expr)?
+                else {
+                    return Err(PlanError::ParseError(
+                        "UPDATE requires primary key equality in WHERE clause".into(),
+                    ));
+                };
+                (Some(key), Some(probe))
+            }
         };
         // Only support single column update
         // change 2026-10-03-practical-core-gaps T8：单赋值限制解除——逐赋值
@@ -2642,6 +2630,7 @@ impl PlanBuilder {
         Ok(PhysicalPlan::Update(UpdateNode {
             table_name,
             key,
+            pk_probe,
             assignments: parsed_assignments,
             checks,
         }))
@@ -2674,19 +2663,26 @@ impl PlanBuilder {
         if let Some(where_expr) = selection.as_ref() {
             reject_parameterized_key_clause("DELETE", where_expr)?;
         }
-        let key = match selection.as_ref() {
-            None => None,
-            Some(where_expr) => Some(
-                self.extract_pk_from_where(&table_name, where_expr)?
-                    .ok_or_else(|| {
-                        PlanError::ParseError(
-                            "DELETE requires primary key equality in WHERE clause".into(),
-                        )
-                    })?,
-            ),
+        // MS66（T15/D4）：定位键 + 探测值提取（与 UPDATE 同型，见上方注释）。
+        let (key, pk_probe) = match selection.as_ref() {
+            None => (None, None),
+            Some(where_expr) => {
+                let Some((key, probe)) =
+                    self.extract_pk_probe_from_where(&table_name, where_expr)?
+                else {
+                    return Err(PlanError::ParseError(
+                        "DELETE requires primary key equality in WHERE clause".into(),
+                    ));
+                };
+                (Some(key), Some(probe))
+            }
         };
 
-        Ok(PhysicalPlan::Delete(DeleteNode { table_name, key }))
+        Ok(PhysicalPlan::Delete(DeleteNode {
+            table_name,
+            key,
+            pk_probe,
+        }))
     }
 }
 
