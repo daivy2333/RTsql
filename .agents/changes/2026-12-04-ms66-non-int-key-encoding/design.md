@@ -124,6 +124,16 @@ NULL：任一键列分量为 NULL 时不派生键，保持现有无键行与 `UN
 - 导入整批原子（单事务，失败全部回滚）：改变 CLI 现行语义，部分生效已被 `multi_table_restore_reports_the_partial_apply` 锁定，超出「与 CLI 一致」的范围。
 - 流式写入器：当前调用方只需要完整文本，出现需要时再扩。
 
+### D12 PK 通道精确删除恢复重平衡（rework，Iteration 005）
+
+- 背景：T15/D7 为消除哈希派生键碰撞下的歧义删除，把 PK 通道四个调用点（`DELETE` 单行与全表、`UPDATE` exact 臂、`UPSERT` values 臂、放弃回收）从重平衡 `delete` 切到 `delete_exact`；而 `delete_exact` 沿用 MS21 为二级/唯一通道设定的「不重平衡、不改根」契约（`BTree::delete_exact` 删槽后恒 `Ok(None)`），PK 树因此失去欠载合并与页释放——IPO R1/R2 在真实 SQL 入口失败（`merged_index_page_enters_the_allocatable_set_once`），master 同点 GREEN（归因本 change 引入）。
+- 决定：PK 通道新增「重平衡的精确删除」原语。`BTree` 层：槽级精确删除语义不变（`(key, rid)` 缺失 `KeyNotFound`、同键他行条目与其反向映射不动、候选子树集合下探保持），删除叶欠载时复用既有 `handle_leaf_underflow`（兄弟富余再分配 / `merge_leaves` 合并，释放与释放完成标记仍由合并产出方恰一次发出），根收缩经 MergeInfo 传播返回 new_root。`IndexManager` 层：镜像 `delete()` 的发布序——write_gate 内 btree 调用 → 写暂停点（结构变更后、根发布前）→ 新根发布 → `sync_root_to_catalog` → 有根变更时 `complete_free_release(&[old_root], &anchors)` → row_to_key 条件清理（D5 逻辑保持）。四个 PK 调用点切换到新原语；二级/唯一通道继续走非重平衡 `delete_exact`，可观察行为不变。
+- 理由：恢复且仅恢复被本 change 改变的通道的基线行为——T15 的碰撞正确性与 IPO 的空间回收/归属不变量同时成立，二级/唯一的 MS21 既有契约不受扰动。
+- 备选与否决理由：
+  - `delete_exact` 本体直接重平衡（二级/唯一树一并开始合并）：改变 MS21 起已接受的「不重平衡不改根」契约，扩大可观察行为变化与回归面，超出「恢复被本 change 改变的通道」的必要范围。
+  - 调用点按候选数分流（单候选取 `delete`、多候选取 `delete_exact`）：每次删除多一遍全候选枚举；同一通道两种结构行为（碰撞态欠载不合并）；分流与在位守卫逻辑在四个调用点复制。
+  - 仅修 `DELETE` 一点：UPDATE/UPSERT/放弃回收三点同源回归不修，同一缺陷经其他入口复现；恢复歧义 `delete` 会重新引入 T15 要消除的碰撞误删风险。
+
 ## 风险
 
 - **核验遗漏**：任一索引读路径漏掉回表核验都会在碰撞时产生错误结果。缓解：核验集中在统一派生与查找辅助函数内，测试用构造碰撞的固定输入覆盖等值、唯一性、删除与恢复四条路径。

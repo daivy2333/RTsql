@@ -195,4 +195,39 @@ Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle �
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: rework-required
+
+**Findings**
+
+1. 阻塞 finding（A-T14 未满足，偏差分类：Plan 遗漏 + 新证据）：B08 `index_page_ownership_test::merged_index_page_enters_the_allocatable_set_once` 三次同点确定性失败。Act 阻塞交接成立，Gate 5 停止与三次失败规则执行正确。归因已完成（本轮主仓库实测，派发授权的窄诊断）：master 同命令 GREEN（`1 passed; 0 failed`，0.07s，退出码 0）——「master 先在回归」（MS55 `c421b4a` 改 `index_manager.rs`）假设证伪；测试文件 `git diff master HEAD` 为空；缺陷由本 change 引入。
+2. 根因（定位到可执行修复，详见 `001-rework.md` Investigation Facts 与 design D12）：Iteration 001（`bd87561`，T15/D7）为消除哈希碰撞下的歧义删除，把 PK 通道四个调用点（`delete.rs:292`、`update.rs:207` exact 臂、`upsert.rs:926` values 臂、`table_manager.rs:2164` 放弃回收）从重平衡 `delete` 切到 `delete_exact`——碰撞正确性动机成立，但 `delete_exact` 沿用 MS21 为二级/唯一通道设定的「不重平衡、不改根」契约（`btree.rs:1287` 删槽后恒 `Ok(None)`；`index_manager.rs:557` 契约注释），PK 树失去欠载合并与页释放。树级 IPO 用例走 `BTree::delete` 直驱故在分支通过（B08 首跑 5 passed 含之），唯库级 SQL 入口用例暴露。Plan 遗漏的两面记录在案：Iteration 001 的受影响回归集未含 `index_page_ownership_test`（DELETE 原语切换应触达 IPO 面）；收口 Iteration 声明 `src/` 零改动时未复查已交付面的此交互。全量档验证按设计抓住它——A-T14 的价值正在于此。
+3. 「删除静默无效」备择机制已排除：B00 lib 612 passed（含 `delete_exact` 单元）与 B01–B07 的 affected-rows 断言面（`full_table_dml_test`、`constraint_enforcement_test`、`explicit_tx_test` 等）全绿；失败用例内 150 条 DELETE 无 Error。失败机制唯一化为「删除生效但树不合并」。
+4. 非阻塞 Minor：Act Response 中 B08「整批复核」实际只重跑了已执行的 2/11 目标（对照 B06 的整批复核为全批 11 目标，口径不一致）——B08 将在本 rework 中整批复核（11 目标），无残留影响，不构成偏差追责。
+5. B06 偶发（explicit_tx :615 首跑失败、复核通过）沿用 Act 处置（runbook 通过处理并注明首跑失败）；Issue 候选 2 交 `experience-recorder` 独立分诊，本 Review 不追踪。
+6. Act 声明独立核对一致：T13 三文件 diff 规模与内容声明相符（decimal_blob 87 行、sql_differential 63 行纯追加含 Q11、legacy README 23 行）；`index_manager.rs` 本 change diff 仅 `CatalogRootSlot::UniqueConstraint` 枚举扩展 + match 分支（10 行），不触 merge/release——Act 归因上下文的事实声明全部核实。
+
+**Acceptance Gaps**
+
+- A-T14：分批全量回归未完成——B08 首跑/复核失败（`release_completion_limit()` 保持 0，`tests/index_page_ownership_test.rs:289-293`）；B09–B17 未执行；覆盖对账 missing 114；已通过批次 B00–B07 小计 1669 passed / 0 failed / 3 ignored（沿用）。A-T13 三项已满足且保持（无 gap）。
+
+**Evidence**
+
+- 主仓库归因（本轮实测，master `c9124df`，工作区 src/tests 干净）：`cargo test --test index_page_ownership_test merged_index_page_enters_the_allocatable_set_once -- --test-threads=1` → `test result: ok. 1 passed; 0 failed; 0 ignored; 4 filtered out; finished in 0.07s`，退出码 0。
+- 分支三次失败沿用 Cycle 000 Act Response（`e643206`：B08 首跑 / 单测隔离复核 / 整批复核同点失败）——覆盖未变化，不重跑。
+- 代码证据：`src/storage/btree/btree.rs:1287`（delete_exact 恒 `Ok(None)`）对照 `:453`（delete 重平衡链）与 `:631-676`（merge_leaves 产出方释放 + 完成标记 `:670`）；`src/storage/btree/index_manager.rs:557`（「never rebalances and never changes the root」契约注释）对照 `:502-546`（delete 的根发布 + `complete_free_release(&[old_root])` 序）；四个切换点 `delete.rs:292`、`update.rs:207`、`upsert.rs:926`、`table_manager.rs:2164`（master 侧均为 `delete`，`bd87561` diff 与 `87434ec` 对照逐点核对）。
+
+**Follow-up Decision**
+
+`rework-required`：A-T14 未满足，且修复需要新执行依据——父 Cycle Plan Context 明令 `src/` 零改动（Excluded scope/Forbidden），修复涉及 BTree 重平衡机制的新 Task Definition、新调查事实与 Gate 2 重新评估，不属于「当前执行依据内的有限修复」（iteration-planning › Review 分类 第二行）。授权依据：用户 goal 指令「中途发现的 iss 直接在当前 change 规划 iter 承载」——缺陷修复以本地 repair item（T14-R1/T14-R2）承载于本 Iteration，不新建 fix-batch change、不修改 Iteration Map；方案选择按行为约束 › 全局最优解条款记录于 design D12（选定方案、理由与三个被替代方案）。是否登记 Issue 由 `experience-recorder` 按用户指令处理：候选 1 归因已闭合（本 change 引入，修复随 `001-rework` 交付），本 Review 只报告不登记。
+
+**Iteration Plan Update**
+
+None（rework-required 不修改 Iteration Plan；T14-R1/T14-R2 为本地 repair item，不进全局 task 清单。）
+
+**Next Cycle**
+
+`iterations/005-wrap-up/001-rework.md`（Cycle Type: rework；父 Cycle = 本文件；Plan Context 已 ready，Gate 2 结论见其 Gate 2 Readiness 节。）
+
+**Next Iteration**
+
+None（Iteration 005 为 Map 最后一个 Iteration 且未完成；后继展开以本 rework Cycle 的 accepted 为前提。）
