@@ -2,7 +2,7 @@
 
 ## Plan Context
 
-- Status: draft
+- Status: ready
 - Cycle Type: initial
 
 **Cycle Scope**
