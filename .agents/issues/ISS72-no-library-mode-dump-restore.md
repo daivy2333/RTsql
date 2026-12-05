@@ -1,6 +1,6 @@
 # 没有库模式的 dump/restore 入口——依赖方 ewf 的往返入口无法经库接口实现（依赖方能力需求，非本仓行为缺陷）
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-05
 - Source: 依赖方项目 ewf（`/home/daivy/projects/ewf-cli`）的能力需求登记。登记依据：用户指令 2026-12-05（原话：「对于库接口的iss，你直接去那个仓库提iss吧，我会处理的」）+ ewf 项目规范 `M03-rtsql-capability-requests.md`。需求来源：ewf 里程碑 MS01 把 `dump`/`restore` 往返入口列入范围，ewf 规划时的实现调查发现库接口调不到（`/home/daivy/projects/ewf-cli/.agents/changes/ms01-workflow-definition-and-truth-store/proposal.md`「已决项 D1」，在分支 `changes/ms01-workflow-definition-and-truth-store` 上）。本条是能力缺失登记，不是本仓已有行为的缺陷指控。
 - Environment: Linux x86_64（WSL2，内核 6.18.40.1-microsoft-standard-WSL2）。证据代码 revision：master `87434ec`（登记时 HEAD，`src/` 与 `Cargo.toml` 无未提交改动）；RTsql 0.2.0；rustc 1.99.1、cargo 1.99.1；sqlparser 0.44。调用方形态：path 依赖加 `default-features = false`。实跑过一项：`cargo check --lib --no-default-features`。没有实跑 `dump` 与 `restore`，两者的行为来自源码阅读。
@@ -36,6 +36,9 @@ None。需求在 ewf 的实现调查中发现，未引发故障。
 相邻条目（不是重复）：`I101-quiesced-backup.md`（lib 备份 API 与 README 备份说明的方向）、`I067-repl-and-meta-commands.md`（REPL `.dump` 元命令的未承诺候选）。
 
 编号说明：顺延编号 ISS72（登记时 `.agents/issues/` 已有 ISS64–ISS71；git 历史里删除过的最大编号为 ISS63；分支 `changes/2026-12-04-ms66-non-int-key-encoding` 上的最大编号也是 ISS71）。
+
+- 2026-12-05 closed，fixed → change `2026-12-04-ms66-non-int-key-encoding`（收尾合并 `4e82aaf`；目录全文在该合并提交第二父，取回法 `git show cb4d7eb:.agents/changes/2026-12-04-ms66-non-int-key-encoding/<path>`，`cb4d7eb` = 删除提交 `d0fb35f` 的父）：库面入口由该 change Iteration 004 T16/T17 交付（Act `a24544f`）——导出渲染与 restore 重放下沉到不受 feature 门控的新核心模块 `src/dump_restore.rs`（`DumpOutput { sql, warnings }`），`Database::dump_sql`（`src/database.rs:1624`）与 `Database::restore_sql`（`src/database.rs:1637`）按 A6/A9 错误面暴露；CLI 的 `dump`/`restore`/`schema` 与交互会话 `.schema` 改转调同一实现，stdout、stderr 告警、错误文案与退出码逐字节不变（转调语义不变）；`cargo check --no-default-features --lib --tests` exit 0、关闭组合库面测试 5 passed（S24）。
+- 核验（2026-12-05，master `4e82aaf`）：grep 确认两委托方法在场；锁定测试 `tests/library_dump_restore_test.rs` 7 用例在案（含库↔CLI 逐字节对照 `library_dump_matches_cli_dump_byte_for_byte`、断链告警对照、非空目标拒绝）。验证结论沿用 Iteration 004 Act Response（默认组合 library 7 + cli_test 162/2 ignored + legacy 16 + schema_persistence 10 全绿；合并后覆盖未变化，不重跑）。本条原文的 ewf 后续安排不变：ewf 侧补入口实现仍归 ewf MS01。
 
 ## 证据
 
