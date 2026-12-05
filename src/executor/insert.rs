@@ -279,6 +279,10 @@ pub struct InsertExecutor {
     /// MS63（D7）：目标表 CHECK 约束编译产物。空清单（无 CHECK 表/直呼
     /// 构造）求值门零开销直通，行为不变。
     checks: Vec<CompiledCheck>,
+    /// MS65 Iter001（D8）：FK 门——子表每条 `TableMeta.foreign_keys` 声明
+    /// 对齐一条父表 meta 快照（pipeline 计划臂构造期解析；直呼构造缺省空
+    /// 清单）。空清单对无 FK 表零开销直通。
+    fk_gate: super::foreign_key::ForeignKeyGate,
 }
 
 impl InsertExecutor {
@@ -330,6 +334,7 @@ impl InsertExecutor {
             executed: false,
             wal_buffer,
             checks: Vec::new(),
+            fk_gate: super::foreign_key::ForeignKeyGate::default(),
         }
     }
 
@@ -337,6 +342,17 @@ impl InsertExecutor {
     /// 既有构造点缺省空清单，行为不变）。
     pub fn with_checks(mut self, checks: Vec<CompiledCheck>) -> Self {
         self.checks = checks;
+        self
+    }
+
+    /// MS65 Iter001（D8）：装配 FK 门父表 meta 快照清单（与
+    /// `TableMeta.foreign_keys` 声明序对齐；pipeline 计划臂构造期解析注入，
+    /// 直呼构造缺省空清单——FK 表直呼写入在该门点名 Internal，不静默放行）。
+    pub fn with_foreign_key_parents(
+        mut self,
+        parents: Vec<Arc<TableMeta>>,
+    ) -> Self {
+        self.fk_gate = super::foreign_key::ForeignKeyGate::new(parents);
         self
     }
 
@@ -566,6 +582,15 @@ impl Executor for InsertExecutor {
                 self.table_meta.name.as_str(),
                 &self.table_meta.columns,
             )?;
+
+            // MS65 Iter001（D8）：FK 门——CHECK 门之后、serialize 之前（同位
+            // 或其后，先于任何写入）。逐条 FK：任一列 NULL 豁免（A3）；全非
+            // NULL 派生键 + 父索引 search_all + 回表核验，全部不匹配 →
+            // ForeignKeyViolation 23503 点名约束与违反值（违反零副作用，
+            // 批量行经既有事务臂回滚全无）。空清单零开销直通。
+            self.fk_gate
+                .gate_row(&self.table_meta, &self.buffer_pool, &coerced)
+                .await?;
 
             let row_values = &coerced;
             let size = compute_tuple_size(row_values, &self.schema);

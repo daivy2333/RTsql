@@ -604,6 +604,11 @@ pub struct CreateTableNode {
     /// 登记 catalog 扩展唯一约束节。单列表级 UNIQUE 已折叠为列标志，不经
     /// 本字段。
     pub unique_constraints: Vec<Vec<String>>,
+    /// MS65 Iteration 001（D4/D5）：建表声明的外键清单（声明序，纯文本
+    /// 结构——`StoredCheck` 同型纪律：列名形式，列序号解析在执行器侧完成，
+    /// 父表 meta 的 TOCTOU 复检臂同点）。执行器解析列序号后透传
+    /// `create_table_with_constraints` 随 catalog FK 尾段持久。
+    pub foreign_keys: Vec<crate::storage::catalog::StoredForeignKey>,
 }
 
 /// CTAS 节点（MS20 T4）：`CREATE TABLE <name> AS <SELECT>` 物化到主库

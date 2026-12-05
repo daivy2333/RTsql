@@ -207,6 +207,15 @@ pub struct PlanBuilder {
     /// per-statement at the pipeline's plan stage for ALTER TABLE ... ADD
     /// COLUMN — the input to the `NOT NULL`-without-DEFAULT rejection.
     pub(crate) table_has_live_rows: HashMap<String, bool>,
+    /// MS65 Iter001（T7）：表名 -> 本表 FK 声明（列序号形态；
+    /// `register_table_schema` 注入）。DROP COLUMN 的 FK 键列计划期拒绝
+    /// 消费（子列面：被删列是本表任一 FK 的键列）。
+    pub(crate) table_foreign_keys: HashMap<String, Vec<crate::storage::data::ForeignKeyMeta>>,
+    /// MS65 Iter001（T7）：ALTER 目标表的消费 FK 清单（子表名 + 声明）——
+    /// plan_stage ALTER 臂语句级注入（`TableManager::referencing_foreign_
+    /// keys` 反查）。DROP COLUMN 的父列面计划期拒绝消费（被删列是任一消费
+    /// FK 的被引用列）。非 ALTER 语句恒空。
+    pub(crate) table_consumed_by: Vec<(String, crate::storage::data::ForeignKeyMeta)>,
     /// Set of inner table names when building a subquery (for detecting outer references).
     /// None when building a top-level query.
     pub(crate) inner_table_names: Option<Vec<String>>,
@@ -312,6 +321,8 @@ impl PlanBuilder {
             table_column_types: HashMap::new(),
             existing_index_names: std::collections::HashSet::new(),
             table_has_live_rows: HashMap::new(),
+            table_foreign_keys: HashMap::new(),
+            table_consumed_by: Vec::new(),
             inner_table_names: None,
             building_subquery: false,
             building_from_derived: false,
@@ -441,6 +452,25 @@ impl PlanBuilder {
     /// read arms never touch it.
     pub fn set_table_checks(&mut self, name: &str, checks: Vec<StoredCheck>) {
         self.table_checks.insert(name.to_lowercase(), checks);
+    }
+
+    /// MS65 Iter001（T7）：注入本表 FK 声明（register_table_schema 通道）。
+    pub fn set_table_foreign_keys(
+        &mut self,
+        name: &str,
+        foreign_keys: Vec<crate::storage::data::ForeignKeyMeta>,
+    ) {
+        self.table_foreign_keys
+            .insert(name.to_lowercase(), foreign_keys);
+    }
+
+    /// MS65 Iter001（T7）：注入 ALTER 目标表的消费 FK 清单（plan_stage
+    /// ALTER 臂语句级反查）。
+    pub fn set_table_consumed_by(
+        &mut self,
+        consumed_by: Vec<(String, crate::storage::data::ForeignKeyMeta)>,
+    ) {
+        self.table_consumed_by = consumed_by;
     }
 
     /// MS21 Iter002 (T2-c/T2-f/D14): Inject the library-wide secondary index

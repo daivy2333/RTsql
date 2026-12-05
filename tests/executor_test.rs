@@ -753,6 +753,7 @@ async fn test_create_table_executor_success() -> Result<()> {
         // MS63：无 CHECK 声明夹具。MS66：无组合 UNIQUE 夹具。
         checks: Vec::new(),
         unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
     });
 
     let mut executor = CreateTableExecutor::new(plan, database);
@@ -793,6 +794,7 @@ async fn test_create_table_executor_already_exists() -> Result<()> {
         // MS63：无 CHECK 声明夹具。MS66：无组合 UNIQUE 夹具。
         checks: Vec::new(),
         unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
     });
 
     let mut executor = CreateTableExecutor::new(plan, database);

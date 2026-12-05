@@ -1591,7 +1591,7 @@ fn multi_table_restore_reports_the_partial_apply() {
         out.stderr
     );
     assert!(
-        out.stderr.contains("FOREIGN KEY"),
+        out.stderr.contains("references non-existent table 'x'"),
         "error must name the rejected constraint: {:?}",
         out.stderr
     );
@@ -1686,7 +1686,7 @@ async fn test_dump_pk_rendering_matches_enforced_semantics() {
                 false,
                 Vec::new(),
                 Vec::new(),
-            )
+                Vec::new(),)
             .await
             .unwrap();
         db.table_manager
@@ -1701,7 +1701,7 @@ async fn test_dump_pk_rendering_matches_enforced_semantics() {
                 false,
                 Vec::new(),
                 Vec::new(),
-            )
+                Vec::new(),)
             .await
             .unwrap();
         db.close().await.unwrap();
@@ -1821,7 +1821,7 @@ async fn non_integer_unique_stock_dump_roundtrips_with_the_constraint() {
                 false,
                 Vec::new(),
                 Vec::new(),
-            )
+                Vec::new(),)
             .await
             .unwrap();
         db.close().await.unwrap();
@@ -5354,7 +5354,7 @@ async fn legacy_bool_pk_dump_form_restores() {
                 false,
                 Vec::new(),
                 Vec::new(),
-            )
+                Vec::new(),)
             .await
             .unwrap();
         db.close().await.unwrap();

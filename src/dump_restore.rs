@@ -16,8 +16,9 @@
 use crate::database::Database;
 use crate::pipeline::{execute_stage, parse_stage, plan_stage};
 use crate::result::{value_to_json, SqlError, SqlOutcome};
-use crate::storage::catalog::{CatalogColumnRow, CatalogKind, CatalogRow};
+use crate::storage::catalog::{Catalog, CatalogColumnRow, CatalogKind, CatalogRow};
 use crate::storage::page_format::ColumnType;
+use std::collections::HashMap;
 
 /// 库导出结果（A6）：`sql` 与 `rtsql dump` 标准输出逐字节一致（catalog 表
 /// 序、视图不进、CREATE + INSERT 逐条各带行尾换行）；断链告警按表序收集进
@@ -76,6 +77,12 @@ pub(crate) async fn dump_fragments(db: &Database) -> Result<Vec<DumpFragment>, S
         sqlstate: None,
     })?;
     let mut fragments = Vec::new();
+    // MS65 Iter001（T7/D12）：FK 渲染的父列名解析表——导出一次构建（无 FK
+    // 库为空表零扫描）。
+    let parent_columns = fk_parent_column_names(catalog, &tables).await.map_err(|e| SqlError {
+        message: format!("failed to scan catalog: {}", e),
+        sqlstate: None,
+    })?;
     for table in tables.into_iter().filter(|t| t.kind == CatalogKind::Table) {
         // Iter 002 T9（change 2026-09-30-catalog-durability-and-cli-surface）：
         // 导出前数据页链完整性预检（纵深防御——Iteration 000 已根因
@@ -110,7 +117,11 @@ pub(crate) async fn dump_fragments(db: &Database) -> Result<Vec<DumpFragment>, S
                 sqlstate: None,
             })?;
         columns.sort_by_key(|col| col.column_index);
-        fragments.push(DumpFragment::Sql(create_table_sql(&table, &columns)));
+        fragments.push(DumpFragment::Sql(create_table_sql(
+            &table,
+            &columns,
+            &parent_columns,
+        )));
         let rows = select_all_rows(db, &table.table_name).await?;
         for row in rows {
             // MS13 T5: 日期族列输出类型化字面量（值已经 value_to_json
@@ -232,7 +243,13 @@ pub(crate) fn typed_datetime_literal(v: &serde_json::Value, col_type: &ColumnTyp
 /// DEFAULT 的列渲染 ` DEFAULT <literal>`（日期族经 `typed_datetime_literal`
 /// 包裹、其余 `sql_literal`、`DEFAULT NULL` 字面渲染）——与 planner
 /// TypedString/字面量解析臂往返，dump→restore 保真。
-pub(crate) fn create_table_sql(table: &CatalogRow, columns: &[CatalogColumnRow]) -> String {
+pub(crate) fn create_table_sql(
+    table: &CatalogRow,
+    columns: &[CatalogColumnRow],
+    // MS65 Iter001（T7/D12）：FK 渲染的父列名解析表（父表名 → column_index
+    // 升序列名清单）。无 FK 表零消费——输出逐字节不变。
+    parent_columns: &HashMap<String, Vec<String>>,
+) -> String {
     let cols: Vec<String> = columns
         .iter()
         .map(|col| {
@@ -289,8 +306,31 @@ pub(crate) fn create_table_sql(table: &CatalogRow, columns: &[CatalogColumnRow])
     format!(
         "CREATE TABLE {} ({});",
         quote_ident(&table.table_name),
-        render_table_body(table, &cols, &column_names)
+        render_table_body(table, &cols, &column_names, parent_columns)
     )
+}
+
+/// MS65 Iter001（T7/D12）：FK 渲染的父列名解析表——全部含 FK 表行的被引用
+/// 父表列名清单（column_index 升序）。无 FK 库为空表（渲染零消费、零扫描）。
+pub(crate) async fn fk_parent_column_names(
+    catalog: &Catalog,
+    tables: &[CatalogRow],
+) -> Result<HashMap<String, Vec<String>>, crate::storage::StorageError> {
+    let mut parents: Vec<String> = Vec::new();
+    for row in tables {
+        for fk in &row.foreign_keys {
+            if !parents.contains(&fk.parent_table) {
+                parents.push(fk.parent_table.clone());
+            }
+        }
+    }
+    let mut map = HashMap::new();
+    for parent in parents {
+        let mut cols = catalog.scan_columns(&parent).await?;
+        cols.sort_by_key(|col| col.column_index);
+        map.insert(parent, cols.into_iter().map(|col| col.column_name).collect());
+    }
+    Ok(map)
 }
 
 /// 列清单 join 后的表体：MS63 Iter003（D11/T8）——持久化 CHECK 约束按
@@ -303,7 +343,12 @@ pub(crate) fn create_table_sql(table: &CatalogRow, columns: &[CatalogColumnRow])
 /// `UNIQUE ("a", "b")`（列名经 `quote_ident`，键列升序）——restore 重放
 /// 经组合 UNIQUE 计划携带臂重建同一扩展登记；无组合登记的表输出逐字节
 /// 不变。单列标志 UNIQUE 走列级渲染，不经本段。
-fn render_table_body(table: &CatalogRow, cols: &[String], column_names: &[&str]) -> String {
+fn render_table_body(
+    table: &CatalogRow,
+    cols: &[String],
+    column_names: &[&str],
+    parent_columns: &HashMap<String, Vec<String>>,
+) -> String {
     let mut body = cols.join(", ");
     for constraint in &table.unique_constraints {
         if constraint.columns.len() < 2 {
@@ -327,6 +372,74 @@ fn render_table_body(table: &CatalogRow, cols: &[String], column_names: &[&str])
             quote_ident(&check.name),
             check.expr
         ));
+    }
+    // MS65 Iter001（T7/D12）：FK 段按声明序渲染 `CONSTRAINT "<name>"
+    // FOREIGN KEY ("<col>"…) REFERENCES "<parent>" ("<pcol>"…)`，仅非默认
+    // 声明追加 `ON DELETE/UPDATE <action>`（NO ACTION 为默认省略——保形最
+    // 小字节面）。无 FK 表零字符产出（输出逐字节不变）。restore 重放经
+    // 计划臂表级 FK 提取臂重建同一声明（父列名缺失时按既有 unique 渲染
+    // 的防御形态退化空名——写者面不可达）。
+    for fk in &table.foreign_keys {
+        let child_names: Vec<String> = fk
+            .columns
+            .iter()
+            .map(|&c| {
+                column_names
+                    .get(c as usize)
+                    .map(|name| quote_ident(name))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let parent_names: Vec<String> = parent_columns
+            .get(&fk.parent_table)
+            .map(|names| {
+                fk.parent_columns
+                    .iter()
+                    .map(|&c| names.get(c as usize).map(|n| quote_ident(n)).unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default();
+        body.push_str(&format!(
+            ", CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+            quote_ident(&fk.name),
+            child_names.join(", "),
+            quote_ident(&fk.parent_table),
+            parent_names.join(", "),
+        ));
+        let action_sql = |action: crate::storage::catalog::StoredReferentialAction,
+                          clause: &str|
+         -> String {
+            use crate::storage::catalog::StoredReferentialAction as A;
+            match action {
+                A::NoAction => String::new(),
+                A::Restrict => format!(" ON DELETE {clause}").replace("DELETE", "DELETE").replace("DELETE", if clause == "UPDATE" { "UPDATE" } else { "DELETE" }),
+                A::Cascade => format!(" {} CASCADE", clause),
+                A::SetNull => format!(" {} SET NULL", clause),
+            }
+        };
+        let _ = action_sql;
+        if fk.on_delete != crate::storage::catalog::StoredReferentialAction::NoAction {
+            body.push_str(&format!(
+                " ON DELETE {}",
+                match fk.on_delete {
+                    crate::storage::catalog::StoredReferentialAction::Restrict => "RESTRICT",
+                    crate::storage::catalog::StoredReferentialAction::Cascade => "CASCADE",
+                    crate::storage::catalog::StoredReferentialAction::SetNull => "SET NULL",
+                    crate::storage::catalog::StoredReferentialAction::NoAction => unreachable!(),
+                }
+            ));
+        }
+        if fk.on_update != crate::storage::catalog::StoredReferentialAction::NoAction {
+            body.push_str(&format!(
+                " ON UPDATE {}",
+                match fk.on_update {
+                    crate::storage::catalog::StoredReferentialAction::Restrict => "RESTRICT",
+                    crate::storage::catalog::StoredReferentialAction::Cascade => "CASCADE",
+                    crate::storage::catalog::StoredReferentialAction::SetNull => "SET NULL",
+                    crate::storage::catalog::StoredReferentialAction::NoAction => unreachable!(),
+                }
+            ));
+        }
     }
     body
 }

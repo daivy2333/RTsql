@@ -156,7 +156,7 @@ async fn text_primary_key_equality_reaches_keyless_rows() {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
     exec_ok(&db, "INSERT INTO t3 VALUES ('x', 1)").await;

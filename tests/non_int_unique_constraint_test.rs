@@ -150,15 +150,21 @@ async fn create_table_non_int_and_composite_unique_declared_and_persisted() {
     db2.wal_buffer.as_ref().unwrap().shutdown().await;
 }
 
-/// S15（T7）：计划期仍拒绝面不变——FOREIGN KEY 拒绝保持；具名表级单列
-/// UNIQUE 放开后同样成功，且折叠进列标志既有通道（INT 唯一列落 positional
-/// 根段，不进扩展节——显式 rid 主键使 `a` 的折叠可观测）。
+/// S15（T7）→ MS65 Iter001（D5）翻转后的拒绝形态：FK 声明矩阵越界面（父表
+/// 缺失）仍计划期点名拒绝，合法声明随 D5 放开；具名表级单列 UNIQUE 放开后
+/// 同样成功，且折叠进列标志既有通道（INT 唯一列落 positional 根段，不进
+/// 扩展节——显式 rid 主键使 `a` 的折叠可观测）。
 #[tokio::test]
 async fn rejection_surface_unchanged_and_named_unique_folds() {
     let dir = tempdir().unwrap();
     let db = Database::open(&db_path(&dir)).await.unwrap();
 
-    expect_error(&db, "CREATE TABLE t (a INT REFERENCES x(i))", "FOREIGN KEY").await;
+    expect_error(
+        &db,
+        "CREATE TABLE t (a INT REFERENCES x(i))",
+        "references non-existent table 'x'",
+    )
+    .await;
     to_response(
         db.execute_sql("CREATE TABLE n (rid INTEGER PRIMARY KEY, a INT, CONSTRAINT k UNIQUE (a))")
             .await,
@@ -358,7 +364,7 @@ async fn nan_unique_value_rejected_with_invalid_key_value() {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
     let table_meta = table_mgr.get_table("f").await.unwrap();

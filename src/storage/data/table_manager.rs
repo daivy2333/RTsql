@@ -7,7 +7,7 @@ use tokio::sync::{oneshot, RwLock};
 use crate::executor::Value;
 use crate::storage::btree::{CatalogRootSlot, IndexManager, LEAF_NODE};
 use crate::storage::catalog::{
-    Catalog, CatalogColumnRow, CatalogKind, CatalogRow, CatalogSecondaryIndex,
+    Catalog, CatalogColumnRow, CatalogForeignKey, CatalogKind, CatalogRow, CatalogSecondaryIndex,
     CatalogUniqueConstraint, StoredCheck, COLUMNS_PAGE_ID, COLUMNS_SYSTEM_NAME, TABLES_PAGE_ID,
     TABLES_SYSTEM_NAME,
 };
@@ -377,6 +377,28 @@ fn narrowed_meta(old: &Arc<TableMeta>, removed: usize, checks: Vec<StoredCheck>)
             index: s.index.clone(),
         })
         .collect();
+    // MS65 Iter001（D4）：FK 子列序号随列清单平移（被删列本身是 FK 列的
+    // 形态由计划臂/执行臂点名拒绝，此处不达；自引用声明的父列序号是同一
+    // 张表的列位，同面平移）。
+    let new_foreign_keys: Vec<ForeignKeyMeta> = old
+        .foreign_keys
+        .iter()
+        .map(|fk| {
+            let shift = |idx: usize| if idx > removed { idx - 1 } else { idx };
+            ForeignKeyMeta {
+                name: fk.name.clone(),
+                columns: fk.columns.iter().copied().map(shift).collect(),
+                parent_table: fk.parent_table.clone(),
+                parent_columns: if fk.parent_table == old.name {
+                    fk.parent_columns.iter().copied().map(shift).collect()
+                } else {
+                    fk.parent_columns.clone()
+                },
+                on_delete: fk.on_delete,
+                on_update: fk.on_update,
+            }
+        })
+        .collect();
     Arc::new(TableMeta {
         name: old.name.clone(),
         columns: new_columns,
@@ -398,6 +420,8 @@ fn narrowed_meta(old: &Arc<TableMeta>, removed: usize, checks: Vec<StoredCheck>)
         // MS63：窄化布局的 CHECK 约束文本清单由调用方传入——正常路径为
         // 存活清单（被引用约束已连带移除，R10），恢复期发布为意图携带清单。
         checks,
+        // MS65 Iter001（D4）：FK 子列序位随列清单平移（自引用父列同面）。
+        foreign_keys: new_foreign_keys,
     })
 }
 
@@ -497,6 +521,39 @@ fn converged_meta(
             })
         })
         .collect();
+    // MS65 Iter001（D4）：FK 子列序位按名重算（收敛定义序）；子列任一列
+    // 不在收敛定义中的条目剔除（unique/secondary「引用被删列即剔除」同型
+    // ——FK 列被删的形态在正常路径被点名拒绝，此处只收敛恢复中间态）。
+    // 自引用声明的父列序位同面重算；他表父列序位不受本表窄化影响。
+    let foreign_keys: Vec<ForeignKeyMeta> = old
+        .foreign_keys
+        .iter()
+        .filter_map(|fk| {
+            let mut columns = Vec::with_capacity(fk.columns.len());
+            for &idx in &fk.columns {
+                let name = old.columns.get(idx)?.0.clone();
+                columns.push(position_of(&name)?);
+            }
+            let parent_columns = if fk.parent_table == old.name {
+                let mut remapped = Vec::with_capacity(fk.parent_columns.len());
+                for &idx in &fk.parent_columns {
+                    let name = old.columns.get(idx)?.0.clone();
+                    remapped.push(position_of(&name)?);
+                }
+                remapped
+            } else {
+                fk.parent_columns.clone()
+            };
+            Some(ForeignKeyMeta {
+                name: fk.name.clone(),
+                columns,
+                parent_table: fk.parent_table.clone(),
+                parent_columns,
+                on_delete: fk.on_delete,
+                on_update: fk.on_update,
+            })
+        })
+        .collect();
     Arc::new(TableMeta {
         name: old.name.clone(),
         columns,
@@ -516,6 +573,7 @@ fn converged_meta(
         auto_increment: old.auto_increment,
         auto_increment_counter: old.auto_increment_counter.clone(),
         checks,
+        foreign_keys,
     })
 }
 
@@ -558,6 +616,25 @@ pub struct UniqueIndexMeta {
     /// extended-constraints section `[ordinal]` (two independent ordinal
     /// spaces, both aligned with the catalog row sections).
     pub slot: CatalogRootSlot,
+}
+
+/// MS65 Iteration 001（D4）：一条外键声明的内存投影——列以序号承载（子列
+/// 序号相对本表 `columns`，父列序号相对父表 `columns`；声明序）。目录 FK
+/// 节是其唯一权威（`__tables` 行尾段），本结构随建表写入、open 读回；无
+/// FK 表与旧行读空。列序号在写入/open 两侧按列清单守卫（越界 Internal
+/// 点名——ext 唯一节先例同型）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyMeta {
+    /// 约束名（用户名或自动名，建表期已消歧；与 CHECK 共享命名空间）。
+    pub name: String,
+    /// 子表 FK 列序号（本表 `columns` 下标，声明序）。
+    pub columns: Vec<usize>,
+    /// 被引用父表名（小写归一；自引用 = 本表名）。
+    pub parent_table: String,
+    /// 父表被引用列序号（父表 `columns` 下标，声明序）。
+    pub parent_columns: Vec<usize>,
+    pub on_delete: crate::storage::catalog::StoredReferentialAction,
+    pub on_update: crate::storage::catalog::StoredReferentialAction,
 }
 
 /// Table metadata: schema, primary key, per-table index, data page chain.
@@ -611,6 +688,9 @@ pub struct TableMeta {
     /// （M21 层向：编译产物只活在 plan 节点）；catalog 尾段持久，open 重建；
     /// 无约束表与旧行读空。
     pub checks: Vec<StoredCheck>,
+    /// MS65 Iteration 001（D4）：外键声明清单（声明序，列序号形态）。
+    /// catalog FK 尾段持久，open 读回；无 FK 表与旧行读空。
+    pub foreign_keys: Vec<ForeignKeyMeta>,
 }
 
 impl TableMeta {
@@ -1229,6 +1309,60 @@ impl TableManager {
                 });
             }
 
+            // MS65 Iteration 001（D4）：FK 声明自 catalog FK 尾段读回（声明
+            // 序）。子列号按本表列数守卫；父列号按父表列行数守卫（父表列行
+            // 缺失 = 写者面不可达的异常，同臂 Internal 点名——ext 唯一节越
+            // 界先例同型）。解析层损坏已在 deserialize 兜底整节读空，此处
+            // 只守序号范围。旧行（缺节）读空。父表列行按名缓存（同父多子表
+            // / 自引用只扫一次）。
+            let mut parent_column_cache: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            let mut foreign_keys = Vec::with_capacity(row.foreign_keys.len());
+            for (ordinal, fk) in row.foreign_keys.iter().enumerate() {
+                if fk
+                    .columns
+                    .iter()
+                    .any(|col| *col as usize >= cols.len())
+                {
+                    return Err(StorageError::Internal(format!(
+                        "table '{}': foreign key {} references child column ordinal out of range ({} columns)",
+                        row.table_name,
+                        ordinal,
+                        cols.len()
+                    )));
+                }
+                let parent_len = if fk.parent_table == row.table_name {
+                    cols.len()
+                } else {
+                    match parent_column_cache.get(&fk.parent_table) {
+                        Some(len) => *len,
+                        None => {
+                            let parent_cols = self
+                                .catalog
+                                .scan_columns(&fk.parent_table)
+                                .await?
+                                .len();
+                            parent_column_cache.insert(fk.parent_table.clone(), parent_cols);
+                            parent_cols
+                        }
+                    }
+                };
+                if fk.parent_columns.iter().any(|col| *col as usize >= parent_len) {
+                    return Err(StorageError::Internal(format!(
+                        "table '{}': foreign key {} references parent column ordinal out of range on table '{}' ({} columns)",
+                        row.table_name, ordinal, fk.parent_table, parent_len
+                    )));
+                }
+                foreign_keys.push(ForeignKeyMeta {
+                    name: fk.name.clone(),
+                    columns: fk.columns.iter().map(|col| *col as usize).collect(),
+                    parent_table: fk.parent_table.clone(),
+                    parent_columns: fk.parent_columns.iter().map(|col| *col as usize).collect(),
+                    on_delete: fk.on_delete,
+                    on_update: fk.on_update,
+                });
+            }
+
             let table_meta = Arc::new(TableMeta {
                 name: row.table_name.clone(),
                 not_null: cols.iter().map(|c| c.not_null).collect(),
@@ -1253,6 +1387,9 @@ impl TableManager {
                 // MS63（D5）：CHECK 约束文本自 catalog 表行约束节读回（声明
                 // 序）；旧行（缺节）读空——flag-only 语义，直接打开旧文件可用。
                 checks: row.checks.clone(),
+                // MS65 Iter001（D4）：FK 声明自 catalog FK 节读回（声明序）；
+                // 旧行（缺节）读空。
+                foreign_keys,
             });
             tables.insert(row.table_name, table_meta);
         }
@@ -1277,8 +1414,17 @@ impl TableManager {
             .into_iter()
             .map(|(col_name, col_type)| (col_name, col_type, false, false, None))
             .collect();
-        self.create_table_with_constraints(name, columns, pk, false, false, Vec::new(), Vec::new())
-            .await
+        self.create_table_with_constraints(
+            name,
+            columns,
+            pk,
+            false,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
     }
 
     /// Register a new table, persisting per-column NOT NULL / UNIQUE flags to
@@ -1307,6 +1453,10 @@ impl TableManager {
     /// catalog 行扩展唯一约束节持久化；列级非 INT UNIQUE 标志同样进入扩展
     /// 节。positional 单列（INT ∧ unique ∧ 非 PK）保持旧段。
     ///
+    /// MS65 Iteration 001（D4）：签名再增一个尾参 `foreign_keys` — 建表声明
+    /// 的外键清单（列序号已由执行器侧解析，声明序），随 catalog 行 FK 尾段
+    /// 持久并装入 `TableMeta.foreign_keys`。仅非空写出（无 FK 表字节面与
+    /// 旧版逐字节一致）。
     /// # Errors
     /// Same as [`TableManager::create_table`].
     #[allow(clippy::too_many_arguments)]
@@ -1323,6 +1473,8 @@ impl TableManager {
         checks: Vec<StoredCheck>,
         // MS66（D5/D6）：建表声明的组合 UNIQUE 约束（列名清单，声明序）。
         unique_constraints: Vec<Vec<String>>,
+        // MS65（D4）：建表声明的外键清单（列序号形态，声明序）。
+        foreign_keys: Vec<CatalogForeignKey>,
     ) -> Result<()> {
         // --- reserved name guard (BEFORE duplicate check) ---
         if name == TABLES_SYSTEM_NAME || name == COLUMNS_SYSTEM_NAME {
@@ -1511,6 +1663,18 @@ impl TableManager {
             auto_increment_counter: Arc::new(Mutex::new(AutoIncrementCounter::Unseeded)),
             // MS63（D8）：建表声明的 CHECK 约束文本清单（声明序）。
             checks: checks.clone(),
+            // MS65（D4）：建表声明的外键清单（声明序，列序号形态）。
+            foreign_keys: foreign_keys
+                .iter()
+                .map(|fk| ForeignKeyMeta {
+                    name: fk.name.clone(),
+                    columns: fk.columns.iter().map(|col| *col as usize).collect(),
+                    parent_table: fk.parent_table.clone(),
+                    parent_columns: fk.parent_columns.iter().map(|col| *col as usize).collect(),
+                    on_delete: fk.on_delete,
+                    on_update: fk.on_update,
+                })
+                .collect(),
         });
 
         // --- atomically insert under write lock (TOCTOU-safe double-check) ---
@@ -1551,6 +1715,9 @@ impl TableManager {
             // MS66（D5）：扩展唯一约束登记随表行扩展节持久（仅非空写出；
             // 无扩展登记表字节面不变）。
             unique_constraints: unique_constraint_registrations,
+            // MS65（D4）：外键声明随表行 FK 尾段持久（仅非空写出；无 FK 表
+            // 字节面不变）。
+            foreign_keys,
         };
         let catalog_cols: Vec<CatalogColumnRow> = columns
             .iter()
@@ -1612,6 +1779,27 @@ impl TableManager {
             .get(name)
             .cloned()
             .ok_or_else(|| StorageError::TableNotFound(name.to_string()))
+    }
+
+    /// MS65 Iter001（D7）：按 parent_table 名反查全部基表的 FK 声明——
+    /// 父侧 DELETE/UPDATE 语句级一次的反查辅助（`tables` 读锁单次扫描）。
+    /// 返回 (子表 meta, FK 声明) 对，按 (子表名, 约束名) 排序保证确定性
+    ///（处置与错误面不随 HashMap 遍历序漂移）。
+    pub async fn referencing_foreign_keys(
+        &self,
+        parent_table: &str,
+    ) -> Vec<(Arc<TableMeta>, ForeignKeyMeta)> {
+        let tables = self.tables.read().await;
+        let mut out: Vec<(Arc<TableMeta>, ForeignKeyMeta)> = Vec::new();
+        for meta in tables.values() {
+            for fk in &meta.foreign_keys {
+                if fk.parent_table == parent_table {
+                    out.push((meta.clone(), fk.clone()));
+                }
+            }
+        }
+        out.sort_by(|(a, fa), (b, fb)| (&a.name, &fa.name).cmp(&(&b.name, &fb.name)));
+        out
     }
 
     /// MS21 Iter003 (T3-b/D9): ALTER TABLE ADD COLUMN metadata evolution —
@@ -1789,6 +1977,9 @@ impl TableManager {
                 // MS63 Iter002：换入布局的 CHECK 清单 = 既有 + 新增（声明序）；
                 // 无 CHECK 时 `target_checks` 即既有清单克隆（行为与现状一致）。
                 checks: target_checks,
+                // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段
+                // 补行，行为零变化）。
+                foreign_keys: old.foreign_keys.clone(),
 
             });
             tables.insert(table.to_string(), meta);
@@ -1883,6 +2074,9 @@ impl TableManager {
                 // MS65 Iter000（T1）：换入布局的 CHECK 清单 = 既有 + 新增（声明
                 // 序尾部）；列布局、键与索引面逐字段保持。
                 checks: target_checks,
+                // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段
+                // 补行，行为零变化）。
+                foreign_keys: old.foreign_keys.clone(),
             });
             tables.insert(table.to_string(), meta);
             // 发送失败说明接收端刚关闭。活布局已经换入，不再回退。
@@ -1982,6 +2176,9 @@ impl TableManager {
                 // MS65 Iter000（T2）：换入布局的 CHECK 清单 = 既有剔除目标名
                 // （其余保留、声明序不变）；列布局、键与索引面逐字段保持。
                 checks: target_checks,
+                // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段
+                // 补行，行为零变化）。
+                foreign_keys: old.foreign_keys.clone(),
             });
             tables.insert(table.to_string(), meta);
             // 发送失败说明接收端刚关闭。活布局已经换入，不再回退。
@@ -2904,6 +3101,9 @@ impl TableManager {
             // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
             // DROP COLUMN 连带处置属 Iteration 003 范围）。
             checks: old.checks.clone(),
+            // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段补行，
+            // 行为零变化）。
+            foreign_keys: old.foreign_keys.clone(),
 
         });
         tables.insert(name.to_string(), meta);
@@ -2959,6 +3159,9 @@ impl TableManager {
             // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
             // DROP COLUMN 连带处置属 Iteration 003 范围）。
             checks: old.checks.clone(),
+            // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段补行，
+            // 行为零变化）。
+            foreign_keys: old.foreign_keys.clone(),
 
         });
         tables.insert(name.to_string(), meta);
@@ -3040,6 +3243,9 @@ impl TableManager {
             // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
             // DROP COLUMN 连带处置属 Iteration 003 范围）。
             checks: old.checks.clone(),
+            // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段补行，
+            // 行为零变化）。
+            foreign_keys: old.foreign_keys.clone(),
 
         });
         tables.insert(table.to_string(), meta);
@@ -3110,6 +3316,9 @@ impl TableManager {
             // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
             // DROP COLUMN 连带处置属 Iteration 003 范围）。
             checks: old.checks.clone(),
+            // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段补行，
+            // 行为零变化）。
+            foreign_keys: old.foreign_keys.clone(),
 
         });
         tables.insert(table.clone(), meta.clone());
@@ -3166,6 +3375,22 @@ impl TableManager {
         // Take TableMeta now (clone Arc under read lock); we need its data
         // page head + index manager after the in-memory entry is removed.
         let table_meta = self.get_table(name).await?;
+
+        // MS65 Iter001（T7/R8/S17/A7）：被引用父表依赖拒绝——引用子表集合
+        // 非空时在 catalog 删除**之前**点名拒绝（零副作用：catalog 与内存
+        // 均未动，同表名可重试）。子表 DROP 不经本臂拒绝（本表 FK 声明随
+        // 表行删除消失，A7——无引用残留）。
+        let mut consumers = self.referencing_foreign_keys(name).await;
+        if !consumers.is_empty() {
+            let mut dependents: Vec<String> =
+                consumers.drain(..).map(|(meta, _)| meta.name.clone()).collect();
+            dependents.sort();
+            dependents.dedup();
+            return Err(StorageError::DependentObjectsExist {
+                object: name.to_string(),
+                dependents: dependents.join(", "),
+            });
+        }
 
         // First delete from catalog (idempotent — silently succeeds if absent).
         // The pages this delete actually rewrites are the anchor of the
@@ -3613,6 +3838,21 @@ impl TableManager {
             return Err(StorageError::ReservedTableName(name.to_string()));
         }
         let table_meta = self.get_table(name).await?;
+
+        // MS65 Iter001（T7/R8/S17/A7）：被引用父表 TRUNCATE 依赖拒绝——
+        // 挂点与 `drop_table` 同位（get_table 之后、任何页触碰之前，零副
+        // 作用）。
+        let mut consumers = self.referencing_foreign_keys(name).await;
+        if !consumers.is_empty() {
+            let mut dependents: Vec<String> =
+                consumers.drain(..).map(|(meta, _)| meta.name.clone()).collect();
+            dependents.sort();
+            dependents.dedup();
+            return Err(StorageError::DependentObjectsExist {
+                object: name.to_string(),
+                dependents: dependents.join(", "),
+            });
+        }
         let head = table_meta.data_page_head;
 
         // 1. Free every data page after the head; reset the head in place.
@@ -3914,7 +4154,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 
@@ -3962,7 +4202,7 @@ mod tests {
             false,
             declared.clone(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 
@@ -4011,7 +4251,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 
@@ -4065,7 +4305,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 
@@ -4097,7 +4337,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
         let meta = tm.get_table("pk_unique").await.unwrap();
@@ -4130,7 +4370,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
         let meta1 = tm.get_table("t").await.unwrap();
@@ -4183,7 +4423,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 
@@ -4236,6 +4476,7 @@ mod tests {
             auto_increment: false,
             checks: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
         };
         let cols = vec![
             CatalogColumnRow {
@@ -4310,6 +4551,7 @@ mod tests {
             auto_increment: false,
             checks: declared.clone(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
         };
         let cols = vec![CatalogColumnRow {
             table_name: "t".to_string(),
@@ -4371,7 +4613,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 

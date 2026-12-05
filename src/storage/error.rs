@@ -127,6 +127,17 @@ pub enum StorageError {
         detail: String,
     },
 
+    /// MS65 Iteration 001（D8/D13）：外键违反——`constraint` 点名约束名，
+    /// `table` 点名子表，`detail` 渲染 FK 列违反值（`render_check_violation_
+    /// values` 同型）。pipeline `storage_error_sqlstate` 单点映射 SQLSTATE
+    /// 23503；违反行所在语句经既有 DML 事务臂回滚（零副作用）。
+    #[error("FOREIGN KEY constraint '{constraint}' violated for table '{table}': {detail}")]
+    ForeignKeyViolation {
+        table: String,
+        constraint: String,
+        detail: String,
+    },
+
     #[error("invalid {expected} value: '{value}'")]
     InvalidDateTime {
         value: String,
@@ -182,6 +193,13 @@ pub enum StorageError {
 
     #[error("WAL error: {0}")]
     WalError(String),
+
+    /// MS65 Iteration 001（D13/T7）：依赖对象在位——被引用父表 DROP/TRUNCATE
+    /// 与 FK 键列 DROP COLUMN 的点名拒绝（`object` 点名对象——表或
+    /// `表.列`，`dependents` 渲染依赖方清单）。pipeline `storage_error_
+    /// sqlstate` 单点映射 SQLSTATE 2BP01（dependent_objects_still_exist）。
+    #[error("'{object}' is referenced by foreign key constraint(s) of table(s): {dependents}")]
+    DependentObjectsExist { object: String, dependents: String },
 
     #[error("internal error: {0}")]
     Internal(String),

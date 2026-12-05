@@ -942,7 +942,10 @@ fn test_create_table_duplicate_check_name_rejected() {
     }
 }
 
-/// MS23 1.1（R2-S2）：列级 FOREIGN KEY（REFERENCES）建表计划期点名拒绝
+/// MS23 1.1（R2-S2）→ MS65 Iter001（D5）翻转：列级 FOREIGN KEY（REFERENCES）
+/// 建表声明不再整体点名拒绝——无父表注册通道（直呼 builder，父表 `o` 未注
+/// 入）时按声明矩阵 (1) 点名「父表不存在」。完整声明成功面由
+/// `tests/foreign_key_test.rs` 经真实入口覆盖。
 #[test]
 fn test_create_table_column_foreign_key_rejected() {
     let sql = "CREATE TABLE t (a INT REFERENCES o (x))";
@@ -952,9 +955,8 @@ fn test_create_table_column_foreign_key_rejected() {
 
     match result {
         Err(e) => assert!(
-            e.to_string()
-                .contains("Unsupported constraint: FOREIGN KEY"),
-            "列级 FOREIGN KEY 必须点名拒绝，实际: {e}"
+            e.to_string().contains("references non-existent table 'o'"),
+            "列级 FOREIGN KEY 父表缺失必须点名拒绝，实际: {e}"
         ),
         Ok(plan) => panic!("Expected FOREIGN KEY rejection, got {:?}", plan),
     }
@@ -1147,7 +1149,10 @@ fn test_create_table_mixed_check_extractions() {
     }
 }
 
-/// MS23 1.2（R2-S4）：表级 FOREIGN KEY 建表计划期点名拒绝
+/// MS23 1.2（R2-S4）→ MS65 Iter001（D5）翻转：表级 FOREIGN KEY 建表声明
+/// 不再整体点名拒绝——无父表注册通道（直呼 builder，父表 `o` 未注入）时
+/// 按声明矩阵 (1) 点名「父表不存在」。完整声明成功面由
+/// `tests/foreign_key_test.rs` 经真实入口覆盖。
 #[test]
 fn test_create_table_table_level_foreign_key_rejected() {
     let sql = "CREATE TABLE t (a INT, b INT, FOREIGN KEY (a) REFERENCES o (x))";
@@ -1157,9 +1162,8 @@ fn test_create_table_table_level_foreign_key_rejected() {
 
     match result {
         Err(e) => assert!(
-            e.to_string()
-                .contains("Unsupported constraint: FOREIGN KEY"),
-            "表级 FOREIGN KEY 必须点名拒绝，实际: {e}"
+            e.to_string().contains("references non-existent table 'o'"),
+            "表级 FOREIGN KEY 父表缺失必须点名拒绝，实际: {e}"
         ),
         Ok(plan) => panic!("Expected table-level FOREIGN KEY rejection, got {:?}", plan),
     }
@@ -2108,17 +2112,14 @@ fn unsupported_expression_names_capability() {
     }
 }
 
-/// R2-S3 / R4-S2：既有点名拒绝变体文案逐字节不变（FK、IN 子查询 JOIN、
-/// 会话外事务语句）——本变更只补两个 Unsupported* 变体的能力名。MS63：
-/// 列级 CHECK 已改为声明接受（见 `test_create_table_column_check_accepted`），
-/// 不再属于本拒绝文案矩阵。
+/// R2-S3 / R4-S2：既有点名拒绝变体文案逐字节不变（IN 子查询 JOIN、会话外
+/// 事务语句）——本变更只补两个 Unsupported* 变体的能力名。MS63：列级 CHECK
+/// 已改为声明接受（见 `test_create_table_column_check_accepted`），不再属于
+/// 本拒绝文案矩阵。MS65 Iter001（D5）：FOREIGN KEY 同面翻转——整体拒绝文案
+/// 退役，声明矩阵逐条点名（父表缺失面由上两用例见证），亦不再属于本矩阵。
 #[test]
 fn explicit_rejection_messages_unchanged() {
     for (sql, expected) in [
-        (
-            "CREATE TABLE t (a INT REFERENCES o (x))",
-            "Unsupported constraint: FOREIGN KEY",
-        ),
         ("BEGIN", "transaction statements (BEGIN/COMMIT/ROLLBACK) are only supported in an rtsql CLI session"),
     ] {
         let stmts = parse_sql(sql).unwrap();

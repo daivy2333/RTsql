@@ -103,6 +103,71 @@ pub struct StoredCheck {
     pub expr: String,
 }
 
+/// MS65 Iteration 001（D4/D5）：FK referential action——声明矩阵只接受
+/// RESTRICT / NO ACTION / CASCADE / SET NULL（A2；SET DEFAULT 计划期点名
+/// 拒绝，不入库）。目录尾段 u8 编码：0=Restrict / 1=NoAction / 2=Cascade /
+/// 3=SetNull；缺省声明（未写 ON DELETE / ON UPDATE）归一 NoAction。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredReferentialAction {
+    Restrict,
+    NoAction,
+    Cascade,
+    SetNull,
+}
+
+impl StoredReferentialAction {
+    /// u8 解码；越界编码（写者面不可达）返回 `None`，调用方按损坏条目处置。
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(StoredReferentialAction::Restrict),
+            1 => Some(StoredReferentialAction::NoAction),
+            2 => Some(StoredReferentialAction::Cascade),
+            3 => Some(StoredReferentialAction::SetNull),
+            _ => None,
+        }
+    }
+
+    /// u8 编码（D4 布局）。
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            StoredReferentialAction::Restrict => 0,
+            StoredReferentialAction::NoAction => 1,
+            StoredReferentialAction::Cascade => 2,
+            StoredReferentialAction::SetNull => 3,
+        }
+    }
+}
+
+/// MS65 Iteration 001（D5）：一条外键声明——纯文本数据单元（plan 节点
+/// 载荷，`StoredCheck` 同型纪律：storage/plan 节点只持文本，列序号解析在
+/// 执行器侧完成）。列名小写归一，声明序。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredForeignKey {
+    /// 约束名（用户名或 D5 自动名，建表期已消歧；与 CHECK 共享命名空间）。
+    pub name: String,
+    /// 子表 FK 列名清单（声明序）。
+    pub columns: Vec<String>,
+    /// 被引用父表名（小写归一；自引用 = 本表名）。
+    pub parent_table: String,
+    /// 父表被引用列名清单（声明序；与 `columns` 等长、类型逐一一致）。
+    pub parent_columns: Vec<String>,
+    pub on_delete: StoredReferentialAction,
+    pub on_update: StoredReferentialAction,
+}
+
+/// MS65 Iteration 001（D4）：FK 目录尾段条目——列以序号编码（子列序号相对
+/// 子表列清单，父列序号相对父表列清单；声明序）。列名 → 序号解析在建表
+/// 执行器侧完成（父表 meta 的 TOCTOU 复检臂同点）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogForeignKey {
+    pub name: String,
+    pub columns: Vec<u32>,
+    pub parent_table: String,
+    pub parent_columns: Vec<u32>,
+    pub on_delete: StoredReferentialAction,
+    pub on_update: StoredReferentialAction,
+}
+
 /// One row in the `__tables` SlottedPage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRow {
@@ -148,6 +213,11 @@ pub struct CatalogRow {
     /// 读空（不 reject 行，自增标记不误读——非空节至少 `4 + n×11` 字节，
     /// 与旧 1 字节自增尾不歧义）。
     pub unique_constraints: Vec<CatalogUniqueConstraint>,
+    /// MS65 Iteration 001（D4）：外键声明清单（声明序）。节追加在扩展唯一
+    /// 约束节之后成为新末节，仅非空写出；缺段（旧行）读空，截断/损坏条目
+    /// 整节读空（不 reject 行）。列序号范围守卫在 open 侧（ext 唯一节先例
+    /// 同型：越界 Internal 点名）。
+    pub foreign_keys: Vec<CatalogForeignKey>,
 }
 
 /// MS66 Iteration 002（D5）：一条扩展唯一约束登记——树根、世代与键列清单
@@ -447,10 +517,11 @@ impl Catalog {
             kind: CatalogKind::View,
             view_sql: Some(sql.to_string()),
             explicit_primary_key: false,
-            // 视图行不是基表——无自增面、无约束面、无唯一约束登记。
+            // 视图行不是基表——无自增面、无约束面、无唯一约束登记、无 FK 面。
             auto_increment: false,
             checks: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
         };
         self.insert_table(&meta, columns).await
     }
@@ -1440,6 +1511,11 @@ fn collapse_newest_same_name(rows: Vec<(u16, CatalogRow)>) -> Vec<CatalogRow> {
 ///         [ MS66 Iter002 appended, only when unique_constraints is non-empty:
 ///           u32 count | count × (u32 root | u8 generation | u16 col_count |
 ///           col_count × u32 column) ]
+///         [ MS65 Iter001 appended, only when foreign_keys is non-empty:
+///           u32 count | count × (u16 name_len | name | u16 col_count |
+///           col_count × u32 col | u16 parent_len | parent |
+///           u16 pcol_count | pcol_count × u32 pcol | u8 on_delete |
+///           u8 on_update) ]
 pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
     let name_bytes = row.table_name.as_bytes();
     let pk_bytes = row.pk_column.as_bytes();
@@ -1472,6 +1548,26 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
             .map(|c| 4 + 1 + 2 + 4 * c.columns.len())
             .sum::<usize>()
     };
+    // MS65（D4）：FK 节仅非空写出，每项
+    // 2+name+2+4×cols+2+parent+2+4×pcols+2（无 FK 表字节面与旧版逐字节一致）。
+    let foreign_keys_bytes: usize = if row.foreign_keys.is_empty() {
+        0
+    } else {
+        4 + row
+            .foreign_keys
+            .iter()
+            .map(|fk| {
+                2 + fk.name.len()
+                    + 2
+                    + 4 * fk.columns.len()
+                    + 2
+                    + fk.parent_table.len()
+                    + 2
+                    + 4 * fk.parent_columns.len()
+                    + 2
+            })
+            .sum::<usize>()
+    };
     let total = 2
         + name_bytes.len()
         + 4
@@ -1491,7 +1587,8 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
         + secondary_generation_tail_len(&row.secondary_indexes)
         + checks_bytes
         + usize::from(row.auto_increment)
-        + unique_constraints_bytes;
+        + unique_constraints_bytes
+        + foreign_keys_bytes;
     let mut buf = Vec::with_capacity(total);
     buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
     buf.extend_from_slice(name_bytes);
@@ -1554,6 +1651,31 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
             for column in &constraint.columns {
                 buf.extend_from_slice(&column.to_le_bytes());
             }
+        }
+    }
+    // MS65（D4）：FK 节在扩展唯一约束节之后行末写出（仅非空——新末节）。
+    // 布局：u16 name_len | name | u16 col_count | col_count × u32 col |
+    //       u16 parent_len | parent | u16 pcol_count | pcol_count × u32 pcol |
+    //       u8 on_delete | u8 on_update
+    if !row.foreign_keys.is_empty() {
+        buf.extend_from_slice(&(row.foreign_keys.len() as u32).to_le_bytes());
+        for fk in &row.foreign_keys {
+            let name_bytes = fk.name.as_bytes();
+            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(name_bytes);
+            buf.extend_from_slice(&(fk.columns.len() as u16).to_le_bytes());
+            for column in &fk.columns {
+                buf.extend_from_slice(&column.to_le_bytes());
+            }
+            let parent_bytes = fk.parent_table.as_bytes();
+            buf.extend_from_slice(&(parent_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(parent_bytes);
+            buf.extend_from_slice(&(fk.parent_columns.len() as u16).to_le_bytes());
+            for column in &fk.parent_columns {
+                buf.extend_from_slice(&column.to_le_bytes());
+            }
+            buf.push(fk.on_delete.code());
+            buf.push(fk.on_update.code());
         }
     }
     debug_assert_eq!(buf.len(), total);
@@ -1725,6 +1847,139 @@ fn parse_unique_constraint_section(
     Some((parsed, off))
 }
 
+/// MS65 Iteration 001（D4）：FK 节解析——`u32 count | count × (u16 name_len |
+/// name | u16 col_count | col_count × u32 col | u16 parent_len | parent |
+/// u16 pcol_count | pcol_count × u32 pcol | u8 on_delete | u8 on_update)`。
+/// 返回 `(条目清单, 消费字节数)`；任一条目越界、文本非 UTF-8 或 action 编码
+/// 越界返回 `None`（调用方整节读空）。count/col_count 均不预分配容量（不可信
+/// 输入，`unique_roots`/扩展节读取同纪律）。父列号相对父表列清单，本行解析
+/// 无父列数可用——范围守卫在 open 侧（越界 Internal 点名，ext 唯一节先例）。
+fn parse_foreign_key_section(data: &[u8]) -> Option<(Vec<CatalogForeignKey>, usize)> {
+    if data.len() < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let mut off = 4usize;
+    let mut parsed = Vec::new();
+    for _ in 0..count {
+        if data.len() < off + 2 {
+            return None;
+        }
+        let name_len = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if data.len() < off + name_len {
+            return None;
+        }
+        let name = std::str::from_utf8(&data[off..off + name_len])
+            .ok()?
+            .to_string();
+        off += name_len;
+        if data.len() < off + 2 {
+            return None;
+        }
+        let col_count = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if data.len() < off + col_count * 4 {
+            return None;
+        }
+        let mut columns = Vec::new();
+        for _ in 0..col_count {
+            columns.push(u32::from_le_bytes([
+                data[off],
+                data[off + 1],
+                data[off + 2],
+                data[off + 3],
+            ]));
+            off += 4;
+        }
+        if data.len() < off + 2 {
+            return None;
+        }
+        let parent_len = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if data.len() < off + parent_len {
+            return None;
+        }
+        let parent_table = std::str::from_utf8(&data[off..off + parent_len])
+            .ok()?
+            .to_string();
+        off += parent_len;
+        if data.len() < off + 2 {
+            return None;
+        }
+        let pcol_count = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if data.len() < off + pcol_count * 4 {
+            return None;
+        }
+        let mut parent_columns = Vec::new();
+        for _ in 0..pcol_count {
+            parent_columns.push(u32::from_le_bytes([
+                data[off],
+                data[off + 1],
+                data[off + 2],
+                data[off + 3],
+            ]));
+            off += 4;
+        }
+        if data.len() < off + 2 {
+            return None;
+        }
+        let on_delete = StoredReferentialAction::from_code(data[off])?;
+        let on_update = StoredReferentialAction::from_code(data[off + 1])?;
+        off += 2;
+        parsed.push(CatalogForeignKey {
+            name,
+            columns,
+            parent_table,
+            parent_columns,
+            on_delete,
+            on_update,
+        });
+    }
+    Some((parsed, off))
+}
+
+/// MS65 Iteration 001（D4）：「[自增标记?][扩展唯一约束节?][FK 节?]」字段
+/// 形态判别——写者按 checks → 自增 → 扩展节 → FK 节固定序追加，读取按同
+/// 序从左向右匹配，每个成功形态都要求恰好耗尽（`unique_roots` 以来三代尾
+/// 段的既有纪律）。返回 `(自增标记, 扩展节, FK 节)`；全形态不成立返回
+/// `None`（调用方按约束节/缺省继续判别）。自增前缀候选 = 首字节恰为 1（与
+/// 旧 MS66 判别同款「计数低位歧义由恰好耗尽校验消解」纪律）。
+fn parse_ext_auto_fk_forms(
+    data: &[u8],
+    column_count: u32,
+) -> Option<(bool, Vec<CatalogUniqueConstraint>, Vec<CatalogForeignKey>)> {
+    // 自增前缀候选 = 首字节恰为 1 且总长 ≥ 5（标记 + 至少一个 4 字节小节
+    // 头）；不满足时只试无前缀形态。候选序：无前缀在前（MS66 判别既有
+    // 优先序——扩展节行不被「自增 + 扩展节」形态误认）。
+    let mut candidate_bodies: [Option<(bool, &[u8])>; 2] = [Some((false, data)), None];
+    if data.first() == Some(&1) && data.len() >= 5 {
+        candidate_bodies[1] = Some((true, &data[1..]));
+    }
+    for candidate in candidate_bodies.into_iter().flatten() {
+        let (auto, body) = candidate;
+        if let Some((ext, consumed)) = parse_unique_constraint_section(body, column_count) {
+            if consumed == body.len() {
+                return Some((auto, ext, Vec::new()));
+            }
+            // 扩展节前缀 + FK 节恰好耗尽（写者固定序：扩展节之后只可能是
+            // FK 节）。
+            if let Some((fk, fk_consumed)) = parse_foreign_key_section(&body[consumed..]) {
+                if consumed + fk_consumed == body.len() {
+                    return Some((auto, ext, fk));
+                }
+            }
+        }
+        if let Some((fk, consumed)) = parse_foreign_key_section(body) {
+            if consumed == body.len() {
+                return Some((auto, Vec::new(), fk));
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
     let mut p = 0usize;
     if data.len() < 2 {
@@ -1890,21 +2145,22 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
     } else {
         false
     };
-    // MS61 Iteration 001（T5-b）/ MS63（D5）/ MS66 Iter002（D5）：读取顺序 =
-    // kind → explicit_primary_key（既有）→ 世代尾段（既有推断逻辑，返回消费
-    // 偏移）→ 剩余 ≥4 字节的判别（优先序保护新末节）：先按扩展唯一约束节
-    // 整体解析（恰好耗尽才认——扩展节行不被约束节的贪婪解析吞掉），未耗尽
-    // 或失败再按约束节解析（条目解析失败整节读空、不读自增——R11/S13 兼容
-    // 语义）；约束节解析成功后剩余字节读为「自增标记 + 扩展唯一约束节」：
-    // 恰 1 字节 → 旧自增标记（旧行，无扩展节）；≥4 字节 → 先按扩展节整体
-    // 解析（无自增行节即行末），失败且首字节为自增标记 1 时按「标记 + 节」
-    // 再试（两种成功形态都要求恰好耗尽）；仍失败或剩余 2–3 字节 → 皆读空/
-    // false（损坏不 reject 行）。各写者形态互不歧义：旧行尾段至多 1 字节；
-    // 非空扩展节至少 4 + n×11 字节；约束节条目含文本长度字段，与扩展节的
-    // 全量程小整数条目形态在实际数据面上不相交。
+    // MS61 Iteration 001（T5-b）/ MS63（D5）/ MS66 Iter002（D5）/ MS65
+    // Iter001（D4）：读取顺序 = kind → explicit_primary_key（既有）→ 世代尾段
+    // （既有推断逻辑，返回消费偏移）→ 剩余 ≥4 字节的判别（优先序保护新末
+    // 节）：先按「[自增标记?][扩展唯一约束节?][FK 节?]」形态判别（`parse_
+    // ext_auto_fk_forms`，各成功形态恰好耗尽——扩展节行不被约束节的贪婪
+    // 解析吞掉，FK 节行不被前序形态吞掉），不成立再按约束节解析（条目解析
+    // 失败整节读空、不读自增——R11/S13 兼容语义）；约束节解析成功后剩余
+    // 字节读为「自增标记 + 扩展节 + FK 节」（同一形态判别入口）；恰 1 字节
+    // → 旧自增标记（旧行）；仍失败或剩余 2–3 字节 → 皆读空/false（损坏不
+    // reject 行）。各写者形态互不歧义：旧行尾段至多 1 字节；非空扩展节至少
+    // 4 + n×11 字节；约束节/FK 节条目含文本长度字段，与扩展节的全量程小
+    // 整数条目形态在实际数据面上不相交。
     let mut auto_increment = false;
     let mut checks: Vec<StoredCheck> = Vec::new();
     let mut unique_constraints: Vec<CatalogUniqueConstraint> = Vec::new();
+    let mut foreign_keys: Vec<CatalogForeignKey> = Vec::new();
     if kind_consumed > 0 {
         let tail_start = kind_consumed + 1;
         if kind_rest.len() > tail_start {
@@ -1912,63 +2168,29 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
             let consumed = read_secondary_generation_tail(&mut secondary_indexes, tail_rest);
             let after_tail = &tail_rest[consumed..];
             if after_tail.len() >= 4 {
-                // MS66（D5）：三形态依次判别——(a) 仅扩展节（自增 false 行），
-                // (b) 自增标记 + 扩展节（首字节 1），各要求节恰好耗尽；写者
-                // 的扩展节行不被约束节贪婪解析吞掉、约束节行不被前两形态误
-                // 认（计数/长度字段字节面互斥 + 列号 < column_count 校验）。
-                // (c) 都不成立时按约束节解析（既有语义；条目解析失败整节读
-                // 空、不读自增——R11/S13 兼容），其后的剩余字节读为「自增
-                // 标记 + 扩展节」：恰 1 字节 → 旧自增标记（旧行，无扩展节）；
-                // ≥4 字节 → 先按扩展节整体解析（无自增行节即行末），失败且
-                // 首字节为 1 时按「标记 + 节」再试（均要求恰好耗尽）；仍失败
-                // 或剩余 2–3 字节 → 皆读空/false（损坏不 reject 行）。
-                // (a) 仅扩展节 / (b) 自增标记 + 扩展节：任一恰好耗尽即成立；
-                // 两形态都不成立才落 (c) 约束节解析（含其后的自增 + 扩展节）。
-                let ext_only = parse_unique_constraint_section(after_tail, column_count)
-                    .filter(|(_, c)| *c == after_tail.len())
-                    .map(|(parsed, _)| parsed);
-                let ext_with_auto = if ext_only.is_none()
-                    && after_tail[0] == 1
-                    && after_tail.len() >= 5
-                {
-                    parse_unique_constraint_section(&after_tail[1..], column_count)
-                        .filter(|(_, c)| *c == after_tail.len() - 1)
-                        .map(|(parsed, _)| parsed)
-                } else {
-                    None
-                };
-                if let Some(parsed) = ext_only {
-                    unique_constraints = parsed;
-                } else if let Some(parsed) = ext_with_auto {
-                    auto_increment = true;
-                    unique_constraints = parsed;
+                if let Some((auto, ext, fk)) = parse_ext_auto_fk_forms(after_tail, column_count) {
+                    auto_increment = auto;
+                    unique_constraints = ext;
+                    foreign_keys = fk;
                 } else if let Some((parsed, section_consumed)) = parse_check_section(after_tail) {
-                        checks = parsed;
-                        let rest = &after_tail[section_consumed..];
-                        if rest.len() == 1 {
-                            auto_increment = rest[0] == 1;
+                    checks = parsed;
+                    let rest = &after_tail[section_consumed..];
+                    if rest.len() == 1 {
+                        auto_increment = rest[0] == 1;
                     } else if rest.len() >= 4 {
-                        if let Some((parsed, section_consumed)) =
-                            parse_unique_constraint_section(rest, column_count)
+                        // 自增标记 + 扩展节 + FK 节（写者固定序的余下全形态）。
+                        if let Some((auto, ext, fk)) =
+                            parse_ext_auto_fk_forms(rest, column_count)
                         {
-                            if section_consumed == rest.len() {
-                                unique_constraints = parsed;
-                            }
-                        } else if rest[0] == 1 && rest.len() >= 5 {
-                            if let Some((parsed, section_consumed)) =
-                                parse_unique_constraint_section(&rest[1..], column_count)
-                            {
-                                if section_consumed == rest.len() - 1 {
-                                    auto_increment = true;
-                                    unique_constraints = parsed;
+                            auto_increment = auto;
+                            unique_constraints = ext;
+                            foreign_keys = fk;
                         }
                     }
+                    // 剩余 2–3 字节 / 解析失败：扩展节、FK 节与自增标记皆
+                    // 缺省（不 reject 行）。
                 }
-                    }
-                    // 剩余 2–3 字节 / 解析失败：扩展节与自增标记皆缺省（不
-                    // reject 行）。
-                }
-                // 三形态都不成立：截断/损坏——整节读空、自增标记不读（不
+                // 两级判别都不成立：截断/损坏——整节读空、自增标记不读（不
                 // reject 行）。
             } else if after_tail.len() == 1 {
                 auto_increment = after_tail[0] == 1;
@@ -1991,6 +2213,7 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
         auto_increment,
         checks,
         unique_constraints,
+        foreign_keys,
     })
 }
 
@@ -2665,6 +2888,7 @@ mod tests {
             auto_increment: false,
             checks: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
         }
     }
 

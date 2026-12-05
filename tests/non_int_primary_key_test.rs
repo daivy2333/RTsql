@@ -124,11 +124,13 @@ async fn create_table_all_keyable_types_accepted() {
         expect_count(&db, table, 1).await;
     }
 
-    // 拒绝面保持（S15）：外键、ADD COLUMN 带约束、ALTER TABLE ADD CONSTRAINT。
+    // 拒绝面保持（S15）→ MS65 Iter001（D5）翻转后的拒绝形态：FK 声明矩阵
+    // 越界面仍计划期点名拒绝（父表缺失——合法声明 `REFERENCES k_int(k)` 已
+    // 随 D5 放开）；ADD COLUMN 带约束、ALTER TABLE ADD CONSTRAINT 面不变。
     expect_error(
         &db,
-        "CREATE TABLE fk_t (a INT, b INT, FOREIGN KEY (b) REFERENCES k_int(k))",
-        "FOREIGN KEY",
+        "CREATE TABLE fk_t (a INT, b INT, FOREIGN KEY (b) REFERENCES k_missing(k))",
+        "references non-existent table 'k_missing'",
     )
     .await;
     expect_error(
@@ -339,7 +341,7 @@ async fn nan_key_value_rejected() {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
     let table_meta = table_mgr.get_table("f").await.unwrap();

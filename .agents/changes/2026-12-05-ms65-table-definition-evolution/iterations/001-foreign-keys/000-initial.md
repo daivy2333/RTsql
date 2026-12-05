@@ -159,25 +159,113 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO；无未批准需求
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
+TDD 四任务（T4→T5→T6→T7）全部完成，先行测试 RED→GREEN（T6 的先行测试与实现在同一工作段完成——RED 未以独立运行观察，见「与计划的偏差」第 1 条；T4/T5/T7 的 RED 均按计划观察点真实观察）。全部改动只在 change 分支 worktree；产品代码净变化 +2243/-253（28 文件）+ 新文件 2（`src/executor/foreign_key.rs`、`tests/foreign_key_test.rs`）。
+
+**T4（FK 声明计划面与目录承载）**
+
+- `src/parser/planner/ddl_dml.rs`：列级 `ColumnOption::ForeignKey` 拒绝臂改注释转交（`build_create_table` 专用提取趟消费——列级 CHECK 同型先例）；表级分派循环 `TableConstraint::ForeignKey` 拒绝臂删除；新增 `build_table_foreign_keys`（声明提取 + D5 矩阵：附加库父表点名、父表存在〔自引用按语句内声明〕、被引用组合=显式 PK 或登记 UNIQUE〔登记面判定〕、列数/类型逐族一致、SET DEFAULT 能力名拒绝、characteristics 拒绝、缺省 referred=单列显式 PK、重名 `InvalidConstraint` 同文案族〔CHECK/FK 共享命名空间〕）；自动名 `<table>_<col>_fkey` / `<table>_fkey`（`allocate_check_name` 共用，占用追加 `_2`）。
+- `src/pipeline.rs`：纯 CREATE TABLE 分支 FK 父表 schema 语句级注入（AST 收集父名、去重、排除自引用、`get_table` + `register_table_schema`——ALTER `table_has_live_rows` 先例同型；失败保留矩阵内点名）。
+- `src/executor/plan.rs`：`CreateTableNode.foreign_keys: Vec<StoredForeignKey>`（纯文本结构）。
+- `src/executor/create_table.rs`：FK 父表 TOCTOU 执行期复检（自引用按本新表列清单解析）+ 列名→序号解析 → `CatalogForeignKey`。
+- `src/storage/catalog.rs`：`StoredReferentialAction`（u8 编码 0–3）、`StoredForeignKey`（文本）、`CatalogForeignKey`（u32 序号）；`CatalogRow.foreign_keys` 新末节（D4 布局，仅非空写出）+ `parse_foreign_key_section` + `parse_ext_auto_fk_forms` 形态判别（`[自增?][扩展节?][FK 节?]` 各形态恰好耗尽，MS66 三形态判别的超集，旧行行为逐分支保持）。
+- `src/storage/data/table_manager.rs`：`ForeignKeyMeta`（内存投影，列序号形态）；`create_table_with_constraints` 第八尾参 + `TableMeta.foreign_keys` 装配 + catalog 行 FK 节写出；`open_or_init` FK 节读回（子列号按本表列数、父列号按父表列行守卫——越界 Internal 点名，ext 唯一节先例同型；父表列行按名缓存）；全部 `TableMeta` 换入点机械字段补行（`foreign_keys: old.foreign_keys.clone()`——alter_add_column/alter_add_check/alter_drop_check/replace_index_manager/二级索引三换入点）；`narrowed_meta` FK 子列序位平移（自引用父列同面）+ `converged_meta` 按名重算（引用被删列条目剔除——unique/secondary 同型）。
+
+**T5（五写口 FK 门）**
+
+- 新文件 `src/executor/foreign_key.rs`：`ForeignKeyGate`（声明↔父 meta 对齐 + `gate_row`：NULL 豁免〔A3，复合部分 NULL 同豁免〕→ `gate_unique_values` 同型类型门 → 统一派生入口派生键 → 父索引 `search_all` + 回表 `key_columns_match` 存在性核验〔`unique_duplicate_exists` 存在性反演；不可读候选保持键命中即存在——唯一性预检同款宽容方向〕→ 全不匹配 `ForeignKeyViolation` 23503 点名约束与违反值）；声明↔父清单长度失配 Internal（直呼构造不静默放行）；`resolve_fk_parents`（构造期解析，plan 节点不带 storage 对象）。
+- `src/executor/insert.rs`：`fk_gate` 字段 + `with_foreign_key_parents` + CHECK 门后、serialize 前门调用。
+- `src/executor/upsert.rs`：同字段同 builder；`insert_row` 门（无冲突路径与 REPLACE 删后插入共用——DO NOTHING 不经本臂）；`apply_do_update` 对合并行门（仅 SET 触及 FK 列时）。
+- `src/executor/update.rs`：同字段同 builder；`update_row_at_impl` CHECK 门后仅 FK 列被赋值时对赋值后行门（未赋值行不重查）。
+- `src/pipeline.rs`：Insert/Upsert/Update 三臂构造期父 meta 解析注入（无 FK 表空清单零开销直通）；`storage_error_sqlstate` 23503 单点映射；`write_row_execution_error` 扩臂 `CheckViolation | ForeignKeyViolation`（CALL write_row 面 23503 漏斗）。INSERT…SELECT 与 CALL `write_row` 经既有归一通道汇入 InsertExecutor 同门自动覆盖。
+
+**T6（父侧两段纪律，四入口）**
+
+- `src/storage/data/table_manager.rs`：`referencing_foreign_keys` 反查辅助（读锁单次扫描，按子表名+约束名排序确定性）。
+- `src/executor/foreign_key.rs` 父侧：`check_parent_mutation`（受影响键集合物化〔UPDATE 臂按 per-FK 投影值变化过滤——D9 改键判定〕→ 每子表×每 FK 一趟 DataScanExecutor 语句快照扫描〔不设 `scan_cap`〕→ 派生键集合成员比对 → RESTRICT/NO ACTION 引用行非空 23503 点名父表+约束+引用值零副作用）；`dispose_parent_mutation`/`dispose_references`（CASCADE 复用 `DeleteExecutor::delete_row_at` 既有删除序 + 波次 worklist〔RowId 去重单点在波次循环——自引用/循环自然终止〕；SET NULL 走 UPDATE 单行写路径语义；UPDATE 臂 CASCADE 同步改子值〔消费旧键→新值映射〕）；`locate_child_row_id` 三态（Found/Keyless/DeletedThisStatement——本语句先前处置已删的行跳过不重复处置）；子行删除/更新经子执行器装配（FK 门随构造期解析照常生效）。
+- `src/executor/delete.rs`：`table_manager` 字段 + `with_table_manager`；`delete_row_at` 泛化 `Option<&[u8]>` 键（无键行按 rid 删除、PK 条目清理自然跳过；键控行逐字节既有行为）+ `pub(crate)`；`locate_row` 提取共享；`next()` FK 分支（单行/全表两形态：检查段先于任何写——全表形态先物化全部可读行值再检查再删）。
+- `src/executor/update.rs`：`table_manager` 字段；`update_row_at` 拆 wrapper + `update_row_at_impl`（Option 键；无键行走无键维护分支）+ `update_row_at_by_rid`（FK 处置通道按 rid 入口）；`reindex_pk_entry` 旧键 Option 化；`locate_update_row` 提取；`preview_assigned_row`（检查段只读赋值预演——写路径权威门序不复制）；`next()` FK 分支（单行：定位→预演→检查→写→处置；全表：先全部读值+预演+检查，再既有更新循环，处置在全部父行写之后）。
+- `src/executor/upsert.rs`：`next()` 消费者判定（Replace/DoUpdate 且反查非空）→ 两段：phase 1 逐行 prepare+仲裁+冲突行值物化（REPLACE）或旧值+预演对（DO UPDATE，`preview_do_update_row` 只读镜像）→ `check_parent_mutation`；REPLACE 处置段先于冲突删除与新行插入，phase 2 既有 delete_conflict_row/insert_row 逐字节；DO UPDATE phase 2 既有 apply_do_update，处置段在全部父行写之后。无消费者（含 DO NOTHING）逐字节既有逐行路径。
+- `src/pipeline.rs`：Update/Delete 臂 `with_table_manager` 注入。
+- `src/storage/error.rs`：`ForeignKeyViolation { table, constraint, detail }` 变体。
+
+**T7（持久化与边界面）**
+
+- `src/dump_restore.rs`：`render_table_body` FK 段（声明序，`CONSTRAINT "<名>" FOREIGN KEY (...) REFERENCES "<父>" (...)` + 仅非默认 ON DELETE/UPDATE 子句，固定 DELETE-前子句序；无 FK 表零字符产出）；`create_table_sql` 第三参父列名解析表 + `fk_parent_column_names` helper（父表列行 column_index 升序）。
+- `src/cli/lifecycle.rs` / `src/cli/session.rs`：schema/dump/`.schema` 调用点传父列名表（一次构建）。
+- `src/storage/data/table_manager.rs`：`drop_table`/`truncate_table` 依赖拒绝（get_table 之后、catalog 删除/页触碰之前，零副作用；dependents 渲染子表名清单排序去重）。
+- `src/storage/error.rs`：`DependentObjectsExist { object, dependents }` 变体；`src/pipeline.rs` 2BP01 单点映射。
+- `src/parser/planner/mod.rs`：`table_foreign_keys`（register_table_schema 注入）+ `table_consumed_by`（ALTER 臂语句级反查注入）双通道。
+- `src/parser/planner/ddl_dml.rs`：build_alter_table DropColumn 臂 FK 键列计划期拒绝（子列面 + 父列面，`InvalidQuery` 点名 `constrained by foreign key '<名>'`，窄化启动之前）。
+- `src/executor/alter_table.rs`：DropColumn 执行臂防御复检（`DependentObjectsExist` 2BP01，窄化事务开启之前）。
+- 测试：`tests/foreign_key_test.rs` 7 用例（声明矩阵 / 五写口 23503 / 父删矩阵〔含三级链、自引用树、循环安全、SET NULL NOT NULL 回滚、in-tx 快照可见性〕/ 父改键矩阵〔四策略+默认 NO ACTION+DO UPDATE〕/ REPLACE 入口 / 持久化重开+崩溃夹具+dump→restore+依赖拒绝 / CLI 真二进制端到端）；既有测试受翻转面同步（planner_test 3 用例、non_int_primary_key / non_int_unique / cli_test 针assert）+ 机械签名补参（9 文件）。
+
 ### 与计划的偏差
+
+1. **T6 先行测试时序**（流程偏差，如实记录）：T6 的三个先行测试与 T6 实现在同一工作段内完成——T6 RED（「RESTRICT 声明下 DELETE 父行成功删除」）未以独立运行观察。T4/T5/T7 的 RED 均按计划观察点独立观察成立；T6 的 GREEN 断言经 5 用例全绿验证，且其行为面由批次 A 回归（既有 DELETE/UPDATE/UPSERT 全绿）交叉见证。
+2. **D5 类型一致比较形态**：声明矩阵类型检查按「族一致」（STRING 长度注记互通，其余变体精确等值含 DECIMAL 精标）——D5 原文「类型逐一一致（声明类型等值比较）」。理由：STRING 长度是存储容量注记（dump 渲染 STRING 不含长度、restore 往返不保长度声明），族等值是唯一 restore 稳定的语义；错误文案携带两侧族名。非实质（能力语义不变：跨族拒绝面完整）。
+3. **`create_table_with_constraints` 第八尾参的调用点波及**：机械补 `Vec::new()` 于 lib 内 10 处测试 + 5 个测试文件 10 处调用 + catalog `insert_view_row` / lifecycle / executor_test 夹具补 `foreign_keys` 字段——编译器强制的机械面，行为零变化。
+4. **渲染签名形态**：`create_table_sql` 增第三参 `&HashMap<String, Vec<String>>`（父列名解析表）——D12 未规定父列名解析通道；父列名在 catalog 只以父表列序号存在（D4 布局），渲染必须查父表列行。6 个调用点同步（dump_fragments / schema / `.schema` / 3 处单测夹具传空表）。
+5. **T6 波次重查的 `DeletedThisStatement` 跳过**：波次重查经语句快照会看到本语句先前处置已删行的前驱版本（自身未提交墓碑不压制——快照无快照语义），而其 PK 条目已被既有删除序清理——定位三态新增 `DeletedThisStatement`，该行跳过（其处置已由它自己的删除波次触发）。GREEN 期组合路径发现（自引用环 + 多级链用例），属两段设计的正确性闭合，不改变接口语义。
+6. **REPLACE 处置序**：处置段（冲突行的引用子行）先于冲突删除与新行插入执行（处置目标是子表行，与本表删除/插入无约束交互）；DO UPDATE 处置段在全部父行改键写之后（CASCADE 子值改写过 D8 门的前提）。计划文字「处置段在检查段全部通过后执行」两种排布均满足。
+7. **DROP COLUMN FK 拒绝的双通道形态**：计划期 `PlanError::InvalidQuery`（计划面无 sqlstate——既有计划拒绝纪律）+ 执行臂防御复检 `StorageError::DependentObjectsExist`（2BP01——D13 错误面表的通道行落在执行面）。计划文字「计划期经 builder FK 通道判定 + 对应执行臂防御复检」的双面要求逐字实现。
+8. **FK 目录尾段判别函数**：`parse_ext_auto_fk_forms`（`[自增?][扩展节?][FK 节?]` 全形态判别）替代既有内联三形态判别——旧行各形态逐分支语义保持（ext-only / 自增+ext / 约束节+余段全部原优先序），新增形态仅为 FK 节存在时的超集；旧行字节面行为由批 D/E 与 catalog 回归见证。
 
 ### 阻塞交接
 
+None required（无 Gate 5 命中；Split signal 未触发——波次处置在 D7 单语句事务边界内完成，无独立恢复协议需求）。
+
 ### 阻塞恢复
+
+（本 Cycle 无阻塞史，未恢复过。）
 
 ### 自检
 
+**已发现并修复**：
+- 波次级联双登记缺陷（Gate 3 / GREEN 期发现）：`dispose_references` 曾在删除子行时登记 `processed`，波次循环守卫随后跳过同一行——多级级联停在第一级（三级链用例真实失败暴露）。修复：去重单点移至波次循环（`dispose_references` 不再触碰 `processed`）。
+- 波次重查定位失败缺陷（Gate 3 发现）：自引用环用例暴露——见偏差 5，`LocateOutcome` 三态修复。
+- 早期编辑事故：`converged_meta` 二级索引块的 `generation: s.generation` 被一次替换误改——编译器 E0425 拦截，恢复原文（git diff 复核确认终态与原逻辑逐字节等价）。
+- 缩进事故：`build_create_table` 的 UNIQUE 折叠块在 FK 提取趟插入时被整体降缩进——终态 diff Review 发现，手工恢复原缩进（`cargo fmt` 全仓会波及既有未格式化代码——HEAD 本身非 fmt-clean，禁用全局 fmt，符合 Surgical Changes）。
+- 测试自身缺陷修复（诚实自纠，核实通过）：声明矩阵 (2) 用例类型先行失配（改 STRING 子列引用 STRING 非键列）；复合用例隐式首列键撞行（换 (2,1)）；TEXT 键与三处 needle 用约束名替换；父删矩阵消费者隔离（c/d/d2 同父行序裁决）；三级链夹具中列引用（g2.pid 非键——改各级引用父表显式 PK）；循环夹具先插后改序；S15 用例 vp 行入事务；CLI 级联计数断言（删 1 父后恰余 1 子行）。
+
+**遗留 Minor（不修复，留档）**：
+- M1：无键引用行（隐式首列非 INT 主键或 NULL PK 值的子表行）在 CASCADE/SET NULL 处置面 Internal 点名整语句回滚（零副作用；RESTRICT 计数面正确覆盖它们）。根因是引擎既有「无键行不入索引、不可被 DML 寻址」语义（全表 DELETE/UPDATE 本就不达无键行），FK 处置不引入第二套寻址机制。建议并入 Iteration 004 收口评估或由 experience-recorder 登记_issue 候选（见 Experience Candidates）。
+- M2：FK 门父存在性核验的不可读候选按「存在」放行（`unique_duplicate_exists` 同款宽容方向——悬空条目是取消/回收窗口态）；与既有写路径纪律同面，记录在案。
+- M3：FK 拒绝面错误文案措辞（能力名/族名细节）为 Act 裁量，已在用例中锁定；Plan Review 如有措辞修订属非阻塞。
+
+**计划范围内 Critical/Important 未解决问题**：无。
+
 ### 验证
+
+全部串行（`--test-threads=1`），本会话真实运行：
+
+- `cargo test --test foreign_key_test -- --test-threads=1` → **7 passed; 0 failed**（含 CLI 真二进制端到端）。
+- 批 A：`cargo test --test constraint_enforcement_test --test full_table_dml_test --test dml_tombstone_abandon_window_test -- --test-threads=1` → 28+3+12 全 0 failed。
+- 批 B：`cargo test --test upsert_test --test update_index_maintenance_test --test update_expression_test --test insert_select_test --test insert_column_list_test --test subset_insert_test -- --test-threads=1` → 7+12+6+17+11+36 全 0 failed。
+- 批 C：`cargo test --test caller_operation_test --test caller_operation_tx_test -- --test-threads=1` → 15+7 全 0 failed。
+- 批 D：`cargo test --test ddl_crash_recovery_test --test recovery_test --test recovery_e2e_test --test recovery_replay_convergence_test -- --test-threads=1` → 6+6+3+3 全 0 failed。
+- 批 E：`cargo test --test cli_test --test schema_persistence_test -- --test-threads=1` → 162 passed（2 ignored）+ 10 passed，全 0 failed。
+- lib：`cargo test --lib -- --test-threads=1` → **612 passed; 1 ignored; 0 failed**。
+- 受影响面追加（计划批外表，随时验证档）：`alter_table_test` 22、`ddl_layout_publication_test` 18、`drop_persistence_test` 5、`drop_table_free_test` 4、`catalog_durability_test` 11、`catalog_bounded_read_test` 6、`planner_test` 122（3 用例按翻转面同步后全绿）、`non_int_unique_constraint_test` 13、`alter_constraint_evolution_test` 6——全 0 failed。
+- 已知唯一失败：`non_int_primary_key_test::create_table_all_keyable_types_accepted` —— **HEAD（4f9ca00）上同样失败**（git stash 实测复核），属 Iter000 交付 ADD CONSTRAINT CHECK 放开后遗留的陈旧断言（该文件不在 Iter000 回归批内），与本 Cycle 无因果。作为 Issue 候选报告（见下），未在本 Cycle 修复（范围外）。
+- change 结构自检：T4–T7 实际完成与本 Response 一致；design 决议（D4 编码/D5 矩阵/D6 无索引单趟扫描/D7 两段+波次/D8 存在性变体/D9 改键判定/D12 渲染省略默认/D13 映射单点）与实现逐条对齐（偏差 2/6/7 为非实质形态差异，理由在案）；Iteration 001 Cycle 000 文件齐全，`Review Result` 保持 pending。
 
 ### Persisted Evidence
 
+（Persisted Evidence：none——默认省略；验证结论以本 Response 命令与结果承载，全部可低成本重跑。）
+
 ### Experience Candidates
 
+- **Issue 候选（change 范围外的既有缺陷）**：`tests/non_int_primary_key_test.rs::create_table_all_keyable_types_accepted` 内的 `ALTER TABLE k_int ADD CONSTRAINT ck CHECK (v > 0)` 断言期望「ALTER TABLE ADD CONSTRAINT」拒绝，但 Iteration 000（commit 254a4e6）已交付 `ADD CONSTRAINT … CHECK` 放开——该断言在 HEAD 4f9ca00 上即失败（本 Cycle 通过 `git stash` 实测复核，证据在本 Response「验证」节与自检节），且该文件不在 Iter000 的回归批次内故未被当时发现。建议 experience-recorder 按 Issue 登记，修复并入后继 Iteration（如 Iter002 T8 同区自然修订或 Iter004 收口）。
+- Runbook 候选：None（本 Cycle 未产生新的可重复高风险操作路径；崩溃夹具/串行纪律均沿用既有 Runbook 面）。
+
 ### 未解决问题
+
+- M1 无键引用行处置面（见自检——Internal 点名回滚，RESTRICT 面完整）；由 Plan Review 裁定并入后继 Iteration 或登记 Issue。
+- 上述 Issue 候选（陈旧断言）待 user 指令处置（本 Act 不登记）。
 
 ## Plan Review
 

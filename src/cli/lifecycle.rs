@@ -7,7 +7,9 @@ use super::render::{render, QueryPayload};
 use super::resolve;
 use super::{emit_stderr, emit_stdout, kind, sigint_future, sigterm_future, ExitStatus, FormatArg};
 use crate::database::{BackupSummary, Database};
-use crate::dump_restore::{column_type_sql, create_table_sql, quote_ident, sql_literal};
+use crate::dump_restore::{
+    column_type_sql, create_table_sql, fk_parent_column_names, quote_ident, sql_literal,
+};
 use crate::executor::Value;
 use crate::parser::PlanError;
 use crate::pipeline::{execute_stage, infer_ctas_column_types, parse_stage, plan_stage};
@@ -580,6 +582,14 @@ pub(super) async fn schema(db: &str, key: Option<&str>, lock_wait: Option<Durati
                     Err(e) => return ExitStatus::General(format!("failed to scan catalog: {}", e)),
                 };
                 // MS21 Iter005 (T5-a/D12)：视图行不进 schema 输出（D15）。
+                // MS65 Iter001（T7/D12）：FK 渲染父列名解析表——导出一次构建。
+                let parent_columns =
+                    match fk_parent_column_names(catalog, &tables).await {
+                        Ok(map) => map,
+                        Err(e) => {
+                            return ExitStatus::General(format!("failed to scan catalog: {}", e))
+                        }
+                    };
                 for table in tables.into_iter().filter(|t| t.kind == CatalogKind::Table) {
                     let mut columns = match catalog.scan_columns(&table.table_name).await {
                         Ok(columns) => columns,
@@ -588,7 +598,7 @@ pub(super) async fn schema(db: &str, key: Option<&str>, lock_wait: Option<Durati
                         }
                     };
                     columns.sort_by_key(|col| col.column_index);
-                    let ddl = create_table_sql(&table, &columns);
+                    let ddl = create_table_sql(&table, &columns, &parent_columns);
                     if let Err(e) = emit_stdout(&ddl) {
                         return ExitStatus::General(e);
                     }
@@ -1536,6 +1546,7 @@ mod tests {
             // MS63：无约束表夹具。MS66：无扩展唯一登记。
             checks: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
         }
     }
 
@@ -1565,7 +1576,7 @@ mod tests {
             column(1, "name", ColumnType::String(255), true, false),
         ];
 
-        let ddl = create_table_sql(&t, &columns);
+        let ddl = create_table_sql(&t, &columns, &std::collections::HashMap::new());
         assert!(
             ddl.contains("CREATE TABLE \"users\""),
             "table ident must be quoted: {ddl}"
@@ -1592,7 +1603,7 @@ mod tests {
         let t = table("we\"ird", "pk");
         let columns = vec![column(0, "pk", ColumnType::Int, true, true)];
 
-        let ddl = create_table_sql(&t, &columns);
+        let ddl = create_table_sql(&t, &columns, &std::collections::HashMap::new());
         assert_eq!(
             ddl,
             "CREATE TABLE \"we\"\"ird\" (\"pk\" INTEGER PRIMARY KEY NOT NULL UNIQUE);"
@@ -1622,6 +1633,7 @@ mod tests {
                 with_date_default,
                 with_ts_default,
             ],
+            &std::collections::HashMap::new(),
         );
         assert!(
             ddl.contains("\"name\" TEXT DEFAULT 'anon'"),

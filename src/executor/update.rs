@@ -66,6 +66,13 @@ pub struct UpdateExecutor {
     /// MS63（D7）：目标表 CHECK 约束编译产物。空清单（无 CHECK 表/直呼
     /// 构造）求值门零开销直通，行为不变。
     checks: Vec<CompiledCheck>,
+    /// MS65 Iter001（D8）：FK 门——子表每条 `TableMeta.foreign_keys` 声明
+    /// 对齐一条父表 meta 快照（pipeline 计划臂构造期解析；直呼构造缺省空
+    /// 清单）。仅 FK 列被赋值时对赋值后行门。
+    fk_gate: super::foreign_key::ForeignKeyGate,
+    /// MS65 Iter001（T6）：语句级资源注入（pipeline 计划臂；直呼构造缺省
+    /// `None`——无 FK 消费者枚举面，行为不变）。
+    table_manager: Option<Arc<crate::storage::data::TableManager>>,
 }
 
 impl UpdateExecutor {
@@ -96,6 +103,8 @@ impl UpdateExecutor {
             executed: false,
             wal_buffer,
             checks: Vec::new(),
+            fk_gate: super::foreign_key::ForeignKeyGate::default(),
+            table_manager: None,
         }
     }
 
@@ -110,6 +119,22 @@ impl UpdateExecutor {
     /// 既有构造点缺省空清单，行为不变）。
     pub fn with_checks(mut self, checks: Vec<CompiledCheck>) -> Self {
         self.checks = checks;
+        self
+    }
+
+    /// MS65 Iter001（D8）：装配 FK 门父表 meta 快照清单（与
+    /// `TableMeta.foreign_keys` 声明序对齐；pipeline 计划臂构造期解析注入，
+    /// 直呼构造缺省空清单——FK 表直呼写入在该门点名 Internal，不静默放行）。
+    pub fn with_foreign_key_parents(mut self, parents: Vec<Arc<TableMeta>>) -> Self {
+        self.fk_gate = super::foreign_key::ForeignKeyGate::new(parents);
+        self
+    }
+
+    /// MS65 Iter001（T6）：装配语句级 `TableManager`（pipeline 计划臂注入；
+    /// FK 消费者反查与处置段的子表执行器装配都经它）。直呼构造缺省
+    /// `None`——无 FK 消费者枚举面（有消费者的表只经 pipeline 路径更新）。
+    pub fn with_table_manager(mut self, table_manager: Arc<crate::storage::data::TableManager>) -> Self {
+        self.table_manager = Some(table_manager);
         self
     }
 }
@@ -130,19 +155,46 @@ impl Executor for UpdateExecutor {
         // 键的第二个条目按键重查会重复定位首候选行，同行重复处理、他行漏处
         // 理），行数汇总为 affected_rows。语句中途失败沿 DML 根事务包裹整体
         // 回滚。
+        //
+        // MS65 Iter001（T6，design D7/D9）：FK 消费者在场（`table_manager`
+        // 注入且反查非空）→ 两段纪律——检查段（被引用列被赋值且值变化的
+        // 行：旧值集合物化 + `check_parent_mutation`，RESTRICT/NO ACTION 引
+        // 用行集合非空 → 23503 点名零副作用）先于本语句任何写；既有更新
+        // 路径照常执行；处置段（CASCADE 同步改子值 / SET NULL，
+        // `dispose_parent_mutation`）在父行改键写**之后**推进——子行更新走
+        // D8 门，新值须在父索引可见后方可过闸。无消费者逐字节既有路径。
+        let consumers = match &self.table_manager {
+            Some(tm) => tm.referencing_foreign_keys(&self.table_meta.name).await,
+            None => Vec::new(),
+        };
+        let has_consumers = !consumers.is_empty();
         match self.key.take() {
             Some(key) => {
                 let probe = self.pk_probe.take();
-                let affected = self.update_row(&key, probe.as_ref()).await?;
-                Ok(Some(ExecResult::AffectedRows(affected)))
+                if has_consumers {
+                    let affected = self
+                        .update_row_with_reference_check(&key, probe.as_ref(), &consumers)
+                        .await?;
+                    Ok(Some(ExecResult::AffectedRows(affected)))
+                } else {
+                    let affected = self.update_row(&key, probe.as_ref()).await?;
+                    Ok(Some(ExecResult::AffectedRows(affected)))
+                }
             }
             None => {
                 let entries = self.table_meta.index_manager.scan_all().await?;
-                let mut affected = 0u64;
-                for (key, rid) in entries {
-                    affected += self.update_row_at(&key, rid, true).await?;
+                if has_consumers {
+                    let affected = self
+                        .update_all_with_reference_check(entries, &consumers)
+                        .await?;
+                    Ok(Some(ExecResult::AffectedRows(affected)))
+                } else {
+                    let mut affected = 0u64;
+                    for (key, rid) in entries {
+                        affected += self.update_row_at(&key, rid, true).await?;
+                    }
+                    Ok(Some(ExecResult::AffectedRows(affected)))
                 }
-                Ok(Some(ExecResult::AffectedRows(affected)))
             }
         }
     }
@@ -154,7 +206,18 @@ impl UpdateExecutor {
     /// （既有定位未命中错误面）；探测值缺席——既有 `search` 首候选定位逐字节
     /// （直呼构造行为不变）。
     async fn update_row(&mut self, key: &[u8], probe: Option<&Value>) -> Result<u64> {
-        let old_row_id = match probe {
+        let old_row_id = self.locate_update_row(key, probe).await?;
+        // 定位核验在位时条目维护按核验后的行身份执行（`delete_exact` 精确
+        // 删本行条目，歧义 `update`/`delete` 原语在共享派生键下可能作用他行）。
+        self.update_row_at(key, old_row_id, probe.is_some()).await
+    }
+
+    /// 单行定位（MS66 T15，自 `update_row` 提取共享）：探测值在位——
+    /// `search_all` 全候选 + 回表按键位值核验（`pk_value_matches`），只接受
+    /// 值匹配行；探测值缺席——既有 `search` 首候选定位；未命中维持既有
+    /// `KeyNotFound` 错误面。
+    async fn locate_update_row(&self, key: &[u8], probe: Option<&Value>) -> Result<RowId> {
+        match probe {
             Some(probe) => {
                 let mut located = None;
                 for row_id in self.table_meta.index_manager.search_all(key).await? {
@@ -176,16 +239,160 @@ impl UpdateExecutor {
                         break;
                     }
                 }
-                located.ok_or(StorageError::KeyNotFound)?
+                located.ok_or(StorageError::KeyNotFound)
             }
             None => match self.table_meta.index_manager.search(key).await? {
-                Some(id) => id,
-                None => return Err(StorageError::KeyNotFound),
+                Some(id) => Ok(id),
+                None => Err(StorageError::KeyNotFound),
             },
-        };
-        // 定位核验在位时条目维护按核验后的行身份执行（`delete_exact` 精确
-        // 删本行条目，歧义 `update`/`delete` 原语在共享派生键下可能作用他行）。
-        self.update_row_at(key, old_row_id, probe.is_some()).await
+        }
+    }
+
+    /// FK 检查段的赋值预演（只读，T6 检查段输入）：对旧行快照解析全部赋值
+    /// （Literal/表达式对同一旧行求值——S14 语义）并施加既有 coerce 面（日期
+    /// 族强制解析、DECIMAL/BLOB coerce、FLOAT 列 Int 升格）与 per-assignment
+    /// NOT NULL 门。写路径权威实现仍在 `update_row_at_impl` Step 3/4（PK
+    /// 键位门与碰撞预检需索引访问，检查段不复制门序，只做取值预演）。
+    fn preview_assigned_row(&self, old_values: &[Value]) -> Result<Vec<Value>> {
+        let mut values = old_values.to_vec();
+        for assignment in &self.assignments {
+            let col_idx = self
+                .table_meta
+                .columns
+                .iter()
+                .position(|(name, _)| name == &assignment.column)
+                .ok_or_else(|| StorageError::ColumnNotFound(assignment.column.clone()))?;
+            let raw = match &assignment.value {
+                UpdateValue::Literal(v) => v.clone(),
+                UpdateValue::Expression(e) => e.evaluate(old_values).map_err(|err| {
+                    StorageError::ExecutionError(format!("Expression evaluation error: {err}"))
+                })?,
+            };
+            if matches!(raw, Value::Null) && self.table_meta.not_null[col_idx] {
+                return Err(StorageError::NullConstraintViolation {
+                    column: self.table_meta.columns[col_idx].0.clone(),
+                });
+            }
+            let mut value = crate::executor::datetime::coerce_datetime_write(
+                &raw,
+                &self.table_meta.columns[col_idx].1,
+            )?;
+            value = super::value::coerce_decimal_blob_write(
+                &value,
+                &self.table_meta.columns[col_idx].1,
+                &self.table_meta.columns[col_idx].0,
+            )?;
+            if matches!(self.table_meta.columns[col_idx].1, ColumnType::Float) {
+                if let Value::Int(n) = value {
+                    value = Value::Float(n as f64);
+                }
+            }
+            values[col_idx] = value;
+        }
+        Ok(values)
+    }
+
+    /// 单行形态 + FK 消费者在场（T6）：定位 → 读行值 → 赋值预演 → 检查段
+    /// （RESTRICT 拒绝零副作用）→ 既有 `update_row_at` 写路径 → 处置段
+    ///（父行改键写之后：CASCADE 子值同步 / SET NULL）。
+    async fn update_row_with_reference_check(
+        &mut self,
+        key: &[u8],
+        probe: Option<&Value>,
+        consumers: &[(Arc<crate::storage::data::TableMeta>, crate::storage::data::ForeignKeyMeta)],
+    ) -> Result<u64> {
+        let row_id = self.locate_update_row(key, probe).await?;
+        let old_values = super::insert::read_visible_row_values(
+            &self.buffer_pool,
+            row_id,
+            &self.schema,
+            &self.table_meta.defaults,
+        )
+        .await?
+        .ok_or(StorageError::KeyNotFound)?;
+        let new_values = self.preview_assigned_row(&old_values)?;
+        let references = super::foreign_key::check_parent_mutation(
+            &self.table_meta,
+            consumers,
+            super::foreign_key::ParentMutationKind::UpdateKey,
+            &self.buffer_pool,
+            &self.tx_manager,
+            std::slice::from_ref(&old_values),
+            Some(std::slice::from_ref(&new_values)),
+        )
+        .await?;
+        let affected = self.update_row_at(key, row_id, probe.is_some()).await?;
+        let mut processed = std::collections::HashSet::new();
+        if let Some(tm) = self.table_manager.as_ref() {
+            super::foreign_key::dispose_parent_mutation(
+                tm,
+                &self.buffer_pool,
+                &self.tx_manager,
+                self.wal_buffer.as_ref(),
+                self.tx_id,
+                super::foreign_key::ParentMutationKind::UpdateKey,
+                references,
+                &mut processed,
+            )
+            .await?;
+        }
+        Ok(affected)
+    }
+
+    /// 全表形态 + FK 消费者在场（T6）：全部条目先读值 + 赋值预演（检查段
+    /// 先于本语句任何写——被引用列值变化的行进入受影响集合），既有更新
+    /// 循环照常，处置段在全部父行写之后推进。
+    async fn update_all_with_reference_check(
+        &mut self,
+        entries: Vec<(Vec<u8>, RowId)>,
+        consumers: &[(Arc<crate::storage::data::TableMeta>, crate::storage::data::ForeignKeyMeta)],
+    ) -> Result<u64> {
+        let mut affected_rows: Vec<Vec<Value>> = Vec::new();
+        let mut replacement_rows: Vec<Vec<Value>> = Vec::new();
+        for (_key, rid) in &entries {
+            let Some(old_values) = super::insert::read_visible_row_values(
+                &self.buffer_pool,
+                *rid,
+                &self.schema,
+                &self.table_meta.defaults,
+            )
+            .await?
+            else {
+                continue; // 墓碑 / 不可读槽——非受影响行
+            };
+            let new_values = self.preview_assigned_row(&old_values)?;
+            affected_rows.push(old_values);
+            replacement_rows.push(new_values);
+        }
+        let references = super::foreign_key::check_parent_mutation(
+            &self.table_meta,
+            consumers,
+            super::foreign_key::ParentMutationKind::UpdateKey,
+            &self.buffer_pool,
+            &self.tx_manager,
+            &affected_rows,
+            Some(&replacement_rows),
+        )
+        .await?;
+        let mut affected = 0u64;
+        for (key, rid) in entries {
+            affected += self.update_row_at(&key, rid, true).await?;
+        }
+        let mut processed = std::collections::HashSet::new();
+        if let Some(tm) = self.table_manager.as_ref() {
+            super::foreign_key::dispose_parent_mutation(
+                tm,
+                &self.buffer_pool,
+                &self.tx_manager,
+                self.wal_buffer.as_ref(),
+                self.tx_id,
+                super::foreign_key::ParentMutationKind::UpdateKey,
+                references,
+                &mut processed,
+            )
+            .await?;
+        }
+        Ok(affected)
     }
 
     /// MS66（T15）：PK 条目维护单点——`exact`（定位核验在位 / 全表枚举自身
@@ -196,28 +403,34 @@ impl UpdateExecutor {
     /// 不变）。
     async fn reindex_pk_entry(
         &self,
-        key: &[u8],
+        // MS65 Iter001（T6）：旧键泛化 Option——无键行（FK 处置通道按 rid
+        // 更新）无旧条目可删/可换指，只做新键插入；键控行逐字节既有行为。
+        key: Option<&[u8]>,
         old_row_id: RowId,
         new_key: &[u8],
         new_row_id: RowId,
         exact: bool,
     ) -> Result<()> {
         if exact {
-            self.table_meta
-                .index_manager
-                .delete_exact_rebalancing(key, old_row_id)
-                .await?;
+            if let Some(key) = key {
+                self.table_meta
+                    .index_manager
+                    .delete_exact_rebalancing(key, old_row_id)
+                    .await?;
+            }
             self.table_meta
                 .index_manager
                 .insert(new_key, new_row_id)
                 .await?;
-        } else if new_key == key {
+        } else if key.is_some_and(|key| new_key == key) {
             self.table_meta
                 .index_manager
-                .update(key, new_row_id)
+                .update(new_key, new_row_id)
                 .await?;
         } else {
-            self.table_meta.index_manager.delete(key).await?;
+            if let Some(key) = key {
+                self.table_meta.index_manager.delete(key).await?;
+            }
             self.table_meta
                 .index_manager
                 .insert(new_key, new_row_id)
@@ -231,7 +444,37 @@ impl UpdateExecutor {
     /// 1 行。MS66（T15）：`exact` 为真时 PK 条目维护按本行 rid 精确执行——
     /// 全表形态按枚举条目自身 rid 处理，每行恰一次；诚实输入（键值一一对应）
     /// 下精确维护与歧义原语的终态条目一致，受影响行数与错误面不变。
+    /// MS65 Iter001（T6）：FK 处置通道的单行更新入口——按 rid 直接定位
+    ///（引用行由语句快照扫描发现），PK 键由行值派生（无键行走无键维护
+    /// 分支）。既有定位/门序/索引维护全走 `update_row_at_impl` 既有路径。
+    pub(crate) async fn update_row_at_by_rid(&mut self, row_id: RowId) -> Result<u64> {
+        let (_version_header, old_tuple_bytes) =
+            read_tuple_from_data_page(&self.buffer_pool, row_id, |vh, bytes| {
+                Ok((vh, bytes.to_vec()))
+            })
+            .await?;
+        self.table_meta.narrowing.ensure_readable()?;
+        let values = deserialize_row(&old_tuple_bytes, &self.schema, &self.table_meta.defaults)?;
+        let old_key = super::insert::derive_pk_key_legacy(
+            &self.table_meta,
+            &values[self.table_meta.pk_index],
+        );
+        let old_key_bytes = old_key.as_ref().map(|key| key.as_bytes());
+        self.update_row_at_impl(old_key_bytes, row_id, true).await
+    }
+
     async fn update_row_at(&mut self, key: &[u8], old_row_id: RowId, exact: bool) -> Result<u64> {
+        self.update_row_at_impl(Some(key), old_row_id, exact).await
+    }
+
+    async fn update_row_at_impl(
+        &mut self,
+        // MS65 Iter001（T6）：定位键泛化 Option——FK 处置通道按 rid 进入
+        //（无键行无定位键）；键控行 Some 逐字节既有行为。
+        key: Option<&[u8]>,
+        old_row_id: RowId,
+        exact: bool,
+    ) -> Result<u64> {
 
         // Step 2 (T9 前移): Read old tuple from data page (M20 closure form,
         // .to_vec() for WAL ownership)。表达式右值对旧行快照求值的输入——
@@ -336,7 +579,10 @@ impl UpdateExecutor {
                     raw.to_key()
                 };
                 if let Some(new_key) = new_key {
-                    if new_key.as_bytes() != key
+                    // 旧键缺席（FK 处置通道的无键行）无「同键」形态——任何
+                    // 新键都做碰撞预检。
+                    let same_key = key.is_some_and(|key| new_key.as_bytes() == key);
+                    if !same_key
                         && super::insert::pk_duplicate_exists(
                             &self.table_meta,
                             &self.buffer_pool,
@@ -463,6 +709,18 @@ impl UpdateExecutor {
             &self.table_meta.columns,
         )?;
 
+        // MS65 Iter001（D8）：FK 门——仅 FK 列被赋值时对赋值后行门（未赋值
+        // 行保持原值不重查）。CHECK 门之后、serialize 之前，违反零副作用
+        // 拒绝（原行保持、全表形态含语句内先行已写行一并回滚）。
+        if self
+            .fk_gate
+            .touches_columns(&self.table_meta, &assigned_cols)
+        {
+            self.fk_gate
+                .gate_row(&self.table_meta, &self.buffer_pool, &values)
+                .await?;
+        }
+
         // Step 4: Serialize new tuple
         let size = compute_tuple_size(&values, &self.schema);
         let mut buf = vec![0u8; size];
@@ -523,14 +781,17 @@ impl UpdateExecutor {
             // 条目随行指向新版本。MS66（T15）：定位核验在位（exact）——按
             // 本行 rid 精确维护（`delete_exact` + `insert`，共享派生键下他行
             // 条目不受扰）；直呼构造旧形态（`update` 快路径）逐字节保持。
-            if exact {
-                self.reindex_pk_entry(key, old_row_id, key, new_row_id, true)
-                    .await?;
-            } else {
-                self.table_meta
-                    .index_manager
-                    .update(key, new_row_id)
-                    .await?;
+            // MS65 Iter001（T6）：无键行（旧键缺席）无条目可换指——跳过。
+            if let Some(key) = key {
+                if exact {
+                    self.reindex_pk_entry(Some(key), old_row_id, key, new_row_id, true)
+                        .await?;
+                } else {
+                    self.table_meta
+                        .index_manager
+                        .update(key, new_row_id)
+                        .await?;
+                }
             }
         } else {
             // MS66（D1）：新键按统一派生入口派生（INT 主键字节不变，非 INT
@@ -543,16 +804,19 @@ impl UpdateExecutor {
                 // 键位置 NULL：删旧条目（无键版本不入索引，恢复重建两态一致
                 // ——I037，unchanged）。
                 None => {
-                    if exact {
-                        // MS66 rework（D12）：PK 通道走重平衡变体，欠载叶恢复
-                        // 既有合并释放（T14-R3 第五调用点补齐）。
-                        self.table_meta
-                            .index_manager
-                            .delete_exact_rebalancing(key, old_row_id)
-                            .await?;
-                    } else {
-                        self.table_meta.index_manager.delete(key).await?;
+                    if let Some(key) = key {
+                        if exact {
+                            // MS66 rework（D12）：PK 通道走重平衡变体，欠载叶恢复
+                            // 既有合并释放（T14-R3 第五调用点补齐）。
+                            self.table_meta
+                                .index_manager
+                                .delete_exact_rebalancing(key, old_row_id)
+                                .await?;
+                        } else {
+                            self.table_meta.index_manager.delete(key).await?;
+                        }
                     }
+                    // 无键行（旧键缺席）：无条目可删（键位置 NULL 后仍无键）。
                 }
                 Some(k) => {
                     // 同键换指 / rekey：exact 走精确维护；旧形态按既有歧义

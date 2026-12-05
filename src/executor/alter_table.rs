@@ -222,6 +222,48 @@ impl Executor for AlterTableExecutor {
                 column_name,
                 surviving_checks,
             } => {
+                // MS65 Iter001（T7）：FK 键列执行臂防御复检——计划臂已经
+                // builder 通道拒绝；直呼/漂移防御在此（窄化事务开启之前，
+                // 零副作用）。子列面查本表 FK 声明，父列面查消费 FK 反查；
+                // 错误面走 `DependentObjectsExist` 2BP01（D13）。
+                {
+                    let meta = self
+                        .database
+                        .table_manager
+                        .get_table(&node.table_name)
+                        .await?;
+                    let col_index = meta
+                        .columns
+                        .iter()
+                        .position(|(name, _)| name == column_name);
+                    if let Some(idx) = col_index {
+                        if let Some(fk) = meta
+                            .foreign_keys
+                            .iter()
+                            .find(|fk| fk.columns.contains(&idx))
+                        {
+                            return Err(crate::storage::StorageError::DependentObjectsExist {
+                                object: format!("{}.{}", meta.name, column_name),
+                                dependents: fk.name.clone(),
+                            });
+                        }
+                        let consumers = self
+                            .database
+                            .table_manager
+                            .referencing_foreign_keys(&meta.name)
+                            .await;
+                        if let Some((child, _fk)) = consumers
+                            .iter()
+                            .find(|(_, fk)| fk.parent_columns.contains(&idx))
+                        {
+                            return Err(crate::storage::StorageError::DependentObjectsExist {
+                                object: format!("{}.{}", meta.name, column_name),
+                                dependents: child.name.clone(),
+                            });
+                        }
+                    }
+                }
+
                 // 隐式事务（D10）：重写 DELETE/INSERT 全在一个事务内提交，
                 // 崩溃恢复全有或全无。
                 //
