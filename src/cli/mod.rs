@@ -1501,7 +1501,9 @@ fn sql_failure_status(
 }
 
 /// 逐条执行的失败文案（`sql_failure_status` 与 ATTACH 的锁/密钥失败类共用同一
-/// 构造点——退出码语义不同，消息形状逐字节一致）。
+/// 构造点——退出码语义不同，消息形状逐字节一致）。MS66 Iteration 004
+/// （T17/D11）：构造下沉核心模块（restore 重放循环消费同一函数），此处转调，
+/// 行为不变。
 fn sql_failure_message(
     k: usize,
     n: usize,
@@ -1509,21 +1511,7 @@ fn sql_failure_message(
     statement_text: &str,
     in_transaction: bool,
 ) -> String {
-    let mut display = statement_text.to_string();
-    if display.chars().count() > 200 {
-        display = format!("{}...", display.chars().take(200).collect::<String>());
-    }
-    let mut message = format!("statement {k} of {n} failed: {error}; statement: {display}");
-    if k > 1 {
-        if in_transaction {
-            message.push_str(
-                "; previous statement(s) were not committed (rolled back with the transaction)",
-            );
-        } else {
-            message.push_str("; previous statement(s) were committed");
-        }
-    }
-    message
+    crate::dump_restore::sql_failure_message(k, n, error, statement_text, in_transaction)
 }
 
 /// TTY 默认 table，非 TTY 默认 json；显式 `--format` 覆盖。

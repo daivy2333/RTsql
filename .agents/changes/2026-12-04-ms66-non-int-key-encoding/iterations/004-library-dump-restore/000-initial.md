@@ -124,7 +124,54 @@ Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle �
 
 ## Act Response
 
-- Status: pending
+- Status: reported
+
+### 实际改动
+
+**T16（R11/R13 导出面）**
+
+- 新建 `src/dump_restore.rs`（不受 feature 门控，不依赖 clap/csv/ExitStatus/emit_*）：`pub struct DumpOutput { sql, warnings }`；`pub(crate) enum DumpFragment { Warning, Sql }` 片段流（告警先于所属表的 SQL 片段，流内顺序由片段序保持）；`dump_fragments`（导出编排自 `cli::lifecycle::dump` 原样迁移：catalog 表序、视图行不进、链预检不阻断——两形态告警文本逐字节同 CLI、`failed to scan catalog` / `failed to inspect table` 错误面逐字节）；`dump_sql_output`（库面拼装：SQL 片段各补行尾 `\n` 与 `emit_stdout` 一致、告警收进 `warnings`；空库 → 空 `sql` 零告警）；渲染 helper 原样迁移 `create_table_sql` / `render_table_body` / `quote_ident` / `column_type_sql` / `blob_sql_literal` / `sql_literal` / `typed_datetime_literal`；`select_all_rows` 迁移并把错误通道从 `ExitStatus` 换为 `SqlError`（四臂文案逐字节不变，sqlstate None——现状 dump 错误无分类）。
+- `src/database.rs`：`Database::dump_sql` 委托方法（`SqlError` 仅作错误通道，A6）。
+- `src/lib.rs`：`pub mod dump_restore;` + `pub use dump_restore::DumpOutput;`（crate 根可命名）。
+- `src/cli/lifecycle.rs`：`dump` 改转调核心片段流（告警逐条 `emit_stderr`、SQL 片段逐条 `emit_stdout`、错误映射 `General(e.message)` exit 1）；`schema` 保持自身循环、`create_table_sql` 转核心路径；本地渲染 helper 副本删除；余留消费点（import_csv 的 `quote_ident`/`column_type_sql`/`sql_literal`、stats/profile 的 `column_type_sql`、本文件单元测试）经 `use crate::dump_restore::{...}` 转引；顶部未再使用的 `CatalogColumnRow`/`CatalogRow` 导入清理（测试模块自有导入不变）。
+- `src/cli/session.rs`：`.schema` 改引 `crate::dump_restore::create_table_sql`（消费点零逻辑改动）。
+
+**T17（R12/R13 导入面）**
+
+- `src/dump_restore.rs`：`pub(crate) enum RestoreFailure { NonEmpty, Scan, Parse, Statement }` 分类形态（crate 内实现细节，不进库 API）+ `into_sql_error`（A9 摊平：NonEmpty/Scan/Parse 无分类，Statement 如实转发 sqlstate）；`ensure_restore_empty`（基表任一行即非空、视图不计；message path 取 `db.path()`，与 CLI resolved path 同一构造）；`restore_replay`（整段 `parse_stage` 失败零执行 → 逐条 `plan_stage`（失败 sqlstate None）+ `execute_stage` auto-commit（失败转发 `SqlError.sqlstate`）→ 首败即停；不渲染、结果静默忽略——自 `cli::lifecycle::restore` 原样迁移）；`sql_failure_message` 自 `cli::mod.rs` 原样迁移（≤200 字符截断、k>1 前缀注记两分支逐字节）。
+- `src/database.rs`：`Database::restore_sql` 委托方法（A9 错误面：空库前置 → 重放，两段共用分类形态）。
+- `src/cli/lifecycle.rs`：`restore` 改转调——空库检查（核心）先于 `read_restore_input` 的顺序保持、`read_restore_input` 留在 CLI；新增 `restore_exit_status` 分类映射（NonEmpty/Scan → `General` exit 1，Parse/Statement → `Sql(_, None)` exit 3，CLI 不渲染 SQLSTATE 同现状）。
+- `src/cli/mod.rs`：`sql_failure_message` 改转调核心（主漏斗 `sql_failure_status` 与 Locked/InvalidKey 分支消费点签名与行为不变）。
+
+**测试**
+
+- 新建 `tests/library_dump_restore_test.rs`（7 用例；纯库面 5 例不加 feature 门，CLI 对照 2 例 `#[cfg(feature = "cli")]`）：`library_dump_restore_roundtrip_keeps_non_int_keys`（T16/R11 首测：TEXT 主键 + 列级 TEXT UNIQUE + 组合 UNIQUE + CHECK + 数值/日期族 DEFAULT + BLOB 的库导出 → 库导入 → close 重开——重复主键/唯一值/组合对拒绝、等值命中、DEFAULT 字面量与类型化日期等值命中、CHECK 继续强制、BLOB 保真、`check_integrity` 无 error 级 finding）、`library_dump_matches_cli_dump_byte_for_byte`（R13/S18：同一库文件真二进制 `rtsql dump` stdout 与 `dump_sql().sql` 逐字节相等、库入口零告警；空库两侧空文本）、`library_dump_broken_chain_warning_matches_cli_stderr`（S23：`break_chain_at_head` 夹具后库面 `warnings` 与 CLI stderr 同文本、点名 catalog 尾页与链终止页、`sql` 纯 SQL、可达行数两通道一致、CLI exit 0）、`library_restore_rejects_nonempty_target`（T17/R12/S20 首测：非空目标 message 与 CLI 同一构造、sqlstate None、目标无变化；建表→建视图→删基表构造 view-only 库视为空可导入）、`library_restore_parse_failure_executes_nothing`（S21：第二条语法错误 → 单层 `Parse error:` 前缀、sqlstate None、零执行）、`library_restore_statement_failure_stops_and_keeps_prefix`（S22：三条语句第二条主键重复 → `"statement 2 of 3 failed"` + 前缀已提交注记 + 语句文本引用、DuplicateKey 无分类如实 None、重开表存在且第三条未执行；CHECK 违反臂转发既有 23514 分类）、`library_restore_readonly_handle_fails_at_first_write`（S19：只读句柄 `statement 1 of 2 failed` 定位首条写语句、库无变化）。
+
+### 与计划的偏差
+
+1. **片段流采用「收集后返回」（`Vec<DumpFragment>`）**，而非两闭包：Implementation Guidance 明示「两个闭包、单一 enum 分派或收集后返回」形态非实质、由 act 决定，判据（stderr 告警先于该表 stdout 片段、两侧文本逐字节一致）满足。已知副作用：CLI dump 失败路径（`failed to dump table {t}` 等）不再保留此前表的已写 stdout 片段（迁移前为流内边导边写）——成功路径与告警路径的 stdout/stderr 逐字节不变，退出码与文案不变；无既有测试锁定失败路径的部分 stdout（`grep "failed to dump table" tests/` 零命中）。Stop when 未触发：渲染词表、catalog 读 API、链告警文本均未改动。
+2. **T16/T17 的 RED 为同一次观察**：两任务首测共享同一测试文件，Rust 测试二进制整文件编译——首次运行 11 处编译错误（`dump_sql` ×5、`restore_sql` ×6，`no method found for struct Database`）即两任务 prescribed RED（Plan Context T16 明示「RED = 新 API 编译失败」）；实现分两波落盘（T16 导出面 → T17 导入面）后，按用例名前缀与全文件运行观察 GREEN。
+3. **两处新用例期望修正**（新用例自身对既有引擎行为的误设，非既有期望翻转）：blob 查询面 `value_to_json` 渲染裸 hex（`"00"`，`X''` 包裹只在 dump 的 `blob_sql_literal` 面）；只读会话 `wal_buffer` 为 `None`（不可 shutdown，drop 释放句柄）。既有测试期望零翻转——本 Iteration 无行为变化，全部回归集期望原样全绿。
+
+### 自检发现、已修复与遗留 Minor
+
+- Gate 3（Preserve 机械检查）：迁移函数体与 HEAD 逐一程序化 diff——7 个渲染 helper 与 `sql_failure_message` 仅可见性差异（`pub(crate)`，计划要求的实现项可见性），函数体逐字节一致；`select_all_rows` 错误通道换型但四臂文案逐字节保持。
+- Gate 3（警告面）：本轮引入的未使用导入已清理；`cargo check --all-targets` 余留 3 处警告经 `git stash` 对照证明全部为 HEAD 既有（caller_operation_test `Write`/`Child`、wal_pair_integrity_test `open_ok`），本轮改动零新警告。`cargo fmt --check` 不在 Verification 集，且基线树含数十文件既有格式偏差，按 Surgical Changes 未处理。
+- 遗留 Minor（记录性）：`plan_stage` 实际返回携带 sqlstate 字段的 `PlanFailure`，Investigation Facts 记为「plan_stage 的 PlanError 不携带 sqlstate」；本 Cycle 按 A9 既定口径实现（plan 失败 sqlstate = None，与 CLI 现状载荷逐字节一致），PlanFailure 自身的分类信息未上浮。若后继 Iteration 需要为 plan 期失败提供分类，属 A9 口径变更，须返回 Plan，不属缺陷。
+- 无 Critical/Important 遗留。
+
+### 验证命令与实际结果（全部真实运行，`--test-threads=1` 串行）
+
+- RED：`cargo test --test library_dump_restore_test` → 编译失败 11 处 `no method named 'dump_sql'/'restore_sql' found for struct 'Database'`（prescribed RED 形态）。
+- GREEN：`cargo test --test library_dump_restore_test -- --test-threads=1` → 7 passed; 0 failed; 0.33s。
+- 主验证集：`cargo test --test library_dump_restore_test --test cli_test --test legacy_compat_test --test schema_persistence_test -- --test-threads=1` → cli_test 162 passed / 2 ignored（127.76s）、legacy_compat_test 16 passed、library_dump_restore_test 7 passed、schema_persistence_test 10 passed，全部 0 failed——CLI dump/schema/restore 面期望零变化（R13）。
+- S24：`cargo check --no-default-features --lib --tests` → exit 0（仅 HEAD 既有 wal_pair 警告）；`cargo test --test library_dump_restore_test --no-default-features -- --test-threads=1` → 5 passed; 0 failed（CLI 门控两用例按门编译排除）。
+- 邻接集：`cargo test --test non_int_pk_persistence_test --test non_int_unique_constraint_test --test recovery_tail_persistence_test -- --test-threads=1` → 2 + 13 + 4 全部 passed（dump 渲染消费面与链告警消费面无回归）。
+- Cycle 收口全档：`cargo test --lib -- --test-threads=1` → 612 passed / 1 ignored（与 Iteration 003 基线一致；迁移的 DDL 渲染/sql_literal 单元测试仍在 `cli` 模块原位，经转引路径运行，无新增 lib 单元）。
+
+### Experience Candidates
+
+None —— 无满足 Runbook（已验证可重复/高风险操作路径）或 Issue（change 范围外有证据实质缺陷）条件的发现；PlanFailure sqlstate 口径差异属计划内已批准错误面（见遗留 Minor），不构成范围外缺陷候选。
 
 ## Plan Review
 

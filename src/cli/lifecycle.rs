@@ -7,11 +7,12 @@ use super::render::{render, QueryPayload};
 use super::resolve;
 use super::{emit_stderr, emit_stdout, kind, sigint_future, sigterm_future, ExitStatus, FormatArg};
 use crate::database::{BackupSummary, Database};
+use crate::dump_restore::{column_type_sql, create_table_sql, quote_ident, sql_literal};
 use crate::executor::Value;
 use crate::parser::PlanError;
 use crate::pipeline::{execute_stage, infer_ctas_column_types, parse_stage, plan_stage};
 use crate::result::{value_to_json, SqlOutcome};
-use crate::storage::catalog::{CatalogColumnRow, CatalogKind, CatalogRow};
+use crate::storage::catalog::CatalogKind;
 use crate::storage::integrity::{check_integrity, FindingSeverity, IntegrityReport};
 use crate::storage::page_format::ColumnType;
 use std::path::Path;
@@ -602,7 +603,11 @@ pub(super) async fn schema(db: &str, key: Option<&str>, lock_wait: Option<Durati
 }
 
 /// `dump <db>`：逐用户表输出 DDL 行 + 全行 INSERT 语句流（SQL 文本导出）；
-/// 空库无输出、静默 exit 0。catalog 表序即输出序。
+/// 空库无输出、静默 exit 0。catalog 表序即输出序。MS66 Iteration 004
+/// （T16/D11）：导出实现下沉核心模块（`dump_restore`，不受 `cli` feature
+/// 门控），CLI 消费片段流——告警逐条写 stderr（先于该表的 stdout 片段，
+/// 流内顺序由片段序保持），SQL 片段逐条 `emit_stdout`（文本 + `\n`）；
+/// 错误文案由核心 `SqlError` 原样承载，映射 General exit 1 同现状。
 pub(super) async fn dump(db: &str, key: Option<&str>, lock_wait: Option<Duration>) -> ExitStatus {
     let db_path = match resolve::resolve_db_path(db) {
         Ok(path) => path,
@@ -617,77 +622,19 @@ pub(super) async fn dump(db: &str, key: Option<&str>, lock_wait: Option<Duration
         lock_wait,
         move |db| {
             Box::pin(async move {
-                let catalog = db.table_manager.catalog();
-                let tables = match catalog.scan_tables().await {
-                    Ok(tables) => tables,
-                    Err(e) => return ExitStatus::General(format!("failed to scan catalog: {}", e)),
+                let fragments = match crate::dump_restore::dump_fragments(db).await {
+                    Ok(fragments) => fragments,
+                    Err(e) => return ExitStatus::General(e.message),
                 };
-                // MS21 Iter005 (T5-a/D12)：视图行不进 dump（D15：dump 文本
-                // 仍为 CREATE TABLE + INSERT，视图不跨 dump 存续）。
-                for table in tables.into_iter().filter(|t| t.kind == CatalogKind::Table) {
-                    // Iter 002 T9（change 2026-09-30-catalog-durability-and-cli-surface）：
-                    // 导出前数据页链完整性预检（纵深防御——Iteration 000 已根因
-                    // 修复 catalog 持久化，此处覆盖存量损坏形态）。断链不阻断
-                    // 导出：stderr 一行告警，继续导出可达部分，退出码保持 0。
-                    let chain =
-                        match db.table_manager.data_chain_status(&table.table_name).await {
-                            Ok(chain) => chain,
-                            Err(e) => {
-                                return ExitStatus::General(format!(
-                                    "failed to inspect table {}: {}",
-                                    table.table_name, e
-                                ))
-                            }
-                        };
-                    if !chain.is_complete() {
-                        let warning = match chain.terminal {
-                            Some(terminal) => format!(
-                                "warning: table '{}' data page chain is incomplete (catalog tail page {}, chain ends at page {}); backup may be incomplete, database may be damaged",
-                                table.table_name, chain.tail.0, terminal.0
-                            ),
-                            None => format!(
-                                "warning: table '{}' data page chain does not terminate (catalog tail page {}); backup may be incomplete, database may be damaged",
-                                table.table_name, chain.tail.0
-                            ),
-                        };
-                        emit_stderr(&warning);
-                    }
-                    let mut columns = match catalog.scan_columns(&table.table_name).await {
-                        Ok(columns) => columns,
-                        Err(e) => {
-                            return ExitStatus::General(format!("failed to scan catalog: {}", e))
+                for fragment in fragments {
+                    match fragment {
+                        crate::dump_restore::DumpFragment::Warning(warning) => {
+                            emit_stderr(&warning);
                         }
-                    };
-                    columns.sort_by_key(|col| col.column_index);
-                    if let Err(e) = emit_stdout(&create_table_sql(&table, &columns)) {
-                        return ExitStatus::General(e);
-                    }
-                    let rows = match select_all_rows(db, &table.table_name).await {
-                        Ok(rows) => rows,
-                        Err(status) => return status,
-                    };
-                    for row in rows {
-                        // MS13 T5: 日期族列输出类型化字面量（值已经 value_to_json
-                        // 渲染为 DA5 字符串）；其余列走既有 sql_literal。行序 =
-                        // SELECT * 恒等投影 = catalog 列序（column_index 升序）。
-                        let values: Vec<String> = row
-                            .iter()
-                            .zip(columns.iter())
-                            .map(|(v, col)| match col.column_type {
-                                ColumnType::Date | ColumnType::Timestamp => {
-                                    typed_datetime_literal(v, &col.column_type)
-                                }
-                                ColumnType::Blob => blob_sql_literal(v),
-                                _ => sql_literal(v),
-                            })
-                            .collect();
-                        let insert = format!(
-                            "INSERT INTO {} VALUES ({});",
-                            quote_ident(&table.table_name),
-                            values.join(", ")
-                        );
-                        if let Err(e) = emit_stdout(&insert) {
-                            return ExitStatus::General(e);
+                        crate::dump_restore::DumpFragment::Sql(text) => {
+                            if let Err(e) = emit_stdout(&text) {
+                                return ExitStatus::General(e);
+                            }
                         }
                     }
                 }
@@ -700,103 +647,13 @@ pub(super) async fn dump(db: &str, key: Option<&str>, lock_wait: Option<Duration
     .await
 }
 
-/// `SELECT * FROM <t>` 经 pipeline 三 stage 取行集。表名经 quote_ident
-/// 转义后写入扫描 SQL（与 dump CREATE/INSERT 输出面同一转义 helper）：
-/// 解析归一化后裸名与带引号拼写汇聚同一 catalog 名，quote_ident 对裸名
-/// 无害（"items" 解析回 items），对 catalog 名含引号字符的表（历史带引号
-/// 表名的 restore 产物）必需——裸插值会被解析为去引号名而查表失败。
-/// SELECT * 恒等投影保证行形状 = schema 列序（MS10-T01 R6，projection_test
-/// 锁定）。
-async fn select_all_rows(
-    db: &Database,
-    table: &str,
-) -> Result<Vec<Vec<serde_json::Value>>, ExitStatus> {
-    let sql = format!("SELECT * FROM {}", quote_ident(table));
-    let statements = match parse_stage(&sql).await {
-        Ok(statements) => statements,
-        Err(e) => {
-            return Err(ExitStatus::General(format!(
-                "failed to dump table {}: {}",
-                table, e
-            )))
-        }
-    };
-    let Some(stmt) = statements.first() else {
-        return Err(ExitStatus::General(format!(
-            "failed to dump table {}: empty statement list",
-            table
-        )));
-    };
-    let stmt_text = stmt.to_string();
-    let plan = match plan_stage(db, &stmt_text, stmt).await {
-        Ok(plan) => plan,
-        Err(e) => {
-            return Err(ExitStatus::General(format!(
-                "failed to dump table {}: {}",
-                table, e
-            )))
-        }
-    };
-    match execute_stage(db, plan).await {
-        // MS31-T01：查询结果携原生 `Value` 行——dump 的 SQL 字面量面消费 JSON
-        // 值，边界转换用与既有执行链同源的 `value_to_json`（逐字节一致）。
-        Ok(SqlOutcome::Rows { rows, .. }) => Ok(rows
-            .into_iter()
-            .map(|row| row.into_iter().map(value_to_json).collect())
-            .collect()),
-        Err(error) => Err(ExitStatus::General(format!(
-            "failed to dump table {}: {}",
-            table, error.message
-        ))),
-        Ok(other) => Err(ExitStatus::General(format!(
-            "unexpected response while dumping table {}: {:?}",
-            table, other
-        ))),
-    }
-}
-
-/// 引擎 JSON 值 → SQL 字面量（dump 生成 INSERT 用）。与 planner 字面量解析
-/// 往返：Number 先 i64 后 f64（f64 Display 为最短往返表示）；Bool→TRUE/FALSE；
-/// String 单引号加倍；Null→NULL。引擎值只产生以上形状（value_to_json 已把
-/// 非有限 Float 转 Null），其余 JSON 形状不可达，防御性归为 NULL。
-fn sql_literal(v: &serde_json::Value) -> String {
-    match v {
-        serde_json::Value::Null => "NULL".to_string(),
-        serde_json::Value::Bool(b) => {
-            if *b {
-                "TRUE".to_string()
-            } else {
-                "FALSE".to_string()
-            }
-        }
-        serde_json::Value::Number(n) => match n.as_i64() {
-            Some(i) => i.to_string(),
-            None => n.to_string(),
-        },
-        serde_json::Value::String(s) => format!("'{}'", s.replace('\'', "''")),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => "NULL".to_string(),
-    }
-}
-
-/// MS13 T5：日期族列的类型化字面量（dump 往返 plan 期解析通路）。值已经是
-/// DA5 字符串（value_to_json 日期族渲染），包裹 `DATE '...'`/`TIMESTAMP '...'`
-/// 后与 `build_insert` 的 TypedString 臂往返；Null 值仍输出 NULL。
-fn typed_datetime_literal(v: &serde_json::Value, col_type: &ColumnType) -> String {
-    match v {
-        serde_json::Value::String(s) => {
-            let prefix = match col_type {
-                ColumnType::Timestamp => "TIMESTAMP",
-                _ => "DATE",
-            };
-            format!("{} '{}'", prefix, s.replace('\'', "''"))
-        }
-        _ => sql_literal(v),
-    }
-}
-
 /// `restore <db> <file|->`：目标须为空库；读 dump SQL 文本逐条静默执行
 /// （每条独立 auto-commit，逐条生效），成功静默 exit 0。执行期任一语句失败
-/// 立即停止：exit 3 序号定位，失败前语句已生效。
+/// 立即停止：exit 3 序号定位，失败前语句已生效。MS66 Iteration 004
+/// （T17/D11）：空库前置与重放循环下沉核心模块（`dump_restore`），CLI 消费
+/// 分类错误映射 `ExitStatus`（文案与退出码逐字节同现状，SQLSTATE 不渲染）；
+/// stdin/文件读取为 CLI 专属 I/O，留在编排层，空库检查仍先于输入读取
+/// （避免对拒绝目标白读大文件）。
 pub(super) async fn restore(
     db: &str,
     file: &str,
@@ -811,8 +668,6 @@ pub(super) async fn restore(
         return ExitStatus::General(format!("{} does not exist", db_path.display()));
     }
     let file = file.to_string();
-    // 闭包内错误文案用副本；原 db_path 供编排借用
-    let db_path_in_work = db_path.clone();
     super::execute_command_inner(
         &db_path,
         key,
@@ -820,65 +675,38 @@ pub(super) async fn restore(
         move |db| {
             Box::pin(async move {
                 // 空库前置（D8）：先空库检查后读文件（避免对拒绝目标白读大文件）
-                let catalog = db.table_manager.catalog();
-                match catalog.scan_tables().await {
-                    // MS21 Iter005 (T5-a/D12)：视图行不构成非空拒绝（D15：
-                    // restore 通道不消费视图）。
-                    Ok(tables) if tables.iter().any(|t| t.kind == CatalogKind::Table) => {
-                        return ExitStatus::General(format!(
-                            "{} is not empty; restore requires an empty database",
-                            db_path_in_work.display()
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(e) => return ExitStatus::General(format!("failed to scan catalog: {}", e)),
+                if let Err(failure) = crate::dump_restore::ensure_restore_empty(db).await {
+                    return restore_exit_status(failure);
                 }
                 let sql_text = match read_restore_input(&file) {
                     Ok(text) => text,
                     Err(e) => return ExitStatus::General(e),
                 };
-                let statements = match parse_stage(&sql_text).await {
-                    Ok(statements) => statements,
-                    // parse 全串解析、零执行（与主命令同语义）：单层
-                    // `Parse error:` 前缀 + 行列定位，无 SQLSTATE 分类（ISS11）。
-                    Err(e) => return ExitStatus::Sql(format!("Parse error: {e}"), None),
-                };
-                let total = statements.len();
-                for (index, stmt) in statements.iter().enumerate() {
-                    let statement_text = stmt.to_string();
-                    let plan = match plan_stage(db, &statement_text, stmt).await {
-                        Ok(plan) => plan,
-                        Err(e) => {
-                            return super::sql_failure_status(
-                                index + 1,
-                                total,
-                                &e.to_string(),
-                                &statement_text,
-                                false,
-                                None,
-                            )
-                        }
-                    };
-                    // restore 不渲染：dump 文本面只有 CREATE/INSERT，
-                    // 其余结果静默忽略
-                    if let Err(error) = execute_stage(db, plan).await {
-                        return super::sql_failure_status(
-                            index + 1,
-                            total,
-                            &error.message,
-                            &statement_text,
-                            false,
-                            None,
-                        );
-                    }
+                match crate::dump_restore::restore_replay(db, &sql_text).await {
+                    Ok(()) => ExitStatus::Success,
+                    Err(failure) => restore_exit_status(failure),
                 }
-                ExitStatus::Success
             })
         },
         sigint_future,
         sigterm_future,
     )
     .await
+}
+
+/// 核心分类错误 → `ExitStatus` 映射（MS66 Iteration 004 T17/D11）：非空
+/// 目标与扫描失败 General exit 1，解析/语句失败 `Sql(_, None)` exit 3——
+/// 文案由核心原样承载，退出码与迁移前逐字节一致；CLI 不渲染 SQLSTATE
+/// （语句失败载荷保持 None，同现状）。
+fn restore_exit_status(failure: crate::dump_restore::RestoreFailure) -> ExitStatus {
+    match failure {
+        crate::dump_restore::RestoreFailure::NonEmpty { message }
+        | crate::dump_restore::RestoreFailure::Scan { message } => ExitStatus::General(message),
+        crate::dump_restore::RestoreFailure::Parse { message } => ExitStatus::Sql(message, None),
+        crate::dump_restore::RestoreFailure::Statement { message, .. } => {
+            ExitStatus::Sql(message, None)
+        }
+    }
 }
 
 /// restore 输入读取：`-` 读 stdin，其余按文件路径读。
@@ -1198,135 +1026,6 @@ fn csv_field_guess(field: &str) -> Value {
         return Value::Float(f);
     }
     Value::String(field.to_string())
-}
-
-/// 生成一表的单行 CREATE TABLE DDL（含结尾分号；schema 与 dump 共用）。
-///
-/// 列序由调用方保证为 column_index 升序。类型映射 Int→INT / Float→FLOAT /
-/// Bool→BOOL / `String(_)`→STRING（planner `convert_data_type` 四族归一，restore
-/// 后恒等；存储长度不表达）。标识符恒双引号（内部 `"` 加倍）。约束序
-/// PRIMARY KEY → NOT NULL → UNIQUE → DEFAULT。MS24 Iter000 (D7)：声明
-/// DEFAULT 的列渲染 ` DEFAULT <literal>`（日期族经 `typed_datetime_literal`
-/// 包裹、其余 `sql_literal`、`DEFAULT NULL` 字面渲染）——与 planner
-/// TypedString/字面量解析臂往返，dump→restore 保真。
-pub(crate) fn create_table_sql(table: &CatalogRow, columns: &[CatalogColumnRow]) -> String {
-    let cols: Vec<String> = columns
-        .iter()
-        .map(|col| {
-            let mut part = format!(
-                "{} {}",
-                quote_ident(&col.column_name),
-                column_type_sql(&col.column_type)
-            );
-            // change 2026-10-03-practical-core-gaps T3 (R5/D3): render
-            // PRIMARY KEY only for INTEGER pk columns — a non-INTEGER pk
-            // declaration was never enforced (keyless-row semantics), so
-            // emitting it would produce DDL that the plan-time honest-
-            // constraint face (T2) rejects. INTEGER pk output unchanged.
-            // MS61 Iteration 001 (T5-d/S27): AUTOINCREMENT 表在 PK 之后追加
-            // 声明——restore 重放该 DDL 经 planner 消费臂重建标记，往返闭合。
-            // 非自增表输出逐字节不变。
-            // MS66（T6/S10）：渲染门按 catalog `explicit_primary_key` 判据——
-            // 显式主键列一律渲染 PRIMARY KEY（含非 INT 类型；T2 已放开计划期
-            // 建表面，restore 重放与运行期唯一性由已交付写路径强制）。隐式
-            // 通道（explicit=false）保持 INTEGER 形态渲染，输出逐字节不变
-            // （AUTOINCREMENT 门序保证非 INT 主键不可能带 AUTOINCREMENT）。
-            if col.column_name == table.pk_column
-                && (table.explicit_primary_key || matches!(col.column_type, ColumnType::Int))
-            {
-                part.push_str(" PRIMARY KEY");
-                if table.auto_increment {
-                    part.push_str(" AUTOINCREMENT");
-                }
-            }
-            if col.not_null {
-                part.push_str(" NOT NULL");
-            }
-            // MS66 Iter002（T9/D10）：UNIQUE 列标志照原样渲染——非 INT 列级
-            // UNIQUE 已随扩展唯一约束节声明、持久并在写路径强制，restore 重放
-            // 该 DDL 即重建同面约束（不再有「标志为真但从不索引」的形态）。
-            // INTEGER UNIQUE 输出逐字节不变。
-            if col.unique {
-                part.push_str(" UNIQUE");
-            }
-            if let Some(default) = &col.default_value {
-                let json = crate::result::value_to_json(default.clone());
-                let literal = match col.column_type {
-                    ColumnType::Date | ColumnType::Timestamp => {
-                        typed_datetime_literal(&json, &col.column_type)
-                    }
-                    _ => sql_literal(&json),
-                };
-                part.push_str(&format!(" DEFAULT {literal}"));
-            }
-            part
-        })
-        .collect();
-    let column_names: Vec<&str> = columns.iter().map(|col| col.column_name.as_str()).collect();
-    format!(
-        "CREATE TABLE {} ({});",
-        quote_ident(&table.table_name),
-        render_table_body(table, &cols, &column_names)
-    )
-}
-
-/// 列清单 join 后的表体：MS63 Iter003（D11/T8）——持久化 CHECK 约束按
-/// 声明序渲染为 `CONSTRAINT "<name>" CHECK (<expr 原文>)`（名字经
-/// `quote_ident`，expr 不归一化不重排），插在列清单之后、右括号之前。
-/// restore 经 plan_stage 重放该 DDL，由建表具名表级提取臂消费——约束随之
-/// 重建（往返幂等依赖 `Expr::to_string()` 的 parse→Display 不动点）。空
-/// 清单不产出任何字符：无 CHECK 表输出逐字节不变（S13）。
-/// MS66 Iter002（T9/D10）：扩展唯一约束节的组合登记项按登记序渲染为
-/// `UNIQUE ("a", "b")`（列名经 `quote_ident`，键列升序）——restore 重放
-/// 经组合 UNIQUE 计划携带臂重建同一扩展登记；无组合登记的表输出逐字节
-/// 不变。单列标志 UNIQUE 走列级渲染，不经本段。
-fn render_table_body(table: &CatalogRow, cols: &[String], column_names: &[&str]) -> String {
-    let mut body = cols.join(", ");
-    for constraint in &table.unique_constraints {
-        if constraint.columns.len() < 2 {
-            continue;
-        }
-        let names: Vec<String> = constraint
-            .columns
-            .iter()
-            .map(|&c| {
-                column_names
-                    .get(c as usize)
-                    .map(|name| quote_ident(name))
-                    .unwrap_or_default()
-            })
-            .collect();
-        body.push_str(&format!(", UNIQUE ({})", names.join(", ")));
-    }
-    for check in &table.checks {
-        body.push_str(&format!(
-            ", CONSTRAINT {} CHECK ({})",
-            quote_ident(&check.name),
-            check.expr
-        ));
-    }
-    body
-}
-
-fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// schema/dump DDL 与 stats/profile 输出的列类型渲染——SQL 标准长名
-/// （ISS12：INT→INTEGER、STRING→TEXT、BOOL→BOOLEAN；FLOAT/DATE/TIMESTAMP
-/// 不变）。解析器接受长名，dump→restore 往返与多代幂等保持。
-/// MS61 Iteration 002 (T6-a)：词表单源化到 `page_format::ColumnType::sql_name`，
-/// 本函数只转发——cli 三消费面输出逐字节不变。
-fn column_type_sql(column_type: &ColumnType) -> String {
-    column_type.sql_name()
-}
-
-fn blob_sql_literal(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => "NULL".to_string(),
-        serde_json::Value::String(hex) => format!("X'{hex}'"),
-        other => sql_literal(other),
-    }
 }
 
 /// resolve + 库文件存在检查；命中已有 schema/dump 先例（General exit 1）。
