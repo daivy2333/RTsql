@@ -750,9 +750,10 @@ async fn legacy_dump_restores_into_current_db() {
 // R5：三类范围外输入给出明确、定位到语句的拒绝
 // ---------------------------------------------------------------------------
 
-/// 非整数主键的旧 dump：恢复失败，原因点名 + 语句序号定位，失败退出码 3。
+/// 非整数主键的旧 dump：MS66 Iter000 T2 起放开——恢复成功退出码 0，主键
+/// 生效（同键第二次插入被点名拒绝）。行为翻转自原「恢复失败退出码 3」。
 #[tokio::test]
-async fn legacy_dump_with_non_integer_primary_key_is_rejected() {
+async fn legacy_dump_with_non_integer_primary_key_restores_with_key() {
     let dir = tempdir().unwrap();
     let target = dir.path().join("target.db");
     let out = run_cli(&["new", target.to_str().unwrap()]);
@@ -761,28 +762,28 @@ async fn legacy_dump_with_non_integer_primary_key_is_rejected() {
     let dump = fixture_path("legacy_dump_non_integer_pk.sql");
     let out = run_cli(&["restore", target.to_str().unwrap(), dump.to_str().unwrap()]);
     assert_eq!(
-        out.code, 3,
-        "restore must fail with exit code 3, stderr: {}",
+        out.code, 0,
+        "restore must succeed now that non-INT primary keys are accepted, stderr: {}",
         out.stderr
     );
-    let message = cli_error_message(&out.stderr);
-    assert!(
-        message.contains("NON-INTEGER PRIMARY KEY"),
-        "the rejection must name the cause: {message}"
-    );
-    assert!(
-        message.contains("statement 1 of 2 failed"),
-        "the rejection must locate the failing statement: {message}"
-    );
-    assert!(
-        message.contains("statement: CREATE TABLE"),
-        "the rejection must quote the failing statement: {message}"
+
+    // 主键生效：同键第二次插入被点名拒绝（退出码非 0）。
+    let out = run_cli(&[
+        "query",
+        target.to_str().unwrap(),
+        "INSERT INTO \"nipk\" VALUES ('k1', 'y')",
+    ]);
+    assert_ne!(
+        out.code, 0,
+        "duplicate primary key insert must fail: {:?} {}",
+        out.stdout, out.stderr
     );
 }
 
-/// 非整数 UNIQUE 列的旧 dump：恢复失败，原因点名 + 语句序号定位，失败退出码 3。
+/// 非整数 UNIQUE 列的旧 dump：MS66 Iter002 起约束放开——恢复成功退出码 0，
+/// 约束随建表语句生效（行为翻转自原「恢复失败退出码 3」）。
 #[tokio::test]
-async fn legacy_dump_with_non_integer_unique_is_rejected() {
+async fn legacy_dump_with_non_integer_unique_restores_with_constraint() {
     let dir = tempdir().unwrap();
     let target = dir.path().join("target.db");
     let out = run_cli(&["new", target.to_str().unwrap()]);
@@ -791,22 +792,21 @@ async fn legacy_dump_with_non_integer_unique_is_rejected() {
     let dump = fixture_path("legacy_dump_non_integer_unique.sql");
     let out = run_cli(&["restore", target.to_str().unwrap(), dump.to_str().unwrap()]);
     assert_eq!(
-        out.code, 3,
-        "restore must fail with exit code 3, stderr: {}",
+        out.code, 0,
+        "restore must succeed now that non-INT UNIQUE is accepted, stderr: {}",
         out.stderr
     );
-    let message = cli_error_message(&out.stderr);
-    assert!(
-        message.contains("UNIQUE (INT columns only)"),
-        "the rejection must name the cause: {message}"
-    );
-    assert!(
-        message.contains("statement 1 of 2 failed"),
-        "the rejection must locate the failing statement: {message}"
-    );
-    assert!(
-        message.contains("statement: CREATE TABLE"),
-        "the rejection must quote the failing statement: {message}"
+
+    // 约束生效：同值第二次插入被点名拒绝（退出码非 0）。
+    let out = run_cli(&[
+        "query",
+        target.to_str().unwrap(),
+        "INSERT INTO \"niuq\" VALUES (2, 'a@b.c')",
+    ]);
+    assert_ne!(
+        out.code, 0,
+        "duplicate insert into the restored UNIQUE column must fail: {:?} {}",
+        out.stdout, out.stderr
     );
 }
 

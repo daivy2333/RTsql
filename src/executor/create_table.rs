@@ -95,6 +95,8 @@ impl Executor for CreateTableExecutor {
 
         // 调用 TableManager::create_table_with_constraints。MS63（D8）：建表
         // 声明提取的 CHECK 约束文本清单随第六参数透传 TableMeta.checks。
+        // MS66（D5/D6）：组合 UNIQUE 约束列名清单随第七参数透传，承载面
+        // 登记进 catalog 扩展唯一约束节。
         self.database
             .table_manager
             .create_table_with_constraints(
@@ -104,6 +106,7 @@ impl Executor for CreateTableExecutor {
                 node.primary_key.is_some(),
                 node.auto_increment_column.is_some(),
                 node.checks.clone(),
+                node.unique_constraints.clone(),
             )
             .await?;
 

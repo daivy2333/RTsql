@@ -1242,8 +1242,17 @@ async fn execute_ctas_routed(
         .table_manager
         // MS61 Iteration 001：CTAS 无 AUTOINCREMENT 声明面（列清单 + query
         // 混合形态已计划期拒绝）——恒 false。MS63：CTAS 表约束维持既有
-        // 拒绝（design D8），无 CHECK 声明面——空清单。
-        .create_table_with_constraints(&node.table_name, columns, &pk, false, false, Vec::new())
+        // 拒绝（design D8），无 CHECK 声明面——空清单。MS66：无组合 UNIQUE
+        // 声明面——空清单。
+        .create_table_with_constraints(
+            &node.table_name,
+            columns,
+            &pk,
+            false,
+            false,
+            Vec::new(),
+            Vec::new(),
+        )
         .await
     {
         return Err(SqlError {
@@ -4701,12 +4710,13 @@ fn register_table_schema(
     // MS24 Iteration 000 (D1): 传递 per-column 声明 DEFAULT，
     // 子集 INSERT / DEFAULT 关键字填充在计划期消费。
     builder.set_table_defaults(key, table_meta.defaults.clone());
-    // MS24 Iteration 001 (D4): 传递承载唯一索引的列位（升序），
-    // ON CONFLICT 冲突目标只仲裁 INT 声明 PK 或这些列。
-    let unique_columns: Vec<usize> = table_meta
+    // MS24 Iteration 001 (D4) + MS66（D6）：传递承载唯一约束的键列清单
+    //（positional 单列 = 单元素清单），ON CONFLICT 冲突目标只仲裁声明 PK
+    // 或单列条目（组合组件列不自动合格）。
+    let unique_columns: Vec<Vec<usize>> = table_meta
         .unique_indexes
         .iter()
-        .map(|(col_pos, _)| *col_pos)
+        .map(|entry| entry.columns.clone())
         .collect();
     builder.set_table_unique_columns(key, unique_columns);
     // MS21 Iter002 (T2-c/D14)：传递逐列声明类型，CREATE INDEX 的 INT-only

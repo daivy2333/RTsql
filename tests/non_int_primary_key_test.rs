@@ -338,6 +338,7 @@ async fn nan_key_value_rejected() {
             true,
             false,
             Vec::new(),
+            Vec::new(),
         )
         .await
         .unwrap();

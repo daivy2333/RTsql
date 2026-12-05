@@ -51,10 +51,16 @@
   更新本行与用例中的参考值常量。
 - `legacy_dump.sql`：恢复到当前空库成功，行数据等价；恢复出的库可再次导出并
   保持等价。
-- 三份范围外 dump：恢复失败，退出码 **3**，错误文本点名原因并定位到语句
-  （`statement k of n failed: … ; statement: …`）：
-  - 非整数主键 → `Plan error: Unsupported constraint: NON-INTEGER PRIMARY KEY`（第 1 条 / 共 2 条）
-  - 非整数 `UNIQUE` → `Plan error: Unsupported constraint: UNIQUE (INT columns only)`（第 1 条 / 共 2 条）
+- 三份范围外 dump 的预期结论随 MS66 行为翻转更新（非整数主键与非整数
+  `UNIQUE` 已放开，见 D10）：
+  - 非整数主键 → **恢复成功**（退出码 0），主键生效——同键第二次插入被点名
+    拒绝。翻转自原「恢复失败，`NON-INTEGER PRIMARY KEY`」（第 1 条 / 共 2 条）
+  - 非整数 `UNIQUE` → **恢复成功**（退出码 0），约束随建表语句生效——同值
+    第二次插入被点名拒绝。翻转自原「恢复失败，`UNIQUE (INT columns only)`」
+    （第 1 条 / 共 2 条）
+  - `NOT NULL` 含 `NULL` → 恢复失败，退出码 **3**，错误文本点名原因并定位到
+    语句（`statement k of n failed: … ; statement: …`）：
+    `Execution error: NOT NULL constraint violation: column 's'`（第 3 条 / 共 3 条）
   - `NOT NULL` 含 `NULL` → `Execution error: NOT NULL constraint violation: column 's'`（第 3 条 / 共 3 条）
 
 ### G2 代际样本（`legacy_g2.db`）

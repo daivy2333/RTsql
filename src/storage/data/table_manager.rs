@@ -7,8 +7,9 @@ use tokio::sync::{oneshot, RwLock};
 use crate::executor::Value;
 use crate::storage::btree::{CatalogRootSlot, IndexManager, LEAF_NODE};
 use crate::storage::catalog::{
-    Catalog, CatalogColumnRow, CatalogKind, CatalogRow, CatalogSecondaryIndex, StoredCheck,
-    COLUMNS_PAGE_ID, COLUMNS_SYSTEM_NAME, TABLES_PAGE_ID, TABLES_SYSTEM_NAME,
+    Catalog, CatalogColumnRow, CatalogKind, CatalogRow, CatalogSecondaryIndex,
+    CatalogUniqueConstraint, StoredCheck, COLUMNS_PAGE_ID, COLUMNS_SYSTEM_NAME, TABLES_PAGE_ID,
+    TABLES_SYSTEM_NAME,
 };
 use crate::storage::data_page::{
     corrupted_data_page_slot_count_error, corrupted_data_page_slot_error,
@@ -340,11 +341,21 @@ fn narrowed_meta(old: &Arc<TableMeta>, removed: usize, checks: Vec<StoredCheck>)
     } else {
         old.pk_index
     };
-    let new_unique_indexes: Vec<(usize, Arc<IndexManager>)> = old
+    let new_unique_indexes: Vec<UniqueIndexMeta> = old
         .unique_indexes
         .iter()
-        .filter(|(idx, _)| *idx != removed)
-        .map(|(idx, im)| (if *idx > removed { idx - 1 } else { *idx }, im.clone()))
+        // MS66（D5）：多列承载——键列引用被删列的条目整体剔除；其余条目
+        // 逐列平移（positional 单列条目同面）。
+        .filter(|entry| !entry.columns.contains(&removed))
+        .map(|entry| UniqueIndexMeta {
+            columns: entry
+                .columns
+                .iter()
+                .map(|idx| if *idx > removed { idx - 1 } else { *idx })
+                .collect(),
+            index: entry.index.clone(),
+            slot: entry.slot.clone(),
+        })
         .collect();
     let new_secondary_indexes: Vec<SecondaryIndexMeta> = old
         .secondary_indexes
@@ -425,18 +436,47 @@ fn converged_meta(
     let pk_index = position_of(&old.pk_column).unwrap_or_else(|| {
         old.pk_index.min(columns.len().saturating_sub(1))
     });
-    // UNIQUE：按列名重算序位，升序重排（与 catalog 行 unique_roots 的
-    // 「升序合格列」序一致）。
-    let mut unique_indexes: Vec<(usize, Arc<IndexManager>)> = old
+    // UNIQUE：按列名重算序位——positional 单列条目升序重排（与 catalog 行
+    // unique_roots 的「升序合格列」序一致）；扩展多列条目保持相对序（与
+    // catalog 扩展节登记序一致），键列任一列不在收敛定义中即剔除。
+    let mut positional: Vec<(usize, UniqueIndexMeta)> = old
         .unique_indexes
         .iter()
-        .filter_map(|(idx, im)| {
-            let name = old.columns.get(*idx)?.0.clone();
+        .filter_map(|entry| {
+            if !matches!(entry.slot, CatalogRootSlot::Unique { .. }) {
+                return None;
+            }
+            let name = old.columns.get(entry.columns[0])?.0.clone();
             let new_idx = position_of(&name)?;
-            Some((new_idx, im.clone()))
+            Some((
+                new_idx,
+                UniqueIndexMeta {
+                    columns: vec![new_idx],
+                    index: entry.index.clone(),
+                    slot: entry.slot.clone(),
+                },
+            ))
         })
         .collect();
-    unique_indexes.sort_by_key(|(idx, _)| *idx);
+    positional.sort_by_key(|(idx, _)| *idx);
+    let mut unique_indexes: Vec<UniqueIndexMeta> =
+        positional.into_iter().map(|(_, entry)| entry).collect();
+    let extended = old.unique_indexes.iter().filter_map(|entry| {
+        if !matches!(entry.slot, CatalogRootSlot::UniqueConstraint { .. }) {
+            return None;
+        }
+        let mut columns = Vec::with_capacity(entry.columns.len());
+        for &idx in &entry.columns {
+            let name = old.columns.get(idx)?.0.clone();
+            columns.push(position_of(&name)?);
+        }
+        Some(UniqueIndexMeta {
+            columns,
+            index: entry.index.clone(),
+            slot: entry.slot.clone(),
+        })
+    });
+    unique_indexes.extend(extended);
     // 二级索引：保持创建序，主列与额外列序位按名重算；引用了已不在收敛
     // 定义中的列的条目剔除（narrowed_meta 同型）。
     let secondary_indexes: Vec<SecondaryIndexMeta> = old
@@ -500,6 +540,26 @@ fn auto_increment_advance_from(value: i64) -> AutoIncrementCounter {
     }
 }
 
+/// MS66 Iteration 002 (D5/D6): one registered UNIQUE constraint — the unified
+/// multi-column carrying form. Positional INT single-column uniques carry a
+/// single-element `columns` list bound to `CatalogRootSlot::Unique`; extended
+/// registrations (non-INT single-column and composite `UNIQUE(a, b)`) carry
+/// their full key-column list bound to `CatalogRootSlot::UniqueConstraint`.
+/// Every consumer derives and verifies through `columns` — one code path, no
+/// INT-specific second loop.
+#[derive(Clone)]
+pub struct UniqueIndexMeta {
+    /// Key columns (ascending ordinals; single element for positional
+    /// uniques).
+    pub columns: Vec<usize>,
+    pub index: Arc<IndexManager>,
+    /// Catalog slot this tree's root persists to — positional registrations
+    /// write `unique_roots[ordinal]`, extended registrations write the
+    /// extended-constraints section `[ordinal]` (two independent ordinal
+    /// spaces, both aligned with the catalog row sections).
+    pub slot: CatalogRootSlot,
+}
+
 /// Table metadata: schema, primary key, per-table index, data page chain.
 pub struct TableMeta {
     pub name: String,
@@ -513,14 +573,14 @@ pub struct TableMeta {
     /// keys and legacy catalog rows stay false.
     pub explicit_primary_key: bool,
     pub index_manager: Arc<IndexManager>,
-    /// MS23 Iteration 001 (2.3/D5): per-column UNIQUE indexes, one per
-    /// qualifying column (INT ∧ unique ∧ non-PK), bound to its column
-    /// ordinal, ascending by column order — the same order the catalog row
-    /// persists `unique_roots` in. PK-declared UNIQUE consumes the PK
-    /// index's existing uniqueness and never appears here. Empty for
-    /// tables without qualifying columns and for legacy rows (no trailing
-    /// catalog section) — flag-only semantics, no enforcement.
-    pub unique_indexes: Vec<(usize, Arc<IndexManager>)>,
+    /// MS23 Iteration 001 (2.3/D5) + MS66 Iteration 002 (D5): registered
+    /// UNIQUE constraints in the unified multi-column form — positional
+    /// entries first (ascending column order, the `unique_roots` section
+    /// order), extended entries after (section order). PK-declared UNIQUE
+    /// consumes the PK index's existing uniqueness and never appears here.
+    /// Empty for tables without registered constraints and for legacy rows
+    /// (no trailing catalog sections) — flag-only semantics, no enforcement.
+    pub unique_indexes: Vec<UniqueIndexMeta>,
     /// MS21 Iteration 002 (D4): user-created secondary indexes in creation
     /// order — the same order the catalog row persists the secondary
     /// section in. Empty for tables without secondary indexes and for
@@ -999,19 +1059,15 @@ impl TableManager {
                     table: name.clone(),
                 },
             );
-            // MS23 Iteration 001 (2.2/D5): restored UNIQUE trees get their
-            // slot contexts too, so root splits persist to
-            // `unique_roots[ordinal]`. `ordinal` is the tree's position in
-            // `unique_indexes` — ascending qualifying-column order, the same
-            // order the catalog row persists roots in.
-            for (ordinal, (_, uindex)) in meta.unique_indexes.iter().enumerate() {
-                uindex.set_catalog_context(
-                    self.catalog.clone(),
-                    CatalogRootSlot::Unique {
-                        table: name.clone(),
-                        ordinal,
-                    },
-                );
+            // MS23 Iteration 001 (2.2/D5) + MS66 Iteration 002 (D5): restored
+            // UNIQUE trees get their slot contexts too, so root splits persist
+            // to their catalog registration — positional entries to
+            // `unique_roots[ordinal]`, extended entries to the extended
+            // constraints section. Each entry carries its own slot.
+            for entry in meta.unique_indexes.iter() {
+                entry
+                    .index
+                    .set_catalog_context(self.catalog.clone(), entry.slot.clone());
             }
             // MS21 Iteration 002 (D4): restored secondary trees get their slot
             // contexts too — `ordinal` is the tree's position in
@@ -1087,17 +1143,19 @@ impl TableManager {
                 root_index_page,
             )?);
 
-            // MS23 Iteration 001 (2.3/D4): rebuild the per-column UNIQUE
-            // indexes from the catalog row's `unique_roots` (order: ascending
-            // qualifying column). A legacy row (no trailing section → empty
-            // roots) keeps flag-only semantics: no unique indexes, no
-            // enforcement — directly opening an old file works (R5-S4). A
-            // non-empty roots section must match the qualifying column count
-            // (rows written by the create path always do); a mismatch is a
-            // data anomaly surfaced as an internal error.
-            let unique_indexes = if row.unique_roots.is_empty() {
-                Vec::new()
-            } else {
+            // MS23 Iteration 001 (2.3/D4) + MS66 Iteration 002 (D5): rebuild
+            // the registered UNIQUE constraints from the catalog row — the
+            // positional section (`unique_roots`, ascending qualifying INT
+            // column) first, then the extended-constraints section (each
+            // entry carries its own key-column list). A legacy row (no
+            // trailing sections → empty) keeps flag-only semantics: no unique
+            // indexes, no enforcement — directly opening an old file works
+            // (R5-S4). A non-empty roots section must match the qualifying
+            // column count (rows written by the create path always do); a
+            // mismatch or an out-of-range column ordinal is a data anomaly
+            // surfaced as an internal error.
+            let mut unique_indexes: Vec<UniqueIndexMeta> = Vec::new();
+            if !row.unique_roots.is_empty() {
                 let qualifying: Vec<usize> = cols
                     .iter()
                     .enumerate()
@@ -1114,14 +1172,41 @@ impl TableManager {
                         qualifying.len()
                     )));
                 }
-                let mut rebuilt = Vec::with_capacity(qualifying.len());
                 for (ordinal, col_idx) in qualifying.into_iter().enumerate() {
                     let root = PageId(row.unique_roots[ordinal] as u64);
                     let uindex = Arc::new(IndexManager::from_root(self.buffer_pool.clone(), root)?);
-                    rebuilt.push((col_idx, uindex));
+                    unique_indexes.push(UniqueIndexMeta {
+                        columns: vec![col_idx],
+                        index: uindex,
+                        slot: CatalogRootSlot::Unique {
+                            table: row.table_name.clone(),
+                            ordinal,
+                        },
+                    });
                 }
-                rebuilt
-            };
+            }
+            for (ordinal, constraint) in row.unique_constraints.iter().enumerate() {
+                if constraint
+                    .columns
+                    .iter()
+                    .any(|col| *col as usize >= cols.len())
+                {
+                    return Err(StorageError::Internal(format!(
+                        "table '{}': extended unique constraint {} references column ordinal out of range ({} columns)",
+                        row.table_name, ordinal, cols.len()
+                    )));
+                }
+                let root = PageId(constraint.root as u64);
+                let uindex = Arc::new(IndexManager::from_root(self.buffer_pool.clone(), root)?);
+                unique_indexes.push(UniqueIndexMeta {
+                    columns: constraint.columns.iter().map(|col| *col as usize).collect(),
+                    index: uindex,
+                    slot: CatalogRootSlot::UniqueConstraint {
+                        table: row.table_name.clone(),
+                        ordinal,
+                    },
+                });
+                }
 
             // MS21 Iteration 002 (D4/T2-a): rebuild the user-created secondary
             // indexes from the catalog row's secondary section (order:
@@ -1192,7 +1277,7 @@ impl TableManager {
             .into_iter()
             .map(|(col_name, col_type)| (col_name, col_type, false, false, None))
             .collect();
-        self.create_table_with_constraints(name, columns, pk, false, false, Vec::new())
+        self.create_table_with_constraints(name, columns, pk, false, false, Vec::new(), Vec::new())
             .await
     }
 
@@ -1216,8 +1301,15 @@ impl TableManager {
     /// carried into `TableMeta.checks`（catalog 尾段持久化与 open 重建见
     /// MS63 T3）. `create_table` 及其余既有调用点传空清单，可观察行为不变。
     ///
+    /// MS66 Iteration 002（D5/D6）：签名再增一个尾参 `unique_constraints` —
+    /// 建表声明的组合 UNIQUE 约束列名清单（声明序；单列表级 UNIQUE 已由
+    /// 计划期折叠为列标志，不经本参数）。每个约束为其键列建专属树并随
+    /// catalog 行扩展唯一约束节持久化；列级非 INT UNIQUE 标志同样进入扩展
+    /// 节。positional 单列（INT ∧ unique ∧ 非 PK）保持旧段。
+    ///
     /// # Errors
     /// Same as [`TableManager::create_table`].
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_table_with_constraints(
         &self,
         name: &str,
@@ -1229,6 +1321,8 @@ impl TableManager {
         auto_increment: bool,
         // MS63（D8）：建表声明的 CHECK 约束文本清单（声明序）。
         checks: Vec<StoredCheck>,
+        // MS66（D5/D6）：建表声明的组合 UNIQUE 约束（列名清单，声明序）。
+        unique_constraints: Vec<Vec<String>>,
     ) -> Result<()> {
         // --- reserved name guard (BEFORE duplicate check) ---
         if name == TABLES_SYSTEM_NAME || name == COLUMNS_SYSTEM_NAME {
@@ -1281,21 +1375,24 @@ impl TableManager {
         );
         let index_root_page_id = index_manager.root_page_id().0 as u32;
 
-        // --- MS23 Iteration 001 (2.3/D6): per-column UNIQUE indexes ---
-        // One dedicated B-Tree per qualifying column (INT ∧ unique ∧ non-PK),
-        // ascending column order. PK-declared UNIQUE consumes the PK index's
-        // existing uniqueness (no second tree); non-INT unique flags never
-        // reach a NEW table through the DDL path (2.4 rejects them) — a flag
-        // here via direct `create_table_with_constraints` calls simply
-        // doesn't qualify.
-        let mut unique_indexes = Vec::new();
+        // --- MS23 Iteration 001 (2.3/D6) + MS66 Iteration 002 (D5): UNIQUE
+        // --- constraint trees ---
+        // Positional entries: one dedicated B-Tree per qualifying column
+        // (INT ∧ unique ∧ non-PK), ascending column order, roots into the
+        // legacy `unique_roots` section. PK-declared UNIQUE consumes the PK
+        // index's existing uniqueness (no second tree).
+        // Extended entries: column-level non-INT non-PK UNIQUE flags and the
+        // declared composite constraints, each with its own tree and its
+        // `CatalogRootSlot::UniqueConstraint` slot, roots into the extended
+        // catalog section.
+        let mut unique_indexes: Vec<UniqueIndexMeta> = Vec::new();
         let mut unique_roots = Vec::new();
         for (idx, (_, col_type, _, unique, _)) in columns.iter().enumerate() {
             if *unique && idx != pk_index && matches!(col_type, ColumnType::Int) {
                 let bp = self.buffer_pool.clone();
                 let catalog = self.catalog.clone();
                 let table_name = name.to_string();
-                let ordinal = unique_indexes.len();
+                let ordinal = unique_roots.len();
                 let uindex = Arc::new(
                     tokio::task::spawn_blocking(move || IndexManager::new(bp))
                         .await??
@@ -1308,8 +1405,71 @@ impl TableManager {
                         ),
                 );
                 unique_roots.push(uindex.root_page_id().0 as u32);
-                unique_indexes.push((idx, uindex));
+                unique_indexes.push(UniqueIndexMeta {
+                    columns: vec![idx],
+                    index: uindex,
+                    slot: CatalogRootSlot::Unique {
+                        table: name.to_string(),
+                        ordinal,
+                    },
+                });
             }
+        }
+        // MS66（D5）：扩展登记 = 列级非 INT 非 PK UNIQUE 标志（升序列序）
+        // + 组合约束（声明序）；键列逐项升序。列名解析失败点名
+        // ColumnNotFound（零副作用，建树之前的守卫）。
+        let mut extended_registrations: Vec<Vec<usize>> = Vec::new();
+        for (idx, (_, col_type, _, unique, _)) in columns.iter().enumerate() {
+            if *unique
+                && idx != pk_index
+                && !matches!(col_type, ColumnType::Int)
+                && !extended_registrations.iter().any(|cols| cols == &[idx])
+            {
+                extended_registrations.push(vec![idx]);
+            }
+        }
+        for constraint in &unique_constraints {
+            let mut cols = Vec::with_capacity(constraint.len());
+            for col_name in constraint {
+                let idx = columns
+                    .iter()
+                    .position(|(col, _, _, _, _)| col == col_name)
+                    .ok_or_else(|| StorageError::ColumnNotFound(col_name.clone()))?;
+                cols.push(idx);
+            }
+            cols.sort_unstable();
+            extended_registrations.push(cols);
+        }
+        let mut unique_constraint_registrations =
+            Vec::<CatalogUniqueConstraint>::with_capacity(extended_registrations.len());
+        for (ordinal, cols) in extended_registrations.iter().enumerate() {
+            let bp = self.buffer_pool.clone();
+            let catalog = self.catalog.clone();
+            let table_name = name.to_string();
+            let uindex = Arc::new(
+                tokio::task::spawn_blocking(move || IndexManager::new(bp))
+                    .await??
+                    .with_catalog_context(
+                        catalog,
+                        CatalogRootSlot::UniqueConstraint {
+                            table: table_name,
+                            ordinal,
+                        },
+                    ),
+            );
+            unique_constraint_registrations.push(CatalogUniqueConstraint {
+                root: uindex.root_page_id().0 as u32,
+                generation: 0,
+                columns: cols.iter().map(|idx| *idx as u32).collect(),
+            });
+            unique_indexes.push(UniqueIndexMeta {
+                columns: cols.clone(),
+                index: uindex,
+                slot: CatalogRootSlot::UniqueConstraint {
+                    table: name.to_string(),
+                    ordinal,
+                },
+            });
         }
 
         // --- build TableMeta ---
@@ -1388,6 +1548,9 @@ impl TableManager {
             // MS63（D5）：建表声明的 CHECK 约束清单随表行约束节持久（仅非空
             // 写出；无约束表字节面不变）。
             checks: checks.clone(),
+            // MS66（D5）：扩展唯一约束登记随表行扩展节持久（仅非空写出；
+            // 无扩展登记表字节面不变）。
+            unique_constraints: unique_constraint_registrations,
         };
         let catalog_cols: Vec<CatalogColumnRow> = columns
             .iter()
@@ -1427,7 +1590,7 @@ impl TableManager {
                 table_meta
                     .unique_indexes
                     .iter()
-                    .map(|(_, u)| u.root_page_id()),
+                    .map(|entry| entry.index.root_page_id()),
             ) {
                 if self.buffer_pool.free_page(page).await.is_ok() {
                     released.push(page);
@@ -1763,7 +1926,11 @@ impl TableManager {
                 column_name
             )));
         }
-        if old.unique_indexes.iter().any(|(idx, _)| *idx == removed) {
+        if old
+            .unique_indexes
+            .iter()
+            .any(|entry| entry.columns.contains(&removed))
+        {
             return Err(StorageError::Internal(format!(
                 "column '{}' is UNIQUE-declared and cannot be dropped",
                 column_name
@@ -1920,10 +2087,18 @@ impl TableManager {
             let old_unique_keys: Vec<(Arc<IndexManager>, Vec<u8>)> = old
                 .unique_indexes
                 .iter()
-                .filter_map(|(idx, im)| {
-                    old_values[*idx]
-                        .to_key()
-                        .map(|k| (im.clone(), k.as_bytes().to_vec()))
+                // MS66（D5）：多列承载——按条目键列清单统一派生（单列 INT
+                // 与 to_key 逐字节一致，既有字节面不变）。
+                .filter_map(|entry| {
+                    let types: Vec<ColumnType> = entry
+                        .columns
+                        .iter()
+                        .map(|idx| old.columns[*idx].1.clone())
+                        .collect();
+                    let values: Vec<Value> =
+                        entry.columns.iter().map(|idx| old_values[*idx].clone()).collect();
+                    Value::derive_index_key(&types, &values)
+                        .map(|k| (entry.index.clone(), k.as_bytes().to_vec()))
                 })
                 .collect();
             let old_secondary_keys: Vec<(Arc<IndexManager>, Vec<u8>)> = old
@@ -2040,9 +2215,19 @@ impl TableManager {
                     .insert(key.as_bytes(), new_rid)
                     .await?;
             }
-            for (idx, uindex) in &new_meta.unique_indexes {
-                if let Some(key) = new_values[*idx].to_key() {
-                    uindex.insert(key.as_bytes(), new_rid).await?;
+            for entry in &new_meta.unique_indexes {
+                let types: Vec<ColumnType> = entry
+                    .columns
+                    .iter()
+                    .map(|idx| new_meta.columns[*idx].1.clone())
+                    .collect();
+                let values: Vec<Value> = entry
+                    .columns
+                    .iter()
+                    .map(|idx| new_values[*idx].clone())
+                    .collect();
+                if let Some(key) = Value::derive_index_key(&types, &values) {
+                    entry.index.insert(key.as_bytes(), new_rid).await?;
                 }
             }
             for sindex in &new_meta.secondary_indexes {
@@ -2542,11 +2727,11 @@ impl TableManager {
         &self,
         name: &str,
         new_index: Arc<IndexManager>,
-        new_uniques: Vec<(usize, Arc<IndexManager>)>,
+        new_uniques: Vec<UniqueIndexMeta>,
         new_secondaries: Vec<SecondaryIndexMeta>,
     ) -> Result<(
         Arc<IndexManager>,
-        Vec<(usize, Arc<IndexManager>)>,
+        Vec<UniqueIndexMeta>,
         Vec<SecondaryIndexMeta>,
     )> {
         let mut tables = self.tables.write().await;
@@ -2812,8 +2997,8 @@ impl TableManager {
         // MS23 Iteration 001 (D10): release the per-column UNIQUE index
         // trees too — same best-effort policy as the PK tree (collect
         // failure warns and gives up, free failures warn per page).
-        for (_, uindex) in &table_meta.unique_indexes {
-            match uindex.collect_all_pages().await {
+        for entry in &table_meta.unique_indexes {
+            match entry.index.collect_all_pages().await {
                 Ok(pages) => index_pages.extend(pages),
                 Err(e) => {
                     eprintln!(
@@ -3084,8 +3269,8 @@ impl TableManager {
                 {
                     live.insert(page);
                 }
-                for (_, uindex) in &meta.unique_indexes {
-                    for page in self.collect_tree_pages(uindex.root_page_id()).await? {
+                for entry in &meta.unique_indexes {
+                    for page in self.collect_tree_pages(entry.index.root_page_id()).await? {
                         live.insert(page);
                     }
                 }
@@ -3285,17 +3470,18 @@ impl TableManager {
                 table: name.to_string(),
             })
             .await?;
-        let mut new_uniques: Vec<(usize, Arc<IndexManager>)> = Vec::new();
+        let mut new_uniques: Vec<UniqueIndexMeta> = Vec::new();
         let mut new_secondaries: Vec<SecondaryIndexMeta> = Vec::new();
         let build_result: Result<Vec<PageId>> = async {
-            for (ordinal, (col_idx, _)) in table_meta.unique_indexes.iter().enumerate() {
-                let tree = self
-                    .new_empty_tree(CatalogRootSlot::Unique {
-                        table: name.to_string(),
-                        ordinal,
-                    })
-                    .await?;
-                new_uniques.push((*col_idx, tree));
+            // MS66（D5）：逐条目按其登记槽位重建空树——positional 与扩展
+            // 条目各自写回自己的 catalog 段。
+            for entry in table_meta.unique_indexes.iter() {
+                let tree = self.new_empty_tree(entry.slot.clone()).await?;
+                new_uniques.push(UniqueIndexMeta {
+                    columns: entry.columns.clone(),
+                    index: tree,
+                    slot: entry.slot.clone(),
+                });
             }
             for (ordinal, s) in table_meta.secondary_indexes.iter().enumerate() {
                 let tree = self
@@ -3312,7 +3498,9 @@ impl TableManager {
                     index: tree,
                 });
             }
-            // Roots to the catalog row (PK + per-ordinal UNIQUE/secondary).
+            // Roots to the catalog row (PK + per-registration UNIQUE/
+            // secondary). MS66（D5）：唯一条目按各自槽位写回——positional
+            // 走 `unique_roots[ordinal]`，扩展条目走扩展节 `[ordinal]`。
             let mut anchors = Vec::new();
             if let Some(page) = self
                 .catalog
@@ -3321,12 +3509,21 @@ impl TableManager {
             {
                 anchors.push(page);
             }
-            for (ordinal, (_, tree)) in new_uniques.iter().enumerate() {
-                if let Some(page) = self
-                    .catalog
-                    .update_unique_index_root(name, ordinal, tree.root_page_id().0 as u32)
+            for entry in new_uniques.iter() {
+                let page = match &entry.slot {
+                    CatalogRootSlot::Unique { ordinal, .. } => {
+                        self.catalog
+                            .update_unique_index_root(name, *ordinal, entry.index.root_page_id().0 as u32)
                     .await?
-                {
+                    }
+                    CatalogRootSlot::UniqueConstraint { ordinal, .. } => {
+                        self.catalog
+                            .update_unique_constraint_root(name, *ordinal, entry.index.root_page_id().0 as u32)
+                            .await?
+                    }
+                    _ => None,
+                };
+                if let Some(page) = page {
                     anchors.push(page);
                 }
             }
@@ -3347,7 +3544,7 @@ impl TableManager {
             Err(e) => {
                 let mut released: Vec<PageId> = Vec::new();
                 for tree in std::iter::once(&new_pk)
-                    .chain(new_uniques.iter().map(|(_, t)| t))
+                    .chain(new_uniques.iter().map(|entry| &entry.index))
                     .chain(new_secondaries.iter().map(|s| &s.index))
                 {
                     for page in tree.collect_all_pages_tolerant().await {
@@ -3370,7 +3567,7 @@ impl TableManager {
         //    failure warns and gives up, free failures warn per page).
         let mut released: Vec<PageId> = Vec::new();
         for tree in std::iter::once(old_pk)
-            .chain(old_uniques.into_iter().map(|(_, t)| t))
+            .chain(old_uniques.into_iter().map(|entry| entry.index))
             .chain(old_secondaries.into_iter().map(|s| s.index))
         {
             match tree.collect_all_pages().await {
@@ -3521,6 +3718,7 @@ mod tests {
             false,
             false,
             Vec::new(),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3568,6 +3766,7 @@ mod tests {
             false,
             false,
             declared.clone(),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3615,6 +3814,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
             Vec::new(),
         )
         .await
@@ -3669,6 +3869,7 @@ mod tests {
             false,
             false,
             Vec::new(),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3680,11 +3881,12 @@ mod tests {
             "exactly one UNIQUE index for column 'code': {:?}",
             meta.unique_indexes
                 .iter()
-                .map(|(i, _)| i)
+                .map(|entry| entry.columns.as_slice())
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            meta.unique_indexes[0].0, 1,
+            meta.unique_indexes[0].columns,
+            vec![1],
             "unique index must bind to column ordinal 1 ('code')"
         );
         // PK 列即便声明 unique 也不建第二索引（D6 消费裁定）
@@ -3698,6 +3900,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
             Vec::new(),
         )
         .await
@@ -3731,32 +3934,35 @@ mod tests {
             false,
             false,
             Vec::new(),
+            Vec::new(),
         )
         .await
         .unwrap();
         let meta1 = tm.get_table("t").await.unwrap();
         assert_eq!(meta1.unique_indexes.len(), 1);
-        let created_root = meta1.unique_indexes[0].1.root_page_id();
+        let created_root = meta1.unique_indexes[0].index.root_page_id();
 
         let tm2 = TableManager::new(pool, storage).await.unwrap();
         tm2.open_or_init().await.unwrap();
         let meta2 = tm2.get_table("t").await.unwrap();
         assert_eq!(meta2.unique_indexes.len(), 1);
         assert_eq!(
-            meta2.unique_indexes[0].0, 1,
+            meta2.unique_indexes[0].columns,
+            vec![1],
             "rebuild must bind to the same column ordinal"
         );
         assert_eq!(
-            meta2.unique_indexes[0].1.root_page_id(),
+            meta2.unique_indexes[0].index.root_page_id(),
             created_root,
             "rebuild must load the catalog-persisted root"
         );
     }
 
     /// (c) 非 INT unique 标志列（经 create_table_with_constraints 直呼构造）
-    /// 不建索引；重开路径同样静默跳过（R5-S4 兼容边界）。
+    /// 获得扩展节登记（MS66 D5：positional 只收 INT 标志列，非 INT 单列
+    /// 走扩展节单元素清单）；重开路径按同一节重建。
     #[tokio::test]
-    async fn non_int_unique_flag_column_gets_no_index() {
+    async fn non_int_unique_flag_column_gets_extended_registration() {
         let dir = tempdir().unwrap();
         let storage = Arc::new(FileStorage::open(&dir.path().join("test.db")).unwrap());
         let pool = Arc::new(BufferPool::new(10, storage.clone()).unwrap());
@@ -3781,23 +3987,28 @@ mod tests {
             false,
             false,
             Vec::new(),
+            Vec::new(),
         )
         .await
         .unwrap();
 
         let meta = tm.get_table("t").await.unwrap();
-        assert!(
-            meta.unique_indexes.is_empty(),
-            "non-INT unique flag column must not get an index on create"
+        assert_eq!(
+            meta.unique_indexes.len(),
+            1,
+            "non-INT unique flag column must get an extended registration on create"
         );
+        assert_eq!(meta.unique_indexes[0].columns, vec![1]);
 
         let tm2 = TableManager::new(pool, storage).await.unwrap();
         tm2.open_or_init().await.unwrap();
         let meta2 = tm2.get_table("t").await.unwrap();
-        assert!(
-            meta2.unique_indexes.is_empty(),
-            "non-INT unique flag column must stay unindexed on reopen"
+        assert_eq!(
+            meta2.unique_indexes.len(),
+            1,
+            "non-INT unique registration must rebuild on reopen"
         );
+        assert_eq!(meta2.unique_indexes[0].columns, vec![1]);
     }
 
     /// (d) 旧格式 catalog 行（空 unique_roots）+ INT unique 标志：打开成功、
@@ -3829,6 +4040,7 @@ mod tests {
             explicit_primary_key: false,
             auto_increment: false,
             checks: Vec::new(),
+            unique_constraints: Vec::new(),
         };
         let cols = vec![
             CatalogColumnRow {
@@ -3860,7 +4072,7 @@ mod tests {
             "legacy row (empty roots) must open without unique indexes, got {:?}",
             meta.unique_indexes
                 .iter()
-                .map(|(i, _)| i)
+                .map(|entry| entry.columns.as_slice())
                 .collect::<Vec<_>>()
         );
         // MS63（R11）：旧行缺约束节读空。
@@ -3902,6 +4114,7 @@ mod tests {
             explicit_primary_key: false,
             auto_increment: false,
             checks: declared.clone(),
+            unique_constraints: Vec::new(),
         };
         let cols = vec![CatalogColumnRow {
             table_name: "t".to_string(),
@@ -3961,6 +4174,7 @@ mod tests {
             "id",
             false,
             false,
+            Vec::new(),
             Vec::new(),
         )
         .await

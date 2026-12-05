@@ -98,9 +98,13 @@ impl DeleteExecutor {
         self.table_meta.narrowing.ensure_readable()?;
         let values = deserialize_row(&tuple, &schema, &self.table_meta.defaults)?;
         let mut keys = Vec::new();
-        for (col_idx, uindex) in &self.table_meta.unique_indexes {
-            if let Some(key) = values[*col_idx].to_key() {
-                keys.push((uindex.clone(), key.as_bytes().to_vec()));
+        for entry in &self.table_meta.unique_indexes {
+            // MS66 Iter002（D4）：按键列清单派生提取（NULL 无条目自然跳过；
+            // INT 单列派生与 to_key 逐字节一致）。
+            if let Some(key) =
+                super::insert::derive_unique_key(&self.table_meta, &entry.columns, &values)
+            {
+                keys.push((entry.index.clone(), key.as_bytes().to_vec()));
             }
         }
         let mut secondary_keys = Vec::new();

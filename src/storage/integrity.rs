@@ -221,11 +221,11 @@ impl<'a> Checker<'a> {
             .await;
         self.check_index_tree(&meta.name, "primary key", meta.index_manager.root_page_id())
             .await;
-        for (ordinal, index) in &meta.unique_indexes {
+        for entry in &meta.unique_indexes {
             self.check_index_tree(
                 &meta.name,
-                &format!("unique index on column ordinal {ordinal}"),
-                index.root_page_id(),
+                &format!("unique index on columns {:?}", entry.columns),
+                entry.index.root_page_id(),
             )
             .await;
         }

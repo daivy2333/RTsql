@@ -181,12 +181,16 @@ pub struct PlanBuilder {
     /// default). Additive channel mirroring `set_pk_column_type`; consumed by
     /// `map_insert_values` for subset-INSERT / DEFAULT-keyword fill.
     pub(crate) table_defaults: HashMap<String, Vec<Option<Value>>>,
-    /// MS24 Iteration 001 (D4): Table name -> columns carrying a UNIQUE
-    /// index (ascending column position, the same order the catalog persists
-    /// unique roots in). Additive channel consumed by the `ON CONFLICT`
-    /// conflict-target resolution — a target column is arbitrable only if it
-    /// is an INT declared PK or listed here.
-    pub(crate) table_unique_columns: HashMap<String, Vec<usize>>,
+    /// MS24 Iteration 001 (D4) + MS66（D6）: Table name -> registered UNIQUE
+    /// constraint key-column lists (each entry ascending; single-element for
+    /// positional single-column uniques, multi-column for composite). The
+    /// declared types of every column ride the parallel
+    /// `table_column_types` channel. Additive channel consumed by the
+    /// `ON CONFLICT` conflict-target resolution — a target column is
+    /// arbitrable only if it is a declared PK or the sole column of a
+    /// single-column entry here (composite component columns do not
+    /// auto-qualify).
+    pub(crate) table_unique_columns: HashMap<String, Vec<Vec<usize>>>,
     /// Table name -> secondary indexes in creation order. Each entry carries
     /// the index name, generation, and full column list.
     pub(crate) table_secondary_indexes: HashMap<String, Vec<SecondaryIndexRegistration>>,
@@ -397,11 +401,12 @@ impl PlanBuilder {
         self.table_defaults.insert(name.to_lowercase(), defaults);
     }
 
-    /// MS24 Iteration 001 (D4): Register the columns carrying a UNIQUE index
-    /// (additive channel — `register_table` signature unchanged; the key is
-    /// lowercase, consistent with `register_table`). The vector holds column
-    /// positions in ascending order.
-    pub fn set_table_unique_columns(&mut self, name: &str, columns: Vec<usize>) {
+    /// MS24 Iteration 001 (D4) + MS66（D6）: Register the table's UNIQUE
+    /// constraint key-column lists (additive channel — `register_table`
+    /// signature unchanged; the key is lowercase, consistent with
+    /// `register_table`). Each entry is the constraint's column positions in
+    /// ascending order.
+    pub fn set_table_unique_columns(&mut self, name: &str, columns: Vec<Vec<usize>>) {
         self.table_unique_columns
             .insert(name.to_lowercase(), columns);
     }

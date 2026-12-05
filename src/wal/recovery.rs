@@ -4,7 +4,8 @@
 
 use super::{GroupVerdict, WalError, WalReader, WalRecord};
 use crate::executor::Value;
-use crate::storage::data::{SecondaryIndexMeta, TableMeta};
+use crate::storage::btree::CatalogRootSlot;
+use crate::storage::data::{SecondaryIndexMeta, TableMeta, UniqueIndexMeta};
 use crate::storage::page_format::{
     deserialize_row, overflow, ColumnType, RowId, SlottedPage, SlottedPageRef, MAX_PAGE_SLOTS,
 };
@@ -104,16 +105,21 @@ type PreScanPage = crate::storage::Result<(u32, Vec<(overflow::TupleRef, RowId)>
 /// 对齐 MS21 Iter002）。
 type RebuildScanPage =
     crate::storage::Result<(u32, Vec<(RowId, VersionHeader, overflow::TupleRef)>)>;
-/// 重建扫描 slot 表：rid → (header, PK 键, PK 完整值, 唯一列键, 二级列键)。
-/// MS66（D8/T5）：PK 完整值供跨链主键判重按 `Value::equals` 比对——哈希派生
-/// 键下键字节相同不等于值相同。
+/// 重建扫描 slot 表：rid → (header, PK 键, PK 完整值, 唯一条目 (键, 键列值),
+/// 二级列键)。MS66（D8/T5）：PK 完整值供跨链主键判重按 `Value::equals` 比对
+/// ——哈希派生键下键字节相同不等于值相同。MS66 Iter002（T9）：唯一条目键列
+/// 完整值供跨链唯一判重按 `key_columns_match` 比对（同型理由）。
+/// MS66 Iter002（T9）：跨链唯一判重桶——派生键字节 → 该键下的（键列完整值，
+/// RowId）列表。碰撞值共享桶，桶内按完整值比对区分真重复与碰撞。
+type UniqueDuplicateBuckets = Vec<HashMap<Vec<u8>, Vec<(Vec<Value>, RowId)>>>;
+
 type RebuildSlots = HashMap<
     RowId,
     (
         VersionHeader,
         Option<Vec<u8>>,
         Option<Value>,
-        Vec<Option<Vec<u8>>>,
+        Vec<Option<(Vec<u8>, Vec<Value>)>>,
         Vec<Option<Vec<u8>>>,
     ),
 >;
@@ -397,55 +403,63 @@ fn extract_pk_key_for_value(table_meta: &TableMeta, pk_value: &Value) -> Option<
     Some(key.as_bytes().to_vec())
 }
 
-/// MS23 Iter001 (2.8/D9)：一次 tuple 反序列化同时提取 PK 键与各唯一列键
-/// （列序号由 `unique_cols` 给定，升序列序）。反序列化失败或值不可键控
-/// （NULL / 非 Int）→ 对应位 None——NULL 不入唯一索引，同运行期语义。
+/// MS23 Iter001 (2.8/D9) + MS66 Iter002（D4）：一次 tuple 反序列化同时提取
+/// PK 键与各唯一条目键（键列清单由 `unique_specs` 逐条目给定，与登记序同
+/// 序）。反序列化失败或任一键分量不可派生（NULL / NaN）→ 对应位 None——
+/// NULL 不入唯一索引，同运行期语义（A2）。
 ///
 /// MS24 Iter001 replan (2.9/D9)：`pub(crate)` 供事务层回滚通道复用为墓碑
 /// 行的索引键派生单一来源（键派生规则零变化，仅可见性）。
 ///
 /// 二级键与 `table_meta.secondary_indexes` 逐位对齐。每个位置用该索引记录的
 /// 世代和完整列序。主键按显式性分支经统一派生入口派生（MS66 D8/T5）；唯一
-/// 列仍用 `to_key`。
+/// 条目按键列清单经统一派生入口派生（MS66 Iter002 T9——INT 单列与 `to_key`
+/// 逐字节一致，既有字节面不变）。
 ///
-/// 提取结果：`(PK 键, 唯一列键向量, 二级列键向量)`。唯一列与传入列序号表
-/// 逐位对齐，二级列与表上的二级索引逐位对齐，不可键控位为 `None`。
+/// 提取结果：`(PK 键, 唯一条目键向量, 二级列键向量)`。唯一条目与传入键列
+/// 清单表逐位对齐，二级列与表上的二级索引逐位对齐，不可派生位为 `None`。
 pub(crate) type ExtractedIndexKeys = (Option<Vec<u8>>, Vec<Option<Vec<u8>>>, Vec<Option<Vec<u8>>>);
 
 pub(crate) fn extract_index_keys(
     table_meta: &Arc<TableMeta>,
-    unique_cols: &[usize],
+    unique_specs: &[Vec<usize>],
     tuple_data: &[u8],
 ) -> ExtractedIndexKeys {
-    match extract_index_keys_with_pk_value(table_meta, unique_cols, tuple_data) {
-        Some((pk, _pk_value, uniques, secondaries)) => (pk, uniques, secondaries),
+    match extract_index_keys_with_pk_value(table_meta, unique_specs, tuple_data) {
+        Some((pk, _pk_value, uniques, secondaries)) => {
+            let unique_keys = uniques
+                .into_iter()
+                .map(|entry| entry.map(|(key, _values)| key))
+                .collect();
+            (pk, unique_keys, secondaries)
+        }
         None => (
             None,
-            vec![None; unique_cols.len()],
+            vec![None; unique_specs.len()],
             vec![None; table_meta.secondary_indexes.len()],
         ),
     }
 }
 
-/// MS66（D8/T5）：重建派生结果——`(PK 键, PK 完整值, 唯一列键向量, 二级列
-/// 键向量)`，各位语义同 [`ExtractedIndexKeys`]；PK 完整值供跨链主键判重按
-/// `Value::equals` 比对。
+/// MS66（D8/T5 + Iter002 T9）：重建派生结果——`(PK 键, PK 完整值, 唯一条目
+/// (键字节, 键列值) 向量, 二级列键向量)`；PK 完整值与唯一键列值供跨链判重
+/// 按值比对（哈希派生键下键字节相同不等于值相同，键字节判重会把碰撞值误判
+/// 为跨链重复）。
 pub(crate) type ExtractedIndexKeysWithPkValue = (
     Option<Vec<u8>>,
     Option<Value>,
-    Vec<Option<Vec<u8>>>,
+    Vec<Option<(Vec<u8>, Vec<Value>)>>,
     Vec<Option<Vec<u8>>>,
 );
 
-/// MS66（D8/T5）：重建专用派生形态——同一次反序列化兼提存活版本的 PK 完整
-/// 值，供 `rebuild_pk_indexes` 跨链主键判重按 `Value::equals` 比对（哈希派生
-/// 键下键字节相同不等于值相同，键字节判重会把碰撞值误判为跨链重复）。
-/// PK 键经 [`extract_pk_key_for_value`] 显式性分支派生；唯一列仍 INT
-/// `to_key` 精确字节（Iteration 002 扩唯一约束时再动）；二级列同既有派生。
-/// 反序列化失败返回 `None`（调用方整组 None，容忍语义不变）。
+/// MS66（D8/T5 + Iter002 T9）：重建专用派生形态——同一次反序列化兼提存活
+/// 版本的 PK 完整值与各唯一条目的键列完整值，供 `rebuild_pk_indexes` 跨链
+/// 判重按值比对。PK 键经 [`extract_pk_key_for_value`] 显式性分支派生；唯一
+/// 条目按键列清单经统一派生入口派生（INT 单列与 `to_key` 逐字节一致）；二级
+/// 列同既有派生。反序列化失败返回 `None`（调用方整组 None，容忍语义不变）。
 pub(crate) fn extract_index_keys_with_pk_value(
     table_meta: &Arc<TableMeta>,
-    unique_cols: &[usize],
+    unique_specs: &[Vec<usize>],
     tuple_data: &[u8],
 ) -> Option<ExtractedIndexKeysWithPkValue> {
     let schema: Vec<_> = table_meta
@@ -460,13 +474,17 @@ pub(crate) fn extract_index_keys_with_pk_value(
     let pk = values.get(table_meta.pk_index);
     let pk_key = pk.and_then(|v| extract_pk_key_for_value(table_meta, v));
     let pk_value = pk.cloned();
-    let uniques = unique_cols
+    let uniques = unique_specs
         .iter()
-        .map(|i| {
-            values
-                .get(*i)
-                .and_then(|v| v.to_key())
-                .map(|k| k.as_bytes().to_vec())
+        .map(|columns| {
+            let types: Vec<ColumnType> = columns
+                .iter()
+                .map(|&i| table_meta.columns[i].1.clone())
+                .collect();
+            let key_values: Vec<Value> =
+                columns.iter().map(|&i| values[i].clone()).collect();
+            crate::executor::Value::derive_index_key(&types, &key_values)
+                .map(|key| (key.as_bytes().to_vec(), key_values))
         })
         .collect();
     let secondaries = table_meta
@@ -1547,10 +1565,11 @@ impl RecoveryManager {
                 ))
             })?;
 
-            // MS23 Iter001 (2.8/D9)：qualifying UNIQUE 列（INT ∧ unique ∧
-            // 非 PK），升序列序——与 catalog `unique_roots` /
-            // `TableMeta.unique_indexes` 同序。旧库非 INT unique 标志列不在
-            // 其中（兼容边界：行为＝无唯一索引）。
+            // MS23 Iter001 (2.8/D9) + MS66 Iter002（T9/D5）：qualifying 唯一
+            // 集合 = 旧 positional 规则（INT ∧ unique ∧ 非 PK，升序列序）+
+            // catalog 扩展唯一约束节登记项——与 `open_or_init` 同源同节
+            // （闭合 design「两处合格判据」风险）。每项规格 = (键列清单,
+            // 判重点名名)。
             let cols = table_manager
                 .catalog()
                 .scan_columns(&table_name)
@@ -1561,7 +1580,10 @@ impl RecoveryManager {
                         table_name, e
                     ))
                 })?;
-            let unique_cols: Vec<usize> = cols
+            // 规格表 = positional 项（升序列序，ordinal = unique_roots 位）+
+            // 扩展项（登记序，ordinal = 扩展节位），顺序与
+            // `TableMeta.unique_indexes` / 重建树清单一致。
+            let mut unique_specs: Vec<(Vec<usize>, String, bool, usize)> = cols
                 .iter()
                 .enumerate()
                 .filter(|(idx, c)| {
@@ -1569,12 +1591,22 @@ impl RecoveryManager {
                         && matches!(c.column_type, ColumnType::Int)
                         && *idx != row.pk_index as usize
                 })
-                .map(|(idx, _)| idx)
+                .enumerate()
+                .map(|(ordinal, (idx, c))| (vec![idx], c.column_name.clone(), false, ordinal))
                 .collect();
-            let unique_col_names: Vec<String> = unique_cols
+            for (ext_ordinal, constraint) in row.unique_constraints.iter().enumerate() {
+                let names: Vec<String> = constraint
+                    .columns
                 .iter()
-                .map(|i| meta.columns[*i].0.clone())
+                    .map(|&c| meta.columns[c as usize].0.clone())
                 .collect();
+                unique_specs.push((
+                    constraint.columns.iter().map(|&c| c as usize).collect(),
+                    names.join(", "),
+                    true,
+                    ext_ordinal,
+                ));
+            }
 
             // 1. 新索引实例（PK + 逐唯一列 + 逐登记二级索引；先分配，后释放旧树）
             let bp = buffer_pool.clone();
@@ -1589,8 +1621,11 @@ impl RecoveryManager {
                         ))
                     })?,
             );
-            let mut new_unique_indexes: Vec<(usize, Arc<IndexManager>)> = Vec::new();
-            for col_idx in &unique_cols {
+            // MS66 Iter002（T9/D5）：positional 与扩展条目都重建专属树，各自
+            // 携带登记槽位（换入后 attach_index_catalog_contexts 按槽位挂接，
+            // 根写回按槽位走各自 catalog 段）。
+            let mut new_unique_indexes: Vec<UniqueIndexMeta> = Vec::new();
+            for (columns, _, is_ext, ordinal) in unique_specs.iter() {
                 let bp = buffer_pool.clone();
                 let uindex = Arc::new(
                     tokio::task::spawn_blocking(move || IndexManager::new(bp))
@@ -1605,7 +1640,22 @@ impl RecoveryManager {
                             ))
                         })?,
                 );
-                new_unique_indexes.push((*col_idx, uindex));
+                let slot = if *is_ext {
+                    CatalogRootSlot::UniqueConstraint {
+                        table: table_name.clone(),
+                        ordinal: *ordinal,
+                    }
+                } else {
+                    CatalogRootSlot::Unique {
+                        table: table_name.clone(),
+                        ordinal: *ordinal,
+                    }
+                };
+                new_unique_indexes.push(UniqueIndexMeta {
+                    columns: columns.clone(),
+                    index: uindex,
+                    slot,
+                });
             }
             // MS21 Iter002 (T2-e/D8)：为 catalog 登记的每个二级索引新建空树
             // （creation order，与登记段序列化序一致）。重建树不带 catalog
@@ -1638,6 +1688,13 @@ impl RecoveryManager {
                     index: sindex,
                 });
             }
+
+            // 提取与判重的每条目输入：键列清单（派生）与点名名（跨链重复
+            // 报错文案——positional 保持列名形态，扩展条目为列名清单拼接）。
+            let extract_specs: Vec<Vec<usize>> =
+                unique_specs.iter().map(|(c, _, _, _)| c.clone()).collect();
+            let unique_spec_names: Vec<String> =
+                unique_specs.iter().map(|(_, n, _, _)| n.clone()).collect();
 
             // 2. 扫描最终数据页（装配后在闭包外一次派生 PK/唯一/二级键）
             let mut slots: RebuildSlots = HashMap::new();
@@ -1729,11 +1786,11 @@ impl RecoveryManager {
                         ))
                     })?;
                     let (key, pk_value, ukeys, skeys) =
-                        extract_index_keys_with_pk_value(&meta, &unique_cols, &tuple_bytes)
+                        extract_index_keys_with_pk_value(&meta, &extract_specs, &tuple_bytes)
                             .unwrap_or((
                                 None,
                                 None,
-                                vec![None; unique_cols.len()],
+                                vec![None; extract_specs.len()],
                                 vec![None; meta.secondary_indexes.len()],
                             ));
                     slots.insert(rid, (vh, key, pk_value, ukeys, skeys));
@@ -1753,8 +1810,12 @@ impl RecoveryManager {
             //    值误判为跨链重复、恢复失败；同值跨链仍是真实重复，保持
             //    `RedoFailed`。INT 主键键值一一对应，判重面与逐字节键判重一致。
             let mut entries: HashMap<Vec<u8>, Vec<(Value, RowId)>> = HashMap::new();
-            let mut unique_entries: Vec<HashMap<Vec<u8>, RowId>> =
-                (0..unique_cols.len()).map(|_| HashMap::new()).collect();
+            // MS66 Iter002（T9/D8 同型）：唯一判重按键字节分桶、桶内按完整
+            // 键列值 `key_columns_match` 比对——碰撞值都建条目，同值跨链
+            // `RedoFailed`（键字节判重会把碰撞值误判为跨链重复）；INT 单列
+            // 键值一一对应，判重面与逐字节键判重一致。
+            let mut unique_entries: UniqueDuplicateBuckets =
+                (0..extract_specs.len()).map(|_| HashMap::new()).collect();
             let mut secondary_entries: Vec<Vec<(Vec<u8>, RowId)>> = (0..new_secondary_indexes
                 .len())
                 .map(|_| Vec::new())
@@ -1797,14 +1858,24 @@ impl RecoveryManager {
                             per_key.push((pk_value.clone(), rid));
                         }
                         for (j, ukey) in ukeys.iter().enumerate() {
-                            if let Some(ukey) = ukey {
-                                if unique_entries[j].contains_key(ukey) {
+                            if let Some((key_bytes, key_values)) = ukey {
+                                let per_key =
+                                    unique_entries[j].entry(key_bytes.clone()).or_default();
+                                if per_key
+                                    .iter()
+                                    .any(|(stored, _)| {
+                                        crate::executor::key_columns_match(
+                                            stored,
+                                            key_values,
+                                        )
+                                    })
+                                {
                                     return Err(WalError::RedoFailed(format!(
                                         "index rebuild: table '{}' duplicate value for UNIQUE column '{}' across chains",
-                                        table_name, unique_col_names[j]
+                                        table_name, unique_spec_names[j]
                                     )));
                                 }
-                                unique_entries[j].insert(ukey.clone(), rid);
+                                per_key.push((key_values.clone(), rid));
                             }
                         }
                         for (j, skey) in skeys.iter().enumerate() {
@@ -1834,15 +1905,17 @@ impl RecoveryManager {
                     })?;
                 }
             }
-            for (j, (_, uindex)) in new_unique_indexes.iter().enumerate() {
-                for (key, rid) in &unique_entries[j] {
-                    uindex.insert(key, *rid).await.map_err(|e| {
+            for (j, entry) in new_unique_indexes.iter().enumerate() {
+                for (key_bytes, per_key) in unique_entries[j].iter() {
+                    for (_key_values, rid) in per_key {
+                        entry.index.insert(key_bytes, *rid).await.map_err(|e| {
                         WalError::RedoFailed(format!(
                             "index rebuild unique insert into '{}' failed: {}",
                             table_name, e
                         ))
                     })?;
                 }
+            }
             }
             for (j, sindex_meta) in new_secondary_indexes.iter().enumerate() {
                 for (key, rid) in &secondary_entries[j] {
@@ -1854,9 +1927,12 @@ impl RecoveryManager {
                     })?;
                 }
             }
+            // 槽位标签在换入（move）前快照——根写回按各自登记段路由。
+            let unique_slots: Vec<CatalogRootSlot> =
+                new_unique_indexes.iter().map(|entry| entry.slot.clone()).collect();
             let unique_roots: Vec<u32> = new_unique_indexes
                 .iter()
-                .map(|(_, u)| u.root_page_id().0 as u32)
+                .map(|entry| entry.index.root_page_id().0 as u32)
                 .collect();
             let secondary_roots: Vec<u32> = new_secondary_indexes
                 .iter()
@@ -1890,18 +1966,27 @@ impl RecoveryManager {
             {
                 anchors.push(page);
             }
-            for (ordinal, root) in unique_roots.iter().enumerate() {
-                if let Some(page) = table_manager
+            // MS66 Iter002（T9/D5）：根写回按各条目的登记槽位——positional
+            // 走 `unique_roots[ordinal]`，扩展条目走扩展节 `[ordinal]`。
+            for (j, root) in unique_roots.iter().enumerate() {
+                let page = match &unique_slots[j] {
+                    CatalogRootSlot::Unique { ordinal, .. } => table_manager
                     .catalog()
-                    .update_unique_index_root(&table_name, ordinal, *root)
-                    .await
+                        .update_unique_index_root(&table_name, *ordinal, *root)
+                        .await,
+                    CatalogRootSlot::UniqueConstraint { ordinal, .. } => table_manager
+                        .catalog()
+                        .update_unique_constraint_root(&table_name, *ordinal, *root)
+                        .await,
+                    _ => Ok(None),
+                }
                     .map_err(|e| {
                         WalError::RedoFailed(format!(
                             "index rebuild catalog unique root update for '{}' failed: {}",
                             table_name, e
                         ))
-                    })?
-                {
+                })?;
+                if let Some(page) = page {
                     anchors.push(page);
                 }
             }
@@ -1934,8 +2019,8 @@ impl RecoveryManager {
                     released.push(page);
                 }
             }
-            for (_, old_uindex) in &old_uniques {
-                for page in old_uindex.collect_all_pages_tolerant().await {
+            for old_uindex in &old_uniques {
+                for page in old_uindex.index.collect_all_pages_tolerant().await {
                     if let Err(e) = buffer_pool.free_page(page).await {
                         eprintln!(
                             "[recovery] free old unique index page {:?} of '{}' failed: {}",

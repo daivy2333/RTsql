@@ -37,6 +37,11 @@ pub enum CatalogRootSlot {
     /// the table's registration list — creation order, the same order the
     /// section is serialized in the catalog row.
     Secondary { table: String, ordinal: usize },
+    /// MS66 Iteration 002 (D5): the Nth extended UNIQUE constraint root
+    /// (`__tables` row extended-constraints section `[ordinal]`). `ordinal`
+    /// is the position in the table's extended registration list — section
+    /// order, the same order the section is serialized in the catalog row.
+    UniqueConstraint { table: String, ordinal: usize },
 }
 
 /// MS34 Iteration 000（ISS20 / D4）：写侧暂停点位置。
@@ -319,6 +324,11 @@ impl IndexManager {
                 CatalogRootSlot::Secondary { table, ordinal } => {
                     catalog
                         .update_secondary_index_root(&table, ordinal, new_root.0 as u32)
+                        .await
+                }
+                CatalogRootSlot::UniqueConstraint { table, ordinal } => {
+                    catalog
+                        .update_unique_constraint_root(&table, ordinal, new_root.0 as u32)
                         .await
                 }
             };

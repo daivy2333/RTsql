@@ -715,13 +715,33 @@ impl Value {
             if columns.len() == 1 {
                 return values[0].to_key();
             }
+            // MS66 Iter002（Gate 3 自检修复）：组合键的有序形态每列 8 字节，
+            // 32 字节键容量放不下 5 列及以上。越容量时改走哈希形态（与含非
+            // INT 键列同一形态）——返回 None 会被写路径当成 NULL 豁免，组合
+            // UNIQUE 将静默失效（声明了却不生效）。
+            if values.iter().all(|value| matches!(value, Value::Int(_))) {
+                if columns.len() * 8 <= MAX_KEY_LEN {
             let mut encoded = Vec::new();
             for (column, value) in columns.iter().zip(values.iter()) {
                 append_ordered_component(&mut encoded, column, value)?;
             }
             return Some(Key::new(&encoded));
         }
-        // 含非 INT 键列：带标签分量拼接后整体哈希。
+                return Self::derive_hashed_index_key(columns, values);
+            }
+            // 值与列声明类型不符 → 不可派生（键位门先于本函数点名拒绝）。
+            return None;
+        }
+        Self::derive_hashed_index_key(columns, values)
+    }
+
+    /// MS66（D1/D3）：哈希派生形态——带标签分量拼接后整体哈希。含非 INT 键列
+    /// 的索引与越出 32 字节容量的全 INT 组合键共用本形态（单一哈希形态覆盖
+    /// 全部类型、无容量上限，核验路径统一）。
+    fn derive_hashed_index_key(
+        columns: &[crate::storage::page_format::ColumnType],
+        values: &[Value],
+    ) -> Option<Key> {
         let mut input = Vec::new();
         for (column, value) in columns.iter().zip(values.iter()) {
             if value.is_null() {

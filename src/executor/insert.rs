@@ -143,6 +143,89 @@ pub(crate) async fn read_visible_row_values(
     deserialize_row(&deleted, schema, defaults).map(Some)
 }
 
+/// MS66 Iter002（D4/D7/R8/S9）：唯一约束键位门——按条目键列清单逐列裁决：
+/// 任一键列 NULL → 豁免（返回 `None`，A2）；键列值变体与声明类型不符 →
+/// `KeyTypeMismatch` 点名该列（`expected` = 列声明类型名，D7）；类型一致但
+/// 派生不出键（NaN）→ `InvalidKeyValue` 点名该列（R8）。返回 `Some(key)`
+/// 表示该条目可派生键、须做重复预检。
+pub(crate) fn gate_unique_values(
+    table_meta: &TableMeta,
+    columns: &[usize],
+    values: &[Value],
+) -> Result<Option<Key>> {
+    let mut types = Vec::with_capacity(columns.len());
+    let mut key_values = Vec::with_capacity(columns.len());
+    for &idx in columns {
+        let value = &values[idx];
+        if value.is_null() {
+            return Ok(None);
+        }
+        let declared = &table_meta.columns[idx].1;
+        if !value_matches_column(value, declared) {
+            return Err(StorageError::KeyTypeMismatch {
+                column: table_meta.columns[idx].0.clone(),
+                expected: column_type_name(declared).to_string(),
+                actual: key_value_type_name(value).to_string(),
+            });
+        }
+        if matches!((value, declared), (Value::Float(f), ColumnType::Float) if f.is_nan()) {
+            return Err(StorageError::InvalidKeyValue {
+                column: table_meta.columns[idx].0.clone(),
+                reason: "NaN is not a valid key value".to_string(),
+            });
+        }
+        types.push(declared.clone());
+        key_values.push(value.clone());
+    }
+    Ok(Value::derive_index_key(&types, &key_values))
+}
+
+/// MS66 Iter002（D4）：唯一条目键派生（维护通道）——键列清单经统一派生入口
+/// 派生；任一分量 NULL 返回 `None`（不入索引）。仅用于已过键位门的行
+/// （预检通道失败在先，维护点不再重复报错）。
+pub(crate) fn derive_unique_key(
+    table_meta: &TableMeta,
+    columns: &[usize],
+    values: &[Value],
+) -> Option<Key> {
+    let types: Vec<ColumnType> = columns
+        .iter()
+        .map(|&i| table_meta.columns[i].1.clone())
+        .collect();
+    let key_values: Vec<Value> = columns.iter().map(|&i| values[i].clone()).collect();
+    Value::derive_index_key(&types, &key_values)
+}
+
+/// MS66 Iter002（D4）：唯一约束重复预检——`search_all(派生键)` 取全部候选
+/// RowId，逐个读回可见行并按键列值清单 `key_columns_match` 比对；命中即
+/// 重复。哈希碰撞下不同值共享派生键，键命中不判重复，行值比对才是唯一性
+/// 裁决。不可读/墓碑候选保持 PK 预检同款命中语义（判重复）。
+pub(crate) async fn unique_duplicate_exists(
+    table_meta: &TableMeta,
+    buffer_pool: &BufferPool,
+    entry: &crate::storage::data::UniqueIndexMeta,
+    key: &Key,
+    probe_values: &[Value],
+) -> Result<bool> {
+    let schema: Vec<ColumnType> = table_meta
+        .columns
+        .iter()
+        .map(|(_, ct)| ct.clone())
+        .collect();
+    for row_id in entry.index.search_all(key.as_bytes()).await? {
+        let Some(values) =
+            read_visible_row_values(buffer_pool, row_id, &schema, &table_meta.defaults).await?
+        else {
+            return Ok(true);
+        };
+        let stored: Vec<Value> = entry.columns.iter().map(|&i| values[i].clone()).collect();
+        if super::value::key_columns_match(&stored, probe_values) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// MS66（D4）：主键重复预检——`search_all(派生键)` 取全部候选 RowId，逐个
 /// 读回可见行并按 `Value::equals` 比对键位值；命中即重复。哈希碰撞下不同
 /// 值共享派生键，键命中不判重复，行值比对才是唯一性裁决。
@@ -426,25 +509,22 @@ impl Executor for InsertExecutor {
                 }
             }
 
-            // MS23 Iteration 001 (2.5/D7)：UNIQUE 预检——PK 预检之后、
-            // serialize 之前，逐唯一列以 Int 键查专属索引，命中即
-            // DuplicateKey（零副作用拒绝，未触任何写入）。NULL 豁免（不入
-            // 唯一索引、互不冲突）。非 NULL 且 to_key 为 None 的值（2.4
-            // INT 门只约束列声明类型、不约束值运行时类型——Plan Review F1）
-            // 以 KeyTypeMismatch 点名拒绝，替代原静默跳过。
-            for (col_idx, uindex) in &self.table_meta.unique_indexes {
-                let value = &coerced[*col_idx];
-                if value.is_null() {
+            // MS23 Iteration 001 (2.5/D7) + MS66 Iter002（D4/D7/R8）：UNIQUE
+            // 预检——PK 预检之后、serialize 之前，逐登记条目按键列清单经
+            // 统一派生入口派生 + `search_all` 全候选 + 回表 `key_columns_match`
+            // 核验，命中即 DuplicateKey（零副作用拒绝，未触任何写入）。
+            // 任一键列 NULL 豁免（不入唯一索引、互不冲突，A2）；键位类型不
+            // 符 `KeyTypeMismatch`（expected = 声明类型，D7）；NaN
+            // `InvalidKeyValue`（R8）。
+            for entry in &self.table_meta.unique_indexes {
+                let Some(key) = gate_unique_values(&self.table_meta, &entry.columns, &coerced)?
+                else {
                     continue;
-                }
-                let Some(key) = value.to_key() else {
-                    return Err(StorageError::KeyTypeMismatch {
-                        column: self.table_meta.columns[*col_idx].0.clone(),
-                        expected: "INT".to_string(),
-                        actual: key_value_type_name(value).to_string(),
-                    });
                 };
-                if uindex.search(key.as_bytes()).await?.is_some() {
+                let probe: Vec<Value> = entry.columns.iter().map(|&i| coerced[i].clone()).collect();
+                if unique_duplicate_exists(&self.table_meta, &self.buffer_pool, entry, &key, &probe)
+                    .await?
+                {
                     return Err(StorageError::DuplicateKey);
                 }
             }
@@ -540,9 +620,11 @@ impl Executor for InsertExecutor {
             // MS23 Iteration 001 (2.5/D7): UNIQUE 条目在数据落位与 PK 索引
             // 插入之后写入（镜像 PK 顺序——数据写失败不留索引条目）。NULL
             // 不入索引（to_key None 自然跳过）。
-            for (col_idx, uindex) in &self.table_meta.unique_indexes {
-                if let Some(key) = row_values[*col_idx].to_key() {
-                    uindex.insert(key.as_bytes(), row_id).await?;
+            for entry in &self.table_meta.unique_indexes {
+                // MS66 Iter002（D4）：唯一条目按键列清单派生维护（NULL 不入
+                // 索引自然跳过；INT 单列派生与 to_key 逐字节一致）。
+                if let Some(key) = derive_unique_key(&self.table_meta, &entry.columns, row_values) {
+                    entry.index.insert(key.as_bytes(), row_id).await?;
                 }
             }
 

@@ -583,6 +583,12 @@ pub struct CreateTableNode {
     /// 建表计划期已逐条编译验证）。执行器透传 `create_table_with_constraints`
     /// → `TableMeta.checks`。plan 节点只携带文本，不携带编译产物。
     pub checks: Vec<crate::storage::catalog::StoredCheck>,
+    /// MS66 Iteration 002（D5/D6）：建表声明的组合 UNIQUE 约束键列名清单
+    ///（声明序；列名小写归一，计划期已验证列存在）。执行器透传
+    /// `create_table_with_constraints`，承载面按列名解析序号、建专属树并
+    /// 登记 catalog 扩展唯一约束节。单列表级 UNIQUE 已折叠为列标志，不经
+    /// 本字段。
+    pub unique_constraints: Vec<Vec<String>>,
 }
 
 /// CTAS 节点（MS20 T4）：`CREATE TABLE <name> AS <SELECT>` 物化到主库

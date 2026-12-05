@@ -597,10 +597,12 @@ impl PlanBuilder {
     }
 
     /// MS24 Iteration 001 (D4): resolve an explicit single-column conflict
-    /// target. Only a PK column or a UNIQUE index column is arbitrable.
+    /// target. Only a PK column or the sole column of a single-column UNIQUE
+    /// entry is arbitrable.
     /// MS66（T3）：非 INT 声明主键同样可仲裁——统一派生入口为其建立索引条目，
     /// 执行器仲裁按 `search_all` + 回表值核验裁决冲突（不再依赖 `to_key`
-    /// 仅 Int 的前提）。UNIQUE 列仍限 INT（Iteration 002 放开）。
+    /// 仅 Int 的前提）。MS66 Iter002（T7/D6）：单列 UNIQUE 不再限 INT——
+    /// 非 INT 单列条目同样可仲裁；组合条目的组件列不自动合格。
     fn resolve_conflict_target(&self, table_name: &str, column: &str) -> Result<usize, PlanError> {
         let table_name_lower = table_name.to_lowercase();
         let table_columns = self.tables.get(&table_name_lower).ok_or_else(|| {
@@ -620,7 +622,7 @@ impl PlanBuilder {
         let is_unique = self
             .table_unique_columns
             .get(&table_name_lower)
-            .is_some_and(|cols| cols.contains(&pos));
+            .is_some_and(|entries| entries.iter().any(|cols| cols.as_slice() == [pos]));
 
         if is_pk || is_unique {
             Ok(pos)
@@ -1599,26 +1601,16 @@ impl PlanBuilder {
             }
         }
 
-        // MS23 Iteration 001 (2.4/D6): UNIQUE 策略面——仅 INT 非 PK 列强制。
-        // (a) 列级 UNIQUE：非 PK 列且声明类型非 INT 点名拒绝；PK 列声明的
-        //     UNIQUE 消费为 PK 索引既有唯一性（承载面不建第二索引），不拒绝。
-        // (b) 表级 UNIQUE{is_primary: false}：多列（组合）点名拒绝；单列按
-        //     列级同规则映射为该列 Unique 标志（to_schema_column 折叠后
-        //     catalog 持久化与 dump/schema 渲染自动正确）。
-        for col in &column_defs {
-            let declared_unique = col
-                .constraints
-                .iter()
-                .any(|c| matches!(c, ColumnConstraint::Unique));
-            if declared_unique
-                && primary_key.as_deref() != Some(col.name.as_str())
-                && col.data_type != ColumnType::Int
-            {
-                return Err(PlanError::UnsupportedConstraint(
-                    "UNIQUE (INT columns only)",
-                ));
-            }
-        }
+        // MS23 Iteration 001 (2.4/D6) + MS66 Iteration 002（D5/D6）：UNIQUE
+        // 策略面——
+        // (a) 列级 UNIQUE：PK 列声明的 UNIQUE 消费为 PK 索引既有唯一性
+        //     （承载面不建第二索引），不拒绝；非 PK 列不再限 INT——INT 列
+        //     走旧 positional 段，非 INT 列由承载面登记进扩展节。
+        // (b) 表级 UNIQUE{is_primary: false}：单列按列级同规则映射为该列
+        //     Unique 标志（to_schema_column 折叠后 catalog 持久化与
+        //     dump/schema 渲染自动正确）；组合约束不再拒绝——列名清单携带
+        //     进 CreateTableNode，由承载面登记进扩展节。
+        let mut unique_constraints: Vec<Vec<String>> = Vec::new();
         for constraint in constraints {
             if let sqlparser::ast::TableConstraint::Unique {
                 is_primary: false,
@@ -1627,9 +1619,18 @@ impl PlanBuilder {
             } = constraint
             {
                 if unique_cols.len() > 1 {
-                    return Err(PlanError::UnsupportedConstraint(
-                        "composite UNIQUE (single-column UNIQUE only)",
-                    ));
+                    let columns: Vec<String> = unique_cols
+                        .iter()
+                        .map(|ident| ident.value.to_lowercase())
+                        .collect();
+                    for col_name in &columns {
+                        column_defs
+                            .iter()
+                            .find(|c| c.name == *col_name)
+                            .ok_or_else(|| PlanError::ColumnNotFound(col_name.clone()))?;
+                    }
+                    unique_constraints.push(columns);
+                    continue;
                 }
                 let target = unique_cols[0].value.to_lowercase();
                 let is_pk = primary_key.as_deref() == Some(target.as_str());
@@ -1637,22 +1638,11 @@ impl PlanBuilder {
                     .iter_mut()
                     .find(|c| c.name == target)
                     .ok_or_else(|| PlanError::ColumnNotFound(target.clone()))?;
-                if !is_pk {
-                    if col_def.data_type != ColumnType::Int {
-                        return Err(PlanError::UnsupportedConstraint(
-                            "UNIQUE (INT columns only)",
-                        ));
-                    }
-                    if !col_def
-                        .constraints
-                        .iter()
-                        .any(|c| matches!(c, ColumnConstraint::Unique))
-                    {
+                if !is_pk && !col_def.constraints.iter().any(|c| matches!(c, ColumnConstraint::Unique)) {
                         col_def.constraints.push(ColumnConstraint::Unique);
                     }
                 }
             }
-        }
 
         Ok(PhysicalPlan::CreateTable(CreateTableNode {
             table_name,
@@ -1660,6 +1650,7 @@ impl PlanBuilder {
             primary_key,
             auto_increment_column,
             checks,
+            unique_constraints,
         }))
     }
 

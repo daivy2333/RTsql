@@ -350,14 +350,10 @@ impl UpdateExecutor {
             }
         }
 
-        // MS23 Iteration 001 (2.6/D7): 唯一列旧值快照——改值前捕获，供碰撞
-        // 预检与四分支维护使用（无唯一列的表零开销，不快照）。
-        let unique_old_values: Vec<Value> = self
-            .table_meta
-            .unique_indexes
-            .iter()
-            .map(|(col_idx, _)| values[*col_idx].clone())
-            .collect();
+        // MS23 Iteration 001 (2.6/D7) + MS66 Iter002（D4）：赋值前旧行快照
+        // ——唯一条目的旧键派生（与四分支维护）都从该全行快照按键列清单
+        // 取值（Step 5 就地改写 `values`，快照即旧键唯一来源）。
+        let old_row_snapshot: Vec<Value> = values.clone();
 
         // 二级索引旧键在赋值前派生。没有二级索引时不读行。
         let old_secondary_keys: Vec<Option<crate::storage::page_format::Key>> = self
@@ -385,21 +381,41 @@ impl UpdateExecutor {
         // 非 Int 值——2.4 INT 门只约束声明面，Plan Review F1）以
         // KeyTypeMismatch 点名拒绝，先于 Step 4-6 写入（修复前该形态
         // 写入损坏值后维护区 unwrap panic）。
-        for (pos, (u_col_idx, uindex)) in self.table_meta.unique_indexes.iter().enumerate() {
-            let old_v = &unique_old_values[pos];
-            let new_v = &values[*u_col_idx];
-            if old_v == new_v || new_v.is_null() {
+        // MS23 Iteration 001 (2.6/D7) + MS66 Iter002（D4/D7/R8）：唯一条目
+        // 碰撞预检——改值分支（新键非豁免且异于旧键）派生新键 + `search_all`
+        // 全候选 + 回表核验，命中即 DuplicateKey。位于任何写入（Step 6 数据
+        // 页/WAL/版本链/索引）之前，原行保持零副作用；同键分支不预检——条目
+        // 在本行名下，search_all 会误报自碰撞。键位类型不符 `KeyTypeMismatch`
+        // （expected = 声明类型，D7）、NaN `InvalidKeyValue`（R8）先于写入
+        // 点名拒绝。
+        for entry in self.table_meta.unique_indexes.iter() {
+            let new_key =
+                super::insert::gate_unique_values(&self.table_meta, &entry.columns, &values)?;
+            let old_key = super::insert::derive_unique_key(
+                &self.table_meta,
+                &entry.columns,
+                &old_row_snapshot,
+            );
+            match (old_key, new_key) {
+                (Some(old_k), Some(new_k)) if old_k.as_bytes() == new_k.as_bytes() => {
                 continue;
             }
-            let Some(new_key) = new_v.to_key() else {
-                return Err(StorageError::KeyTypeMismatch {
-                    column: self.table_meta.columns[*u_col_idx].0.clone(),
-                    expected: "INT".to_string(),
-                    actual: key_value_type_name(new_v).to_string(),
-                });
-            };
-            if uindex.search(new_key.as_bytes()).await?.is_some() {
+                (_, None) => continue,
+                (_, Some(new_k)) => {
+                    let probe: Vec<Value> =
+                        entry.columns.iter().map(|&i| values[i].clone()).collect();
+                    if super::insert::unique_duplicate_exists(
+                        &self.table_meta,
+                        &self.buffer_pool,
+                        entry,
+                        &new_k,
+                        &probe,
+                    )
+                    .await?
+                    {
                 return Err(StorageError::DuplicateKey);
+            }
+        }
             }
         }
 
@@ -544,33 +560,42 @@ impl UpdateExecutor {
             }
         }
 
-        // MS23 Iteration 001 (2.6/D7): 唯一索引四分支维护（数据写入后，与
-        // PK 维护同区）——
-        // 1/2. SET 非该列或同值：条目随行指向新版本（NULL 无条目自然跳过）；
-        // 3.   SET 该列为非 NULL 新值：delete 旧条目 + insert 新条目
+        // MS23 Iteration 001 (2.6/D7) + MS66 Iter002（D4）：唯一条目四分支
+        // 维护（数据写入后，与 PK 维护同区）——按键列清单派生新旧键：
+        // 1/2. 键值不变（逐列相等 → 派生键逐字节相等）：条目随行指向新版本
+        //      （NULL 无条目自然跳过）；
+        // 3.   键值变更为非 NULL 新键：delete 旧条目 + insert 新条目
         //      （delete 先于 insert——row_to_key 反向映射次序约束与 PK
-        //      rekey 同型；碰撞与键控性已在写入前预检拒绝，新值此处必有
+        //      rekey 同型；碰撞与键控性已在写入前预检拒绝，新键此处必有
         //      键，if-let 为防御形态——Plan Review F1 修复移除 unwrap）；
-        // 4.   SET 该列 NULL：删旧条目（NULL 不入索引，镜像 I037 PK 分支）。
-        for (pos, (u_col_idx, uindex)) in self.table_meta.unique_indexes.iter().enumerate() {
-            let old_v = &unique_old_values[pos];
-            let new_v = &values[*u_col_idx];
-            let old_key = old_v.to_key();
-            let new_key = new_v.to_key();
-            if old_v == new_v {
+        // 4.   新键豁免（任一键列 NULL）：删旧条目（NULL 不入索引，镜像
+        //      I037 PK 分支）。
+        for entry in self.table_meta.unique_indexes.iter() {
+            let old_key = super::insert::derive_unique_key(
+                &self.table_meta,
+                &entry.columns,
+                &old_row_snapshot,
+            );
+            let new_key =
+                super::insert::derive_unique_key(&self.table_meta, &entry.columns, &values);
+            let unchanged = matches!(
+                (&old_key, &new_key),
+                (Some(o), Some(n)) if o.as_bytes() == n.as_bytes()
+            );
+            if unchanged {
                 if let Some(k) = new_key {
-                    uindex.update(k.as_bytes(), new_row_id).await?;
+                    entry.index.update(k.as_bytes(), new_row_id).await?;
                 }
-            } else if new_v.is_null() {
+            } else if new_key.is_none() {
                 if let Some(k) = old_key {
-                    uindex.delete(k.as_bytes()).await?;
+                    entry.index.delete(k.as_bytes()).await?;
                 }
             } else {
                 if let Some(k) = old_key {
-                    uindex.delete(k.as_bytes()).await?;
+                    entry.index.delete(k.as_bytes()).await?;
                 }
                 if let Some(k) = new_key {
-                    uindex.insert(k.as_bytes(), new_row_id).await?;
+                    entry.index.insert(k.as_bytes(), new_row_id).await?;
                 }
             }
         }

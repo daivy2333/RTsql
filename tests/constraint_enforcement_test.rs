@@ -824,6 +824,7 @@ async fn legacy_non_integer_pk_table_still_usable() {
                 false,
                 false,
                 Vec::new(),
+                Vec::new(),
             )
             .await
             .unwrap();

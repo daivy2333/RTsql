@@ -122,6 +122,7 @@ pub use truncate::TruncateExecutor;
 pub use update::UpdateExecutor;
 pub use upsert::UpsertExecutor;
 pub(crate) use value::{from_decimal_text, from_hex_text};
+pub(crate) use value::key_columns_match;
 pub use value::{
     BoundMark, ColumnType, IndexColumnBound, RangeSentinel, SecondaryRangeBounds, Value, ValueError,
 };

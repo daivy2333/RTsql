@@ -1242,10 +1242,11 @@ pub(crate) fn create_table_sql(table: &CatalogRow, columns: &[CatalogColumnRow])
             if col.not_null {
                 part.push_str(" NOT NULL");
             }
-            // Non-integer UNIQUE is stored on the column but never indexed,
-            // so emitting it would produce DDL the plan-time check rejects.
-            // INTEGER UNIQUE stays rendered, same shape as PRIMARY KEY.
-            if col.unique && matches!(col.column_type, ColumnType::Int) {
+            // MS66 Iter002（T9/D10）：UNIQUE 列标志照原样渲染——非 INT 列级
+            // UNIQUE 已随扩展唯一约束节声明、持久并在写路径强制，restore 重放
+            // 该 DDL 即重建同面约束（不再有「标志为真但从不索引」的形态）。
+            // INTEGER UNIQUE 输出逐字节不变。
+            if col.unique {
                 part.push_str(" UNIQUE");
             }
             if let Some(default) = &col.default_value {
@@ -1261,10 +1262,11 @@ pub(crate) fn create_table_sql(table: &CatalogRow, columns: &[CatalogColumnRow])
             part
         })
         .collect();
+    let column_names: Vec<&str> = columns.iter().map(|col| col.column_name.as_str()).collect();
     format!(
         "CREATE TABLE {} ({});",
         quote_ident(&table.table_name),
-        render_table_body(table, &cols)
+        render_table_body(table, &cols, &column_names)
     )
 }
 
@@ -1274,8 +1276,28 @@ pub(crate) fn create_table_sql(table: &CatalogRow, columns: &[CatalogColumnRow])
 /// restore 经 plan_stage 重放该 DDL，由建表具名表级提取臂消费——约束随之
 /// 重建（往返幂等依赖 `Expr::to_string()` 的 parse→Display 不动点）。空
 /// 清单不产出任何字符：无 CHECK 表输出逐字节不变（S13）。
-fn render_table_body(table: &CatalogRow, cols: &[String]) -> String {
+/// MS66 Iter002（T9/D10）：扩展唯一约束节的组合登记项按登记序渲染为
+/// `UNIQUE ("a", "b")`（列名经 `quote_ident`，键列升序）——restore 重放
+/// 经组合 UNIQUE 计划携带臂重建同一扩展登记；无组合登记的表输出逐字节
+/// 不变。单列标志 UNIQUE 走列级渲染，不经本段。
+fn render_table_body(table: &CatalogRow, cols: &[String], column_names: &[&str]) -> String {
     let mut body = cols.join(", ");
+    for constraint in &table.unique_constraints {
+        if constraint.columns.len() < 2 {
+            continue;
+        }
+        let names: Vec<String> = constraint
+            .columns
+            .iter()
+            .map(|&c| {
+                column_names
+                    .get(c as usize)
+                    .map(|name| quote_ident(name))
+                    .unwrap_or_default()
+            })
+            .collect();
+        body.push_str(&format!(", UNIQUE ({})", names.join(", ")));
+    }
     for check in &table.checks {
         body.push_str(&format!(
             ", CONSTRAINT {} CHECK ({})",
@@ -1812,8 +1834,9 @@ mod tests {
             explicit_primary_key: false,
             // MS61 Iteration 001：非自增表夹具——DDL 渲染不追加 AUTOINCREMENT。
             auto_increment: false,
-            // MS63：无约束表夹具。
+            // MS63：无约束表夹具。MS66：无扩展唯一登记。
             checks: Vec::new(),
+            unique_constraints: Vec::new(),
         }
     }
 

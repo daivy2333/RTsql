@@ -440,9 +440,10 @@ impl TransactionManager {
                 // 回滚的 INSERT 残留唯一条目，后续同值插入假阳性
                 // DuplicateKey。MS21 Iter000 (D1): 与 PK 臂同型按派生键
                 // 区分 rekey 回退。
-                for ((_, uindex), derived_key) in
+                for (entry, derived_key) in
                     table_meta.unique_indexes.iter().zip(derived_uniques)
                 {
+                    let uindex = &entry.index;
                     if let Some(key) = uindex.find_key_by_row_id(row_id).await {
                         match (derived_key, prev_row_id) {
                             (Some(Some(dk)), Some(prev)) if dk == key.as_slice() => {
@@ -632,10 +633,10 @@ async fn restore_tombstone_index_entries(
     tx_id: u64,
     tombstone_row_id: RowId,
 ) -> Result<()> {
-    let unique_cols: Vec<usize> = table_meta
+    let unique_cols: Vec<Vec<usize>> = table_meta
         .unique_indexes
         .iter()
-        .map(|(col_idx, _)| *col_idx)
+        .map(|entry| entry.columns.clone())
         .collect();
 
     let mut cursor = buffer_pool
@@ -673,9 +674,9 @@ async fn restore_tombstone_index_entries(
             if let Some(pk_key) = pk_key {
                 table_meta.index_manager.insert(&pk_key, row_id).await?;
             }
-            for ((_, uindex), key) in table_meta.unique_indexes.iter().zip(unique_keys) {
+            for (entry, key) in table_meta.unique_indexes.iter().zip(unique_keys) {
                 if let Some(key) = key {
-                    uindex.insert(&key, row_id).await?;
+                    entry.index.insert(&key, row_id).await?;
                 }
             }
             // MS21 Iter002 (T2-d/D7)：二级条目同型回插（条目已在删除时以
@@ -712,10 +713,10 @@ async fn read_prev_index_keys(
     table_meta: &Arc<TableMeta>,
     prev_row_id: RowId,
 ) -> Result<Option<(Option<Vec<u8>>, Vec<Option<Vec<u8>>>, Vec<Option<Vec<u8>>>)>> {
-    let unique_cols: Vec<usize> = table_meta
+    let unique_cols: Vec<Vec<usize>> = table_meta
         .unique_indexes
         .iter()
-        .map(|(col_idx, _)| *col_idx)
+        .map(|entry| entry.columns.clone())
         .collect();
 
     let tuple =
