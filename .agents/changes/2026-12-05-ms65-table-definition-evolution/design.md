@@ -1,0 +1,177 @@
+# MS65 表定义演进 — Design
+
+- Change: `2026-12-05-ms65-table-definition-evolution`
+- 需求与场景见 `proposal.md`（R1–R16、S1–S28、A1–A12）。本文件记录关键技术选择、替代方案与理由；选择理由随 change 归档，是长期决策的权威记录。
+
+## 背景（当前行为 → 目标行为）
+
+当前：`ALTER TABLE` 计划臂单操作白名单（AddColumn / DropColumn，`src/parser/planner/ddl_dml.rs:1695-2022`），`RenameTable` / `AddConstraint` / `DropConstraint` 落拒绝臂；`FOREIGN KEY` 建表计划期点名拒绝（列级 `:1188`、表级 `:1591`）；`ADD COLUMN` 带 PRIMARY KEY / UNIQUE / FOREIGN KEY 点名拒绝（`:1773-1804`）。FK 无目录承载、无执行、无渲染。
+
+目标：四项能力交付——CHECK 约束增删、单库外键（声明 + 引用检查 + 处置策略）、`RENAME TO`、`ADD COLUMN` 带约束——全部经真实 SQL 入口生效、随库持久化、走既有 DDL 语句边界持久纪律。
+
+机制基座（MS63 + MS66 已交付，直接复用）：`StoredCheck` 目录尾段 + `update_table_checks` 变长更新、`compile_check` / `CompiledCheck`、五写口 `evaluate_check_gate`、存量行校验先例（ALTER ADD COLUMN 带 CHECK：DataScan 快照扫描 + 新约束三值门）、`gate_unique_values` 键位门、`search_all` + `read_visible_row_values` + `key_columns_match` 回表核验、`Value::derive_index_key` 统一派生入口、`alter_add_column` 的 catalog-first + 补偿 + 提交点纪律、`ColumnNarrowing` WAL 意图记录 + 恢复发布通道、`bump_schema_version` 单点失效。
+
+## 决定
+
+### D1 ALTER 计划臂扩展形态
+
+`AlterTableOp`（`src/executor/plan.rs:648`）新增三变体：`AddCheck { name, expr, compiled }`、`DropConstraint { name }`、`RenameTable { new_name }`。拒绝矩阵保持单操作白名单纪律——多操作 / `IF EXISTS` / `ONLY` / `CASCADE` 修饰逐一点名拒绝（既有 `:1710-1724` 同型），`AddConstraint` 携带非 CHECK 的 `TableConstraint`（Unique / ForeignKey / PrimaryKey / Index / FulltextOrSpatial）点名拒绝（能力名，A12）。
+
+- 备选：为 RENAME 另立 `PhysicalPlan` 直包变体。否——RENAME 与 CHECK 增删同属 ALTER 语句族，共享直包臂的 in-tx 拒绝（0A000 先于副作用）与 `bump_schema_version` 时序，拆开会复制这两条纪律；新增 `AlterTableOp` 变体是纯扩展。
+- 理由：MS23 首版的单操作白名单注释即预留扩展位（「first version supports」）；三变体全部落在同一计划臂函数内编译期校验（表存在性经 builder 注册通道既有防御臂）。
+
+### D2 约束增删的目录与持久化通道
+
+复用 MS63 全套：`StoredCheck`（文本）+ 目录约束节 `update_table_checks`（`update_field_in_chain` 变长跨页更新先例）+ `TableMeta.checks` 换入（新 meta 克隆旧树/页指针，`alter_add_column` 换入先例同型）。执行器在 `AlterTableExecutor` 新增两臂：
+
+- `AddCheck`：存量行校验（先例复用：`DataScanExecutor` + 语句快照 + `evaluate_check_gate` 逐行求值新约束，违反值渲染按当前列清单）→ catalog-first 约束节追加（失败零副作用）→ TableMeta 换入。catalog-first + 失败补偿沿 `alter_add_column` 纪律；成功经 ALTER 直包臂既有 `bump_schema_version`。
+- `DropConstraint`：按名从 `TableMeta.checks` 与目录约束节移除（无数据面改动、无索引改动——CHECK 无承载索引）。
+
+- 备选：ADD CONSTRAINT 建新索引承载。否——CHECK 无索引承载（三值求值门），与建表期约束同构。
+- 备选：DROP CONSTRAINT 走 DROP COLUMN 的隐式事务重写。否——CHECK 约束不是行数据，目录清单移除即完成；隐式事务重写是列布局变更专用。
+- 理由：「经 ADD CONSTRAINT 加入的约束与建表期约束行为无差别」（R3）由同一存储通道 + 同一写口编译点（`compile_table_checks` 从 `TableMeta.checks` 编译）结构性保证，不是行为模拟。
+
+### D3 ADD CONSTRAINT 存量行校验语义
+
+沿 MS63 Iter002 先例逐字节同面：语句快照取全部可见行；逐行补齐类型门后只求值新约束（既有约束由写口门持续维护、不重评）；`True` / `Unknown`（NULL）满足、`False` 与求值失败点名 `CheckViolation` 23514；空表直通；校验在写任何目录页之前（违反 = 零副作用）。
+
+### D4 FK 目录承载
+
+`CatalogRow` 新尾段 `foreign_keys`（追加在 MS66 扩展唯一约束节之后成为新末节；仅非空写出、缺段读空、截断/损坏条目整节读空不拒行——checks 节与 unique_constraints 节的既有兼容纪律同型）：
+
+```text
+[u32 count | count × (u16 name_len | name | u16 col_count | col_count × u32 col_index |
+ u16 parent_len | parent | u16 parent_col_count | parent_col_count × u32 parent_col |
+ u8 on_delete | u8 on_update)]
+```
+
+`TableMeta` 新增 `foreign_keys: Vec<ForeignKeyMeta>`（open 重建；无 FK 表与旧行读空）。action 编码 u8：0=Restrict / 1=NoAction / 2=Cascade / 3=SetNull（`SetDefault` 声明期已拒绝，不入库）。
+
+- 备选：FK 每约束独立 catalog 行（视图行式）。否——CHECK/UNIQUE/二级索引全部走表行尾段（约束与表定义同生命周期、随 `create_table_with_constraints` 一次写入、`update_table_checks` 通道可整体更新），引入第三种持久化形态只增加恢复与打开路径的分叉。
+- 理由：最小新增格式面（一个尾段），与三代尾段兼容读纪律一致。
+
+### D5 FK 声明计划面
+
+CREATE TABLE 列级（`ColumnOption::ForeignKey`，`ddl_dml.rs:1188`）与表级（`TableConstraint::ForeignKey`，`:1591`）两处拒绝臂改为提取臂，产出 `StoredForeignKey`（文本结构化字段，非表达式文本）。声明期校验矩阵：
+
+1. 父表存在（含自引用；计划期经 builder 表注册通道 + 语句级 get_table 复核——TOCTOU 由执行器复检臂闭合，create_table 先例）。
+2. 被引用列组合必须是父表显式 PRIMARY KEY 或（组合）UNIQUE 声明（A5；从父表 `TableMeta` 判定——`pk_column`/`unique_indexes` 覆盖判定）。
+3. 子引用列数与父列数一致；类型逐一一致（声明类型等值比较）。
+4. `ON DELETE` / `ON UPDATE` 各自取值 ∈ {RESTRICT, NO ACTION, CASCADE, SET NULL}；未声明默认 `NO ACTION`（即时检查——A4）；`SET DEFAULT` / `MATCH` / `DEFERRABLE` 点名拒绝（A2–A4）。
+5. `AddConstraint` 携带 FK → 点名拒绝（范围外）；`ADD COLUMN` 带 FK 走 Iteration 003（T12）。
+
+FK 列允许 NULL（A3 豁免语义）；FK 列不自动建索引（D6）。`CreateTableNode` 携带 FK 清单进 `create_table_with_constraints` 持久化（CHECK 同型通道）。
+
+### D6 子表引用检查不建索引（首版裁定）
+
+父行删除/更新时的子表引用扫描走语句快照全表扫描（`DataScanExecutor` 通道），不做 FK 键列索引。
+
+- 备选：声明 FK 时自动在子表 FK 列建二级索引，引用扫描走索引等值。否——首版不扩当前实现（Scope Control 方案优先序：复用已有实现 > 原生能力 > 新增最小代码；全表扫描已满足正确性，索引是性能扩展）；且自动索引会与「已有表上增删 UNIQUE/PK」的 Non-goal 相邻产生新的目录面交互。
+- 理由：依赖方 ewf 数据量场景（规则/条目表）全表扫描可接受；将来加 FK 列索引属独立扩展。
+- 成本控制：单条父表 DELETE/UPDATE 语句内先物化受影响父行键值集合（一次定位趟），再对每张引用子表做**一趟**扫描比对集合成员（`HashSet` 键控），不是每删一行扫一遍子表（D7）。
+
+### D7 父行 DELETE/UPDATE 引用检查与级联机制
+
+DELETE 臂与 UPDATE 的 rekey 臂（改被引用键时）在**写第一行之前**执行引用检查：
+
+1. 物化本语句受影响父行键值集合（WHERE 匹配的可见行在被引用列上的值——复用 DELETE 既有定位通道）。
+2. 反查引用表集合：枚举 catalog 全部基表的 `foreign_keys`（`parent_table == 本表`），语句级一次。
+3. 对每张引用子表 × 每个 FK 声明：一趟语句快照扫描子表，按 FK 列位比对集合成员（`Value::equals` 逐列；NULL 豁免按 A3）得引用行集合（RowId + 行值）。
+4. 处置：
+   - `RESTRICT` / `NO ACTION`：引用行集合非空 → `ForeignKeyViolation` 23503（点名约束、父表与引用值），零副作用。
+   - `CASCADE`：对引用行集合逐行执行子表删除（走既有 `delete_row_at` 写路径——墓碑、版本登记、PK/唯一/二级条目清理、WAL），子行自身的 FK 处置按同机制递归推进（波次 worklist：每波收集新引用行集合并处置，已处置 RowId 不重复处置——循环引用自然终止，A6）；级联删除的子行若再被孙表引用，按孙表 FK 的策略处置。级联中途任何错误 → 整语句回滚（既有 DML 事务臂）。
+   - `SET NULL`：对引用行集合逐行把 FK 列置 NULL（走既有 UPDATE 写路径单行语义——快照求值、类型门、rekey/索引维护、CHECK 门），子列 NOT NULL → 既有 `NullConstraintViolation` → 整语句回滚（S13）。
+5. 检查先于任何写：违反零副作用（与 NOT NULL / CHECK 门同门序纪律）。
+
+- 备选：逐父行删除时逐行检查。否——O(父×子) 嵌套扫描 + 中途违反已产生部分删除（虽可回滚，但引用检查先行的门序纪律更一致）。
+- 备选：引用检查挂 `TransactionManager` 提交点（延迟到提交统一检查）。否——即时检查 + 语句边界回滚与本仓全部约束执行纪律同面；延迟检查需要新的提交点协议（Scope Control：不扩）。
+- MVCC 可见性（A10/R7）：子表引用扫描经语句快照（`statement_snapshot` 通道——本事务自身未提交写可见）；父行存在性检查（D8）按写路径可见行回表核验。不新增锁等待或重试。
+
+### D8 子表写口引用检查
+
+`InsertExecutor` / `UpsertExecutor`（两仲裁臂）/ `UpdateExecutor`（FK 列被赋值时）在 CHECK 求值门同位插入 FK 门：逐条 FK 声明，取子行 FK 列值——任一 NULL → 豁免（A3）；全非 NULL → 对父表 `TableMeta` 的被引用索引（PK 或 UNIQUE 条目）派生键（`Value::derive_index_key` + `gate_unique_values` 同型类型门）→ `search_all` 全候选 + 回表 `key_columns_match` 核验（`unique_duplicate_exists` 的存在性变体——找到值匹配候选即通过，全部不匹配 → 23503）。INSERT … SELECT 与 CALL `write_row` 经既有归一通道进入同门（MS66 六写口先例）。
+
+- 备选：父存在性只查父表 PK 索引 `search`（不回表）。否——MS66 哈希派生键下键命中不等于值匹配，必须回表核验（既有唯一性预检同纪律）。
+- 错误面：`StorageError::ForeignKeyViolation { table, constraint, detail }`，`storage_error_sqlstate` 单点映射 23503；detail 渲染 FK 列违反值（`render_check_violation_values` 同型）。
+
+### D9 UPDATE 父键的挂点与子表 FK 列更新的复用
+
+父表 UPDATE 检测「被引用键列被赋值且值变化」→ 走 D7 步骤 1–4（受影响键值集合 = 旧值集合；CASCADE 波次按新值同步改子行 FK 值——子行更新走 D8 门先核验新值可引用，SET NULL 同 D7.4）。子行 FK 列被 UPDATE 改值 → D8 门（新值存在性）。UPDATE 的 CHECK 门既有位置保持。
+
+### D10 RENAME 目录改写序、意图记录与恢复收敛
+
+RENAME 是纯目录操作：数据页、树根、页链、索引条目全部不动（R9 零数据搬移）。改写序（catalog.lock 串行化全程）：
+
+1. **意图记录先行持久**：WAL 新记录 `TableRename`（0x0F，载荷 `旧名 | 新名`；0x0F 当前在读取器版本门槛中显式拒绝（`src/wal/record.rs:1246-1253` 断言 `try_from(0x0F).is_err()`）——接入即按 `ColumnNarrowingV2` 0x0E 的「追加纪律逐次抬门」先例同步抬门，类型白名单 / 帧嗅探 / 版本门槛三处一并更新），追加并等待写盘（语句首个持久动作）。此时未改任何目录页。
+2. 子表 FK 声明父名改写（各子表表行 `foreign_keys` 尾段，`update_field_in_chain` 变长更新）。
+3. 本表 CHECK 文本限定引用改写（表行约束节）。
+4. 视图行 `view_sql` 改写（引用旧名的视图逐行）。
+5. `__columns` 行 `table_name` 改写（本表每列一行，逐行 `update_field_in_chain`）。
+6. `__tables` 行 `table_name` 改写（**提交点**——新名落盘）。
+7. 内存换入：`TableManager.tables` 键迁移（新名 insert + 旧名 remove，meta.name 更新）、`Database.views` 引用视图的 `ViewMeta.sql` 更新；`bump_schema_version`（直包臂既有）。
+
+崩溃收敛（恢复通道，`recovery.rs` 发布通道先例）：重放读到 `TableRename` 意图 → 按当前 catalog 状态幂等收敛——表行已新名 → 只需确保列行/FK/CHECK/视图行一致性校验（重放剩余步骤同幂等形态：字段已新名则跳过）；表行仍旧名 → 重做步骤 2–6。checkpoint 门控：登记「已提交未收敛」意图（`register_committed_narrowing` 先例同型）——checkpoint 截断前先完成收敛或保留意图。
+
+执行中失败（目录写错误）→ 补偿回退已改写行（幂等回退——字段已旧名则跳过）+ 意图记录随 WAL 自然失效（提交点未达；意图记录仅在「已提交未收敛」登记后参与 checkpoint 决策）→ 旧名保留零半状态（S23 两态边界由崩溃夹具见证）。
+
+- 备选：不改名 catalog 行、内存别名表。否——持久化与多会话一致性不成立，且 dump/restore 渲染无法单源。
+- 备选：先表行后列行（表行先行会短暂出现「新名表 + 旧名列行」→ open `open_or_init` 按 column_count 找不到列行 → 表损坏）。否——列行先行 + 表行提交点是唯一让「任一崩溃点 → 恢复收敛到恰有一个名字」的序；意图记录先于一切改写持久，封死「改写已落盘而意图丢失」的窗口。
+- 备选：RENAME 借用 narrowing 令牌。否——无数据改写窗口；与并发 ADD/DROP COLUMN 的交错由 catalog.lock + 语句级写闸门共享持有承载；同表 ALTER 族语句本就经 in-tx 拒绝与直包臂串行。
+- 目标名冲突检查：计划期 builder 通道（表集合 + 视图注册表快照——名称空间共享纪律 A8）+ 执行器 TOCTOU 复检臂（create_view 先例）→ `DuplicateTable`。
+
+### D11 RENAME 文本改写机制
+
+视图 `view_sql`（`Query::to_string()` 固定点）与 CHECK `expr`（`Expr::to_string()` 固定点）重解析（`parse_sql`）→ AST walk 定向替换（限定引用第一段 == 旧名 / 表引用名 == 旧名 → 新名）→ `Display` 重渲染 → 回写。FK 尾段是结构化字段直接改字段值（无文本解析）。改写失败的损坏文本按 `CheckConstraintBroken` 同族诚实化点名（A9——SQL 层不可达，仅防御）。不引用旧名的文本零改动（字节面不变）。
+
+- 备选：token 级文本替换。否——子串撞名误伤（A9）。
+- 视图列名清单（`ViewMeta.columns`）不含表名，RENAME 不触碰视图列名行（A8）。
+
+### D12 渲染与 restore
+
+`create_table_sql`（`src/dump_restore.rs:235`）新增 FK 渲染段：表体尾部按声明序 `CONSTRAINT "<name>" FOREIGN KEY ("<col>"…) REFERENCES "<parent>" ("<pcol>"…)` + `ON DELETE/UPDATE <action>`（仅非默认声明——NO ACTION 为默认省略渲染，保形最小字节面；RESTRICT/CASCADE/SET NULL 显式渲染）。无 FK 表输出逐字节不变。`rtsql schema` / `dump` / `.schema` 同一单源自动生效；restore 重放经计划臂重建（D5 消费臂）。CHECK 渲染既有段不变；RENAME 后渲染自动取新名（catalog 行已改）。
+
+- 备选：FK 渲染带列级内联 REFERENCES。否——存储形态是表级结构化清单，统一表级渲染声明序与恢复序同源；列级声明在渲染时归一为表级（PG dump 同型），恢复经表级提取臂。
+
+### D13 错误面与 SQLSTATE 汇总
+
+| 面 | 通道 | SQLSTATE |
+|---|---|---|
+| FK 违反（子写 / 父删改） | `StorageError::ForeignKeyViolation { table, constraint, detail }`（新） | 23503（`storage_error_sqlstate` 单点新增映射） |
+| CHECK 违反 | 既有 `CheckViolation` | 23514（不变） |
+| SET NULL 撞 NOT NULL | 既有 `NullConstraintViolation` | 无映射（现状保持——最小差异） |
+| DROP CONSTRAINT 不存在 / ADD CONSTRAINT 重名 | `PlanError::InvalidConstraint`（与建表期重名同通道） | 无映射（现状一致） |
+| 表达式编译拒绝 | 既有 `CheckConstraintBroken` / `UnsupportedExpression` / `ColumnNotFound` | 0A000 / 42703（不变） |
+| ADD CONSTRAINT 带非 CHECK、SET DEFAULT / MATCH / DEFERRABLE、引用目标不满足 | `PlanError::UnsupportedConstraint`（能力名点名） | 无映射（现状一致） |
+| RENAME 目标冲突 | 计划期 `InvalidQuery` + 执行期 `DuplicateTable`（TOCTOU 复检） | 无映射（现状一致） |
+| 父表 DROP/TRUNCATE 依赖拒绝、FK 列 DROP COLUMN 拒绝 | `StorageError::DependentObjectsExist { object, dependents }`（新） | 2BP01（单点新增映射） |
+
+### D14 计划缓存与 schema 版本失效
+
+三新操作全走 `PhysicalPlan::AlterTable` 直包臂——既有 `bump_schema_version` 调用点覆盖（成功与失败都清的既有时序）；FK 建表走 `CreateTable` 臂既有调用点。不新增失效点（R14 由结构承载，验证见 T13）。
+
+### D15 责任边界
+
+- 修改：`ddl_dml.rs`（计划臂三变体 + CREATE TABLE FK 提取 + ADD COLUMN 约束矩阵放开）、`plan.rs`（`AlterTableOp` 三变体 + `CreateTableNode`/`AddColumnNode` FK 字段 + `StoredForeignKey`）、`alter_table.rs`（三臂 + 存量校验）、`insert.rs` / `upsert.rs` / `update.rs` / `delete.rs`（FK 门与父侧处置）、`table_manager.rs`（`alter_add_check` / `alter_drop_constraint` / `rename_table` + FK 尾段装载）、`catalog.rs`（FK 尾段编解码 + rename 相关字段更新通道）、`wal/record.rs` / `recovery.rs`（`TableRename` 记录 + 收敛）、`database.rs`（views 同步）、`dump_restore.rs`（FK 渲染）、`pipeline.rs`（`storage_error_sqlstate` 两映射 + FK 计划注入通道）、`error.rs`（两新变体）、`create_table.rs`（FK 持久化接线）。
+- 保持：显式事务 in-tx 拒绝面（ALTER 族全形态）、附加库 DDL 拒绝、`bump_schema_version` 单点、既有 CHECK/UNIQUE 执行面、写闸门纪律、catalog 尾段兼容读纪律（旧行零感知）、M19 串行测试纪律、`create_table_sql` 无 FK/无改名表的逐字节输出。
+- 禁止修改：MS66 键编码与派生入口语义、narrowing 令牌机制、组提交协议、只读路径执行器语义（FK 只新增写口门与目录面）。
+
+### D16 实现顺序与依赖原因
+
+Iteration 000（CHECK 增删）→ 001（FK）→ 002（RENAME）→ 003（ADD COLUMN 带约束）→ 004（收口）：
+
+- CHECK 增删最轻且是 ALTER 计划臂扩展的切入点（三变体中先落两个，RENAME 变体复用同一骨架）。
+- FK 先于 RENAME：RENAME 必须改写子表 FK 声明（R10），FK 目录面先行让 RENAME 一次交付完整改写面（含 FK 字段），避免 RENAME 拆两次交付。
+- ADD COLUMN 带约束最后：带 FK 依赖 Iteration 001 的 FK 门（D8）；带 UNIQUE/PK 依赖回填与 PK 身份迁移（独立机制，与 FK 无耦合但共享 Iteration 001 验证过的目录面）。
+- 收口独立：差分白名单 / fixture / 全量档不混功能改动（MS66 Map 纪律同型）。
+
+## 风险
+
+1. **RENAME 意图记录是新增 WAL 记录类型**——帧嗅探/类型白名单/checkpoint 门控/恢复重放四处接线，遗漏任一处会在旧版本位点或恢复路径上出错。缓解：`ColumnNarrowingV2` 0x0E 追加先例逐步对照；T10 用崩溃夹具见证意图持久前后两态。
+2. **FK 波次级联在大引用集上的内存占用**——引用行集合物化受查询内存预算约束（`QueryBudget` 计费面）；预算超限按既有失败语义（53200）报错回滚，不静默截断。
+3. **catalog 变长更新链（RENAME 六步）中途失败的补偿面**——每步幂等（字段已目标值则跳过）+ 意图记录收敛兜底；补偿逻辑与收敛逻辑同源（同一函数两个调用点），避免两套实现漂移。
+4. **`ADD COLUMN PRIMARY KEY` 的 PK 身份迁移**——旧 PK 树释放、新树回填、catalog 根槽位与 `pk_column` 更新的窗口一致性；仅空表/满足校验的表可达（A11），数据面窗口小；沿 `drop_table` 三类索引释放与 `CREATE INDEX` 回填先例拼装。
+5. **差分对照面**——SQLite 的 ALTER TABLE RENAME 语义与 PG 有差（视图跟随开关、FK 引用跟随）；差分场景选语义一致子集，分歧按白名单纪律分类，不静默。
+
+## 回滚
+
+各 Iteration 独立可验证；任一 Iteration 失败阻塞时，已完成 Iteration 的能力面独立成立（CHECK 增删不依赖 FK；FK 不依赖 RENAME；ADD COLUMN 带约束依赖 FK 门但可降级为只交付 PK/UNIQUE 部分——按 replan 纪律处理，不在本计划预裁）。目录格式新增尾段与 WAL 记录类型对旧库零影响（兼容读纪律），无迁移负担；回滚即回退代码，库文件不需要回滚。
