@@ -3,7 +3,7 @@
 - Change: `2026-12-05-ms65-table-definition-evolution`
 - Branch: `changes/2026-12-05-ms65-table-definition-evolution`（基点 `master` 提交 `8de9e69`）
 - Milestone: MS65 表定义演进（Status: ready，硬前置 MS66 已交付——收尾合并 `4e82aaf`）
-- Gate 1: PASS（本 change 由 autopilot 按用户 goal 指令派发；用户 goal 指令构成本次执行中 Gate 1「需求、BDD、场景、范围与 change 获批」的批准——批准不降低检查标准。BDD 场景缺口扫描已完成，需求阶段待裁定项全部按里程碑条目写明的默认值裁定并在「默认假设」节记录裁定与依据，用户显式接受的缺口无——全部缺口经默认假设补齐。原话锚点：goal「继续规划实施 ms66……」后被用户 2026-12-05 新指令「处理遗留事项，然后继续做 ms65 吧，要求不变」替代指向本 change；「要求不变」= 遵守项目全部规范。执行中发现的 iss 按同一指令精神并入当前 change 规划 Iteration 承载——本 change 规划期未发现需要并入的 iss（ISS67/ISS68 是本 change 消耗的缺陷记录，规划期以消费关系覆盖；无新增缺陷登记））
+- Gate 1: PASS（本 change 由 autopilot 按用户 goal 指令派发；用户 goal 指令构成本次执行中 Gate 1「需求、BDD、场景、范围与 change 获批」的批准——批准不降低检查标准。BDD 场景缺口扫描已完成，需求阶段待裁定项全部按里程碑条目写明的默认值裁定并在「默认假设」节记录裁定与依据，用户显式接受的缺口无——全部缺口经默认假设补齐。原话锚点：goal「继续规划实施 ms66……」后被用户 2026-12-05 新指令「处理遗留事项，然后继续做 ms65 吧，要求不变」替代指向本 change；「要求不变」= 遵守项目全部规范。执行中发现的 iss 按同一指令精神并入当前 change 规划 Iteration 承载——规划期未发现需要并入的 iss（ISS67/ISS68 是本 change 消耗的缺陷记录，规划期以消费关系覆盖）；2026-12-05 用户文档同步执行者实跑发现实质缺陷（无显式主键表首列单列 UNIQUE 声明不被强制），经本 plan 独立复核确认（读码 `table_manager.rs:1391`/`:1422` 守卫 + CLI 探针 RED 复现，证据见 S29 与 design D17）后按并入指令并入为 R17/S29/A13/T16/Iteration 003；该缺陷不登记 Issue，收尾时由用户指令处置）
 
 ## 背景
 
@@ -39,6 +39,7 @@ MS63 交付的声明式 CHECK 基座（`StoredCheck` 目录尾段、`CompiledChe
 | R14 | 计划缓存与 schema 版本失效与既有 DDL 臂一致：执行后全清 + 版本戳递增；预编译语句与缓存计划透明重规划，旧计划不复活 |
 | R15 | 错误面：FK 违反 SQLSTATE 23503 点名约束与值；CHECK 违反沿用 23514；删除不存在约束、加重名约束走既有 `InvalidConstraint` 通道点名（与建表期重名同面）；越界声明（SET DEFAULT / MATCH / DEFERRABLE / 引用目标不满足 / ADD CONSTRAINT 带 UNIQUE/PK/FK）能力名点名拒绝零副作用 |
 | R16 | `RENAME TO` 与 SQLite 差分对照（语义一致子集场景行为一致）；legacy fixture 期望同步；收尾验证按全量档（M19 分批串行——本 change 新增 FK 目录尾段属 catalog 格式触面） |
+| R17 | 无显式主键表首列声明的单列 `UNIQUE`（列级与表级单列折叠同面）被强制：任意可键控类型首列的重复写被各写口拒绝（Duplicate key）、NULL 豁免、关闭重开保持、`restore` 重建生效、UPSERT 冲突目标生效；INT 首列既有隐式主键强制面、非首列与组合 UNIQUE 既有强制面逐字节不变；存量库（修复前创建）直接打开不追溯强制（A13） |
 
 ## 场景草图
 
@@ -201,6 +202,12 @@ MS63 交付的声明式 CHECK 基座（`StoredCheck` 目录尾段、`CompiledChe
 - 动作：RTsql 与 rusqlite 同场景对照；M19 分批串行全量回归。
 - 结果：对照一致（无白名单外分歧——若 SQLite 方言形态产生分歧按白名单纪律分类记录）；全量每批 0 failed；legacy fixture 期望不变或同步后有据。
 
+### S29 首列 UNIQUE 无显式主键表（2026-12-05 并入缺陷，R17）
+- 前置：实测 RED 现场（master `1b1a33b` debug 构建，/tmp 探针库）：`CREATE TABLE tu (name TEXT UNIQUE, v INT)`（列级）与 `CREATE TABLE tu (name TEXT, v INT, UNIQUE(name))`（表级折叠同通路）声明被接受、`rtsql schema` 渲染 `UNIQUE`、重复 `INSERT` exit 0；`close()` 重开后仍 exit 0；`ON CONFLICT (name) DO NOTHING` 对重复值 affected_rows 1（冲突目标未生效）。控制组：INT 首列 UNIQUE 重复 exit 3（隐式主键 legacy 通道恰好强制）、非首列 TEXT UNIQUE 重复 exit 3、组合 `(a,b)` UNIQUE 重复 exit 3。
+- 动作：修复后重复 `INSERT`、UPSERT 冲突目标命中、`UPDATE` 制造重复；`close()` 重开与 `dump`→`restore` 往返。
+- 结果：各写口 `Duplicate key` 拒绝零副作用；UPSERT 冲突目标生效（DO NOTHING affected_rows 0）；重开与 restore 后强制保持；INT 首列、非首列、组合三个控制面行为逐字节不变；`schema` 渲染不变（旗标既有）。
+- 边界：存量库直接打开保持现状（A13）；首列 INT 隐式主键的既有拒绝面（含 `KeyTypeMismatch`）不变。
+
 ## 明确不做
 
 - 显式事务内的 `ALTER TABLE`（保持点名拒绝 0A000——含新增三操作形态）。
@@ -229,6 +236,7 @@ MS63 交付的声明式 CHECK 基座（`StoredCheck` 目录尾段、`CompiledChe
 | A10 | FK 检查可见性裁定：子表引用扫描经语句快照可见行（DataScan / 事务管理器通道）；父存在性按写路径既有 `search_all` + 回表核验可见行纪律（与唯一性预检同面）；不新增锁等待、重试或可见性机制 | 里程碑「MVCC 可见性下的引用检查」的最小一致落地；与本仓无锁读 + 写路径核验的既有架构同面 |
 | A11 | `ADD COLUMN` 带 PRIMARY KEY / UNIQUE / FK 的存量行初值 = 既有 ADD COLUMN 语义（声明 DEFAULT 或 NULL）；校验不满足报错零副作用；唯一索引回填沿用 CREATE INDEX 全量回填先例，不要求大表增量设计（Split signal 不触发）；非空表带 PRIMARY KEY 按存量行校验结果判定（DEFAULT 单值 × 多行必然违反 → 实际仅空表或单行表可过——按校验判定不做特判） | Scope「先检查存量行」原文；PG 语义同型 |
 | A12 | `DROP CONSTRAINT IF EXISTS` 与 `ADD CONSTRAINT` 修饰面按 ALTER 既有诚实化纪律点名拒绝（`IF EXISTS` 全线拒绝先例） | `build_alter_table` 对 IF EXISTS / ONLY / CASCADE 修饰逐一点名拒绝的既有纪律 |
+| A13 | 修复前创建的存量库直接打开不追溯强制首列 UNIQUE（legacy 行 flag-only 语义，沿 MS66 R5-S4 既有纪律）；`dump`→`restore` 副本经当前建表路径自然获得强制（MS66 存量兼容先例同型）；open 通道不做运行时登记回填 | MS66 已定 legacy-open flag-only 纪律；open 是读 + 恢复通道不做运行时写；存量库可能已含重复数据，回填树会直接失败；用户文档（a26a783）已按实测行为记述该边界，产品修复后文档简化由 docs-maintainer 另行处理 |
 
 ## 裁定来源与范围锚点
 
@@ -237,3 +245,4 @@ MS63 交付的声明式 CHECK 基座（`StoredCheck` 目录尾段、`CompiledChe
 - 键类型清单：以 MS66 交付清单为准（含 TEXT、DECIMAL、BLOB、Float、Bool、Date、Timestamp）；条目 Non-goals 括注早于交付，不改条目正文。
 - 消耗的缺陷记录：ISS67（RENAME 不支持）、ISS68（ADD/DROP CONSTRAINT 不支持）——本 change 交付后由用户指令处置关闭（规划期只消费不登记不关闭）。
 - 收尾验证分级：本 change 新增 FK 目录尾段与 RENAME 意图记录，触及 catalog 格式与 WAL 记录这类跨模块公共面——收口 Iteration 按全量档（沿 MS66 的 M19 分批串行先例）；各 Iteration 默认档受影响回归集。
+- 并入授权（2026-12-05）：用户文档同步执行者实跑发现的建表期首列 UNIQUE 缺陷按用户并入指令并入本 change——goal「要求不变」沿用用户对 MS66 的指令「中途发现的 iss 直接在当前 change 规划 iter 承载」；经本 plan 独立复核（读码 + CLI 探针 RED 复现，S29/D17）后落 R17/S29/A13/T16/Iteration 003；不升全量档（登记路径修复，唯一强制机制已被 MS66 全量覆盖）。

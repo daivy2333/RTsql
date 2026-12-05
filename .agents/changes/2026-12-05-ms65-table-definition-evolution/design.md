@@ -1,7 +1,7 @@
 # MS65 表定义演进 — Design
 
 - Change: `2026-12-05-ms65-table-definition-evolution`
-- 需求与场景见 `proposal.md`（R1–R16、S1–S28、A1–A12）。本文件记录关键技术选择、替代方案与理由；选择理由随 change 归档，是长期决策的权威记录。
+- 需求与场景见 `proposal.md`（R1–R17、S1–S29、A1–A13）。本文件记录关键技术选择、替代方案与理由；选择理由随 change 归档，是长期决策的权威记录。
 
 ## 背景（当前行为 → 目标行为）
 
@@ -151,7 +151,7 @@ RENAME 是纯目录操作：数据页、树根、页链、索引条目全部不�
 
 ### D15 责任边界
 
-- 修改：`ddl_dml.rs`（计划臂三变体 + CREATE TABLE FK 提取 + ADD COLUMN 约束矩阵放开）、`plan.rs`（`AlterTableOp` 三变体 + `CreateTableNode`/`AddColumnNode` FK 字段 + `StoredForeignKey`）、`alter_table.rs`（三臂 + 存量校验）、`insert.rs` / `upsert.rs` / `update.rs` / `delete.rs`（FK 门与父侧处置）、`table_manager.rs`（`alter_add_check` / `alter_drop_constraint` / `rename_table` + FK 尾段装载）、`catalog.rs`（FK 尾段编解码 + rename 相关字段更新通道）、`wal/record.rs` / `recovery.rs`（`TableRename` 记录 + 收敛）、`database.rs`（views 同步）、`dump_restore.rs`（FK 渲染）、`pipeline.rs`（`storage_error_sqlstate` 两映射 + FK 计划注入通道）、`error.rs`（两新变体）、`create_table.rs`（FK 持久化接线）。
+- 修改：`ddl_dml.rs`（计划臂三变体 + CREATE TABLE FK 提取 + ADD COLUMN 约束矩阵放开）、`plan.rs`（`AlterTableOp` 三变体 + `CreateTableNode`/`AddColumnNode` FK 字段 + `StoredForeignKey`）、`alter_table.rs`（三臂 + 存量校验）、`insert.rs` / `upsert.rs` / `update.rs` / `delete.rs`（FK 门与父侧处置）、`table_manager.rs`（`alter_add_check` / `alter_drop_constraint` / `rename_table` + FK 尾段装载 + 建表期 UNIQUE 登记守卫收窄 `:1422-1426`，D17）、`catalog.rs`（FK 尾段编解码 + rename 相关字段更新通道）、`wal/record.rs` / `recovery.rs`（`TableRename` 记录 + 收敛）、`database.rs`（views 同步）、`dump_restore.rs`（FK 渲染）、`pipeline.rs`（`storage_error_sqlstate` 两映射 + FK 计划注入通道）、`error.rs`（两新变体）、`create_table.rs`（FK 持久化接线）。
 - 保持：显式事务 in-tx 拒绝面（ALTER 族全形态）、附加库 DDL 拒绝、`bump_schema_version` 单点、既有 CHECK/UNIQUE 执行面、写闸门纪律、catalog 尾段兼容读纪律（旧行零感知）、M19 串行测试纪律、`create_table_sql` 无 FK/无改名表的逐字节输出。
 - 禁止修改：MS66 键编码与派生入口语义、narrowing 令牌机制、组提交协议、只读路径执行器语义（FK 只新增写口门与目录面）。
 
@@ -163,6 +163,27 @@ Iteration 000（CHECK 增删）→ 001（FK）→ 002（RENAME）→ 003（ADD C
 - FK 先于 RENAME：RENAME 必须改写子表 FK 声明（R10），FK 目录面先行让 RENAME 一次交付完整改写面（含 FK 字段），避免 RENAME 拆两次交付。
 - ADD COLUMN 带约束最后：带 FK 依赖 Iteration 001 的 FK 门（D8）；带 UNIQUE/PK 依赖回填与 PK 身份迁移（独立机制，与 FK 无耦合但共享 Iteration 001 验证过的目录面）。
 - 收口独立：差分白名单 / fixture / 全量档不混功能改动（MS66 Map 纪律同型）。
+- T16（2026-12-05 并入）随 Iteration 003 交付：建表期首列 UNIQUE 登记守卫修正与 ADD COLUMN 带约束同属「约束声明 → 唯一索引登记 → 写口强制」故障域；修复后 FK 引用目标判定（D5 矩阵第 2 条）的判定基准自然含首列 UNIQUE（D17 交互后果）。
+
+### D17 建表期首列 UNIQUE 登记守卫修正（2026-12-05 并入缺陷）
+
+现象（实测 RED，master `1b1a33b` debug 构建，/tmp 探针库）：无显式主键表首列声明的单列 UNIQUE 不被强制——列级 `CREATE TABLE tu (name TEXT UNIQUE, v INT)` 与表级 `CREATE TABLE tu (name TEXT, v INT, UNIQUE(name))`（计划期折叠为列标志，同一登记通路）声明被接受、`rtsql schema` 渲染 UNIQUE，重复 INSERT exit 0；重开保持不强制；`ON CONFLICT (name) DO NOTHING` 对重复值 affected_rows 1（冲突目标未生效）。控制组：INT 首列重复 exit 3（拒绝）、非首列 TEXT UNIQUE 重复 exit 3、组合 UNIQUE 重复 exit 3。与 MS66 Outcome「声明了键的列一定有唯一性检查」相悖；用户文档（`a26a783`）已按实测行为如实记述该边界，产品修复后文档简化不在本 change 范围。
+
+机制（create 路径登记守卫过宽）：
+
+- 无显式主键时执行器以首列充当 PK（`src/executor/create_table.rs:74-83` implicit-PK 既有语义）→ `pk_index = 0`。
+- `create_table_with_constraints` 两条单列 UNIQUE 登记路径都以 `idx != pk_index` 为守卫：INT 位置段（`table_manager.rs:1391`）与扩展段（`:1422-1426`）。守卫本意（注释 `:1382-1383`）：「PK-declared UNIQUE consumes the PK index's existing uniqueness (no second tree)」——已被 PK 树强制唯一的列不重复登记第二棵树。该前提只在「该列唯一性确由 PK 通道强制」时成立：显式主键（全部可键控类型，MS66 派生键 + `gate_pk_value` 强制）与隐式 INT 首列（legacy `to_key` + `pk_duplicate_exists` 强制）。
+- 隐式非 INT 首列是 keyless 行（`Value::to_key` 仅 Int——`value.rs:395-405`；`insert.rs:482-483`「非 INT 首列一律无键行、重复合法」为 MS66 A1/S17 定案的 legacy 语义）——守卫前提不成立，声明旗标被静默丢弃，不进 `TableMeta.unique_indexes`，五写口唯一性预检与 UPSERT 冲突仲裁（同消费登记面）全部失明。组合 UNIQUE 走 `unique_constraints` 参数无守卫（`:1431-1442`），不受影响——与实测一致。
+
+决定（Scope Control 方案优先序，全局最优）：**只收窄扩展段守卫**——`:1422-1426` 条件改为 `unique ∧ 非 INT ∧ (idx != pk_index ∨ !explicit_primary_key)`：首列（idx == pk_index）仅当 PK 通道确不强制（隐式主键表）才登记扩展条目；显式主键首列仍跳过（免冗余树本意保留）。INT 位置段（`:1391`）与 open 侧 qualifying 谓词（`:1163`）**有意不动**：INT 首列已由隐式 PK 通道强制无缺口；两处谓词一致承载存量库 `unique_roots` 计数一致性校验，改动会使修复前创建的库在 open 时报「roots/qualifying 计数不匹配」Internal error。修复后建表 → 扩展节随 catalog 表行持久，open 无条件读回（`:1188-1209`），重开自动强制；catalog 列行 `unique` 旗标既有持久，无格式变化；写口预检与 UPSERT 仲裁消费 `TableMeta.unique_indexes`，零改动自动拾取；restore 重放建表路径自然生效。
+
+被替代方案：
+
+1. 同步放宽 INT 位置段守卫——否：INT 首列（隐式/显式）已强制，第二棵树纯冗余；open 谓词必须同步改，存量库计数校验直接失败——无收益纯风险。
+2. 隐式首列通道对非 INT 也派生键强制（扩 `derive_pk_key_legacy`）——否：触碰 MS66 A1/S17 定案的 legacy keyless-row 语义，波及 insert/upsert/update/delete 定位、executor scan 分流、planner 门全线，爆炸半径远超缺口；缺口本就是「声明的旗标没接到 MS66 建好的扩展唯一约束机制」，把旗标接上即是修复。
+3. open 时对存量行回填登记——否：open 是读 + 恢复通道不做运行时写；存量库可能已含重复数据，回填树直接失败；沿 MS66 R5-S4 legacy-open flag-only 纪律（A13）。
+
+存量边界与交互后果：修复前创建的库直接打开保持现状（A13，沿 MS66 legacy-open 纪律）；`dump`→`restore` 副本经当前建表路径自然获得强制（MS66 存量兼容先例同型）。FK 引用目标判定（D5 矩阵第 2 条）消费 `unique_indexes`：修复后「父表无显式主键 + 首列 UNIQUE」形态自然可被引用——001 执行期间判定基准为登记面（该形态拒，行为自洽，A5 文本「UNIQUE 声明」以登记承载为准），003 修复后放开；001 声明矩阵测试不覆盖该边角形态，无断言翻转。
 
 ## 风险
 

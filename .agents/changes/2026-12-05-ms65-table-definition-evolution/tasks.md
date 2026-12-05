@@ -1,7 +1,7 @@
 # MS65 表定义演进 — Tasks
 
 - Change: `2026-12-05-ms65-table-definition-evolution`
-- 需求与场景见 `proposal.md`（R1–R16、S1–S28、A1–A12），决定见 `design.md`（D1–D16）
+- 需求与场景见 `proposal.md`（R1–R17、S1–S29、A1–A13），决定见 `design.md`（D1–D17）
 
 ## Task 清单
 
@@ -22,6 +22,7 @@
 | T13 | 计划缓存与 schema 版本失效对账：预编译语句与缓存计划在各 DDL 臂后透明重规划、旧计划不复活（收口专项验证，各臂随 Iteration 先行覆盖） | R14 | S27 |
 | T14 | 差分白名单、legacy fixture 与既有测试更新：RENAME TO 与 SQLite 差分对照场景、legacy fixture 期望验证（旧行字节面不变）、旧拒绝面断言翻正（planner_test FK/ADD CONSTRAINT、alter_table_test） | R16 | S28 |
 | T15 | 全量档收口：M19 分批串行全量回归（catalog 格式触面——FK 尾段 + RENAME 意图记录）逐批 0 failed、批次表与三项对账 | R16 | S28 |
+| T16 | 建表期首列 UNIQUE 登记守卫修正（2026-12-05 并入缺陷）：无显式主键表非 INT 首列声明的 UNIQUE（列级与表级单列折叠）经扩展唯一约束节登记、五写口强制、UPSERT 冲突目标生效、重开与 restore 保持；INT 位置段与 open qualifying 谓词不动（D17）；存量库不追溯（A13） | R17 | S29 |
 
 ## Iteration Plan
 
@@ -53,14 +54,14 @@
 - Diagnostic boundary: `build_alter_table` RENAME 臂、`rename_table` 六步改写与补偿、`TableRename` 记录编解码与恢复收敛、checkpoint 门控登记、视图/CHECK 文本 AST 改写。失败按运行期改写 / 恢复收敛 / 文本改写三个故障域定位。
 - Non-goals: 列重命名、附加库 DDL、显式事务内 RENAME（随 ALTER 族保持拒绝）、`RENAME TABLE a TO b` 多表形态（sqlparser 单表形态）。
 
-### Iteration 003: ADD COLUMN 带约束
+### Iteration 003: ADD COLUMN 带约束与建表期 UNIQUE 登记修正
 
-- Tasks: T11, T12
+- Tasks: T11, T12, T16
 - Depends on: Iteration 001（T5 的 FK 门——ADD COLUMN 带 FK 的写口生效复用；目录尾段写入纪律）
-- Stable result: `ALTER TABLE ADD COLUMN` 带声明可用——PRIMARY KEY / UNIQUE（存量行校验、唯一索引回填、PK 身份迁移）、FOREIGN KEY（存量行引用存在性校验、写口生效、目录登记）；持久化往返与渲染同步。
-- Verification boundary: 新增 add-column 约束测试文件（存量校验各形态、回填与唯一性生效、PK 迁移、FK 存量校验与写口、持久化往返）；受影响回归集（`alter_table_test`、`ddl_layout_publication_test`、`constraint_enforcement_test`、`unique`/`secondary_index` 相关、`create_index` 相关（回填先例）、`schema_persistence_test`、`cli_test`）串行全绿。收尾验证按默认档。
-- Diagnostic boundary: ADD COLUMN 约束矩阵放开点、存量行校验装配、唯一索引回填通道、PK 身份迁移（catalog 根槽位 + `pk_column`/`pk_index`）、FK 登记通道。失败在声明矩阵 / 校验 / 回填迁移三个故障域定位。
-- Non-goals: 已有表增删 UNIQUE/PK/FK（`ADD CONSTRAINT` 限 CHECK 的 Non-goal 不变——本 Iteration 只放开 ADD COLUMN 伴随声明）、列类型变更。
+- Stable result: `ALTER TABLE ADD COLUMN` 带声明可用——PRIMARY KEY / UNIQUE（存量行校验、唯一索引回填、PK 身份迁移）、FOREIGN KEY（存量行引用存在性校验、写口生效、目录登记）；建表期首列 UNIQUE 登记守卫修正——无显式主键表非 INT 首列声明的 UNIQUE 全链强制（扩展节登记、五写口、UPSERT 冲突目标、重开、restore），守卫本意（免冗余树）按 `explicit_primary_key` 判据收窄（D17）；持久化往返与渲染同步。
+- Verification boundary: 新增 add-column 约束测试文件（存量校验各形态、回填与唯一性生效、PK 迁移、FK 存量校验与写口、持久化往返）；T16 新增 RED 用例入 `tests/non_int_unique_constraint_test.rs`（首列 TEXT 重复拒绝——列级与表级折叠同面、重开保持、UPSERT 冲突目标生效、三个控制面〔INT 首列/非首列/组合〕不变）；受影响回归集（`alter_table_test`、`ddl_layout_publication_test`、`constraint_enforcement_test`、`non_int_unique_constraint_test`、`unique`/`secondary_index` 相关、`create_index` 相关（回填先例）、`schema_persistence_test`、`cli_test`）串行全绿。收尾验证按默认档——T16 不升全量档：登记路径一行守卫修复，唯一强制机制（`unique_indexes` 预检 + 回表核验）已被 MS66 全量档覆盖，扩展节持久化读回通道亦为 MS66 既有面。
+- Diagnostic boundary: ADD COLUMN 约束矩阵放开点、存量行校验装配、唯一索引回填通道、PK 身份迁移（catalog 根槽位 + `pk_column`/`pk_index`）、FK 登记通道、`create_table_with_constraints` UNIQUE 登记守卫（`:1422-1426` 扩展段条件——INT 位置段 `:1391` 与 open qualifying 谓词 `:1163` 有意不动，见 D17）。失败在声明矩阵 / 校验 / 回填迁移 / 登记守卫四个故障域定位。
+- Non-goals: 已有表增删 UNIQUE/PK/FK（`ADD CONSTRAINT` 限 CHECK 的 Non-goal 不变——本 Iteration 只放开 ADD COLUMN 伴随声明）、列类型变更、存量库追溯强制（A13）。
 
 ### Iteration 004: 收口
 
@@ -77,6 +78,7 @@
 - **Iteration 001 内 T4–T7 不再拆分**：FK 声明、子行门、父侧处置、持久化共用同一目录尾段与同一套夹具，拆开会留「声明了不生效」或「生效了不持久」的半态；四个任务在宽恕范围内按依赖顺序（声明 → 子行门 → 父侧 → 持久化边界）可独立验证。FK 最重（2026-11-29 分析评为成本高），单 Iteration 承载与里程碑「外键最重」的预估一致；Split signal 已在 Map 记录。
 - **Iteration 002（RENAME）独立**：目录改写 + WAL 意图记录 + 恢复收敛是恢复面独有的故障域，与 FK 的执行面无耦合；放在 FK 之后使其一次覆盖全部文本改写面（含 FK 父名）。
 - **Iteration 003（ADD COLUMN 带约束）独立**：依赖 001 的 FK 门与目录面，但故障域（存量行校验 + 回填迁移）独立可验证；带 PK / UNIQUE / FK 三形态共用存量校验骨架，一个 Iteration 交付。
+- **Iteration 003 并入 T16（2026-12-05）**：用户文档同步执行者实跑发现的实质缺陷（无显式主键表首列单列 UNIQUE 声明不被强制）按用户指令并入——goal「要求不变」沿用用户对 MS66 的指令原话「中途发现的 iss 直接在当前 change 规划 iter 承载」。落 003 依据：同一故障域（约束声明 → 唯一索引登记 → 写口强制），验证边界与 003 既有回归集重合（`constraint_enforcement_test`、unique 相关本就在列）；001 已最重（FK）不再加重且域不合，002（RENAME）域不合，000 Cycle 已 ready 冻结不可扩（CHECK 增删域，rework/replan 均不得引入新成果），004 收口不混功能改动；003 并入前仅两任务偏轻，T16 补齐工作量且不破坏内聚结果。Iter000 Cycle 000 的已 ready Plan Context 不含本任务（不可改写纪律），修复随 003 展开进入执行依据。
 - **Iteration 004 只承载对账与回归**，不混功能改动（MS66 Map 纪律同型）。
 - 没有把「FK 声明面」单独成 Iteration：声明面单独完成不形成可观察的稳定结果（声明了没有执行面 = 不可验收），并入 001。
 - 每个 Iteration 有独立稳定结果、独立验证判据与明确诊断范围；依赖只指向更早 Iteration；全部任务各归属恰一个 Iteration。
@@ -101,5 +103,6 @@
 | R14 计划缓存失效 | T8、T9、T10、T13 | `prepared_statement_replans_after_alter_evolution`（Iteration 004 对账；各臂随 Iteration 先行覆盖） |
 | R15 错误面 | T1、T4、T5、T6、T7 | `fk_violation_23503_and_constraint_error_faces`（Iteration 001；000/003 各自面随 T1/T11 验证） |
 | R16 差分与全量收口 | T14、T15 | `rename_sqlite_differential_consistent_subset`（Iteration 004）+ M19 批次表 |
+| R17 首列 UNIQUE 强制（无显式主键，2026-12-05 并入） | T16 | `first_column_unique_without_explicit_pk_enforced`（`tests/non_int_unique_constraint_test.rs`，Iteration 003；RED = 缺陷态重复插入成功使拒绝断言失败——2026-12-05 实测探针 exit 0，见 S29/D17） |
 
-无 `Missing` 映射；无需求简化（R1–R16 全覆盖）。
+无 `Missing` 映射；无需求简化（R1–R17 全覆盖）。
