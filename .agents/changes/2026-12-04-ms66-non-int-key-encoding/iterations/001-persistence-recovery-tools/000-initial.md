@@ -198,3 +198,54 @@ Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle �
 
 - 唯一约束与组合 UNIQUE——Iteration 002；二级索引面——Iteration 003；差分白名单/legacy fixture/全量回归——Iteration 004（`extract_pk_from_where` 删除后若有差分用例按名引用将随 T13 面更新）。
 - 非 INT 同值跨链的恢复拒绝面、碰撞态+中止组合的回滚歧义（见自检遗留 Minor）——诚实输入不可达，留待真实损坏态或后续需要时处置。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+独立检查范围：`git diff 4d6ef29..bd87561`（本 Cycle 增量，13 文件）逐块阅读；Act Response 声明逐项与 HEAD `bd87561` 代码核对。不重复运行 act 已实际运行且覆盖未变化的验证（来源：本 Cycle Act Response「验证命令与实际结果」节；HEAD 与工作区未变化，无重跑情形触发）。
+
+1. **Act 声明与代码一致性——全部属实**：
+   - T5：`extract_pk_key_for_value` 显式性分支判据 `TableMeta.explicit_primary_key` 与运行期 `derive_pk_key_legacy` 同判据同入口（`recovery.rs:390`、`insert.rs:60`）；redo Insert/Update/Delete 三臂与 `build_pk_version_maps` 预扫（`recovery.rs:587`、`:1255`、`:1277`、`:1336`、`:1401`、`:1422`）经 `extract_pk_key` 同一入口；`extract_index_keys` 委托 `extract_index_keys_with_pk_value`，事务管理器回滚通道（`transaction/manager.rs:672`、`:741`）调用旧 4 元组签名，零变化属实；跨链主键判重按键字节分组、组内按 `Value::equals`（`recovery.rs:1783-1800`），同值跨链 `RedoFailed` 文案逐字节不变，碰撞值两行都建条目（插入循环 `:1824` 按 per_key 展开）；`(Some(key), Some(pk_value))` 元组模式安全——key 为 Some 蕴含反序列化成功、pk_value 必为 Some；`keyless_chain_heads` 显式性分支（`table_manager.rs:854-867`）与 NULL/NaN 归无键链头语义一致。
+   - T6：渲染门 `explicit_primary_key || Int`（`lifecycle.rs:1229` 一带），UNIQUE 渲染门（Int only）未动；AUTOINCREMENT 追加随 PK 门序不变。
+   - T15：`UpdateNode`/`DeleteNode.pk_probe` 新增、构造点仅 ddl_dml 两处；`build_update`/`build_delete` 改 `extract_pk_probe_from_where`、提取不可得维持既有点名拒绝文案逐字节；单行定位 `search_all` 全候选 + `read_visible_row_values`/`pk_value_matches` 回表核验、无匹配维持 `KeyNotFound`/affected 0；全表臂按枚举条目自身 rid 直接进入 `*_row_at`（不按 key 重查）；exact 臂条目维护 `delete_exact(key, old_rid)` + `insert`（含 rekey-None 单独 `delete_exact`），直呼构造（probe 缺席）保持既有歧义原语逐字节（`update.rs` reindex_pk_entry else-if 分支、`delete.rs` delete_row_at 承载既有清理序）；`extract_pk_from_where` 生产调用面归零删除属实（全库 grep 无残留；`query.rs:5481` 单元测试经 `build_plan` 活路径仍有效）。
+   - Iteration 000 遗留 Minor（`pipeline.rs` 注释旧函数名）已随本 Cycle 顺手更正（diff 中 `:4989` 处）。
+2. **偏差分类**（全部非阻塞，不影响 Acceptance）：
+   - 偏差 1（T5 重建夹具形态）：**Plan 遗漏**——计划「移植 'B' 条目到 key('A') → redo 重建」在恢复语义下不可同时成立：`rebuild_pk_indexes` 只信任数据页、从元组按派生键重建（读码证实），移植索引条目不进重建输入，诚实元组下重建必然产出诚实键。Act 调整为「移植 → close 落盘碰撞树 → 重开会话新写 WAL → 崩溃 → 重建」；计划可观察判据全部保持（重建后各行都在、按值删除只删指定行、剩余行可查、同值可重插、重复拒绝），且 Risks 节已预授权「夹具写法由 act 决定，判据是重建后两行都在」。
+   - 偏差 2（碰撞判重可验证面）：**现状约束（不可构造）**——FNV-1a 128 下不同值必得不同派生键、同值双行被运行期唯一性拒绝无法经诚实 WAL 产生，「同值跨链 RedoFailed」的非 INT 形态无诚实测试通道。实现按 `Value::equals`，INT 形态（同键字节 ⇔ 同值）与逐字节键判重行为完全一致，由既有恢复回归集（22 用例含 INT 主键库）锁定。非 Act 偏离；残余为文档化覆盖边界，非缺陷。
+   - 偏差 3（T15 移植方向翻转）：**Plan 遗漏**——计划「移植 'B' 条目到 key('A') 下 → WHERE code='B'」不可执行：移植后 key('B') 无候选，计划期定位键由 WHERE 值派生为 key('B')，`search_all` 为空，修复前后 affected 恒 0，「只更新 B 行」断言不可能成立（定位链读码证实）。Act 翻转为移植 'A' 条目到 key('B') 下——全部计划 SQL 文本与断言逐字保持，夹具前置双断言（`search_all` 序 [rb, ra] + `search` 首候选 = 'A' 行）锁定缺陷确定性可达，RED 观察 `[("A",9),("B",2)]` 证实首候选误更新 'A' 行。等价调整成立，判据与断言一致。
+   - 偏差 4（两用例改前即绿）：**非 Act 偏离**。`gc_reclaims_old_versions_of_explicit_text_pk_rows`——读码证实 `gc_table` 第一趟索引臂对索引在册行已沿链回收全部已提交旧版本（`delete_committed_old_versions(rid, None)`，`table_manager.rs:749-751`），分类分支仅对不在索引的存活槽触发，诚实态下净回收量相同，改前即绿的声明与代码一致；`close_reopen_keeps_non_int_pk` 重开臂由 Iteration 000 已交付路径承载。两用例按「改前即通过，测试用于钉住」纪律钉住稳定结果，RED 观察完整落在其余四个用例的计划断言点上。
+   - 偏差 5（`extract_pk_from_where` 孤儿清理）：**计划直接后果**——Targets 已列 query.rs「探测值提取对 DML 臂的可用形态」，生产调用面归零后删除符合「清理由本次改动产生的孤儿」。
+3. **Minor finding（非阻塞，不要求修复）**：
+   - `update.rs:234` `update_row_at` 签名后遗留一个空行（Act 自检已报告，独立核对属实；表面）。
+   - `query.rs:5481` 单元测试名 `test_extract_pk_from_where_reversed` 仍引用已删除函数名（测试本体经 `build_plan` 活路径仍有效；命名陈旧）。
+   - `tests/keyless_eq_routing_test.rs:6`、`:348`、`:373` 注释仍按旧名 `extract_pk_from_where` 指称机制（历史 RED 预测描述；文档陈旧）。
+   - 按公共规则不为表面 Minor 创建修复，记录不处理；可随 Iteration 004 T13 文档面顺手清理。
+4. **Act 自检遗留两项判定——均非实质缺陷，不并入后继 Iteration**：
+   - 非 INT 同值跨链恢复拒绝面：诚实输入不可构造（偏差 2），实现行为正确（`Value::equals`），无任何后继 Iteration 可使其诚实可达——无工作可承载，留文档化残余。
+   - 碰撞态 + 事务中止组合回滚走歧义原语：诚实输入不可达（碰撞需夹具构造后中止），`IndexManager` 原语签名与 B-Tree 语义属 T15 Forbidden 面，与 T15 已修复面同族但残余部分不可诚实构造；002–004（唯一约束、二级索引、收口）无使其可达的面。不并入后继 Iteration；是否登记 Issue 由 experience-recorder 按用户指令处理，本轮只报告。
+5. **Issue 候选处置**：Iteration 000 Cycle 000 报告的「碰撞态下 UPDATE/DELETE 定位与 PK 条目 `update` 原语值无关性」Issue 候选——经 T15 修复**属实**（代码核实 + `collision_state_update_delete_locate_by_probe_value` RED→GREEN 证据）。**已修复待关闭**，供后续 experience-recorder 按用户指令关闭时引用。本轮无新增 Issue 候选。
+
+**Evidence**
+
+- diff：`git diff 4d6ef29..bd87561`（13 文件，逐块阅读）。
+- 读码核对：`src/wal/recovery.rs`、`src/storage/data/table_manager.rs`（含 `gc_table`/`keyless_chain_heads`/`delete_committed_old_versions` 全文）、`src/cli/lifecycle.rs`、`src/executor/{update,delete,plan,insert}.rs`、`src/parser/planner/{ddl_dml,query}.rs`、`src/pipeline.rs`、`src/transaction/manager.rs`（回滚通道调用点）、`src/storage/btree/index_manager.rs`（`delete_exact` 在位）、`tests/non_int_pk_recovery_test.rs`、`tests/non_int_pk_persistence_test.rs`、`tests/non_int_primary_key_test.rs`（新增用例与夹具逐断言核对）。
+- 沿用验证结论（来源：本 Cycle Act Response「验证命令与实际结果」节，HEAD 未变化、覆盖未失效）：恢复面 22、工具面 11+162+2、定位面 42 串行全绿；lib 608；`cargo build` 零警告、clippy 改动文件零新增；真实 CLI dump→restore→check 端到端通过。
+
+**Acceptance Gaps**
+
+无（S10、S11、S12、放弃回收、R4/T15 定位核验全部满足且经独立代码核对）。
+
+**Follow-up Decision**
+
+接受（`accepted`）：既有 Acceptance 全部满足，五项偏差均为执行依据内等价调整、不可构造残余或计划直接后果，三个 Minor finding 不阻塞；Act 自检遗留两项均非实质缺陷且无诚实可达通道，不并入后继 Iteration。修复仍受当前执行依据约束的有限修复情形不存在——无需当前 Cycle 修复。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`../../002-non-int-unique-constraints/000-initial.md`（Iteration 002：非 INT 单列 UNIQUE 与组合 UNIQUE——T7、T8、T9；Plan Context: ready）

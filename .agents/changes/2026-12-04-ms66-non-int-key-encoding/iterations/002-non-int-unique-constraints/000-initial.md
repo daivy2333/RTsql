@@ -1,0 +1,145 @@
+# Iteration 002 / Cycle 000: 非 INT 单列 UNIQUE 与组合 UNIQUE
+
+## Plan Context
+
+- Status: ready
+- Cycle Type: initial
+
+**Cycle Scope**
+
+- Change tasks: T7, T8, T9
+- Inherited scope: proposal 的 R1–R10 与 S1–S17、默认假设 A1–A5；design 的 D1–D10；Iteration 000 已交付的派生基座（`Value::derive_index_key` 切片形态组合可用、`canonical_key_bytes`、`key_columns_match`、`StorageError::InvalidKeyValue`）与计划期主键放开；Iteration 001 已交付的恢复显式性分支、`extract_index_keys_with_pk_value`、跨链按完整值判重形态、dump PK 渲染门、`pk_probe` 定位核验先例
+- Excluded scope: 二级索引面（Iteration 003）、差分白名单/legacy fixture/全量回归（Iteration 004）
+
+**Objective**
+
+非 INT 单列 `UNIQUE` 与组合 `UNIQUE` 可声明、随库持久，并在全部写入口生效：重复拒绝零副作用、NULL 豁免、UPSERT 仲裁与 REPLACE 语义正确；崩溃恢复与 dump/restore 后唯一性保持；旧行（无扩展节）的 INT positional 唯一行为逐字节不变。
+
+**Investigation Facts**
+
+- Starting point: change 分支 HEAD `bd87561`（Iteration 001 Cycle 000 最终 Act Response，Plan Review: accepted——本轮写入）。已交付并可依赖（来源：Iteration 001 Cycle 000 Act Response 与 accepted Review，覆盖未变化）：统一派生入口 `Value::derive_index_key(columns, values)`（全 INT 既有编码、含非 INT 标签+长度+规范字节整体哈希、NULL→None、NaN→None，切片形态天然支持多列组合，`src/executor/value.rs`）、`canonical_key_bytes`、`key_columns_match`、`StorageError::InvalidKeyValue`；显式性分支先例（恢复 `extract_pk_key_for_value`、运行期 `derive_pk_key_legacy`）；回表核验先例（`read_visible_row_values`/`pk_value_matches` 于 `src/executor/insert.rs:116-160`、`pk_probe` 定位核验于 update/delete/index_scan）；恢复跨链按完整值判重形态（`rebuild_pk_indexes` PK 位，`recovery.rs:1783` 一带）；dump PRIMARY KEY 渲染门先例（`create_table_sql`，`explicit_primary_key || Int`）。验证结论沿用：lib 608 绿；恢复 22、工具面 11+162+2、定位 42 串行全绿；真实 CLI dump→restore→check 端到端通过。
+- Current-State Evidence:
+  - **T7 catalog 与承载面**
+    - catalog 表行尾段读序：kind → explicit_primary_key（`catalog.rs:1439` 写、`:1737` 读）→ 二级世代尾段（`:1440`/`:1755`，缺失返回消费 0）→ 约束节（MS63，非空才写、`≥4` 字节判节、条目解析失败整节读空）→ 自增标记（MS61，true 末尾 1 字节、`:1457`/`:1762-1772` 五形态互不歧义判别）。D5 扩展唯一约束节追加在自增之后成为新末节；非空节至少 `4 + n×7` 字节（u32 count + n×(u32 root + u8 gen + u16 col_count + 列序号)），与旧 1 字节自增尾不歧义。
+    - `CatalogRow`（`catalog.rs:117-140` 一带）现承载 `unique_roots: Vec<u32>`（MS23 尾段，positional 语义）与列行 `unique: bool` 标志；新增扩展节字段随行尾段编码（`:1389-1461` 总长与 `debug_assert` 同步扩展）。
+    - 建表路径 `create_table_with_constraints`（`table_manager.rs:1204` 起）：qualifying 判据 `unique && Int && != pk_index`（`:1294`），逐列建专属树、root 写 `unique_roots`（`:1310`）；非 INT unique 标志列现不建索引（`:1287` 注释）。
+    - 打开路径 `open_or_init`（`table_manager.rs:1091-1124`）：`unique_roots` 非空时按 qualifying 计数匹配（不符 → Internal error `:1109-1116`），按升序列序装配 `unique_indexes: Vec<(usize, Arc<IndexManager>)>`（`:523`）。两处合格判据（`open_or_init` 与 `rebuild_pk_indexes`）即 design 风险节记录的双实现——本 Iteration 都改为「旧 positional 规则 + 扩展节」同源。
+    - 计划期点名拒绝：列级非 PK 非 INT UNIQUE（`ddl_dml.rs:1630` "UNIQUE (INT columns only)"）、组合 UNIQUE（`:1638` "composite UNIQUE (single-column UNIQUE only)"）、表级单列映射折叠列标志（`:1641-1662`）。放开后多列登记进 CreateTableNode 语义（列标志折叠只覆盖单列；组合需节点携带——`CreateTableNode`（`plan.rs`）列定义携 `unique` 标志，组合 UNIQUE 表级约束需新增携带位）。
+    - 计划注册：`set_table_unique_columns`（`planner/mod.rs:404`）现 `Vec<usize>`；D6 要求扩展为携带列清单与列类型。消费点：UPSERT conflict target 门（`ddl_dml.rs:621`，`cols.contains(&pos)`）。
+    - 承载形态统一为多列项（每项携列清单；positional 单列 = 单元素清单）——消费面单一循环路径，避免两套判定（同 design D4 备选否决逻辑）。结构选择（tuple 扩展 vs 新 struct）非实质，由 act 决定；判据是全部消费点按列清单派生与核验。
+  - **T8 写路径面**
+    - INSERT 唯一预检（`insert.rs:435-450`）：逐唯一列 `to_key` INT 字节查专属索引、NULL 豁免、非 NULL 不可键控值 `KeyTypeMismatch { expected: "INT" }`（2.4/Plan Review F1 语义，D7 要求 expected 按声明类型生成）。
+    - UPSERT（`upsert.rs`）：DO NOTHING 仲裁 `:236-250`、`:329-341`（PK 经 `pk_duplicate_exists`、唯一列 `to_key` search）、DO UPDATE `:474-568`（unique_old_values 快照 + `:566-568` 换指）、REPLACE `:693-695`、`:760-773`、`:866`；conflict target 门 `ddl_dml.rs:610-630`。
+    - UPDATE rekey 唯一维护（`update.rs:355-389`、`:555`）：unique_old_values 快照、旧键删除新键预检插入。
+    - DELETE 唯一条目清理（`delete.rs:74` 快路径、`:101` 唯一键提取）。
+    - 六写口汇聚：INSERT…SELECT 经 `normalize_insert_select` 归一 InsertNode（`pipeline.rs:636`）；`CALL write_row`（`pipeline.rs:2957` 起）经共享行写门（Iteration 000 已把 PK 门铺到六口，同型扩展唯一门）。
+  - **T9 恢复与工具面**
+    - 恢复 qualifying 集合（`recovery.rs:1550-1565`）：`unique && Int && != pk_index` 升序；`extract_index_keys_with_pk_value` 唯一位仍 `to_key`（`:463-472`，Iteration 001 注释已标注「Iteration 002 扩唯一约束时再动」）；`rebuild_pk_indexes` 唯一判重 `unique_entries: Vec<HashMap<Vec<u8>, RowId>>` 按键字节（`:1757` 一带）——改按完整值判重（同 PK 位本轮已交付的形态：碰撞值都建条目、同值跨链 RedoFailed）。
+    - 回滚通道（`transaction/manager.rs:672`、`:741`）经 `extract_index_keys` 单一派生源——唯一位派生化后自动覆盖，签名不变（Iteration 001 同款核对）。
+    - dump UNIQUE 渲染门（`lifecycle.rs:1245-1248`，Int only + 注释「Non-integer UNIQUE … never indexed」）；表级组合 UNIQUE 无渲染位（dump 现不输出表级约束）。`tests/cli_test.rs::non_integer_unique_stock_dump_roundtrips_without_the_constraint`（`:1797`）断言 UNIQUE 不渲染——行为翻转后期望随 D10 更新（归属本 task）；`test_dump_pk_rendering_matches_enforced_semantics`（隐式/INTEGER PK 形态）期望保持。
+- Code and Critical Path: 声明链 DDL → 计划门放开 → create_table_with_constraints 建树 + catalog 扩展节；打开链 catalog 行 → open_or_init → TableMeta 多列唯一承载 → 计划注册；写链六写口 → 派生 + search_all 预检 + 条目维护；恢复链 WAL redo → qualifying 集合 → extract 唯一位 → 重建判重；工具链 catalog 行 → create_table_sql → dump → restore 重放建表。
+
+**Task Definitions**
+
+### T7: catalog 扩展唯一约束节与 TableMeta 多列唯一可用（含计划期放开）
+
+- Requirement/Scenario: R2、R3 / S3、S4、S15（UNIQUE 放开部分）
+- Depends on: None（派生基座与显式性分支已交付）
+- Targets: `src/storage/catalog.rs`（`CatalogRow` 扩展节字段、编码 `:1389-1461`、解码尾段判别 `:1742-1774`）、`src/storage/data/table_manager.rs`（`create_table_with_constraints` qualifying 与建树 `:1285-1311`、`open_or_init` 装配 `:1091-1124`、`TableMeta.unique_indexes` 承载形态多列化 `:523` 及 clone/重排/丢弃列交互点 `:343-439`、`:1766`、`:1920-1991`）、`src/parser/planner/ddl_dml.rs`（点名拒绝移除 `:1619-1665`、组合 UNIQUE 携带进 `CreateTableNode`）、`src/parser/planner/mod.rs`（`table_unique_columns` 携带列清单与类型，D6）
+- Current behavior: 非 INT 列级 UNIQUE 与组合 UNIQUE 计划期点名拒绝；唯一索引承载为单列位 `(usize, Arc<IndexManager>)`，qualifying = `INT ∧ unique ∧ 非 PK`；非 INT unique 标志列不建树不登记；catalog 无扩展唯一约束节。
+- Required behavior: 列级非 INT UNIQUE 与组合 `UNIQUE(a, b)` 建表成功； qualifying 集合 = 旧 positional 规则 + 扩展节登记项（每项携列清单，positional 单列 = 单元素清单的统一多列形态）；建表为每个登记项建专属树并把 `u32 root | u8 generation | u16 col_count | col_count × u32 col_index` 追加在自增标记之后；打开按同一节装配；旧行（无节）解析与行为不变（`unique_roots` 段格式、位置与 positional 判据不变）；节缺失读空降级、条目截断整节读空（自增标记不误读，沿用五形态判别扩展）；计划注册携带列清单与列类型；UPSERT conflict target 单列门语义保持（组合组件列不自动成为合格 target）。T7 完成后 T8 之前存在「可声明、未生效」的 Iteration 内半态：非 INT 值写入仍走现 `KeyTypeMismatch "INT"` 面——两 task 同 Iteration 交付，半态不外泄。
+- Preserve: all-INT positional 唯一的建树、`unique_roots` 序位、`update_unique_index_root` ordinal 语义（`catalog.rs:702-733`）逐字节；MS36 G1/G2 目录行兼容读；隐式首列主键通道；PK 面与 Iteration 000/001 全部已交付行为；计划期仍拒绝面（外键、ADD COLUMN 带约束、ALTER ADD CONSTRAINT，R9）文案与 SQLSTATE。
+- Forbidden: 不改 `unique_roots` 段格式与位置；不改 B-Tree/页格式/WAL 格式；不动 PK 派生与判重；不新增身份证明机制。
+- First test: 新增 `tests/non_int_unique_constraint_test.rs`：`create_table_non_int_and_composite_unique_declared_and_persisted`（`CREATE TABLE u(email TEXT UNIQUE)` 与 `CREATE TABLE c(a INT, b TEXT, UNIQUE(a,b))` 建表成功 → catalog 行读回扩展节（root/col_count/col_index 与声明一致）→ close 重开后 `TableMeta` 唯一索引在位（lib API 检查承载）→ 旧行为对照：仅 INT positional UNIQUE 表的字节面与打开行为不变）。catalog 单元（lib 测试内）：扩展节缺失读空降级、截断条目整节读空且自增标记不误读、非空节往返逐字段。命令 `cargo test --test non_int_unique_constraint_test -- --test-threads=1` 与 `cargo test --lib -- --test-threads=1`，先观察 RED（现状：建表即被点名拒绝；catalog 单元与字段同步建立）。
+- GREEN condition: 新测试全绿；`constraint_enforcement_test`（既有 INT UNIQUE 面）、`catalog_durability_test`、`ddl_crash_recovery_test` 全绿。
+- Verification: `cargo test --test non_int_unique_constraint_test --test constraint_enforcement_test --test catalog_durability_test --test ddl_crash_recovery_test -- --test-threads=1` 全绿。
+- Stop when: 需要改 `unique_roots` 段格式/位置、页格式或 B-Tree 语义，或扩展节判别出现五形态之外的歧义形态时返回 Plan。
+
+### T8: 非 INT 单列 UNIQUE 与组合 UNIQUE 在六个写口生效
+
+- Requirement/Scenario: R2、R3 / S3、S4、S5；R8（NaN 键值面）
+- Depends on: T7（承载与注册在位）
+- Targets: `src/executor/insert.rs`（唯一预检 `:435-450` 与共享辅助）、`src/executor/upsert.rs`（DO NOTHING 仲裁 `:236-341`、DO UPDATE `:474-568`、REPLACE `:693-695`/`:760-866`）、`src/executor/update.rs`（rekey 唯一维护 `:355-389`、`:555`）、`src/executor/delete.rs`（唯一键提取 `:74`、`:101`）、`src/pipeline.rs`（`write_row` 写路径唯一门）
+- Current behavior: 唯一预检逐单列 `to_key` INT 字节 `search` 首候选；非 NULL 不可键控值 `KeyTypeMismatch { expected: "INT" }`；组合 UNIQUE 无预检承载（T7 前不存在此类索引）。
+- Required behavior: 唯一判定按登记项列清单经 `derive_index_key` 派生 + `search_all` 全候选 + 回表 `key_columns_match` 核验（D4）；任一键列 NULL → 不入索引不判定（A2）；NaN 键值 → `InvalidKeyValue` 点名拒绝（R8，变体已交付）；expected 文案按列声明类型生成（D7）；重复拒绝零副作用、批量中途违反整语句回滚（S5）；UPSERT 三形态对非 INT/组合唯一约束的仲裁与 REPLACE 语义正确（命中唯一键走对应分支）；UPDATE 改唯一列、DELETE、INSERT…SELECT、`CALL write_row` 同面；INT positional 唯一的可观察行为（错误面、affected、文案、NULL 豁免）不变（核验对 INT 键值一一对应恒真，由回归集锁定）。
+- Preserve: UPSERT conflict target 单列门语义（组合组件列不自动合格，`ddl_dml.rs:610-630`）；UPSERT 既有仲裁优先序与 DO UPDATE 快照求值；删除/回滚唯一条目清理序与 `delete_exact` 语义；NULL 豁免；S9 型类型门面（键位/唯一位类型不匹配零副作用点名拒绝）。
+- Forbidden: 不改 `IndexManager` 原语签名与 B-Tree 语义；不动 PK 预检与判重面；不把探测值机制扩到二级索引（Iteration 003）；不为唯一判定新增身份证明机制。
+- First test: `tests/non_int_unique_constraint_test.rs` 追加：`non_int_unique_duplicate_rejected_side_effect_free`（R2 首测——S3 全序列：`'a@x'`、NULL、NULL、`'a@x'` 第四次拒绝、两 NULL 共存、拒绝零副作用行数不变）、`composite_unique_duplicate_and_null_semantics`（R3 首测——S4 全序列：`(1,'x')`、`(2,'x')`、`(1,NULL)`、`(1,NULL)` 成功、`(1,'x')` 拒绝）、六写口用例（S5：INSERT、UPSERT DO NOTHING/DO UPDATE/REPLACE、UPDATE 改唯一列、INSERT…SELECT、`CALL write_row` 各自重复拒绝/按语义处理）、NaN 键值 `InvalidKeyValue` 用例。命令 `cargo test --test non_int_unique_constraint_test -- --test-threads=1`，先观察 RED（现状：T7 后可声明但唯一性不生效，重复不拒）。
+- GREEN condition: 新用例全绿；`upsert_test`、`constraint_enforcement_test`、`non_int_primary_key_test`、`update_index_maintenance_test` 全绿。
+- Verification: `cargo test --test non_int_unique_constraint_test --test upsert_test --test constraint_enforcement_test --test non_int_primary_key_test --test update_index_maintenance_test -- --test-threads=1` 全绿。
+- Stop when: 唯一判定需要改 `IndexManager` 原语、B-Tree 语义或 UPSERT 仲裁的既有语义序时返回 Plan。
+
+### T9: 唯一约束的恢复重建与 dump/restore 渲染
+
+- Requirement/Scenario: R2、R3、R7 / S3、S4、S10、S11
+- Depends on: T7（扩展节格式与 qualifying 集合）、T8（写路径派生同源）
+- Targets: `src/wal/recovery.rs`（qualifying 集合 `:1550-1565`、`extract_index_keys_with_pk_value` 唯一位 `:463-472`、`rebuild_pk_indexes` 唯一判重 `:1757` 一带）、`src/cli/lifecycle.rs`（UNIQUE 渲染门 `:1245-1248`、表级组合 UNIQUE 渲染位）、`src/transaction/manager.rs`（回滚通道经 `extract_index_keys` 自动覆盖——核对即可，预期零改动）
+- Current behavior: 恢复 qualifying = `INT ∧ unique ∧ 非 PK`；唯一位 `to_key` 精确字节；唯一判重按键字节 HashMap（同键第二候选误报跨链重复）；dump 只渲染 INT 列级 UNIQUE，组合 UNIQUE 不渲染，非 INT UNIQUE 库 dump → restore 丢约束（`non_integer_unique_stock_dump_roundtrips_without_the_constraint` 断言此现状）。
+- Required behavior: 恢复合格唯一集合 = 旧 positional 规则 + 扩展节（与 `open_or_init` 同源同节，闭合 design「两处合格判据」风险）；唯一键按登记项列清单经统一派生入口派生（唯一位换 `extract` 内派生，与 PK 位同型）；重建唯一判重按完整值比对（同 PK 位 Iteration 001 形态：碰撞值都建条目、同值跨链 `RedoFailed`、错误文案形态不变）；回滚通道经 `extract_index_keys` 自动获得派生化（签名语义零变化）；dump 渲染非 INT 列级 UNIQUE 与表级 `UNIQUE (a, b)`（隐式/INTEGER 形态输出逐字节不变）→ restore 重放建表后唯一性生效；`rtsql check` 无新 finding；`non_integer_unique_stock_dump_roundtrips_without_the_constraint` 期望按 D10 翻转更新（现断言「不渲染」，翻转后断言渲染 UNIQUE 且往返生效）。
+- Preserve: INT positional 唯一重建行为逐字节（既有恢复回归集锁定）；`RedoFailed` 错误文案形态；dump 其余文本形态（列序、引号、NOT NULL/DEFAULT/CHECK 渲染序）；`rtsql check` 不派生键（D9）。
+- Forbidden: 不改 WAL/页/catalog 行格式（扩展节由 T7 建立并消费，不新增节）；不动 PK 位派生与判重（Iteration 001 已交付）；不改 restore 重放机制。
+- First test: `tests/non_int_unique_constraint_test.rs` 追加 `non_int_unique_survives_crash_recovery`（崩溃模拟按 runbook 配方：TEXT UNIQUE 与 `UNIQUE(a,b)` 表写入未 close → 中断 → 重开 → 重复拒绝、NULL 共存、等值命中）与 `dump_renders_non_int_unique_and_roundtrips`（真二进制 `CARGO_BIN_EXE_rtsql`：dump 断言 DDL 含列级与表级 UNIQUE → new → restore → 重复插入退出码非零、NULL 共存、`rtsql check` exit 0）。命令 `cargo test --test non_int_unique_constraint_test -- --test-threads=1`，先观察 RED（现状：恢复后非 INT 唯一不重建（重复不拒）、dump 无 UNIQUE 渲染）。
+- GREEN condition: 新用例全绿；`recovery_replay_convergence_test`、`recovery_tail_persistence_test`、`wal_recovery_large_test`、`ddl_crash_recovery_test`、`cli_test`、`check_command_test`、`non_int_pk_recovery_test`、`non_int_pk_persistence_test` 全绿（`cli_test` 内翻转期望随本 task 更新）。
+- Verification: `cargo test --test non_int_unique_constraint_test --test non_int_pk_recovery_test --test non_int_pk_persistence_test --test recovery_replay_convergence_test --test recovery_tail_persistence_test --test wal_recovery_large_test --test ddl_crash_recovery_test --test cli_test --test check_command_test -- --test-threads=1` 全绿；真实 CLI 端到端：`rtsql dump` → `rtsql restore` → 重复插入退出码非零、NULL 共存；`rtsql check` exit 0。
+- Stop when: 渲染/恢复需要改 catalog 行格式（T7 节不够承载）或 restore 重放面时返回 Plan。
+
+**Implementation Guidance**
+
+- 实施序 T7 → T8 → T9：声明与承载先成立（T7 的 RED 是计划期拒绝），写路径在其上生效（T8），恢复与工具面最后闭合持久化（T9）；T9 的 qualifying 集合与 T7 的打开路径读同一节，两处判据同源后才有恢复验收。
+- 承载形态统一为多列项后，全部消费点（六写口预检循环、UPDATE/DELETE 唯一维护、回滚通道唯一位）单一代码路径按列清单派生与核验，不保留「INT 单列专用」第二套循环（同 design D4 对两套判定路径的否决逻辑）；INT 单列在统一路径下行为不变由回归集锁定。
+- catalog 尾段判别扩展沿用既有「缺失即降级、截断读空」惯例；新末节非空至少 `4 + n×7` 字节，与旧 1 字节自增尾形态不歧义——两种输入（缺失/截断）由 lib 单元测试固定（design 风险节既有要求）。
+
+**Invariants**
+
+- INT 键字节与既有行为逐字节不变；`unique_roots` 段格式、位置与 positional 判据不变；MS36 G1/G2 兼容读不变。
+- 键派生单一来源：唯一列与 PK 共用 `Value::derive_index_key`；唯一相等性严格等于 `Value::equals`/`key_columns_match`；NaN 不入库为键值。
+- NULL 豁免（A2）：任一键列分量为 NULL → 不入唯一索引、不参与判定。
+- 旧行（无扩展节）行为 = 现状 flag-only positional；节缺失与截断均不 reject 行。
+- 诚实输入路径既有行为受既有回归集锁定；现有错误变体与 SQLSTATE 面不变（本 Iteration 不新增错误变体）。
+- 计划期仍拒绝面（外键、ADD COLUMN 带约束、ALTER ADD CONSTRAINT）保持 R9。
+
+**Acceptance**
+
+- S3：TEXT UNIQUE 表 `'a@x'`、NULL、NULL、`'a@x'` → 前三成功第四拒绝，两 NULL 共存，拒绝零副作用（`non_int_unique_duplicate_rejected_side_effect_free`）。
+- S4：`UNIQUE(a,b)` → `(1,'x')`、`(2,'x')`、`(1,NULL)`、`(1,NULL)` 成功、`(1,'x')` 拒绝（`composite_unique_duplicate_and_null_semantics`）。
+- S5：六写口对非 INT/组合唯一约束重复拒绝或按各自语义处理，零副作用，批量中途违反整语句回滚（六写口用例）。
+- S10/S11：close 重开、崩溃恢复、dump/restore 往返后唯一性保持、NULL 共存、`rtsql check` 无新 finding（`non_int_unique_survives_crash_recovery`、`dump_renders_non_int_unique_and_roundtrips`）。
+- 旧行兼容：无扩展节的既有 INT positional 唯一库建树、打开、恢复、dump 行为不变（既有回归集锁定）。
+
+**Requirements Traceability Matrix（本 Iteration）**
+
+| Requirement | Task | First Test |
+|---|---|---|
+| R2 非 INT 单列 UNIQUE | T7、T8、T9 | `non_int_unique_duplicate_rejected_side_effect_free`（`tests/non_int_unique_constraint_test.rs`） |
+| R3 组合 UNIQUE | T7、T8、T9 | `composite_unique_duplicate_and_null_semantics`（`tests/non_int_unique_constraint_test.rs`） |
+| R7（唯一约束持久化部分） | T9 | `non_int_unique_survives_crash_recovery`（`tests/non_int_unique_constraint_test.rs`） |
+
+change 级 RTM（R1–R10 对 T1–T15 的完整映射）见 `../../tasks.md`。
+
+**Verification**
+
+- 声明与承载：`cargo test --test non_int_unique_constraint_test --test constraint_enforcement_test --test catalog_durability_test --test ddl_crash_recovery_test -- --test-threads=1`。
+- 写路径：`cargo test --test non_int_unique_constraint_test --test upsert_test --test non_int_primary_key_test --test update_index_maintenance_test -- --test-threads=1`。
+- 恢复与工具面：`cargo test --test non_int_unique_constraint_test --test non_int_pk_recovery_test --test non_int_pk_persistence_test --test recovery_replay_convergence_test --test recovery_tail_persistence_test --test wal_recovery_large_test --test cli_test --test check_command_test -- --test-threads=1`。
+- Cycle 收口全档：`cargo test --lib -- --test-threads=1`（基线 608 + 本 Iteration 新增 lib 单元）；真实 CLI 端到端 dump → restore → check。
+- 失败含义：任一目标未通过即视为 Acceptance 未满足，不进入下一 Iteration。
+
+**Gate 2 Readiness**
+
+Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle 一致（T7–T9 与 Iteration Plan 的 Tasks、Stable result、Verification boundary、Diagnostic boundary、Non-goals 逐项对应）；Investigation Facts 来自本轮对 catalog 尾段、承载面、六写口唯一循环、恢复 qualifying/判重、dump 渲染门的实际读码；每个任务含完整执行依据与已定位入口；验证走真实入口（建表/写入口语句级测试、崩溃模拟夹具、CLI 真二进制往返），无身份证明机制与判定层；Persisted Evidence 为 none。Split signals 评估：组合与单列 UNIQUE 共用同一扩展节格式、同一派生入口（`derive_index_key` 切片形态已组合可用）与同一套消费路径，无需分别设计——不合拆，与 tasks.md 平衡审计结论一致。BLOCKED：无。Gate 2 通过（goal 派发授权范围内检查点视为批准，检查标准不降低）。
+
+**Risks and Notes**
+
+- catalog 尾段六形态判别（无尾段 / 仅自增 / 仅约束节 / 仅扩展节 / 自增+约束节+扩展节组合 / 旧行单字节）是解析面主要风险：非空扩展节长度下限（`4 + n×7`）与旧 1 字节自增尾不歧义，但实现须沿用「缺失降级、截断读空」惯例并由两种输入单元测试固定；判别出现歧义形态即触发 T7 Stop when。
+- `TableMeta.unique_indexes` 形态多列化波及 clone、DROP COLUMN 重排（`:343-439`、`:1766`）、ADD COLUMN 旧键重建（`:1920-1991`）等既有交互点——Targets 已列明；若暴露未列明的交互点，属 T7 范围内同类承载适配，按 Task Definition 边界处理，不需要返回 Plan。
+- UPSERT conflict target 与组合 UNIQUE 的交集保持现单列门语义（Preserve 已锁定）；若差分测试暴露与 SQLite 的语义分歧，属 R10 白名单面（Iteration 004），不在本 Iteration 扩语义。
+- 旧库静默错读风险不变（用户 2026-12-04 裁定不承担兼容）：旧版本建的含非 INT 键列索引的库不在支持范围。
+- T7→T8 之间的 Iteration 内半态（可声明未生效、非 INT 值 `KeyTypeMismatch "INT"` 旧文案）只存在于 Act 执行窗口内，随 T8 交付消失；不单独验证。
+
+## Act Response
+
+- Status: pending
+
+## Plan Review
+
+- Review Result: pending
