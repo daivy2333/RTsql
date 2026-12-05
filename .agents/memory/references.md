@@ -42,7 +42,7 @@
 
 - **类型**：source-index
 - **路径或 URL**：`src/`（符号与文件对照见速查表）
-- **版本或日期**：2026-12-04（自 project-model M11 迁入；planner 模块数同步为九模块；行号锚点按当前源码校准）
+- **版本或日期**：2026-12-05（补 `Database::dump_sql`/`restore_sql` 两行；2026-12-04 自 project-model M11 迁入，planner 模块数同步为九模块，行号锚点按当时源码校准）
 - **用途**：公共 API 与关键符号的文件定位速查；符号语义以源码为准
 - **状态**：active
 
@@ -50,6 +50,8 @@
 |---|---|---|
 | Database::open | src/database.rs | 打开/创建数据库 |
 | Database::execute_sql | src/database.rs | 执行 SQL 语句 |
+| Database::dump_sql | src/dump_restore.rs | 库模式导出（导出文本与 `rtsql dump` 逐字节一致，含断链告警） |
+| Database::restore_sql | src/dump_restore.rs | 库模式导入（按 CLI 语义恢复进空库，目标非空点名拒绝） |
 | BufferPool::get_page | src/storage/buffer_pool.rs | 获取页（DashMap + miss Sem + per-page loading lock） |
 | BufferPool::with_page_data | src/storage/buffer_pool.rs | 零拷贝页访问闭包 |
 | PageGuard::page_data | src/storage/page_frame.rs | 零拷贝读取页数据 |

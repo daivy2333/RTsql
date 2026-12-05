@@ -1,6 +1,6 @@
 # MS65 表定义演进
 
-- Status: planned（硬前置 MS66 未交付）
+- Status: ready（硬前置 MS66 已交付——completed，收尾合并 `4e82aaf`；2026-12-05 运行状态同步，规划正文不变）
 - Outcome: 表定义可以在建表之后演进：已有表能增加和删除 `CHECK` 约束、声明外键、重命名，`ALTER TABLE ADD COLUMN` 能带 `PRIMARY KEY`、`UNIQUE`、`FOREIGN KEY`。约束与外键在全部写入口生效并随库持久化；重命名由一条语句完成，不搬数据；外键与 `ADD COLUMN` 带约束在 MS66 交付的非 INT 键（默认 TEXT）上可用，引用被改名表的视图定义随改名更新。
 - Rationale: 依赖方 ewf 的规则版本迁移需要这几项能力，ISS67 与 ISS68 是它的 P0。四项共用验证与诊断边界：改动面在 `ALTER TABLE` 的计划臂、目录约束节与写路径的约束执行，验证走 SQL 语句经真实入口，加关闭重开与语句崩溃边界。外键最重，2026-11-29 分析评为成本高；其余三项有已交付的先例——MS63 的约束持久化与存量行校验、`ADD COLUMN` 与 `DROP COLUMN` 的语句边界持久、`CREATE INDEX` 的回填。四项可以分别验收，合并的依据是用户 2026-12-04 对工作量与里程碑总数的要求，拆分信号留给执行期。硬前置为 MS66：用户 2026-12-04 裁定外键与 `ADD COLUMN` 带约束纳入 TEXT 键，键编码工作提前到 MS66，本阶段在 MS66 交付的键编码上交付。`RENAME TO` 有与 SQLite 的差分对照；`ADD CONSTRAINT` 与 `DROP CONSTRAINT` 在 SQLite 中不存在，没有差分对照。
 - Dependencies: MS66
