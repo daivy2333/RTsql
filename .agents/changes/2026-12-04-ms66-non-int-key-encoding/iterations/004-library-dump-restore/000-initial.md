@@ -175,4 +175,37 @@ None —— 无满足 Runbook（已验证可重复/高风险操作路径）或 I
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立阅读增量 `df870bc..a24544f`（8 文件：新建 `src/dump_restore.rs` 480 行、`tests/library_dump_restore_test.rs` 669 行，`lifecycle.rs`/`mod.rs`/`session.rs`/`database.rs`/`lib.rs`/Cycle 文件）与上下文代码（迁移前 `dump`/`restore`/`schema` 全文、`execute_command_inner`→`open_main_or_attach` 开库链、`Database::path` 存储、`sql_failure_status` 签名、`PlanFailure` 定义、`restore_exit_status` 映射），Act Response 声明与代码一致。偏差分类如下，全部非阻塞：
+
+1. **偏差 ①（片段流「收集后返回」）——计划明示允许的形态选择，非 Act 偏离**。Implementation Guidance 原文列「收集后返回」为三种许可形态之一；判据「stderr 告警先于该表 stdout 片段、两侧文本逐字节一致」经代码核对成立（`dump` 消费片段序：`Warning`→`emit_stderr`、`Sql`→`emit_stdout`，片段序即流内序）。已知副作用复核：dump 失败路径不再保留此前表的已写 stdout 片段——`dump_fragments` 的错误文案与两形态链告警同旧 `dump` 逐字对照一致，成功/告警路径与退出码逐字节不变；本 Review 复核 `grep "failed to dump table" tests/` 零命中，无既有测试锁定失败路径的部分 stdout。Acceptance 不覆盖失败路径的部分 stdout 形态，非阻塞。
+2. **偏差 ②（两处新用例期望修正）——新用例自身误设的修正，非既有期望翻转**。代码核对：blob 查询面断言裸 hex `"00"`（`library_dump_restore_test.rs:190-196`，`X''` 包裹只在 dump 的 `blob_sql_literal` 面）；只读用例注明只读会话 `wal_buffer` 为 `None`、以 `drop` 释放句柄（`:664-669`）。既有测试文件在增量中零改动（`git diff df870bc..a24544f --stat -- tests/` 仅新文件）——「期望零翻转」结构性成立，R13 的 CLI 回归全绿（cli_test 162 / legacy_compat 16 / schema_persistence 10）为真绿。
+3. **偏差 ③（两任务共享同一次 RED 观察）——执行依据明示允许**。T16 First test 原文「RED = 新 API 编译失败」，两任务首测共居同一新建测试文件、Rust 测试二进制整文件编译，一次编译失败观察（11 处 `no method found`）同时构成两个 prescribed RED；GREEN 按用例名分任务观察。与计划无冲突。
+4. **Minor finding（记录性）——Investigation Facts 对 `plan_stage` 错误载荷描述不精确（Plan 遗漏，非实质）**。实际 `PlanFailure { message, sqlstate: &'static str }`（`src/pipeline.rs:168-171`）携带分类，Investigation Facts 记为「plan_stage 的 PlanError 不携带 sqlstate」。本 Cycle 实现按 A9 既定口径（plan 失败 sqlstate = None），与 CLI 迁移前载荷（`sql_failure_status(..., None)`）逐字节一致——行为正确；冻结的 Plan Context 不改写，Act 已在自检记录。后继若需 plan 期分类属 A9 口径变更，须返回 Plan。
+5. **新证据（现状核对发现，非本 Cycle 缺陷，承载进 Iteration 005 T13 既有范围）**：`tests/decimal_blob_test.rs` 的 `decimal_primary_key_is_rejected`（`:289-315`，列级+表级 DECIMAL 主键拒绝）与 `blob_primary_key_is_rejected`（`:481-510`，同型 BLOB）仍断言 MS61/ISS53 时代的旧拒绝面，与本 change Iteration 000 已交付并验收的放开面（`non_int_primary_key_test.rs:114-118` `k_dec`/`k_blob`，含 DECIMAL 规范等值与 BLOB 唯一性强制）冲突。本轮实测：`cargo test --test decimal_blob_test primary_key -- --test-threads=1` → 2 failed / 0 passed（两用例均在列级 `expect_err` 处 panic，建表已成功）。归因：两用例不在任何已交付 Iteration 的受影响回归集内，属 design D10「断言旧拒绝面的既有测试更新」（T13 点名范围）；T14 全量回归本是兜底机制，现由 T13 先行翻正。与 Iteration 004 的 Acceptance 无关（该 Iteration 未声明 decimal_blob_test 覆盖），非阻塞，不构成 Issue 候选（在 change 范围内由 T13 承载）。
+6. **验证结论沿用**（来源：Act Response「验证命令与实际结果」，最终代码状态、串行真实运行，覆盖面与 Cycle Verification 清单一致，未失效）：GREEN 7 passed / 0.33s、主集 7+162+16+10 全绿、S24 `--no-default-features` check exit 0 + 库面 5 passed、邻接 2+13+4 全绿、lib 612 passed / 1 ignored 与 Iteration 003 基线一致。本轮独立读码未发现可疑点，不触发定向重跑；两道不可默认检查满足（完成声明背后有真实 GREEN 运行；本 Review 独立阅读完整 diff 并核对声明与代码一致——含 8 个迁移符号的程序化逐字节对照与四个消费点的行为面核对）。
+
+Preserve 与公共面核对摘要（Evidence 节详列）：7 个渲染 helper 与 `sql_failure_message` 函数体逐字节一致（仅 `pub(crate)` 可见性，计划要求的实现项可见性）；`select_all_rows` 错误通道换 `SqlError` 但四臂文案逐字节；`ensure_restore_empty` 先于 `read_restore_input` 的顺序保持（含原注释意图）；`db.path()` 与 CLI resolved path 同一（`open_main_or_attach` 原样传递、`Database` 原样存储，无规范化）；`restore_exit_status` 对 Statement 臂 sqlstate 以 `..` 丢弃（CLI 载荷同现状 `None`，exit 3）；`DumpOutput` pub + crate 根再导出、实现项 `pub(crate)`、`dump_restore.rs` 导入面无 clap/csv/ExitStatus/emit_*；`DumpOutput`/`RestoreFailure` 公共面形态与 D11/A6–A9 逐项一致。
+
+**Evidence**
+
+- 代码核对：`src/dump_restore.rs` 全文（导入面、`DumpOutput`/`DumpFragment`/`RestoreFailure` 形态、`dump_fragments`/`dump_sql_output`/`ensure_restore_empty`/`restore_replay`/`sql_failure_message`）；`src/cli/lifecycle.rs` `dump`（`:611-648`）、`restore`（`:657-695`）、`restore_exit_status`（`:701-710`）、`schema`（`:562-603`，与迁移前逐字一致）、`read_restore_input` 留驻；`src/cli/mod.rs` `sql_failure_message` 转调（diff）；`src/cli/session.rs` `.schema` 改引核心路径（diff，零逻辑改动）；`src/database.rs` `dump_sql`/`restore_sql` 委托（`:1617-1642`）；`src/lib.rs` `pub mod dump_restore` + `pub use DumpOutput`（diff）。
+- 程序化对照：迁移符号函数体 vs `df870bc` 原体——`sql_literal`/`typed_datetime_literal`/`create_table_sql`/`render_table_body`/`quote_ident`/`column_type_sql`/`blob_sql_literal`/`sql_failure_message` 8/8 在可见性归一后逐字节一致；`select_all_rows` 通道换型 diff 复核四臂文案逐字节保持。
+- 测试核对：`tests/library_dump_restore_test.rs` 7 用例与 Acceptance S18–S24 逐项对应（roundtrip / byte-for-byte 真二进制对照 / broken-chain 双通道 / nonempty+view-only / parse 零执行 / statement 失败定位与 sqlstate 如实 / readonly）。
+- 现状核对（为本 Review 与后继 Iteration 补查所跑，非重跑 Act 验证）：`cargo test --test decimal_blob_test primary_key -- --test-threads=1` → 2 failed（Findings 5）；`cargo test --test sql_differential_test -- --test-threads=1` → 13 passed / 0 failed / 4.16s（差分子集在 MS66 行为下零白名单外分歧，作 Iteration 005 起点事实）。
+- 验证沿用：Act Response 验证节全部命令与结果（见 Findings 6），不重复运行。
+
+**Follow-up Decision**
+
+Acceptance 八面（S18–S24、R13）全部满足：库导出与 CLI stdout 逐字节相等有真实二进制对照用例、断链告警双通道同源、导入五面（非空含 view-only/解析零执行/语句失败定位/只读/往返）齐备、CLI 回归零翻转有结构性证明（既有测试文件零改动 + 回归集全绿）、`--no-default-features` 构建与库面用例通过；三项偏差均非阻塞且在计划许可内（①②③），一处 Minor 记录性、一处新证据已规划进 Iteration 005 T13；R11/R12/R13 首测映射齐全，RTM 与 Iteration Plan 保持不变。→ 接受本 Cycle，按 Map 展开 Iteration 005（收口：T13、T14）。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/005-wrap-up/000-initial.md`（本轮展开，T13、T14：差分白名单与 legacy fixture 同步、断言旧拒绝面的既有测试翻正、分批全量回归收口）
