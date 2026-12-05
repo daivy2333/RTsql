@@ -400,6 +400,32 @@ async fn plan_stage_impl(
             // MS21 Iter003 (T3-b/D9)：ALTER TABLE 目标表的行存在性注入
             // （NOT NULL 无 DEFAULT × 非空的计划期判定输入）。
             if let Statement::AlterTable { name, .. } = stmt {
+                // MS65 Iter002（T8/R9）：RENAME TO 计划期目标冲突检查的全库基
+                // 表名清单（`set_existing_index_names` 先例同型——builder 无
+                // catalog 通道，plan 阶段收集一次性置换）。
+                let table_names: std::collections::HashSet<String> = match database
+                    .table_manager
+                    .catalog()
+                    .scan_tables()
+                    .await
+                {
+                    Ok(rows) => rows
+                        .into_iter()
+                        .filter(|row| {
+                            !matches!(row.kind, crate::storage::catalog::CatalogKind::View)
+                        })
+                        .map(|row| row.table_name)
+                        .collect(),
+                    // 目录扫描失败诚实化上抛（页损坏不得吞成「无冲突」放行——
+                    // MS37 T3（A3）同名纪律）。
+                    Err(e) => {
+                        return Err(PlanFailure {
+                            message: format!("failed to scan catalog: {e}"),
+                            sqlstate: "58000",
+                        })
+                    }
+                };
+                plan_builder.set_existing_table_names(table_names);
                 let table_name = crate::parser::ast::object_name_to_table_name(name);
                 // MS37 T3（A3）：**页损坏错误必须到达使用者**——吞成 `false`
                 // 会让「该表为空」的失真判断放行 ALTER TABLE 的计划期判定
@@ -430,6 +456,28 @@ async fn plan_stage_impl(
                     .map(|(meta, fk)| (meta.name.clone(), fk))
                     .collect();
                 plan_builder.set_table_consumed_by(consumed_by);
+                // MS65 Iter002（T8/R9）：RENAME TO 目标名的附加库引用标记——
+                // 限定段命中注册别名时标记（CREATE TABLE/DROP TABLE 的
+                // mark_attached_ddl_targets 先例同型），计划臂
+                // reject_attached_write 点名（附加库一期只读）。目标不是
+                // ALTER 的表引用，register_table 路由不覆盖，须独立标记。
+                if let Some(route) = route {
+                    if let sqlparser::ast::Statement::AlterTable { operations, .. } = stmt {
+                        for op in operations {
+                            if let sqlparser::ast::AlterTableOperation::RenameTable {
+                                table_name,
+                            } = op
+                            {
+                                let parts =
+                                    crate::parser::ast::object_name_parts(table_name);
+                                if parts.len() >= 2 && route.is_registered(&parts[0]) {
+                                    plan_builder
+                                        .mark_attached_table(&parts.join("."));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             register_table(database, &mut plan_builder, stmt, route, routed).await?;
             if let Some(start) = table_lookup_start {

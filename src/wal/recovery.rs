@@ -904,6 +904,12 @@ impl RecoveryManager {
         // 准备登记——tx_id → (组 id, 主库路径)。与窄化意图同型：**不因位点
         // 裁剪**（组协议记录可能落在位点之前，决议判定仍需可见）。
         let mut prepared: HashMap<u64, (u64, String)> = HashMap::new();
+        // MS65 Iter002（T10/R11）：改名意图收集（保持 LSN 序——多轮改名链的
+        // 收敛与 redo 名翻译都按声明序解析）。**不因位点裁剪**（窄化意图同
+        // 型纪律：已提交未收敛的改名必须仍被收敛——checkpoint 位点之前的
+        // 意图随截断消失后无从收敛）。**显式**收集臂（分类 match 有 `_ => {}`
+        // 兜底，漏加此臂会静默丢意图且编译不报错——W3b 先例同型纪律）。
+        let mut rename_intents: Vec<(u64, &WalRecord)> = Vec::new();
 
         for (lsn, record) in &records {
             match record {
@@ -928,6 +934,11 @@ impl RecoveryManager {
                 // 见证（无臂时重跑永不发生，损坏现场消失为假收敛）。
                 WalRecord::ColumnNarrowingV2 { .. } => {
                     narrowing_intents.push(record);
+                }
+                // MS65 Iter002（T10/R11）：改名意图**显式**收集臂（W3b 先例
+                // 同型纪律——无臂即静默丢意图）。
+                WalRecord::TableRename { .. } => {
+                    rename_intents.push((*lsn, record));
                 }
                 WalRecord::GroupPrepare {
                     tx_id,
@@ -1067,6 +1078,41 @@ impl RecoveryManager {
                 })?;
         }
 
+        // Step 1.5b (MS65 Iter002 / T10 / R11)：**发布已提交的改名意图**——
+        // 仍排在重放**之前**（重放按表名解析目标表；改名后的插入以新名在
+        // WAL 中，未收敛则解析失败）。按 LSN 序逐条收敛（幂等——目录已新名
+        // = 零写确认；仍旧名 = 重做六步的目录面 2–6），并保留**已提交意图
+        // 序表**供 redo 名翻译：改名前提交的 data 记录携带旧名，重放时按意
+        // 图序折叠为最终名（零数据搬移——同一批数据页与树，row_id 位置有效；
+        // 按名收敛后只有最终名可解析；折叠模型对改名回退 t→t2→t 同样成立，
+        // 链式 map 不成立）。事务**未提交**（中止 / 提交点未达）的意图**不
+        // 发布**——目录改写仅存脏页，崩溃后旧名保留零半状态（S23 态 A 的
+        // 依据）。
+        let mut committed_renames: Vec<(String, String)> = Vec::new();
+        for (_lsn, record) in &rename_intents {
+            let WalRecord::TableRename {
+                tx_id,
+                old_name,
+                new_name,
+            } = record
+            else {
+                continue;
+            };
+            if !committed_tx_ids.contains(tx_id) {
+                continue;
+            }
+            table_manager
+                .converge_rename(old_name, new_name)
+                .await
+                .map_err(|e| {
+                    WalError::RedoFailed(format!(
+                        "converge committed table rename '{}' -> '{}': {e}",
+                        old_name, new_name
+                    ))
+                })?;
+            committed_renames.push((old_name.clone(), new_name.clone()));
+        }
+
         // Step 2: Redo committed transactions after the checkpoint site
         // （K05 显式化：任何 redo 失败立即返回 Err，不再静默吞掉）
         //
@@ -1092,7 +1138,18 @@ impl RecoveryManager {
         for (lsn, record) in &data_records {
             let tx_id = record.tx_id();
             if committed_tx_ids.contains(&tx_id) && *lsn >= redo_from {
-                Self::redo_record(record, &buffer_pool, &table_manager, &mut ctx).await?;
+                // MS65 Iter002（T10）：Step 1.5b 的名翻译——改名前提交的记录
+                // 携带旧名，重放按意图序折叠出的最终名解析（零数据搬移：
+                // row_id 位置与数据面不变，只换解析键）。无改名库为空表，
+                // 折叠零开销、行为零变化。
+                Self::redo_record(
+                    record,
+                    &buffer_pool,
+                    &table_manager,
+                    &mut ctx,
+                    &committed_renames,
+                )
+                .await?;
                 redo_count += 1;
             }
         }
@@ -1236,7 +1293,24 @@ impl RecoveryManager {
         buffer_pool: &Arc<BufferPool>,
         table_manager: &Arc<TableManager>,
         ctx: &mut RedoContext,
+        // MS65 Iter002（T10/R11）：已提交改名意图序表（LSN 序）——重放记录的
+        // 表名按序折叠为最终名（Step 1.5b 同源；折叠模型对改名回退成立）。
+        committed_renames: &[(String, String)],
     ) -> Result<(), WalError> {
+        // 单跳折叠：意图序表上把记录名替换为最终名（map 键值同为最终名会
+        // 在改名回退下自环——折叠模型不建 map）。
+        fn resolve_name<'a>(
+            renames: &'a [(String, String)],
+            record_name: &'a str,
+        ) -> &'a str {
+            let mut cur = record_name;
+            for (old, new) in renames {
+                if cur == old.as_str() {
+                    cur = new.as_str();
+                }
+            }
+            cur
+        }
         match record {
             WalRecord::Insert {
                 table_name,
@@ -1244,6 +1318,7 @@ impl RecoveryManager {
                 tuple_data,
                 tx_id,
             } => {
+                let table_name = resolve_name(committed_renames, table_name);
                 let table_meta = table_manager
                     .get_table(table_name)
                     .await
@@ -1274,7 +1349,7 @@ impl RecoveryManager {
                         Some(key) => {
                             let candidates = maps
                                 .keyed
-                                .entry(table_name.clone())
+                                .entry(table_name.to_string())
                                 .or_default()
                                 .entry(key)
                                 .or_default();
@@ -1283,7 +1358,7 @@ impl RecoveryManager {
                         None => {
                             let candidates = maps
                                 .keyless
-                                .entry(table_name.clone())
+                                .entry(table_name.to_string())
                                 .or_default()
                                 .entry(tuple_data.clone())
                                 .or_default();
@@ -1340,6 +1415,7 @@ impl RecoveryManager {
                 tx_id,
                 ..
             } => {
+                let table_name = resolve_name(committed_renames, table_name);
                 let table_meta = table_manager
                     .get_table(table_name)
                     .await
@@ -1357,13 +1433,13 @@ impl RecoveryManager {
                     let candidates: &[RowId] = match &old_key {
                         Some(key) => maps
                             .keyed
-                            .get(table_name.as_str())
+                            .get(table_name)
                             .and_then(|m| m.get(key))
                             .map(|v| v.as_slice())
                             .unwrap_or(&[]),
                         None => maps
                             .keyless
-                            .get(table_name.as_str())
+                            .get(table_name)
                             .and_then(|m| m.get(old_tuple))
                             .map(|v| v.as_slice())
                             .unwrap_or(&[]),
@@ -1420,7 +1496,7 @@ impl RecoveryManager {
                         Some(new_key) => {
                             let candidates = maps
                                 .keyed
-                                .entry(table_name.clone())
+                                .entry(table_name.to_string())
                                 .or_default()
                                 .entry(new_key)
                                 .or_default();
@@ -1429,7 +1505,7 @@ impl RecoveryManager {
                         None => {
                             let candidates = maps
                                 .keyless
-                                .entry(table_name.clone())
+                                .entry(table_name.to_string())
                                 .or_default()
                                 .entry(new_tuple.clone())
                                 .or_default();
@@ -1465,6 +1541,7 @@ impl RecoveryManager {
                 tx_id,
                 ..
             } => {
+                let table_name = resolve_name(committed_renames, table_name);
                 let table_meta = table_manager
                     .get_table(table_name)
                     .await

@@ -196,6 +196,109 @@ impl Executor for AlterTableExecutor {
                     )),
                 }
             }
+            // MS65 Iter002（T8–T10/R9–R11）：RENAME TO——零数据面目录改名（数
+            // 据页、树根、页链、索引条目全部不动），目录改写段入 spawn 任务（
+            // DropConstraint 臂同型纪律：语句 future 丢弃不取消目录写任务——
+            // 提交或补偿由任务完成）。T10：隐式事务承载意图记录——意图与
+            // `CommitTxn` 在同一次持久化中落地（恢复期只有已提交意图发布收敛，
+            // 提交点未达的意图自然失效——S23 两态的判定基础）。
+            crate::executor::AlterTableOp::RenameTable { new_name } => {
+                let old = node.table_name.clone();
+                let new_name = new_name.clone();
+                let new_name_copy = new_name.clone();
+                // 同名 no-op（A8）：计划期 old==new 判定成立的执行臂直接成功
+                // 返回——零目录触碰、零副作用；`bump_schema_version` 由直包臂
+                // 照常执行（缓存失效面与普通 ALTER 一致）。
+                if new_name == old {
+                    return Ok(Some(ExecResult::AffectedRows(0)));
+                }
+                // TOCTOU 复检（create_view.rs:61 先例同型）：plan 后、执行前
+                // 注册表/视图集合可能变化。跨基表与视图的名称唯一性在此双向
+                // 闭合（名称空间共享 A8）——目标名被占用即零副作用点名拒绝。
+                if self
+                    .database
+                    .table_manager
+                    .get_table(&new_name)
+                    .await
+                    .is_ok()
+                    || self.database.views.read().await.contains_key(&new_name)
+                {
+                    return Err(crate::storage::StorageError::DuplicateTable(new_name));
+                }
+
+                // 隐式事务（DropColumn 臂先例）：意图记录的 tx 归属 + 提交点
+                // 后的「已提交未收敛」登记输入。被放弃的上一条隐式语句先回收
+                //（MS34 Iter000 T01 纪律同型）。
+                self.database
+                    .reclaim_abandoned_implicit_transactions()
+                    .await
+                    .map_err(|e| {
+                        crate::storage::StorageError::ExecutionError(format!(
+                            "Reclaim failed: {}",
+                            e
+                        ))
+                    })?;
+                let tx = self.database.transaction_manager.begin().await;
+                let tx_id = tx.id();
+                let mut guard = self.database.implicit_tx_guard(tx_id);
+
+                let table_manager = std::sync::Arc::clone(&self.database.table_manager);
+                let wal = self.database.wal_buffer.clone();
+                let path = self.database.path().to_path_buf();
+                let (tx_ch, rx) = tokio::sync::oneshot::channel();
+                std::mem::drop(tokio::spawn(async move {
+                    let _ = table_manager
+                        .rename_table(&old, &new_name, tx_id, wal, &path, tx_ch)
+                        .await;
+                }));
+                match rx.await {
+                    // 目录改写成功：提交隐式事务（意图随 CommitTxn 同批持久化
+                    // 落地——恢复期据此判定已提交并收敛），解除语句守卫，同步
+                    // 登记「已提交未收敛确认」意图（checkpoint 截断前先收敛
+                    // ——登记与提交之间无让出点，窄化先例 :318-324 同型），
+                    // 最后同步步 4 的内存面（引用旧名的视图 `ViewMeta.sql`
+                    // 就地更新；TableManager 不持有 views，执行器臂协调）。
+                    Ok(Ok(renamed_views)) => {
+                        self.database
+                            .transaction_manager
+                            .commit(tx, &self.database.buffer_pool)
+                            .await?;
+                        guard.disarm();
+                        self.database
+                            .table_manager
+                            .register_committed_rename(&node.table_name, &new_name_copy);
+                        if !renamed_views.is_empty() {
+                            let mut views = self.database.views.write().await;
+                            for (name, sql) in renamed_views {
+                                if let Some(meta) = views.get_mut(&name) {
+                                    meta.sql = sql;
+                                }
+                            }
+                        }
+                        Ok(Some(ExecResult::AffectedRows(0)))
+                    }
+                    Ok(Err(error)) => {
+                        let aborted = self
+                            .database
+                            .transaction_manager
+                            .abort(
+                                tx,
+                                &self.database.buffer_pool,
+                                &std::collections::HashMap::new(),
+                            )
+                            .await
+                            .is_ok();
+                        // 中止失败时保留登记项——下一个触发点重试回收。
+                        if aborted {
+                            guard.disarm();
+                        }
+                        Err(error)
+                    }
+                    Err(_closed) => Err(crate::storage::StorageError::Internal(
+                        "RENAME TO ended before reporting a result".to_string(),
+                    )),
+                }
+            }
             // MS65 Iter000（T2/R2）：DROP CONSTRAINT——零数据面改动（无行重写、
             // 无索引改动、无隐式事务），目录写段入 spawn 任务（AddCheck 臂同型
             // 纪律：语句 future 丢弃不取消目录写任务）。

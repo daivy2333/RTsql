@@ -141,7 +141,81 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO；无未批准需求
 
 ## Act Response
 
-- Status: pending
+- Status: reported
+
+### 实际改动
+
+**T8（R9/S18–S19）计划臂与执行器、六步骨架**
+- `src/executor/plan.rs`：`AlterTableOp::RenameTable { new_name: String }` 变体（小写归一目标名；同名 = 计划期 no-op 形态）。
+- `src/parser/planner/ddl_dml.rs::build_alter_table`：`RenameTable` 提取臂——目标拍平小写、`reject_attached_write` 点名（限定段命中注册别名时拒绝）、计划期冲突两道（基表 `existing_table_names.contains` → `"table 'x' already exists"`；视图 `self.views.contains_key` → `"view 'x' already exists"`，CREATE VIEW 重名面同源）；同名跳过冲突检查。`alter_operation_name` RENAME 死臂移除（Iter000 M2 修订）；catch-all 兜底文案同步现有支持面（Iter000 M1 修订，无测试断言该文案，零回归）。
+- `src/parser/planner/mod.rs`：`existing_table_names: HashSet<String>` 加性通道 + `set_existing_table_names`（`existing_index_names` 先例同型）。
+- `src/pipeline.rs`（plan_stage ALTER 臂）：基表名清单收集注入（`scan_tables` 过滤 kind=View；扫描失败 58000 诚实化上抛——A3 纪律）+ RENAME TO 目标名的附加库标记（限定段首段命中注册别名时 `mark_attached_table`；目标不是 ALTER 表引用，register_table 路由不覆盖）。
+- `src/executor/alter_table.rs`：`RenameTable` 执行器臂——同名 no-op 直接成功；TOCTOU 复检（`create_view.rs:61` 先例：`get_table(new)` ∨ `views.contains(new)` → `DuplicateTable`）；目录写段 spawn + oneshot（DropConstraint 臂纪律）。
+- `src/storage/catalog.rs`：`rename_table_row(old, new)`（`__tables` 链按名定位单行变长更新，`update_field_in_chain` 通道；幂等——已新名 None）；`rename_column_rows(old, new)`（`__columns` 链整链收集 + 逐行删旧槽/新负载落链尾，bulk 重写先例 `rewrite_column_rows_drop` 同型；他表行零字节改动）。
+- `src/storage/data/table_manager.rs::rename_table`：六步骨架（窄化等待 → 写锁 → `add_column_must_wait` 重查 → 同名防御 → 步 5 列行 → 步 6 表行提交点 → 步 7 内存换入）；补偿回退（步 6 失败逆序回退步 5；outcome 关闭全量回退；幂等——已旧名跳过）；内存换入机械字段逐字段保持（alter_add_check swap-in 同型）。
+
+**T9（R10/S20–S22）引用同步三面**
+- `Cargo.toml`：sqlparser 启用 `visitor` 特性（原生 AST 遍历；derive 只加 trait impl，解析/Display 运行时行为零变化）。
+- `src/parser/rewrite.rs`（新）：文本改写共享单元（D11 固定点）——`rewrite_view_table_refs`（`VisitorMut::pre_visit_table_factor`：单段 ObjectName == 旧名；函数名/列名不经该节点不误伤）与 `rewrite_check_qualifier`（`pre_visit_expr`：CompoundIdentifier 第一段 == 旧名；`SELECT <expr>` 包装重解析）；不引用旧名返回 None（零字节回写）；重解析失败 Err 诚实化；自带 4 单元测试。
+- `src/storage/catalog.rs`：`update_table_foreign_keys_parent(child, old, new)`（FK 尾段结构化字段直接改值，D11 无文本解析；无命中 None）+ `update_view_row_sql(view, new_sql)`（kind=View 行 sql 整体替换）。
+- `table_manager::rename_table` 步 2–4 接入 + 补偿扩展（视图行 → CHECK → 子表 FK 逆序）；步 7 子表 FK 内存投影换入（自引用经 `fk_fixed` 集合承载）；outcome 携带 (视图名, 新文本) 清单；执行器臂同步 `Database.views`（TableManager 不持有 views——Plan Context 载明的协调点）。
+- `src/dump_restore.rs`：`action_sql` 闭包孤儿删除（Iter001 Review M4 承接；渲染 match 零改动）。
+
+**T10（R11/S23–S24）意图记录、恢复收敛、checkpoint 门控**
+- `src/wal/record.rs`：`WalRecordType::TableRename = 0x0F`（追加纪律）+ `WalRecord::TableRename { tx_id, old_name, new_name }`（载荷 `tx_id(8)|old(str)|new(str)`，0x0E 载荷纪律同型，无数据面载荷）+ TryFrom 抬门 + Display 臂 + 变体级 roundtrip 单元测试 + 版本门槛测试翻正（0x0F 放行、0x10 拒绝）。
+- `src/wal/reader.rs`：格式判别值域注释 0x01-0x0F 同步（0x0D/0x0E 先例；判别逻辑本身走 TryFrom 零改动）。
+- `src/storage/data/table_manager.rs`：`CommittedRename` 登记 + `register_committed_rename`（同步登记，提交间无让出点）/`forget`/`publish_committed_renames`（checkpoint 截断前收敛）；`converge_rename(old, new)` 幂等收敛（按 catalog 现状逐面收敛：子表 FK → CHECK〔按在场行名定位，旧/新名皆可〕→ 视图行 → 列行 → 表行 → 内存换入；目录既无旧名也无新名 = 陈旧意图零触碰）；`rename_table` 步 1 真实意图写入（`append_and_wait_checked` 语句首个持久动作，等待写盘，失败零目录触碰）+ 意图窗口暂停点调用（`pause_at_rename_intent_window`）。
+- `src/wal/recovery.rs`：改名意图显式收集臂（LSN 序，不因位点裁剪，W3b 先例纪律）+ Step 1.5b（重放前：已提交意图逐条 `converge_rename`；**redo 名翻译**——已提交意图序表折叠解析，重放记录表名按最终名解析；折叠模型对改名回退 t→t2→t 成立，链式 map 不成立〔改名回退下 map 值自环〕）；`redo_record` 加 `committed_renames` 参数 + 三臂表名折叠（get_table、PkVersionMaps 键、错误文案统一最终名）。
+- `src/database.rs`：`publish_committed_renames` 并入 checkpoint 会话门（:1607 区域）与备份窗口（与窄化发布同序，失败不 quiesce/不截断）；持久视图注册表加载点移到恢复之后（收敛改写视图 sql 后再扫描；同一单次扫描、更晚读点）。
+- `src/executor/alter_table.rs`：RENAME 臂改隐式事务形态（DropColumn 臂先例：reclaim → begin → guard → spawn 六步 → commit → 同步登记 → 内存视图同步；失败路径 abort + 守卫处置）。
+- `src/executor/ddl_commit_window.rs`：`arm_rename_intent_window`/`pause_at_rename_intent_window`（路径限定 + 一次消费 + 默认不生效；与 DDL 提交窗口同构、键空间独立）——S23 态 A 注入点（测试支撑，非身份证明机制）。
+
+**测试**：`tests/rename_table_test.rs`（新，8 用例：S18 零数据搬移全语义、S19 冲突/no-op、S19 CLI 附加库目标拒绝、S20–S22 引用三面、S23 态 A/态 B、S24 checkpoint+restore 往返、CLI 端到端一条）。
+
+### 与计划的偏差
+
+1. **T10 先行测试时序（诚实记录，非 Iter001 T6 形态的重复）**：实现先于 RED 观察完成（工作区未提交导致无法按文件 stash 出 T9 终态）。为不重复该形态，RED 以**受控摘除实验**真实观察：临时摘除意图写入与 Step 1.5b 收敛（= T9 终态现场），三连跑确认——态 B `rename_crash_after_commit_point_converges_to_new_name` 失败于重开后 `"Table 't2' not found"`（收敛能力缺席，即 Task Definition RED 观察点），态 A 通过（安全面对照）；随后恢复实现跑 GREEN。两次摘除/恢复均以标记注释进行并全部移除，终态 diff 无实验残留。
+2. **计划期基表冲突检查需要新 builder 通道**：Plan 预期「builder 拥有 self.tables 与 self.views——两路输入齐备」，实测 `self.tables` 只含本语句引用注册（register_table 通道），不含全库基表——基表冲突面按 `existing_index_names` 先例新增 `existing_table_names` 加性通道 + plan_stage 收集注入（同一冲突检查位置不变，输入通道为等价实现形态）。
+3. **附加库目标标记落点**：plan_stage ALTER 臂内联标记（非 `mark_attached_ddl_targets`——该函数只在 CREATE/DROP TABLE 分支调用，ALTER 走通用臂不经它）。CREATE/DROP 先例同型语义。
+4. **outcome 载荷扩展**：`Result<()>` → `Result<Vec<(String, String)>>`（改名视图清单）——Database.views 同步的传输面；Plan Context 载明执行器臂协调 views，通道形态为 Act 裁量。
+5. **views 注册表加载点移动**：Plan 未指明；收敛改写视图行后，恢复前加载会持旧文本快照（重开视图查询失败）。移到恢复之后 = 同一扫描更晚读点（非实质，行为更正确）。
+6. **ALTER 族计划期新增一次 catalog 扫描**（基表名清单收集）——只读、每 ALTER 一次（批 A 全绿见证无回归）。
+7. **redo 名翻译**：Plan Context 未载明（Investigation Facts 无此面）；重放按表名解析目标表，改名前提交的记录携带旧名，不翻译则重放 RedoFailed（基本崩溃夹具即触发）。折叠模型在恢复通道内实现（复用意图收集/发布既有结构，非第二套恢复协议）。
+8. **S19 冲突文案断言面**：测试按 CREATE VIEW 重名面断言 `already exists`（计划期）；执行器 TOCTOU 为 `DuplicateTable`（`duplicate table: x`）——两道各自既有面，未新增文案。
+9. **S18 断言面校准**：PK/UNIQUE 重复经新名断言既有 `Duplicate key` 文案（写口既有面，rename 零改动）。
+
+### 自检发现与修复（Gate 3）
+
+- DropConstraint 既有注释被 RenameTable 臂插入截断（注释归属错位）→ 已复位。
+- `build_pk_version_maps` 既有 `.entry(clone())` 被 sed 批量替换误改 → 已恢复原文（recovery.rs 该处 diff 归零）。
+- 提取臂注释误指 `mark_attached_ddl_targets` → 已改为实际落点（plan_stage ALTER 臂内联标记）。
+- 测试自身缺陷 2 项：T9 用例 nonneg 断言取值 `(3, 0)` 先触发 pos 约束 → 改 `(-3, 5)`；T9 CASCADE 处置后重开视图行数期望 2 → 实为 1（CASCADE 已删 id=2）→ 按处置后现实断言；态 A 夹具 advisory 锁持有（语句任务 + 内层目录写任务双持有）→ abort + join + 放行后重试打开（锁释放即确定性同步信号）。
+
+### 验证（全部真实运行，`--test-threads=1`）
+
+- 新测试：`cargo test --test rename_table_test -- --test-threads=1` → **8 passed; 0 failed**（含 CLI 2 条真二进制）。
+- 改写单元：`cargo test --lib parser::rewrite -- --test-threads=1` → **4 passed; 0 failed**。
+- 批 A（ALTER/DDL/渲染）：alter_table 6 + alter_constraint 22 + ddl_layout 18 + schema_persistence 11 + drop_persistence 10 → **全 0 failed**（T8 后、T10 后各一轮）。
+- 批 B（恢复面）：ddl_crash_recovery 6 + recovery 6 + recovery_e2e 3 + recovery_replay_convergence 3 + recovery_wal_convergence 5 → **全 0 failed**（T10 后与 diff 修正后各一轮）。
+- 批 C（视图/差分基础设施）：view 16 + sql_differential 14 + legacy_compat 19 → **全 0 failed**。
+- 批 D（checkpoint/WAL）：checkpoint 6 + checkpoint_command 9 + checkpoint_skip 6 + checkpoint_redo_reduction 2 + wal_auto_checkpoint 11 + wal_record 21 → **全 0 failed**；`wal::record` lib 单元 12 passed（含 0x0F roundtrip 与门槛翻正）。
+- 批 E（CLI）：cli_test **162 passed; 2 ignored; 0 failed**。
+- FK 面：`foreign_key_test` **7 passed**（T9 触碰 FK 门邻面定向）。
+- lib 全量：`cargo test --lib -- --test-threads=1` → **617 passed; 0 failed; 1 ignored**（HEAD 既有已知失败 `non_int_primary_key_test::create_table_all_keyable_types_accepted` 未在本批范围；lib 无失败——该断言在 tests/ 集成面，Iter001 记录的失败现场以 Iter004 T13 承载为准）。
+- 编译：`cargo build --features cli` 零 error 零 warning（含新文件）。
+
+### Persisted Evidence
+
+- 省略（`none`——Plan Context 默认；全部判定由上述测试命令与 Act Response 承载，可低成本重跑）。
+
+### Experience Candidates
+
+- **Issue 候选（只报告不登记）**：`ALTER TABLE ADD/DROP CONSTRAINT … CHECK` 的目录写无语句级刷盘——`alter_add_check`/`alter_drop_check`（Iter000 交付，`src/storage/data/table_manager.rs`）经 `update_table_checks` 只留脏页，语句成功返回后、close/checkpoint 前崩溃 ⇒ 约束静默丢失。与既有 DDL 持久纪律（create_table/ADD COLUMN 的提交点有序刷盘，「DDL 成功返回前有序落盘」）不一致。证据：本 Cycle 态 B 夹具首版实测——ADD CONSTRAINT 成功 + 崩溃重开后 CHECK 不生效（`Execution error` 期望 23514 实得 AffectedRows），测试以改名前干净重开落盘绕开（`tests/rename_table_test.rs::rename_crash_after_commit_point_converges_to_new_name` 前置段即复现路径）。建议并入后继 fix-batch 或 Iteration 004 收口（`alter_add_check`/`alter_drop_check` 补 `flush_commit_point`，create_table 先例同型；不在本 Cycle 范围，未改动）。
+- Runbook 候选：None（一次性夹具机制，无可复用操作路径）。
+
+### 未解决问题
+
+- 无阻塞。遗留 Minor（Plan Review 终审裁量）：执行器臂 `new_name_copy` 克隆形态；ALTER 族计划期扫描的额外成本面；意图窗口注入点属测试支撑（路径限定 + 一次消费，默认零行为变化，未构成身份证明机制——可观察锚点仅为夹具同步信号）。
 
 ## Plan Review
 

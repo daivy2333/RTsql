@@ -1015,6 +1015,194 @@ impl Catalog {
         )
         .await
     }
+
+    /// MS65 Iter002（T8/R9）：`ALTER TABLE … RENAME TO` 的表行改名——`__tables`
+    /// 链上按旧名定位的单行变长更新（`update_field_in_chain` 通道；行名即行
+    /// 身份，改名后新副本落链尾、旧名残余副本由既有 `delete_named_copies_except`
+    /// 清除）。本行是 rename 语句的**提交点**（D10 六步序第 6 步）：此前每一步
+    /// 的目录改写都以本行为收尾顺序。
+    ///
+    /// No-op if the row does not exist (defensive pass-through — the statement
+    /// path has located the table beforehand).
+    pub async fn rename_table_row(&self, old: &str, new: &str) -> Result<Option<PageId>> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            old,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != old {
+                    return Ok(None);
+                }
+                // 幂等：已新名（恢复收敛重跑）零字节回写。
+                if row.table_name == new {
+                    return Ok(None);
+                }
+                row.table_name = new.to_string();
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+    }
+
+    /// MS65 Iter002（T8/R9）：`ALTER TABLE … RENAME TO` 的列行改名——`__columns`
+    /// 链上全部 `table_name == old` 的行批量改写为新名（D10 六步序第 5 步，
+    /// 先于表行提交点；多行共享同一表名首字段，按名定位的单行通道不适用，
+    /// 须整链收集后逐行改写）。其他表的列行零字节改动；已新名的行零改动
+    ///（恢复收敛重跑幂等）。
+    ///
+    /// 变长改写形态沿 bulk 重写先例（`rewrite_column_rows_drop`）：删除旧槽 +
+    /// 新负载落链尾（scan/open 全部按名过滤 + column_index 排序消费，物理位
+    /// 置无消费者）；链头缓存随追加推进。
+    pub async fn rename_column_rows(&self, old: &str, new: &str) -> Result<Vec<PageId>> {
+        let _guard = self.lock.lock().await;
+        // 单遍收集：旧名的全部列行（页、logical_id、原负载字节）。
+        let mut rows: Vec<(PageId, u16, Vec<u8>)> = Vec::new();
+        let mut current = Some(PageId(COLUMNS_PAGE_ID));
+        let mut visited = std::collections::HashSet::new();
+        while let Some(page_id) = current {
+            if !visited.insert(page_id.0) {
+                break;
+            }
+            let found: Vec<(u16, Vec<u8>)> = self
+                .buffer_pool
+                .with_page_data(page_id, |data| -> Result<Vec<(u16, Vec<u8>)>> {
+                    let slotted = SlottedPageRef::new(data);
+                    check_catalog_page_slot_count(&slotted, page_id.0)?;
+                    let mut out = Vec::new();
+                    for i in 0..slotted.slot_count() {
+                        let Some(slot) = slotted.get_slot(i) else {
+                            continue;
+                        };
+                        let bytes = catalog_slot_payload(&slotted, page_id.0, i, &slot)?;
+                        if matches_catalog_column_row_table_name(bytes, old) {
+                            out.push((slot.logical_id, bytes.to_vec()));
+                        }
+                    }
+                    Ok(out)
+                })
+                .await?;
+            for (lid, bytes) in found {
+                rows.push((page_id, lid, bytes));
+            }
+            let next = self
+                .buffer_pool
+                .with_page_data(page_id, |data| -> Result<u32> {
+                    let slotted = SlottedPageRef::new(data);
+                    Ok(slotted.header().next_page_id)
+                })
+                .await?;
+            current = if next == 0 {
+                None
+            } else {
+                Some(PageId(next as u64))
+            };
+        }
+
+        // 逐行：旧槽删除 + 新负载落链尾（变长改写；同长度情形也走同一路径，
+        // bulk 重写先例同型——列行无 (页,logical_id) 稳定消费者）。
+        let mut changed: Vec<PageId> = Vec::new();
+        for (page_id, lid, bytes) in &rows {
+            let row = deserialize_catalog_column_row(bytes)?;
+            let mut renamed = row.clone();
+            renamed.table_name = new.to_string();
+            let new_bytes = serialize_catalog_column_row(&renamed);
+            {
+                let guard = self.buffer_pool.get_page(*page_id).await?;
+                let failed: Option<String> = guard.modify_page(|page| {
+                    let mut slotted = SlottedPage::new(page);
+                    if let Err(e) = slotted.delete_slot_by_logical_id(*lid) {
+                        return Some(format!("logical_id {lid}: {e}"));
+                    }
+                    None
+                });
+                if let Some(e) = failed {
+                    return Err(StorageError::Internal(format!(
+                        "catalog column-row rename of table '{old}' failed to remove old copy ({e})"
+                    )));
+                }
+            }
+            changed.push(*page_id);
+            let columns_root = *self.columns_root.lock().await;
+            let (appended_page, _lid) =
+                append_to_chain(&self.buffer_pool, &self.storage, columns_root, &new_bytes)
+                    .await
+                    .map_err(|e| {
+                        StorageError::Internal(format!(
+                            "catalog column-row rename of table '{old}' failed to append renamed copy: {e}"
+                        ))
+                    })?;
+            *self.columns_root.lock().await =
+                chain_head(&self.buffer_pool, columns_root).await?;
+            changed.push(appended_page);
+        }
+        Ok(changed)
+    }
+
+    /// MS65 Iter002（T9/R10）：子表 FK 尾段父名改写——按子表名定位 `__tables`
+    /// 行，全部 `parent_table == old` 的 FK 条目改写为新名（结构化字段直接改
+    /// 值，D11 无文本解析）。无命中（子表不引用旧名，或恢复收敛重跑已新名）
+    /// 返回 `None` 零字节回写（幂等）。
+    pub async fn update_table_foreign_keys_parent(
+        &self,
+        child: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<Option<PageId>> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            child,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != child {
+                    return Ok(None);
+                }
+                let mut changed = false;
+                for fk in row.foreign_keys.iter_mut() {
+                    if fk.parent_table == old {
+                        fk.parent_table = new.to_string();
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return Ok(None);
+                }
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+    }
+
+    /// MS65 Iter002（T9/R10）：视图行 `view_sql` 改写——按视图名定位 kind=View
+    /// 行，整体替换定义文本（扫描匹配在调用方完成：引用旧名的判定在行内容
+    /// `view_sql` 上，`update_field_in_chain` 按名定位不适用于该面，调用方先
+    /// `scan_views` + 文本改写单元命中后逐视图调用本通道回写）。
+    pub async fn update_view_row_sql(&self, view: &str, new_sql: &str) -> Result<Option<PageId>> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            view,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != view {
+                    return Ok(None);
+                }
+                if row.kind != CatalogKind::View {
+                    return Ok(None);
+                }
+                row.view_sql = Some(new_sql.to_string());
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+    }
 }
 
 // ---------------------------------------------------------------------------

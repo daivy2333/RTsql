@@ -406,18 +406,9 @@ fn render_table_body(
             quote_ident(&fk.parent_table),
             parent_names.join(", "),
         ));
-        let action_sql = |action: crate::storage::catalog::StoredReferentialAction,
-                          clause: &str|
-         -> String {
-            use crate::storage::catalog::StoredReferentialAction as A;
-            match action {
-                A::NoAction => String::new(),
-                A::Restrict => format!(" ON DELETE {clause}").replace("DELETE", "DELETE").replace("DELETE", if clause == "UPDATE" { "UPDATE" } else { "DELETE" }),
-                A::Cascade => format!(" {} CASCADE", clause),
-                A::SetNull => format!(" {} SET NULL", clause),
-            }
-        };
-        let _ = action_sql;
+        // MS65 Iter002（T9，Iter001 Review M4 承接）：`action_sql` 闭包孤儿
+        //（`let _ = action_sql` 陪葬的死代码）随本文件渲染区工作自然删除——
+        // ON DELETE/ON UPDATE 渲染由下方既有 match 直接承载，行为零变化。
         if fk.on_delete != crate::storage::catalog::StoredReferentialAction::NoAction {
             body.push_str(&format!(
                 " ON DELETE {}",

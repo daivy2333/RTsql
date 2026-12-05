@@ -284,6 +284,12 @@ pub struct PlanBuilder {
     /// 据此编译装配进 `InsertNode`/`UpsertNode`，只读臂不消费。加性通道：
     /// 无注入时写语句装配空清单，行为逐字节不变。
     pub(crate) table_checks: HashMap<String, Vec<StoredCheck>>,
+    /// MS65 Iter002（T8/R9）：全库基表名清单（小写归一，pipeline 从 catalog
+    /// 注入）。`ALTER TABLE … RENAME TO` 的计划期目标冲突检查消费（目标名与
+    /// 任何基表冲突 → 点名拒绝零副作用；`self.tables` 只含本语句引用注册，
+    /// 不覆盖基表冲突面）。加性通道：无注入（空集）时其余语句行为逐字节
+    /// 不变（`existing_index_names` 先例同型）。
+    pub(crate) existing_table_names: std::collections::HashSet<String>,
 }
 
 /// MS21 Iter005 (T5-b/D12)：一个已注册的持久化视图定义。列名清单 = 显式
@@ -339,6 +345,7 @@ impl PlanBuilder {
             join_order: None,
             operations: HashMap::new(),
             table_checks: HashMap::new(),
+            existing_table_names: std::collections::HashSet::new(),
         }
     }
 
@@ -477,6 +484,12 @@ impl PlanBuilder {
     /// name set (plan_stage does the async gather before `build_plan`).
     pub fn set_existing_index_names(&mut self, names: std::collections::HashSet<String>) {
         self.existing_index_names = names;
+    }
+
+    /// MS65 Iter002（T8/R9）：注入全库基表名清单（plan_stage 做 async 收集
+    /// 后一次性置换，`set_existing_index_names` 同型）。键为小写归一表名。
+    pub(crate) fn set_existing_table_names(&mut self, names: std::collections::HashSet<String>) {
+        self.existing_table_names = names;
     }
 
     /// MS21 Iter003 (T3-b/D9): inject the target table's live-row flag

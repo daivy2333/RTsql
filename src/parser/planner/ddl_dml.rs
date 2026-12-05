@@ -2541,9 +2541,38 @@ fn build_table_foreign_keys(
                 }
                 AlterTableOp::DropConstraint { name: check_name }
             }
+            // MS65 Iter002（T8/R9）：RENAME TO 提取臂——零数据面目录改名。
+            // 目标名小写归一（object_name_to_table_name 已拍平 + 小写）；附加
+            // 库限定段经 reject_attached_write 点名（ALTER 目标先例 :2119 同型
+            // ——限定段命中注册别名时由 pipeline plan_stage 的 ALTER 臂独立
+            // 标记，未注册限定段按既有 DDL 先例作为字面名放行）；目标与旧名相
+            // 同 = 计划期 no-op 形态（执行臂直接成功，A8）；目标与任何基表或
+            // 视图冲突 → 计划期点名拒绝零副作用（名称空间共享 A8，文案与
+            // CREATE VIEW 重名面同源；基表面输入 = `existing_table_names`
+            // 加性通道，视图面 = `self.views` 快照）。
+            sqlparser::ast::AlterTableOperation::RenameTable { table_name: target } => {
+                let new_name = object_name_to_table_name(target);
+                self.reject_attached_write(&new_name)?;
+                if new_name != table_name {
+                    if self.existing_table_names.contains(&new_name) {
+                        return Err(PlanError::InvalidQuery(format!(
+                            "table '{new_name}' already exists"
+                        )));
+                    }
+                    if self.views.contains_key(&new_name) {
+                        return Err(PlanError::InvalidQuery(format!(
+                            "view '{new_name}' already exists"
+                        )));
+                    }
+                }
+                AlterTableOp::RenameTable { new_name }
+            }
             other => {
+                // MS65 Iter002（T8，Iter000 Review M1 同区修订）：RENAME TO 与
+                // ADD/DROP CONSTRAINT 已有提取臂，兜底文案同步现有支持面。
                 return Err(PlanError::UnsupportedStatement(format!(
-                    "ALTER TABLE {} (first version supports ADD COLUMN / DROP COLUMN only)",
+                    "ALTER TABLE {} (first version supports ADD COLUMN / DROP COLUMN / \
+                     ADD CONSTRAINT / DROP CONSTRAINT / RENAME TO only)",
                     alter_operation_name(other)
                 )));
             }
@@ -3246,7 +3275,8 @@ fn alter_operation_name(op: &sqlparser::ast::AlterTableOperation) -> String {
         sqlparser::ast::AlterTableOperation::EnableRowLevelSecurity => {
             "ENABLE ROW LEVEL SECURITY".into()
         }
-        sqlparser::ast::AlterTableOperation::RenameTable { .. } => "RENAME".into(),
+        // MS65 Iter002（T8，Iter000 Review M2 同区修订）：RenameTable 已有提
+        // 取臂，不再落兜底——死臂移除。
         _ => format!("{}", op),
     }
 }

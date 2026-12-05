@@ -295,6 +295,10 @@ fn describe(plan: &PhysicalPlan) -> String {
             AlterTableOp::DropConstraint { name } => {
                 format!("AlterTable {} (DROP CONSTRAINT {})", node.table_name, name)
             }
+            // MS65 Iter002（T8）：RENAME TO 的 EXPLAIN 渲染。
+            AlterTableOp::RenameTable { new_name } => {
+                format!("AlterTable {} (RENAME TO {})", node.table_name, new_name)
+            }
         },
         PhysicalPlan::DropTable(node) => format!(
             "DropTable {} (if_exists={})",

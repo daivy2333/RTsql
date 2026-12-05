@@ -686,6 +686,10 @@ pub enum AlterTableOp {
     /// 与 DropColumn 的 `surviving_checks` 纯文本形态同理由：DROP 不求值）。
     /// 零数据面改动（无行重写、无索引改动、无隐式事务）。
     DropConstraint { name: String },
+    /// MS65 Iter002（T8/R9）：`RENAME TO <新名>`——零数据面目录改名（数据页、
+    /// 树根、页链、索引条目全部不动，R9）。目标名计划期小写归一；目标与旧名
+    /// 相同 = 计划期 no-op 形态（执行臂直接成功返回，零目录触碰，A8）。
+    RenameTable { new_name: String },
 }
 
 /// ALTER TABLE 节点（MS21 Iter003 T3-b/c）

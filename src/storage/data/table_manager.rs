@@ -1071,6 +1071,10 @@ pub struct TableManager {
     ///
     /// 纯内存登记面：不持久化、不进 WAL / 目录 ⇒ 磁盘格式不变。
     committed_narrowings: Mutex<HashMap<String, CommittedNarrowing>>,
+    /// MS65 Iter002（T10/R11）：已提交未收敛的表改名意图登记——checkpoint
+    /// 截断 WAL 前先收敛并撤回（`committed_narrowings` 先例同型）。键 = 旧
+    /// 表名。
+    committed_renames: Mutex<HashMap<String, CommittedRename>>,
 }
 
 /// change 2026-10-25-ms37-defect-ledger-closure
@@ -1091,6 +1095,17 @@ pub struct CommittedNarrowing {
     /// 目录定义（含原始序位）——登记携带列名，发布按名改写（与 WAL V2
     /// 意图同源：`PendingColumnDrop.removed_column`）。
     pub dropped_column: CatalogColumnRow,
+}
+
+/// MS65 Iteration 002（T10/R11）：一条**已提交但 checkpoint 尚未收敛确认**的
+/// 表改名意图——checkpoint 在**截断 WAL 之前**先收敛（幂等、目录已新名时为
+/// 零写确认）并撤回登记；登记与提交之间无让出点（窄化先例 `register_
+/// committed_narrowing` 同型同步纪律）。键 = 旧表名（收敛以载荷 old/new 为准，
+/// 「意图期间表名已变」的键语义由此承载）。
+#[derive(Debug, Clone)]
+pub struct CommittedRename {
+    pub old_name: String,
+    pub new_name: String,
 }
 
 impl TableManager {
@@ -1115,6 +1130,7 @@ impl TableManager {
             catalog,
             persisted_catalog_rows: RwLock::new(Vec::new()),
             committed_narrowings: Mutex::new(HashMap::new()),
+            committed_renames: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -2212,6 +2228,340 @@ impl TableManager {
         }
     }
 
+    /// MS65 Iter002（T8/R9）：`ALTER TABLE … RENAME TO` 的目录与内存换入面
+    /// ——零数据搬移（数据页、树根、页链、索引条目全部不动），六步目录改写
+    /// 序（design D10）：
+    ///
+    /// 1. **意图记录**（T10 接入；本 Iteration 内 T8/T9 交付期间为挂点桩位
+    ///    ——中间态崩溃窗口由 T10 在本 Iteration 内闭合，Iteration Acceptance
+    ///    在 T10 后统一判定，Iter001 T4→T7 同型）。
+    /// 2. 子表 FK 父名改写（T9）。
+    /// 3. 本表 CHECK 限定引用改写（T9）。
+    /// 4. 视图行 `view_sql` 扫描改写（T9）。
+    /// 5. `__columns` 行 `table_name` 改写（每列一行，先行于表行）。
+    /// 6. `__tables` 行改名（**提交点**——表行先行会产生「新名表行 + 旧名列
+    ///    行」中间态，open `open_or_init` 按名找不到列行即表损坏；列行先行 +
+    ///    表行收尾 ⇒ 任何目录写错误按已完成步骤逆序回退，旧名保留零半状态）。
+    /// 7. 内存换入（新名 insert / 旧名 remove / `meta.name` 更新，机械字段
+    ///    保持先例 `alter_add_check` swap-in 同型）。
+    ///
+    /// 补偿回退幂等：执行中目录写错误 → 按已完成步骤逆序回退（字段已旧名
+    /// 则跳过），不把补偿失败变成新的失败源（保留语句原始失败）。计划臂已拒
+    /// 绝同名与冲突，此处 old==new 与目标占用为直呼构造的防御臂（执行器侧
+    /// TOCTOU 复检先行）。
+    pub async fn rename_table(
+        &self,
+        old: &str,
+        new: &str,
+        tx_id: u64,
+        wal: Option<Arc<crate::wal::WALBuffer>>,
+        db_path: &Path,
+        outcome: oneshot::Sender<Result<Vec<(String, String)>>>,
+    ) -> Result<()> {
+        loop {
+            if let Ok(existing) = self.get_table(old).await {
+                let narrowing = Arc::clone(&existing.narrowing);
+                drop(existing);
+                self.wait_out_same_table_narrowing(&narrowing, db_path)
+                    .await;
+            }
+
+            // 消费面快照（写锁**之前**——`referencing_foreign_keys` 走读锁，
+            // 不可在本方法持有的写锁内重入）。写闸门串行下快照到写锁之间无
+            // 并发 ALTER。
+            let children: Vec<String> = self
+                .referencing_foreign_keys(old)
+                .await
+                .into_iter()
+                .map(|(meta, _fk)| meta.name.clone())
+                .collect();
+
+            let mut tables = self.tables.write().await;
+            if tables
+                .get(old)
+                .is_some_and(|meta| meta.narrowing.add_column_must_wait())
+            {
+                drop(tables);
+                continue;
+            }
+            let old_meta = tables
+                .get(old)
+                .ok_or_else(|| StorageError::TableNotFound(old.to_string()))?;
+
+            // 直呼构造防御臂（计划期已拒绝同名与冲突）：同名 = 零目录触碰。
+            if old == new {
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Ok(Vec::new()));
+                }
+                return Ok(());
+            }
+            let old_meta = old_meta.clone();
+
+            // 步 1（T10/R11）：**意图记录**——语句的首个持久动作，先于步骤 2
+            // 任何目录改写并**等待写盘**（`append_and_wait_checked`：记录入队
+            // 与等待登记同闸门，按实际写入结果返回，不假 `Ok`）。与该语句的
+            // `CommitTxn` 在同一次持久化中落地 ⇒ 恢复期只有已提交意图发布收敛；
+            // 提交点未达（中止 / 被放弃）的意图随事务未决自然失效（不发布，
+            // 目录改写仅存脏页——崩溃后旧名保留零半状态，S23 态 A）。写失败 ⇒
+            // 零目录触碰直接报错（意图先行 ⇒ 不存在「改写已落盘而意图丢失」
+            // 窗口）。
+            if let Some(wal) = &wal {
+                if let Err(e) = wal
+                    .append_and_wait_checked(
+                        crate::wal::WalRecord::TableRename {
+                            tx_id,
+                            old_name: old.to_string(),
+                            new_name: new.to_string(),
+                        },
+                        tx_id,
+                    )
+                    .await
+                {
+                    if !outcome.is_closed() {
+                        let _ = outcome.send(Err(StorageError::WalError(e.to_string())));
+                    }
+                    return Ok(());
+                }
+            }
+
+            // MS65 Iter002（T10/S23）：意图窗口暂停点（测试支撑，路径限定 +
+            // 一次消费 + 默认不生效）——「意图已持久、提交点未达」的中间态
+            // 注入点（崩溃夹具态 A 停在这里；未布防零行为变化）。
+            crate::executor::ddl_commit_window::pause_at_rename_intent_window(db_path).await;
+
+            // 补偿记录：步 2–4 的已改写面（逆序回退输入；字段已旧名跳过，
+            // 幂等）。
+            let mut changed_children: Vec<String> = Vec::new();
+            let mut checks_changed = false;
+            let mut changed_views: Vec<(String, String)> = Vec::new();
+            // 逆序补偿闭包：视图行 → CHECK → 子表 FK 父名（已完成步骤逆序）。
+            macro_rules! compensate_refs {
+                () => {{
+                    for (view, old_sql) in changed_views.iter().rev() {
+                        let _ = self.catalog.update_view_row_sql(view, old_sql).await;
+                    }
+                    if checks_changed {
+                        let _ = self
+                            .catalog
+                            .update_table_checks(old, old_meta.checks.clone())
+                            .await;
+                    }
+                    for child in changed_children.iter().rev() {
+                        let _ = self
+                            .catalog
+                            .update_table_foreign_keys_parent(child, new, old)
+                            .await;
+                    }
+                }};
+            }
+
+            // 步 2：子表 FK 父名改写（目录尾段结构化字段直接改值，D11 无文本
+            // 解析）。消费面定位 = 写锁前快照的 `referencing_foreign_keys(旧名)`
+            // 反查通道。失败 ⇒ 此前零目录触碰，直接报错。
+            for child in &children {
+                if let Err(e) = self
+                    .catalog
+                    .update_table_foreign_keys_parent(child, old, new)
+                    .await
+                {
+                    if !outcome.is_closed() {
+                        let _ = outcome.send(Err(e));
+                    }
+                    return Ok(());
+                }
+                changed_children.push(child.clone());
+            }
+
+            // 步 3：本表 CHECK 限定引用改写（重解析 → 复合标识符第一段 == 旧名
+            // → 重渲染回写；不引用旧名零字节改动）。重解析失败 = 损坏文本，
+            // 按 CheckConstraintBroken 同族诚实化点名（SQL 层不可达，仅防御）。
+            let mut target_checks = Vec::with_capacity(old_meta.checks.len());
+            for check in &old_meta.checks {
+                match crate::parser::rewrite::rewrite_check_qualifier(&check.expr, old, new) {
+                    Ok(Some(expr)) => {
+                        target_checks.push(StoredCheck {
+                            name: check.name.clone(),
+                            expr,
+                        });
+                        checks_changed = true;
+                    }
+                    Ok(None) => target_checks.push(check.clone()),
+                    Err(reason) => {
+                        compensate_refs!();
+                        if !outcome.is_closed() {
+                            let _ = outcome.send(Err(StorageError::Internal(format!(
+                                "RENAME TO: check '{}' on table '{}' carries a broken expression ({reason})",
+                                check.name, old
+                            ))));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            if checks_changed {
+                if let Err(e) = self
+                    .catalog
+                    .update_table_checks(old, target_checks.clone())
+                    .await
+                {
+                    compensate_refs!();
+                    if !outcome.is_closed() {
+                        let _ = outcome.send(Err(e));
+                    }
+                    return Ok(());
+                }
+            }
+
+            // 步 4：视图行 `view_sql` 扫描改写（kind=View 行逐行重解析，表引用
+            // 名 == 旧名 → 回写新名；不引用旧名的视图行零字节改动）。内存
+            // `Database.views` 同步由执行器臂协调（TableManager 不持有 views）
+            // ——成功值携带 (视图名, 新文本) 清单。
+            let mut renamed_views: Vec<(String, String)> = Vec::new();
+            for row in self.catalog.scan_views().await? {
+                let Some(sql) = &row.view_sql else {
+                    continue;
+                };
+                match crate::parser::rewrite::rewrite_view_table_refs(sql, old, new) {
+                    Ok(Some(new_sql)) => {
+                        if let Err(e) = self
+                            .catalog
+                            .update_view_row_sql(&row.table_name, &new_sql)
+                            .await
+                        {
+                            compensate_refs!();
+                            if !outcome.is_closed() {
+                                let _ = outcome.send(Err(e));
+                            }
+                            return Ok(());
+                        }
+                        changed_views.push((row.table_name.clone(), sql.clone()));
+                        renamed_views.push((row.table_name, new_sql));
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        compensate_refs!();
+                        if !outcome.is_closed() {
+                            let _ = outcome.send(Err(StorageError::Internal(format!(
+                                "RENAME TO: view '{}' carries a broken definition ({reason})",
+                                row.table_name
+                            ))));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+
+            // 步 5：列行表名改写（先行）。失败 ⇒ 逆序回退步 2–4，旧名保留零
+            // 半状态。
+            if let Err(e) = self.catalog.rename_column_rows(old, new).await {
+                compensate_refs!();
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Err(e));
+                }
+                return Ok(());
+            }
+            // 步 6：表行改名（提交点）。失败 ⇒ 逆序回退步 5 → 2–4（列行新名 →
+            // 旧名，已旧名跳过），旧名保留零半状态。
+            if let Err(e) = self.catalog.rename_table_row(old, new).await {
+                let _ = self.catalog.rename_column_rows(new, old).await;
+                compensate_refs!();
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Err(e));
+                }
+                return Ok(());
+            }
+
+            if outcome.is_closed() {
+                // 接收端已关闭：不换入活布局，不交回成功；目录面变更同样回退
+                //（逆序：表行 → 列行 → 视图行 → CHECK → 子表 FK，幂等）。
+                let _ = self.catalog.rename_table_row(new, old).await;
+                let _ = self.catalog.rename_column_rows(new, old).await;
+                compensate_refs!();
+                return Ok(());
+            }
+
+            // 步 7：内存换入——新名 insert / 旧名 remove / `meta.name` 更新；
+            // 机械字段逐字段保持（alter_add_check swap-in 先例同型：树、根、
+            // 页指针、索引实例、窄化单元、自增单元全部携带）。子表 FK 内存
+            // 投影同步换入（消费表投影重建——目录尾段已在步 2 改写）。数据面
+            // 零触碰。
+            let fk_fixed: std::collections::HashSet<&str> =
+                changed_children.iter().map(|s| s.as_str()).collect();
+            let fix_parent = |mut meta: crate::storage::data::TableMeta,
+                              is_child: bool|
+             -> crate::storage::data::TableMeta {
+                if is_child {
+                    for fk in meta.foreign_keys.iter_mut() {
+                        if fk.parent_table == old {
+                            fk.parent_table = new.to_string();
+                        }
+                    }
+                }
+                meta
+            };
+            // 消费表投影换入（除被改表自身——它在下方携带修复后的 FK 一并换入）。
+            for child in &changed_children {
+                if child == old {
+                    continue;
+                }
+                if let Some(meta) = tables.get(child) {
+                    let swapped = Arc::new(fix_parent(
+                        crate::storage::data::TableMeta {
+                            name: meta.name.clone(),
+                            columns: meta.columns.clone(),
+                            not_null: meta.not_null.clone(),
+                            defaults: meta.defaults.clone(),
+                            pk_column: meta.pk_column.clone(),
+                            pk_index: meta.pk_index,
+                            explicit_primary_key: meta.explicit_primary_key,
+                            index_manager: meta.index_manager.clone(),
+                            unique_indexes: meta.unique_indexes.clone(),
+                            secondary_indexes: meta.secondary_indexes.clone(),
+                            data_page_head: meta.data_page_head,
+                            data_page_tail: Mutex::new(*meta.data_page_tail.lock().unwrap()),
+                            narrowing: meta.narrowing.clone(),
+                            auto_increment: meta.auto_increment,
+                            auto_increment_counter: meta.auto_increment_counter.clone(),
+                            checks: meta.checks.clone(),
+                            foreign_keys: meta.foreign_keys.clone(),
+                        },
+                        true,
+                    ));
+                    tables.insert(child.clone(), swapped);
+                }
+            }
+            let renamed = fix_parent(
+                crate::storage::data::TableMeta {
+                    name: new.to_string(),
+                    columns: old_meta.columns.clone(),
+                    not_null: old_meta.not_null.clone(),
+                    defaults: old_meta.defaults.clone(),
+                    pk_column: old_meta.pk_column.clone(),
+                    pk_index: old_meta.pk_index,
+                    explicit_primary_key: old_meta.explicit_primary_key,
+                    index_manager: old_meta.index_manager.clone(),
+                    unique_indexes: old_meta.unique_indexes.clone(),
+                    secondary_indexes: old_meta.secondary_indexes.clone(),
+                    data_page_head: old_meta.data_page_head,
+                    data_page_tail: Mutex::new(*old_meta.data_page_tail.lock().unwrap()),
+                    narrowing: old_meta.narrowing.clone(),
+                    auto_increment: old_meta.auto_increment,
+                    auto_increment_counter: old_meta.auto_increment_counter.clone(),
+                    // CHECK 内存投影与目录文本清单同源——步 3 已改写的清单换入
+                    //（无命中时保持原清单）。
+                    checks: if checks_changed { target_checks } else { old_meta.checks.clone() },
+                    foreign_keys: old_meta.foreign_keys.clone(),
+                },
+                fk_fixed.contains(old),
+            );
+            tables.insert(new.to_string(), Arc::new(renamed));
+            tables.remove(old);
+            // 发送失败说明接收端刚关闭。活布局已经换入，不再回退。
+            let _ = outcome.send(Ok(renamed_views));
+            return Ok(());
+        }
+    }
+
     /// change 2026-10-25-ms37-defect-ledger-closure
     /// Iteration 006 / Cycle 000（T7 / ISS28）：回退一次「已发出但未提交」的
     /// `ALTER TABLE ADD COLUMN` 目录面变更。
@@ -2942,6 +3292,211 @@ impl TableManager {
             self.forget_committed_narrowing(&intent.table);
         }
         Ok(())
+    }
+
+    /// MS65 Iteration 002（T10/R11）：登记一条**已提交但 checkpoint 尚未收敛
+    /// 确认**的表改名意图。登记时机 = rename 语句事务**提交成功**之后、语句
+    /// 返回之前。登记是**同步**的 ⇒ 与提交之间没有让出点 ⇒ 不出现「已提交
+    /// 但未登记」的窗口（窄化先例 `register_committed_narrowing` 同型）。
+    pub fn register_committed_rename(&self, old: &str, new: &str) {
+        self.committed_renames.lock().unwrap().insert(
+            old.to_string(),
+            CommittedRename {
+                old_name: old.to_string(),
+                new_name: new.to_string(),
+            },
+        );
+    }
+
+    /// 撤回「已提交未收敛」的改名登记（收敛成功后）。
+    fn forget_committed_rename(&self, old: &str) {
+        self.committed_renames.lock().unwrap().remove(old);
+    }
+
+    /// MS65 Iteration 002（T10/R11）：发布所有**已提交但尚未收敛确认**的改名
+    /// 意图。checkpoint 在**截断 WAL 之前**调用本入口：未收敛确认的意图随
+    /// WAL 截断会**永久丢失**（崩溃重开将无法收敛 ⇒ 目录旧名 + 意图消失 ⇒
+    /// 改名持久性破口）。收敛是幂等的：目录已新名 = 零写确认；截断不再丢失
+    /// 它（发布失败 ⇒ 不截断，意图仍在 WAL）。
+    pub async fn publish_committed_renames(&self) -> Result<()> {
+        let pending: Vec<CommittedRename> = self
+            .committed_renames
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for intent in pending {
+            self.converge_rename(&intent.old_name, &intent.new_name)
+                .await?;
+            self.forget_committed_rename(&intent.old_name);
+        }
+        Ok(())
+    }
+
+    /// MS65 Iteration 002（T10/R11/D10）：按当前 catalog 状态**幂等收敛**一次
+    /// 改名意图——恢复发布（重放读到的已提交意图）与 checkpoint 发布共用。
+    /// 每面独立幂等（已新名跳过、仍旧名重做）：
+    ///
+    /// 2. 子表 FK 父名（目录尾段结构化字段）；
+    /// 3. 本表 CHECK 限定引用（行可能仍旧名或已新名——按在场者定位）；
+    /// 4. 视图行 `view_sql`（扫描匹配改写；改写清单返回给调用方同步内存面）；
+    /// 5. `__columns` 行表名；
+    /// 6. `__tables` 行改名（提交点面——已新名即其余面校验性收敛）。
+    ///
+    /// 内存换入：表键迁移 + 子表 FK 投影修复（`get_table(旧名)` 失败 = 活
+    /// 布局已换入，跳过）。目录既无旧名也无新名 = 表已消失/已前进（陈旧意图
+    /// ——窄化发布先例「不改写」同型），零触碰返回。零数据面触碰（R9）。
+    ///
+    /// 返回：本次收敛实际改写文本的视图清单 `(视图名, 新文本)`（内存
+    /// `Database.views` 同步输入；checkpoint 发布路径的执行器侧已同步，清单
+    /// 为空）。
+    pub async fn converge_rename(&self, old: &str, new: &str) -> Result<Vec<(String, String)>> {
+        // 目录现状：行在旧名还是新名（or 缺席）。
+        let row = self
+            .catalog
+            .scan_tables()
+            .await?
+            .into_iter()
+            .find(|r| r.table_name == old || r.table_name == new);
+        let Some(row) = row else {
+            // 陈旧意图：表已消失（后续 DDL）或目录已前进——零触碰收敛。
+            return Ok(Vec::new());
+        };
+        let row_name = row.table_name.clone();
+
+        // 步 2：子表 FK 父名（消费面 = 内存投影反查；目录侧逐子表幂等改写）。
+        let children: Vec<String> = self
+            .referencing_foreign_keys(old)
+            .await
+            .into_iter()
+            .map(|(meta, _fk)| meta.name.clone())
+            .collect();
+        for child in &children {
+            self.catalog
+                .update_table_foreign_keys_parent(child, old, new)
+                .await?;
+        }
+
+        // 步 3：本表 CHECK 限定引用（按在场行名定位；损坏文本诚实化——
+        // 恢复期不可静默跳过，跳过 = 收敛不完整 + 意图保留也无从再收敛）。
+        let mut checks_changed = false;
+        let mut target_checks = Vec::with_capacity(row.checks.len());
+        for check in &row.checks {
+            match crate::parser::rewrite::rewrite_check_qualifier(&check.expr, old, new) {
+                Ok(Some(expr)) => {
+                    target_checks.push(StoredCheck {
+                        name: check.name.clone(),
+                        expr,
+                    });
+                    checks_changed = true;
+                }
+                Ok(None) => target_checks.push(check.clone()),
+                Err(reason) => {
+                    return Err(StorageError::Internal(format!(
+                        "rename recovery: check '{}' on table '{}' carries a broken expression ({reason})",
+                        check.name, row_name
+                    )));
+                }
+            }
+        }
+        if checks_changed {
+            self.catalog
+                .update_table_checks(&row_name, target_checks.clone())
+                .await?;
+        }
+
+        // 步 4：视图行 view_sql 扫描改写。
+        let mut renamed_views: Vec<(String, String)> = Vec::new();
+        for view in self.catalog.scan_views().await? {
+            let Some(sql) = &view.view_sql else {
+                continue;
+            };
+            match crate::parser::rewrite::rewrite_view_table_refs(sql, old, new) {
+                Ok(Some(new_sql)) => {
+                    self.catalog
+                        .update_view_row_sql(&view.table_name, &new_sql)
+                        .await?;
+                    renamed_views.push((view.table_name, new_sql));
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    return Err(StorageError::Internal(format!(
+                        "rename recovery: view '{}' carries a broken definition ({reason})",
+                        view.table_name
+                    )));
+                }
+            }
+        }
+
+        // 步 5：列行表名（已新名 = 空集零触碰）。
+        self.catalog.rename_column_rows(old, new).await?;
+        // 步 6：表行改名提交点（已新名 = no-op 防御）。
+        self.catalog.rename_table_row(old, new).await?;
+
+        // 内存换入：子表 FK 投影修复 + 表键迁移（活布局已换入 = get_table
+        // 失败，跳过）。机械字段逐字段保持（rename_table 步 7 同型）。
+        let mut tables = self.tables.write().await;
+        let fix_parent = |mut meta: TableMeta| -> TableMeta {
+            for fk in meta.foreign_keys.iter_mut() {
+                if fk.parent_table == old {
+                    fk.parent_table = new.to_string();
+                }
+            }
+            meta
+        };
+        for child in &children {
+            if child == old {
+                continue;
+            }
+            if let Some(meta) = tables.get(child) {
+                let swapped = Arc::new(fix_parent(TableMeta {
+                    name: meta.name.clone(),
+                    columns: meta.columns.clone(),
+                    not_null: meta.not_null.clone(),
+                    defaults: meta.defaults.clone(),
+                    pk_column: meta.pk_column.clone(),
+                    pk_index: meta.pk_index,
+                    explicit_primary_key: meta.explicit_primary_key,
+                    index_manager: meta.index_manager.clone(),
+                    unique_indexes: meta.unique_indexes.clone(),
+                    secondary_indexes: meta.secondary_indexes.clone(),
+                    data_page_head: meta.data_page_head,
+                    data_page_tail: Mutex::new(*meta.data_page_tail.lock().unwrap()),
+                    narrowing: meta.narrowing.clone(),
+                    auto_increment: meta.auto_increment,
+                    auto_increment_counter: meta.auto_increment_counter.clone(),
+                    checks: meta.checks.clone(),
+                    foreign_keys: meta.foreign_keys.clone(),
+                }));
+                tables.insert(child.clone(), swapped);
+            }
+        }
+        // 活布局已换入 = 旧键不存在，跳过换入（幂等）。
+        if let Some(old_meta) = tables.get(old).cloned() {
+            let renamed = fix_parent(TableMeta {
+                name: new.to_string(),
+                columns: old_meta.columns.clone(),
+                not_null: old_meta.not_null.clone(),
+                defaults: old_meta.defaults.clone(),
+                pk_column: old_meta.pk_column.clone(),
+                pk_index: old_meta.pk_index,
+                explicit_primary_key: old_meta.explicit_primary_key,
+                index_manager: old_meta.index_manager.clone(),
+                unique_indexes: old_meta.unique_indexes.clone(),
+                secondary_indexes: old_meta.secondary_indexes.clone(),
+                data_page_head: old_meta.data_page_head,
+                data_page_tail: Mutex::new(*old_meta.data_page_tail.lock().unwrap()),
+                narrowing: old_meta.narrowing.clone(),
+                auto_increment: old_meta.auto_increment,
+                auto_increment_counter: old_meta.auto_increment_counter.clone(),
+                checks: if checks_changed { target_checks } else { old_meta.checks.clone() },
+                foreign_keys: old_meta.foreign_keys.clone(),
+            });
+            tables.insert(new.to_string(), Arc::new(renamed));
+            tables.remove(old);
+        }
+        Ok(renamed_views)
     }
 
     /// MS21 Iter003 (T3-b/D9): whether the table holds any live row — the

@@ -6,6 +6,7 @@ pub mod ast;
 pub mod error;
 pub mod placeholder;
 pub mod planner;
+pub mod rewrite;
 pub mod value;
 
 pub use ast::parse_sql;
