@@ -17,9 +17,9 @@
 
 ## 目标与非目标
 
-目标：非 INT 类型可作单列主键与 `UNIQUE`，组合 `UNIQUE` 可用；声明了键的列一定有唯一性检查；主键等值查询走索引；键派生随库持久并覆盖恢复、`rtsql check`、`rtsql dump`/`restore`。
+目标：非 INT 类型可作单列主键与 `UNIQUE`，组合 `UNIQUE` 可用；声明了键的列一定有唯一性检查；主键等值查询走索引；键派生随库持久并覆盖恢复、`rtsql check`、`rtsql dump`/`restore`。库使用者在关闭 `cli` feature 时可经库接口导出与导入，CLI 复用同一实现（ISS72，D11）。
 
-非目标：变长键与节点布局改动；非 INT 键的范围扫描与索引顺序；旧库文件兼容；外键与 `ADD COLUMN` 带约束（MS65）；全文与空间索引；性能承诺。
+非目标：变长键与节点布局改动；非 INT 键的范围扫描与索引顺序；旧库文件兼容；外键与 `ADD COLUMN` 带约束（MS65）；全文与空间索引；性能承诺；流式导出、整批原子导入、视图导出、CLI `dump`/`restore`/`schema` 的行为变更（库模式入口范围）。
 
 ## 决定
 
@@ -108,6 +108,22 @@ NULL：任一键列分量为 NULL 时不派生键，保持现有无键行与 `UN
 - 断言旧拒绝面的既有测试与 legacy fixture 期望随行为翻转更新：`tests/constraint_enforcement_test.rs` 的 `create_table_non_integer_pk_rejected_side_effect_free`、`tests/cli_test.rs` 的 `test_dump_pk_rendering_matches_enforced_semantics` 与 `non_integer_unique_stock_dump_roundtrips_without_the_constraint`、`tests/fixtures/legacy/README.md` 记录的三条范围外 restore 失败文案。
 - 与 SQLite 差分白名单（`tests/sql_differential_test.rs` 的 `KNOWN_DIVERGENCES`）按新行为同步。
 
+### D11 库模式 dump/restore 入口
+
+- 入口是 `Database` 的两个方法：`dump_sql(&self) -> Result<DumpOutput, SqlError>`，`DumpOutput { sql: String, warnings: Vec<String> }`；`restore_sql(&self, sql_text: &str) -> Result<(), SqlError>`。
+- 实现下沉到不受 feature 门控的核心模块，`cli::lifecycle` 的 `dump`、`restore`、`schema` 与交互会话的 `.schema` 改为转调。下沉的函数：`create_table_sql` 与 `render_table_body`、`quote_ident`、`sql_literal`、`typed_datetime_literal`、`blob_sql_literal`、`select_all_rows`、restore 的重放循环、逐条执行的失败文案构造（`src/cli/mod.rs` 的 `sql_failure_message`）。
+- 导出：核心按 catalog 表序逐表产出文本片段并交给调用方提供的输出闭包，同时收集断链告警文本。库入口把片段拼成 `sql`；CLI 逐片段写 stdout，写失败 exit 1，告警写 stderr、退出码 0。
+- 导入：空库前置按基表判定，视图不计 → 整段 `parse_stage`，解析失败零执行 → 逐条 `plan_stage` 加 `execute_stage`，各自 auto-commit → 首个失败即停。错误 `message` 与 CLI 失败文案出自同一构造函数；`sqlstate` 是失败语句的分类，解析失败与非空目标为 `None`。
+
+理由：`Database::backup_to` 是库面操作加 CLI 子命令转调的既有先例；`ColumnType::sql_name` 是渲染词表下沉核心、CLI 转发的既有先例。CLI 与库共用一份实现，「与 CLI 一致」由构造成立，不需要两套行为对照。
+
+备选与否决理由：
+
+- 独立函数模块（如 `rtsql::dump::dump(&db)`），不挂 `Database`：与 `backup_to` 先例不一致。
+- 库内直接写 stderr 输出告警：库入口产生调用方无法控制的副作用。
+- 导入整批原子（单事务，失败全部回滚）：改变 CLI 现行语义，部分生效已被 `multi_table_restore_reports_the_partial_apply` 锁定，超出「与 CLI 一致」的范围。
+- 流式写入器：当前调用方只需要完整文本，出现需要时再扩。
+
 ## 风险
 
 - **核验遗漏**：任一索引读路径漏掉回表核验都会在碰撞时产生错误结果。缓解：核验集中在统一派生与查找辅助函数内，测试用构造碰撞的固定输入覆盖等值、唯一性、删除与恢复四条路径。
@@ -116,6 +132,9 @@ NULL：任一键列分量为 NULL 时不派生键，保持现有无键行与 `UN
 - **范围能力回退**：含非 INT 键列的索引不再支持范围访问，结果不变但 `EXPLAIN` 与访问路径变化（A4 已批准）。
 - **恢复重建覆盖面**：恢复重建、放弃回收、`truncate_table` 三条路径都要改用统一派生，漏一处会在崩溃后产生不一致索引。
 - **旧库静默错读**：不实现旧库检测，旧版本建的含非 INT 键列索引的库用新代码打开时，等值查询可能静默漏行。用户 2026-12-04 裁定不承担兼容，风险记录在案。
+- **模块下沉的转调遗漏**：`create_table_sql` 与失败文案构造在 CLI 内另有消费点（`schema`、`.schema`、主命令与 ATTACH 的失败文案）。漏改一处会让 CLI 输出漂移。缓解：既有 CLI 测试集（`cli_test`、`legacy_compat_test`、`schema_persistence_test`）进入回归，另加一条「库导出与 CLI 导出逐字节相等」的对照测试。
+- **feature 关闭组合下的依赖方向**：核心模块引用 `cli` 内部项时，关闭 `cli` feature 的构建失败。缓解：`cargo check --no-default-features --lib --tests` 与关闭组合下的库面测试进入验证；变更前基线已通过（分支 `81f65a8`，exit 0）。
+- **导出的内存占用**：现状逐表物化全部行，D11 不改变。
 
 ## 回滚
 
@@ -123,4 +142,4 @@ change 分支不合并即回滚。catalog 扩展唯一约束节是追加尾段�
 
 ## 实现顺序
 
-键派生基座 → 计划期放开与建表 → 写路径 → 计划面等值与核验（运行期可用）→ 恢复与工具面（持久化可用）→ 唯一约束与组合 `UNIQUE` → 二级索引面 → 收口。依赖原因：派生基座是所有写路径、计划面与恢复的共同前提；运行期先于恢复，便于把崩溃面与逻辑面分开定位。
+键派生基座 → 计划期放开与建表 → 写路径 → 计划面等值与核验（运行期可用）→ 恢复与工具面（持久化可用）→ 唯一约束与组合 `UNIQUE` → 二级索引面 → 库模式 `dump`/`restore` 入口 → 收口。依赖原因：派生基座是所有写路径、计划面与恢复的共同前提；运行期先于恢复，便于把崩溃面与逻辑面分开定位；库模式入口依赖迭代 002 交付的 `dump` 渲染（非 INT 主键与唯一约束），放在收口之前，使全量回归覆盖它。

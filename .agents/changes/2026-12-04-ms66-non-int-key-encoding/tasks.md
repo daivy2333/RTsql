@@ -21,6 +21,8 @@
 | T13 | 差分白名单、legacy fixture 与断言旧拒绝面的既有测试更新 | R9、R10 | S15 |
 | T14 | 全量回归与收口验证 | 全部 | 全部 |
 | T15 | 碰撞态下 UPDATE/DELETE 定位与条目维护按探测值核验（承载 Iteration 000 Cycle 000 报告的 Issue 候选，用户 goal 指令并入当前 change 规划 iter） | R4 | S2、S12 |
+| T16 | 库导出入口可用：导出渲染下沉核心模块，`Database::dump_sql` 返回与 `rtsql dump` 逐字节一致的文本与断链告警；CLI `dump` 与 `schema` 转调同一实现 | R11、R13 | S18、S23、S24 |
+| T17 | 库导入入口可用：`Database::restore_sql` 按 CLI 语义恢复进空库；CLI `restore` 转调同一实现 | R12、R13 | S19、S20、S21、S22、S24 |
 
 ## Iteration Plan
 
@@ -61,10 +63,20 @@
 - Diagnostic boundary: CREATE INDEX 类型门与世代赋值、二级索引派生与核验、范围路由判定。
 - Non-goals: 收口与全量回归。
 
-### Iteration 004: 收口
+### Iteration 004: 库模式 dump/restore 入口
+
+- Tasks: T16, T17
+- Depends on: Iteration 002（T6、T9 交付的 `dump` 渲染面：非 INT 主键与唯一约束）
+- Stable result: 库使用者在关闭 `cli` feature 时可经 `Database::dump_sql` 导出、经 `Database::restore_sql` 导入，文本与语义和 CLI 一致；CLI 的 `dump`、`restore`、`schema` 转调同一实现，输出逐字节不变。
+- Verification boundary: 新增库面测试文件（不加 feature 门）在默认组合与 `--no-default-features` 组合下通过；CLI 对照测试断言库导出与 `rtsql dump` 的输出逐字节相等；`cargo check --no-default-features --lib --tests` 通过（变更前基线：分支 `81f65a8`，exit 0）；受影响回归集（`cli_test`、`legacy_compat_test`、`schema_persistence_test`、`non_int_pk_persistence_test`、`non_int_unique_constraint_test`）串行全绿。收尾验证按默认档：改动不触及数据格式、编码或并发与生命周期原语。
+- Diagnostic boundary: 核心模块的导出渲染与重放循环、`Database` 的两个委托方法、CLI 的转调点（`dump`、`restore`、`schema`、`.schema`）、feature 门控边界。
+- Non-goals: 流式导出写入器；整批原子导入；视图与附加库的导出；用户文档同步（由 `docs-maintainer` 按用户指令处理）。
+- Split signals: 导出或导入需要独立设计时（例如调用方需要流式输出，或导入要改为整批原子），拆为两个迭代或另立变更，先交付不变的一侧。
+
+### Iteration 005: 收口
 
 - Tasks: T13, T14
-- Depends on: Iteration 003
+- Depends on: Iteration 004
 - Stable result: 差分白名单与 legacy fixture 期望与新行为一致；全量回归串行通过。
 - Verification boundary: 与 SQLite 差分测试；legacy fixture 恢复期望更新；按 `.agents/runbooks/m19-batched-full-regression.md` 的分批串行全量回归，每批 0 failed。收尾验证按全量档：本阶段触及键编码、catalog 格式与恢复这类跨模块公共面。
 - Diagnostic boundary: 差分白名单条目、legacy fixture README 与相关测试断言、全量回归批次。
@@ -76,8 +88,11 @@
 - T15 并入 Iteration 001：碰撞态定位核验的机制属计划面/写执行器（Iteration 000 故障域），但其验收锚点是 S12「重复派生键下删除只删指定条目」，该场景在本 Iteration 经恢复重建构造碰撞态；且用户 goal 指令要求中途发现的 Issue 并入当前 change 规划 iter 承载。机制修复与恢复验收同 Iteration 交付，避免 S12 在缺失定位核验时必然失败的半态。
 - Iteration 002 单列与组合 `UNIQUE` 合并：两者共用 catalog 扩展唯一约束节与同一套多列键派生，拆开会重复改同一段序列化与恢复代码；拆分信号记在条目里。
 - Iteration 003 独立：二级索引的世代与范围关闭是索引面独有的故障域，与主键和唯一约束的写路径无耦合。
-- Iteration 004 只承载白名单、fixture 与全量回归，不混入功能改动。
+- Iteration 004 独立：改动面在 CLI 与库 API 的边界（模块下沉、两个委托方法、转调点），与二级索引面（索引存储与计划路由）的故障域不同，可分别验收。放在收口之前，收尾的全量回归因此覆盖库面入口。
+- Iteration 004 含两个任务：导出与导入各自可独立验证——导出以与 CLI 输出逐字节相等为判据，导入以语义用例为判据——共用同一次模块下沉，拆成两个迭代会让下沉做两遍。
+- Iteration 005 只承载白名单、fixture 与全量回归，不混入功能改动。
 - 没有把键派生基座单列为 Iteration：它是纯函数基座，单独完成不形成可观察的稳定结果，并入 Iteration 000。
+- 2026-12-05 并入库模式 `dump`/`restore` 入口（ISS72，并入依据与用户原话见 `proposal.md`「裁定来源」）：新增 Iteration 004，原 Iteration 004「收口」顺延为 005，`Depends on` 随之改为 Iteration 004；Iteration 003「二级索引面」编号不变。迭代 000–002 的 Cycle 文件已冻结，其中出现的「Iteration 004」指顺延前的收口迭代（T13、T14），以本 Map 为准。
 
 ## Requirements Traceability Matrix
 
@@ -92,4 +107,7 @@
 | R7 持久化、恢复、check、dump/restore | T5、T6、T9 | `non_int_pk_survives_crash_recovery`（Iteration 001） |
 | R8 键相等语义与 NaN | T1、T3 | `nan_key_value_rejected`（Iteration 000） |
 | R9 计划期放开与仍拒绝面 | T2、T13 | `create_table_all_keyable_types_accepted`（Iteration 000） |
-| R10 差分白名单同步 | T13 | `sql_differential_test` 白名单结构自检与新增用例（Iteration 004） |
+| R10 差分白名单同步 | T13 | `sql_differential_test` 白名单结构自检与新增用例（Iteration 005） |
+| R11 库模式导出 | T16 | `library_dump_restore_roundtrip_keeps_non_int_keys`（Iteration 004；RED 是新 API 的编译失败） |
+| R12 库模式导入 | T17 | `library_restore_rejects_nonempty_target`（Iteration 004） |
+| R13 CLI 复用同一实现 | T16、T17 | `library_dump_matches_cli_dump_byte_for_byte`（Iteration 004，`cli` 门控的对照测试） |
