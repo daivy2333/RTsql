@@ -50,7 +50,7 @@
 |---|---|---|
 | Database::open | src/database.rs | 打开/创建数据库 |
 | Database::execute_sql | src/database.rs | 执行 SQL 语句 |
-| BufferPool::get_page | src/storage/buffer_pool.rs | 获取页（DashMap + miss Sem + per-page loading lock，见 M17） |
+| BufferPool::get_page | src/storage/buffer_pool.rs | 获取页（DashMap + miss Sem + per-page loading lock） |
 | BufferPool::with_page_data | src/storage/buffer_pool.rs | 零拷贝页访问闭包 |
 | PageGuard::page_data | src/storage/page_frame.rs | 零拷贝读取页数据 |
 | PageGuard::modify_page | src/storage/page_frame.rs | 修改页数据（自动 dirty） |
@@ -111,7 +111,7 @@
 - **类型**：source-index
 - **路径或 URL**：仓库目录布局（对照见速查表）
 - **版本或日期**：2026-12-04（自 project-model M14 迁入；planner 模块数同步为九模块）
-- **用途**：源码、测试与基准的目录定位速查；组织约束见 project-model M21
+- **用途**：源码、测试与基准的目录定位速查
 - **状态**：active
 
 | 位置 | 内容 |
@@ -129,7 +129,7 @@
 - **类型**：source-index
 - **路径或 URL**：`src/`（依赖链见速查图）
 - **版本或日期**：2026-11-18（自 project-model M06 迁入）
-- **用途**：模块依赖链的定位速查；依赖方向约束与现存环的处置见 project-model M01 与 M21
+- **用途**：模块依赖链的定位速查
 - **状态**：active
 
 ```
