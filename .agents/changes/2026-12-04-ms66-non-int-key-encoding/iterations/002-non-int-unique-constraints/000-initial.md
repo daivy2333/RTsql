@@ -225,61 +225,40 @@ Step 5 审查通过：无 TBD；无未批准需求裁剪；tasks/design/Cycle �
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-独立检查范围：`git diff bd87561..81f65a8`（本 Cycle 增量，32 文件：`src` 19、`tests` 10 个 `.rs` 与 1 份 README、change 文档 2）逐块阅读；Act Response 声明逐项与 HEAD `81f65a8` 代码核对。不重复运行 act 已实际运行且覆盖未变化的验证（来源：本 Cycle Act Response「验证命令与实际结果」节；HEAD 与工作区未变化，无重跑情形触发）。本轮补跑了 Act 未覆盖的检查：真实 CLI 探针 P1–P5、Q1–Q5，以及两份 legacy 夹具的调用形式回放（见 Evidence）。
+独立检查范围：修复增量 `git diff d81afe4..682fc35`（4 文件：本 Cycle 文件、`src/executor/upsert.rs` +12 行、`tests/legacy_compat_test.rs`、`tests/non_int_unique_constraint_test.rs` +108 行）逐块阅读，并对照上轮 Review 定位的上下文代码。不重复运行 act 已实际运行且覆盖未变化的验证（来源：本 Cycle Act Response「验证命令与实际结果」节；HEAD `682fc35` 与工作区一致，无重跑情形触发）。
 
-1. **阻塞 finding F1（Act 偏离 T8「六写口同面」）：FLOAT 声明的唯一键列在 DO UPDATE 臂被误拒。**
-   - 现象：`CREATE TABLE t(id INT PRIMARY KEY, f FLOAT UNIQUE)` 上执行 `INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET f = 2`，被拒，文案 `Execution error: key column 'f' expects FLOAT, got Int`（exit 3）。含 FLOAT 分量的组合 `UNIQUE(a, b)` 同样被拒（`SET b = 2`）。
-   - 对照（同一 HEAD 实跑，均成功）：不带 `UNIQUE` 的 FLOAT 列执行同一语句（`f` 变为 2.0）；`UPDATE … SET f = 2`；`INSERT … VALUES (2, 2)`；`DO UPDATE SET f = excluded.f`；FLOAT 主键的 `DO UPDATE SET id = 2`。
-   - 根因（读码）：`src/executor/upsert.rs` 的 `apply_do_update` 只对主键列做「FLOAT 列 Int 值升格」（`:566-571`，Iteration 000 交付）。唯一条目的键位门 `gate_unique_values`（`:609-613`）排在赋值列一般类型门的升格（`:635-640`）之前，非主键的 FLOAT 唯一键列以 `Int` 变体进入键位门，`value_matches_column`（`insert.rs:70-83`）判为不符。`UpsertExecutor::prepare_row`（`upsert.rs:133-139`）、`InsertExecutor`（`insert.rs:434` 一带）与 `UpdateExecutor` Step 4（`update.rs:303-310`）都在键位门前完成升格。
-   - 判定：声明 `UNIQUE` 改变了哪些写入合法，违反 S5「按各自语义处理」与 S8「Float 作唯一键」的组合，是本轮新增可写面上的缺陷。修复落在 T8 Targets（`upsert.rs` DO UPDATE 臂）之内。
-2. **测试失效 F2（Act 偏离，验证证据不成立）**：`tests/legacy_compat_test.rs` 两条翻转用例（`legacy_dump_with_non_integer_primary_key_restores_with_key`、`legacy_dump_with_non_integer_unique_restores_with_constraint`，`:772`、`:802`）以 `["query", db, sql]` 调用 CLI。CLI 没有 `query` 子命令：`query` 被当作 `[DB]`，SQL 成了多余实参，参数解析失败，退出码 2。`assert_ne!(out.code, 0)` 因此恒真，插入语句没有执行。实跑：`rtsql query <db> "INSERT …"` 输出 `error: unexpected argument … found`，exit 2；同一语句按 `[db, sql]` 调用，两份夹具都返回 `Execution error: Duplicate key`，exit 3。产品行为正确，测试没有验证它声称的行为。`"query"` 形式的 CLI 调用在测试目录只有这两处；`secondary_index_test.rs` 的同名串是 `query_rows` 的标签实参。
-3. **Act 声明与代码一致性（逐项核对，F1、F2 之外属实）**：
-   - T7：扩展节编码在自增标记之后、仅非空写出（`catalog.rs:1547-1559`）。解析按「仅扩展节」「自增标记加扩展节」「约束节之后的剩余字节」依次判别，各形态要求恰好耗尽（`:1915-1972`）；我按写者的六种形态逐一推演，诚实数据下互不误读。越界列号解析返回 `None`，打开期由 `open_or_init` 点名 Internal error（`table_manager.rs:1188-1197`）。positional 与扩展条目同序装配，槽位各自携带。`DROP COLUMN` 的目录窄化平移扩展节列序号并剔除引用被删列的条目（`catalog.rs:527-537`），与 `narrowed_meta` 同判据；DDL 门已拒绝删除唯一键列（`table_manager.rs:1929-1932`）。计划期两处点名拒绝移除，组合约束的列名校验后携带进 `CreateTableNode.unique_constraints`（`ddl_dml.rs:1613-1634`）。
-   - T8：`gate_unique_values`、`derive_unique_key`、`unique_duplicate_exists` 三个共享辅助与声明一致（`insert.rs:146-226`）。INSERT 预检在 `coerced` 上执行（`:518-530`）。UPSERT 三臂、UPDATE 碰撞预检与四分支维护、DELETE 键提取改按条目键列清单派生。`resolve_conflict_target` 只仲裁单元素清单（`ddl_dml.rs:622-625`）。`CALL write_row` 经 `InsertNode` 共用预检。
-   - T9：恢复合格集合为 positional 加扩展节，与 `open_or_init` 同源（`recovery.rs:1583-1606`）；唯一判重按键字节分桶、桶内 `key_columns_match`（`:1859-1878`）；根页按槽位写回（`:1969-1988`）。窄化发布（`:1017`）先于重建（`:1112`），重建读到的目录行与元数据同为窄化后的形态。dump 渲染列级 `UNIQUE` 与表级 `UNIQUE ("a", "b")`（`lifecycle.rs:1245-1248`、`:1283-1301`）。回滚通道经 `extract_index_keys` 单一派生源，签名语义不变。
-   - 偏差 3 的两处自检修复属实：越容量的全 INT 组合键改走哈希（`value.rs:718-737`），由 `extended_unique_ordinals_shift_with_dropped_column` 与 `composite_unique_beyond_int_key_capacity_still_enforced` 钉住。
-   - 计数对账：新测试文件 11 个用例，与声明一致；lib 612 = 608 + 4，扩展节的 4 个单元在 diff 中。
-4. **偏差分类**：偏差 1（恢复执行）、2（格式回退）、4（README 提前更新）、5（期望翻转）是计划内或等价处置。偏差 3 是计划内补齐，其中的 FLOAT 升格缺口当时未被发现，即 F1。
-5. **Minor finding（不阻塞，不要求修复）**：
-   - `tests/non_int_unique_constraint_test.rs::rejection_surface_unchanged_and_named_unique_folds`：具名表级单列 `UNIQUE` 的建表结果被丢弃，测试名声称的折叠没有被断言。
-   - `tests/fixtures/legacy/README.md`：`NOT NULL` 条目在新旧两个缩进层级各出现一次；引导句仍写「三份范围外 dump」，实际只剩一份在范围外。
-   - Plan Context 把扩展节的非空下限写成 `4 + n×7` 字节，实际每项至少 11 字节（代码注释为 `4 + n×11`）。**Plan 错误**，不影响判别结论。
-   - `CatalogUniqueConstraint.generation` 恒写 0 且没有读取方，是 D5 预留的格式字段。
-   - 唯一条目的维护仍用按键原语 `update(key, rid)` 与 `delete(key)`，只在夹具构造的碰撞态下有歧义，与 Iteration 001 复核记录的残余同类。
-6. **Issue 候选**：None 新增。
+1. **F1 复核通过（AG1 闭合）**。升格循环位于唯一条目预检循环入口（`upsert.rs:612-619`）、`gate_unique_values` 调用（`:623`）之前，逐条目键列清单升格，覆盖单列唯一列与组合分量；规则与同函数 PK 位（`:566-571`）、`InsertExecutor` 的 `coerced`（`insert.rs:433-439`）、`UpdateExecutor` Step 4（`update.rs:303-310`）同型——FLOAT 声明列 `Value::Int(n) → Value::Float(n as f64)`，NULL 不动。升格就地改写 `values`，下游全部按升格后值裁决：`derive_unique_key`（`:620-621`）、键位门（`:623`）、`unique_duplicate_exists` 探针（`:627-637`，回表 `key_columns_match` 对 Float↔Float 恒可比）、CHECK 求值（`:673`）、序列化（`:682`）。旧行存量值按声明类型序列化（Float/NULL），升格对未触及列恒为 no-op。两例先行测试的 RED 文案（`key column 'ratio'/'b' expects FLOAT, got Int`）与 `gate_unique_values` 的 `KeyTypeMismatch` 生成（`insert.rs:160-166`）一致，RED 因目标原因成立；GREEN 以 `Duplicate key` 与零副作用双断言锁定碰撞分支。
 
-**Acceptance Gaps**
+2. **F2 复核通过（AG2 闭合）**。两条翻转用例改为 `[db, sql]` 合法调用形式，断言收紧为 `assert_eq!(code, 3)` + `cli_error_message` 点名 `Duplicate key`；修正后 `legacy_compat_test` 16 passed（act 实测，沿用）——「恢复后主键与唯一约束生效」由真实 CLI 入口锁定，不再恒真。
 
-- AG1：S5 与 S8 的组合——FLOAT 唯一键列（单列与组合分量）在 DO UPDATE 写入口没有按各自语义处理（F1）。
-- AG2：验证证据——两条翻转用例对「恢复后主键与唯一约束生效」的断言恒真（F2）。该结论目前只由本轮探针支撑，没有测试锁定。
+3. **Minor 第 1 条复核通过**。`rejection_surface_unchanged_and_named_unique_folds` 夹具增补显式 `rid INTEGER PRIMARY KEY` 是使折叠可观测的最小改动：隐式首列主键通道下 `a` 即 pk 位，positional 判据 `!= pk_index` 不成立、`unique_roots` 必空；显式 rid 使 `a` 落 positional 根段。原断言面（FOREIGN KEY 点名拒绝、具名表级单列 UNIQUE 建表成功）全部保留无删除；新增断言（`unique_roots` 恰 1 项、`unique_constraints` 空）恰好钉住测试名声称的折叠语义，不影响原有断言面。
+
+4. **验证沿用核对成立**。act 本轮重跑先行测试 RED（2 failed，KeyTypeMismatch 文案）、T8 批（13+36+28+17+11=105）、`legacy_compat_test` 16、lib 612、CLI P1/P5、clippy；计数与代码一致：新测试文件 13 = 11 + 2（F1 两例在 diff 中），lib 不变（无新增 lib 单元）。`git diff 81f65a8..682fc35 -- src/` 仅 `upsert.rs`，T7/T9 批成员覆盖路径与该增量不相交的沿用判断成立；CLI P1/P5 直接经真实入口复验被改路径。
+
+5. **偏差分类**：本轮（Follow-up 修复）无新偏差；上轮偏差 1–5 的分类维持不变。
+
+6. **Minor finding（不阻塞，不要求修复）**：
+   - Act Response 自检节「改动仅 upsert.rs 升格循环 + 三个测试文件」的计数笔误：测试文件是两个（`legacy_compat_test.rs`、`non_int_unique_constraint_test.rs`），另一改动文件是本 Cycle 文件自身；diff 实际内容与声明一致。
+   - `tests/fixtures/legacy/README.md`：`NOT NULL` 条目新旧两个缩进层级各一次、引导句「三份范围外 dump」实际只剩一份——留待 Iteration 005（T13 legacy fixture 面）顺手处理，不设专门 task。
+   - Plan Context 三处把扩展节非空下限写作 `4 + n×7`（Investigation Facts、Implementation Guidance、Risks and Notes），实际为 `4 + n×11`（u32 count 4 + 每项 u32 root 4 + u8 generation 1 + u16 col_count 2 + 每列 u32 col_index 4）。**Plan 错误**，判别结论不受影响（非空节最短形态与 1 字节自增尾、约束节互不歧义；代码注释已是 `4 + n×11`）。Plan Context 不可改写，以本条为该算式的权威更正。
+   - `CatalogUniqueConstraint.generation` 恒写 0 无读取方——D5 预留格式字段，维持。
+   - 唯一条目维护仍用按键原语 `update(key, rid)`/`delete(key)`，仅夹具构造的碰撞态有歧义——Iteration 001 复核记录的残余同类，维持。
+
+7. **Issue 候选**：None 新增。
 
 **Evidence**
 
-- diff：`git diff bd87561..81f65a8`（32 文件，逐块阅读）。
-- 读码核对：`src/storage/{catalog.rs,data/table_manager.rs,data/mod.rs,btree/index_manager.rs,integrity.rs}`、`src/executor/{insert,upsert,update,delete,value,plan,create_table,mod}.rs`、`src/parser/planner/{ddl_dml,mod}.rs`、`src/pipeline.rs`、`src/transaction/manager.rs`、`src/wal/recovery.rs`、`src/cli/lifecycle.rs`、`tests/non_int_unique_constraint_test.rs`（11 用例逐断言核对）及其余 9 个测试文件与 fixture README 的期望翻转。
-- 补跑（Act 未覆盖的检查；`target/debug/rtsql` 在 HEAD `81f65a8` 重新 `cargo build` 后使用，库文件在 `/tmp/ms66-review-82mdXk/`）：
-  - P1 `f FLOAT UNIQUE`，`DO UPDATE SET f = 2` → `key column 'f' expects FLOAT, got Int`，exit 3。P2 同表不带 `UNIQUE` → affected 1，`f` = 2.0。P3 `UPDATE … SET f = 2` → affected 1；`INSERT … VALUES (2, 2)` → `Duplicate key`。P4 `DO UPDATE SET f = excluded.f` → affected 1。P5 `UNIQUE(a, b)`，`DO UPDATE SET b = 2` → `key column 'b' expects FLOAT, got Int`，exit 3。
-  - Q1–Q5：DECIMAL 非 `UNIQUE` 与 `UNIQUE` 列、DATE `UNIQUE`、TIMESTAMP `UNIQUE`、FLOAT 主键，在 DO UPDATE 中写入字面量均成功。
-  - legacy 夹具回放：`rtsql query <db> <sql>` → exit 2；`rtsql <db> <sql>` → `Duplicate key`，exit 3（`legacy_dump_non_integer_pk.sql` 与 `legacy_dump_non_integer_unique.sql` 两份）。
-- 沿用验证结论（来源：本 Cycle Act Response「验证命令与实际结果」节，HEAD 未变化、覆盖未失效）：新测试 11、T7 批 49、T8 批 103、T9 批 209、受影响既有批 262、lib 612 passed / 1 ignored，全部 0 failed；clippy 改动文件零新增告警；真实 CLI dump → restore → check 通过。
-- 其他核对：`cargo fmt --check` 的漂移在全仓普遍存在（如 `tests/window_function_test.rs` 49 处），不作为本轮发现。`cargo check --no-default-features --lib --tests` 在 HEAD 上 exit 0，作为 Iteration 004 的变更前基线。
+- diff：`git diff d81afe4..682fc35`（4 文件，逐块阅读）；`git diff 81f65a8..682fc35 -- src/ tests/`（仅 `upsert.rs` 与两个测试文件，支撑 T7/T9 批沿用判断）。
+- 读码核对：`src/executor/upsert.rs:540-700`（PK 位升格、唯一循环升格与门序、一般类型门、CHECK、序列化）、`src/executor/insert.rs:146-226`（`gate_unique_values` 的 NULL 豁免/KeyTypeMismatch/NaN 与探针回表）、`src/executor/insert.rs:425-445`（`coerced` 升格同型）、`src/executor/update.rs:295-315`（Step 4 升格同型）、`tests/non_int_unique_constraint_test.rs`（F1 两例与折叠断言逐断言核对）、`tests/legacy_compat_test.rs:767-815`（F2 两例）。
+- 沿用验证结论（来源：本 Cycle Act Response「验证命令与实际结果」节，HEAD 与工作区一致、覆盖未失效）：先行测试 RED 2 failed（KeyTypeMismatch 文案与探针一致）；T8 批 105 passed；`legacy_compat_test` 16 passed；lib 612 passed / 1 ignored；CLI P1/P5 成功分支 exit 0（值 2.0）、碰撞分支 exit 3 + `Duplicate key` + 零副作用；clippy 改动文件零告警。上轮已沿用的 T7/T9 批与真实 CLI dump → restore → check 端到端结论继续有效；上轮补跑探针中被 F1 触及的面（P1/P5）已由 act 本轮重跑翻转覆盖。
 
 **Follow-up Decision**
 
-留在当前 Cycle 修复（`Review Result` 保持 `pending`），不创建 rework Cycle：两项修复都有明确的有限目标，原 Task Definition（T8、T9 的 Targets 与 Required behavior）、不变量和验证方法仍足以约束 Act，不需要新的执行依据。
-
-修复目标：
-
-1. F1：`apply_do_update` 在唯一条目键位门之前，对 FLOAT 声明的键列按既有「FLOAT 列整数值无损升格」规则就地升格，与同函数主键列的升格、`InsertExecutor` 的 `coerced`、`UpdateExecutor` Step 4 同型；升格后的值进入碰撞预检、一般类型门、CHECK 求值与序列化。先行测试加在 `tests/non_int_unique_constraint_test.rs`：FLOAT 单列唯一与含 FLOAT 分量的组合唯一各一例——整数写入成功且值为浮点，改到已占用的值报 `Duplicate key` 且零副作用。先观察 RED（现状 `key column … expects FLOAT, got Int`）。
-2. F2：两条用例改为合法的调用形式（去掉 `"query"` 实参，与同文件既有用例一致的 `[db, sql]`），断言收紧为点名原因 `Duplicate key`。修正后应当即 GREEN；修正后失败即为产品缺陷，返回 Plan。
-
-验证：T8 Verification 命令、`cargo test --test legacy_compat_test -- --test-threads=1`、`cargo test --lib -- --test-threads=1`；真实 CLI 复跑 P1 与 P5，应 exit 0。Act 修复后把 Act Response 覆盖为最新完整快照，再改为 `reported`。Minor finding 可在改动同一文件时顺手处理，不作为完成条件。
-
-用户 2026-12-05 审计本 Review，原话「批准」；修复目标与验证按上述执行。
+`accepted`：AG1、AG2 均闭合（F1 升格与四站点同型并由先行测试钉住；F2 断言收紧后 GREEN），Acceptance 全部满足，无阻塞 finding；遗留均为 Minor。Iteration 002 完成，按 Map 展开 Iteration 003（二级索引面，T10、T11）。
 
 **Next Cycle**
 
@@ -287,4 +266,4 @@ None
 
 **Next Iteration**
 
-None（当前 Iteration 未完成。2026-12-05 并入的库模式 `dump`/`restore` 入口已写入 `../../tasks.md` 的 Map：Iteration 004，收口顺延为 005；展开等 Review Result 为 `accepted` 后按 Map 顺序进行。）
+../../iterations/003-secondary-index-surface/000-initial.md（T10、T11；已展开，Plan Context: ready）
