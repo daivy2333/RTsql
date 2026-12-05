@@ -1798,6 +1798,198 @@ impl TableManager {
         }
     }
 
+    /// MS65 Iter000（T1）：ALTER TABLE ADD CONSTRAINT … CHECK 的目录与内存
+    /// 换入面——catalog-first 约束节追加 + 失败补偿 + TableMeta 换入。
+    ///
+    /// `alter_add_column` 骨架同型（窄化等待 → 写锁 → `add_column_must_wait`
+    /// 重查 → 换入），差别只有变更面：无列行、无列数面，目录写只有一次
+    /// `update_table_checks`（变长跨页更新，MS63 既有通道）。失败补偿 = 恢复
+    /// 旧约束清单（缓冲池页变更，无存储 IO，幂等——`compensate_column_add`
+    /// 约束恢复段同款纪律）；接收端已关闭（语句 future 被丢弃）时同样回退
+    /// 目录页变更，不换入活布局。纯约束节变更：树、根与页指针不动；成功后
+    /// 页为脏页，随既有 checkpoint/close 通道持久（语句边界持久纪律）。
+    pub async fn alter_add_check(
+        &self,
+        table: &str,
+        new_checks: &[StoredCheck],
+        db_path: &Path,
+        outcome: oneshot::Sender<Result<()>>,
+    ) -> Result<()> {
+        loop {
+            if let Ok(existing) = self.get_table(table).await {
+                let narrowing = Arc::clone(&existing.narrowing);
+                drop(existing);
+                self.wait_out_same_table_narrowing(&narrowing, db_path)
+                    .await;
+            }
+
+            let mut tables = self.tables.write().await;
+            if tables
+                .get(table)
+                .is_some_and(|meta| meta.narrowing.add_column_must_wait())
+            {
+                drop(tables);
+                continue;
+            }
+            let old = tables
+                .get(table)
+                .ok_or_else(|| StorageError::TableNotFound(table.to_string()))?;
+
+            let mut target_checks = old.checks.clone();
+            target_checks.extend(new_checks.iter().cloned());
+            if let Err(e) = self
+                .catalog
+                .update_table_checks(table, target_checks.clone())
+                .await
+            {
+                // 约束节写入可能部分生效 ⇒ 补偿恢复旧清单（不把补偿失败变成
+                // 新的失败源，保留语句原始失败）。
+                let _ = self
+                    .catalog
+                    .update_table_checks(table, old.checks.clone())
+                    .await;
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Err(e));
+                }
+                return Ok(());
+            }
+
+            if outcome.is_closed() {
+                // 接收端已关闭：不换入活布局，不交回成功；目录页变更同样回退。
+                let _ = self
+                    .catalog
+                    .update_table_checks(table, old.checks.clone())
+                    .await;
+                return Ok(());
+            }
+
+            let meta = Arc::new(TableMeta {
+                name: old.name.clone(),
+                columns: old.columns.clone(),
+                not_null: old.not_null.clone(),
+                defaults: old.defaults.clone(),
+                pk_column: old.pk_column.clone(),
+                pk_index: old.pk_index,
+                explicit_primary_key: old.explicit_primary_key,
+                index_manager: old.index_manager.clone(),
+                unique_indexes: old.unique_indexes.clone(),
+                secondary_indexes: old.secondary_indexes.clone(),
+                data_page_head: old.data_page_head,
+                data_page_tail: Mutex::new(*old.data_page_tail.lock().unwrap()),
+                // 同一张表的活布局版本共享同一状态单元（AddColumn 先例同型）。
+                narrowing: old.narrowing.clone(),
+                auto_increment: old.auto_increment,
+                auto_increment_counter: old.auto_increment_counter.clone(),
+                // MS65 Iter000（T1）：换入布局的 CHECK 清单 = 既有 + 新增（声明
+                // 序尾部）；列布局、键与索引面逐字段保持。
+                checks: target_checks,
+            });
+            tables.insert(table.to_string(), meta);
+            // 发送失败说明接收端刚关闭。活布局已经换入，不再回退。
+            let _ = outcome.send(Ok(()));
+            return Ok(());
+        }
+    }
+
+    /// MS65 Iter000（T2）：ALTER TABLE DROP CONSTRAINT 的目录与内存换入面
+    /// ——catalog-first 约束节移除 + 失败补偿 + TableMeta 换入。
+    ///
+    /// `alter_add_check` 骨架同型（窄化等待 → 写锁 → `add_column_must_wait`
+    /// 重查 → 换入），差别只有变更方向：目标清单 = 既有清单剔除目标名（其余
+    /// 约束保留、声明序不变）。计划臂已按 builder 通道拒绝未知名，此处为直
+    /// 呼构造的防御臂。零数据面改动：树、根、页指针与行数据全部不动。
+    pub async fn alter_drop_check(
+        &self,
+        table: &str,
+        name: &str,
+        db_path: &Path,
+        outcome: oneshot::Sender<Result<()>>,
+    ) -> Result<()> {
+        loop {
+            if let Ok(existing) = self.get_table(table).await {
+                let narrowing = Arc::clone(&existing.narrowing);
+                drop(existing);
+                self.wait_out_same_table_narrowing(&narrowing, db_path)
+                    .await;
+            }
+
+            let mut tables = self.tables.write().await;
+            if tables
+                .get(table)
+                .is_some_and(|meta| meta.narrowing.add_column_must_wait())
+            {
+                drop(tables);
+                continue;
+            }
+            let old = tables
+                .get(table)
+                .ok_or_else(|| StorageError::TableNotFound(table.to_string()))?;
+
+            let mut target_checks = old.checks.clone();
+            target_checks.retain(|check| check.name != name);
+            if target_checks.len() == old.checks.len() {
+                // 防御臂（计划期已拒绝未知名）：目标不在清单，零副作用返回。
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Err(StorageError::Internal(format!(
+                        "alter_drop_check: check '{name}' not found on table '{table}'"
+                    ))));
+                }
+                return Ok(());
+            }
+            if let Err(e) = self
+                .catalog
+                .update_table_checks(table, target_checks.clone())
+                .await
+            {
+                // 约束节写入可能部分生效 ⇒ 补偿恢复旧清单（不把补偿失败变成
+                // 新的失败源，保留语句原始失败）。
+                let _ = self
+                    .catalog
+                    .update_table_checks(table, old.checks.clone())
+                    .await;
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Err(e));
+                }
+                return Ok(());
+            }
+
+            if outcome.is_closed() {
+                // 接收端已关闭：不换入活布局，不交回成功；目录页变更同样回退。
+                let _ = self
+                    .catalog
+                    .update_table_checks(table, old.checks.clone())
+                    .await;
+                return Ok(());
+            }
+
+            let meta = Arc::new(TableMeta {
+                name: old.name.clone(),
+                columns: old.columns.clone(),
+                not_null: old.not_null.clone(),
+                defaults: old.defaults.clone(),
+                pk_column: old.pk_column.clone(),
+                pk_index: old.pk_index,
+                explicit_primary_key: old.explicit_primary_key,
+                index_manager: old.index_manager.clone(),
+                unique_indexes: old.unique_indexes.clone(),
+                secondary_indexes: old.secondary_indexes.clone(),
+                data_page_head: old.data_page_head,
+                data_page_tail: Mutex::new(*old.data_page_tail.lock().unwrap()),
+                // 同一张表的活布局版本共享同一状态单元（AddColumn 先例同型）。
+                narrowing: old.narrowing.clone(),
+                auto_increment: old.auto_increment,
+                auto_increment_counter: old.auto_increment_counter.clone(),
+                // MS65 Iter000（T2）：换入布局的 CHECK 清单 = 既有剔除目标名
+                // （其余保留、声明序不变）；列布局、键与索引面逐字段保持。
+                checks: target_checks,
+            });
+            tables.insert(table.to_string(), meta);
+            // 发送失败说明接收端刚关闭。活布局已经换入，不再回退。
+            let _ = outcome.send(Ok(()));
+            return Ok(());
+        }
+    }
+
     /// 同表窄化令牌还在，或在途窄化已发布时，加列停在写目录之前。
     ///
     /// 暂停点真正停住过后立刻再判断，中间不做这次让出。未布防或已经摘掉时，

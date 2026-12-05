@@ -670,6 +670,17 @@ pub enum AlterTableOp {
         /// 空清单（全链行为与字节面不变）。
         surviving_checks: Vec<crate::storage::catalog::StoredCheck>,
     },
+    /// MS65 Iter000（T1）：`ADD [CONSTRAINT <名>] CHECK (<expr>)`——双清单
+    /// 同型 AddColumn 的 `checks`/`compiled_checks`（文本清单随目录约束节
+    /// 持久，编译产物供执行器对存量行求值；同源同序，单条）。
+    AddCheck {
+        checks: Vec<crate::storage::catalog::StoredCheck>,
+        compiled_checks: Vec<CompiledCheck>,
+    },
+    /// MS65 Iter000（T2）：`DROP CONSTRAINT <名>`——纯按名移除（无编译产物，
+    /// 与 DropColumn 的 `surviving_checks` 纯文本形态同理由：DROP 不求值）。
+    /// 零数据面改动（无行重写、无索引改动、无隐式事务）。
+    DropConstraint { name: String },
 }
 
 /// ALTER TABLE 节点（MS21 Iter003 T3-b/c）

@@ -123,25 +123,69 @@ PASS——Step 5 十一项审查逐项通过（无 TBD/TODO；无未批准裁剪
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
+- `src/executor/plan.rs`（纯追加）：`AlterTableOp` 新增 `AddCheck { checks: Vec<StoredCheck>, compiled_checks: Vec<CompiledCheck> }`（T1，双清单同型 AddColumn）与 `DropConstraint { name: String }`（T2，纯按名无编译产物）两变体。
+- `src/parser/planner/ddl_dml.rs`（纯追加）：`build_alter_table` 新增两匹配臂——`AddConstraint`：`TableConstraint::Check` 提取（`taken_names` 种子取 builder 通道 `self.table_checks`；具名重名 → `InvalidConstraint("duplicate CHECK constraint name '<名>' on table '<表>'")` 建表期同文案族；未具名 `allocate_check_name("<table>_check")` 占用追加 `_2`；按当前列清单 + `self.table_column_types` 注入类型经 `compile_check` 计划期编译趟，语法域四类/未知列 42703/损坏文本 0A000 零副作用），非 CHECK 形态（Unique/PrimaryKey/ForeignKey/Index/FulltextOrSpatial）→ `UnsupportedConstraint` 能力名点名拒绝；`DropConstraint`：`IF EXISTS` / `CASCADE` → `UnsupportedStatement` 点名拒绝（A12），未知名 → `InvalidConstraint("CHECK constraint '<名>' not found on table '<表>'")` 计划期拒绝零副作用（文案措辞为 Risks and Notes 预留的 Act 裁量）。
+- `src/executor/alter_table.rs`（纯追加）：两执行臂——`AddCheck`：存量行校验内联先于任何写（`DataScanExecutor` 语句快照逐行 + `InsertExecutor::evaluate_check_gate`，AddColumn 先例 `:85-113` 同型；窄化在途经 `ensure_readable` 拒绝）→ 目录写段 spawn + oneshot 调 `alter_add_check`；`DropConstraint`：spawn + oneshot 调 `alter_drop_check`（零数据面）。ADD/DROP COLUMN 既有两臂逐字节未动（终态 diff 该文件零删除行）。
+- `src/storage/data/table_manager.rs`（纯追加）：新方法 `alter_add_check` / `alter_drop_check`——`alter_add_column` 骨架同型：窄化等待 → `tables` 写锁 + `add_column_must_wait` 重查 → `Catalog::update_table_checks` catalog-first（失败补偿恢复旧清单，缓冲池页变更无存储 IO；接收端已关闭回退不换入）→ `TableMeta` 整体克隆仅替换 `checks` 换入（列布局/键/索引/narrowing 逐字段保持）。无新 catalog 方法。
+- `src/executor/plan_format.rs`（纯追加）：EXPLAIN 渲染两新臂（穷尽匹配编译所需，见偏差 1）。
+- `tests/alter_constraint_evolution_test.rs`（新建）：lib 用例三条（T1 `alter_add_check_validates_existing_rows_and_enforces_writes`、T2 `alter_drop_constraint_removes_and_names_missing`、T3 `added_check_matches_table_level_check_across_writes_dump_restore`）+ CLI 真二进制用例三条（`#[cfg(feature = "cli")]` 模块：T1/T2 端到端各一 + S7 dump→restore 往返）。
+
 ### 与计划的偏差
+
+1. `plan_format.rs` 渲染臂：计划 Targets 未列该文件（Investigation Facts 未含）；新枚举变体的穷尽 match 编译所需，EXPLAIN 渲染形态属非实质，在执行依据范围内处理。
+2. T3 First test 的 RED 观察点定义在「T1/T2 前运行」——act 按 task 顺序执行，T3 用例创建时 T1/T2 已 GREEN，计划形态的 RED 不可复现；等价 RED 已由 T1/T2 先行测试在同一 ALTER 计划期拒绝断言上真实观察到（T1 RED：`ALTER TABLE emp ADD CONSTRAINT adult CHECK (age >= 18)` 计划期拒绝；T2 RED：`ALTER TABLE p DROP CONSTRAINT tight` 计划期拒绝）。T3 用例首跑 3 failed 均为用例自身缺陷（见偏差 5），产品面（渲染/restore/写口）未发现断点，T3 零产品改动——与 Plan「预期零改动」一致。
+3. change `tasks.md` RTM R4 行 First test 名为 `check_constraints_persist_across_reopen_and_crash`，与 Cycle Task Definition T3 用例名不同；R4 持久保持半面（重开/渲染/restore/移除后消失）由 T3 用例完整承载。用例命名差异属非实质，RTM 为计划产物 Act 未动。
+4. design D1 草图 `AddCheck { name, expr, compiled }` 标量形态，实现为双清单 `AddCheck { checks, compiled_checks }`——按 Plan Context Implementation Guidance（双清单同型 AddColumn）执行，执行依据优先于设计草图措辞。
+5. 实施中修复的两处均为本 Cycle 新建用例自身缺陷（非产品缺陷）：T3 用例在 restore 后先插入 `(5,9)` 再取二次 dump 导致幂等断言误报（改为 restore 后立即 dump）；两条 CLI 用例缺 `rtsql new` 前置（one-shot SQL 不隐式建库——CLI 报 `database 'app' does not exist; create it first`）。
 
 ### 阻塞交接
 
+None。
+
 ### 阻塞恢复
+
+None。
 
 ### 自检
 
+- Gate 3 每 task GREEN 后执行；Gate 4 按「验证」节逐项满足后标记完成。T1/T2/T3 全部完成。
+- 实施自纠一处：T1 编辑曾把 AddColumn 臂既有 match 尾三行意外重排缩进（行为无关），全量 diff Review 发现后恢复为与基点逐字节一致；终态 diff 全部为纯追加（401 insertions / 0 deletions），ADD/DROP COLUMN 既有臂字节面不变。
+- 遗留 Minor（不阻塞，交 Plan Review 终审）：
+  1. 兜底拒绝文案 `first version supports ADD COLUMN / DROP COLUMN only`（`alter_operation_name` 兜底臂）对 RENAME 等其余操作已事实过时（现支持三种操作）；本轮 Preserve 纪律未动，Iteration 002 RENAME 落在该臂时自然修订。
+  2. `alter_operation_name` 中 `AddConstraint` / `DropConstraint` 两臂因新匹配臂接管而语义性不可达（编译与警告面无影响）；按不蔓延纪律未清理。
+- 不变量逐项核对：单操作白名单（多操作/IF EXISTS/ONLY 拒绝在 op 分派前，未动）；修饰面诚实化（DROP CONSTRAINT IF EXISTS/CASCADE 点名拒绝）；in-tx 0A000（pipeline 既有拒绝点未动）；`bump_schema_version` 走 ALTER 直包臂既有调用点；无 CHECK 表字节面不变（`update_table_checks` 仅在约束变更语句触发）；`evaluate_check_gate`/`compile_check` 签名与语义未动；无新增 SQLSTATE 映射（23514/42703/0A000 均走既有单点）；错误前缀漏斗未新增前缀点；顺序纪律（编译拒绝→存量行校验→catalog 更新→TableMeta 换入）在两臂成立。
+
 ### 验证
+
+（全部串行 `--test-threads=1`；完成声明基于以下真实运行）
+
+- 先行测试 RED（T1）：`cargo test --test alter_constraint_evolution_test -- --test-threads=1` → 1 failed，失败点 `ALTER TABLE emp ADD CONSTRAINT adult CHECK (age >= 18)` → `Plan error: Unsupported statement type: ALTER TABLE ADD CONSTRAINT (first version supports ADD COLUMN / DROP COLUMN only)`——与 Plan Context 预测的 RED 形态逐字一致。实现后同命令 1 passed（GREEN）。
+- 先行测试 RED（T2）：同命令 → `alter_drop_constraint_removes_and_names_missing` 1 failed，失败点 `ALTER TABLE p DROP CONSTRAINT tight` 计划期拒绝；T1 用例保持 ok。实现后同命令 2 passed（GREEN）。
+- T3：同命令首跑 3 failed（两处用例自身缺陷，偏差 5），修复后 6 passed（3 lib + 3 CLI），0 failed。
+- 受影响回归集三批 + lib（每批一次独立串行调用，全部 0 failed）：
+  - `cargo test --test alter_table_test --test ddl_layout_publication_test -- --test-threads=1` → alter_table_test 22 passed；ddl_layout_publication_test 18 passed。
+  - `cargo test --test constraint_enforcement_test --test schema_persistence_test -- --test-threads=1` → constraint_enforcement_test 28 passed；schema_persistence_test 10 passed。
+  - `cargo test --test cli_test --test legacy_compat_test -- --test-threads=1` → cli_test 162 passed（2 ignored）；legacy_compat_test 16 passed。
+  - `cargo test --lib -- --test-threads=1` → 612 passed（1 ignored）。
+- 缩进修正后的定向审计（终态重跑）：`cargo test --test alter_constraint_evolution_test --test alter_table_test -- --test-threads=1` → 6 passed / 22 passed。其余批次覆盖的代码路径在缩进修正后未变化（`alter_table.rs` 终态 diff 零删除行、既有两臂与基点逐字节一致），覆盖范围未变化，既有结论沿用。
+- CLI 真二进制端到端（进入上述 6 用例真实运行）：ADD CONSTRAINT → 违反 INSERT exit 3 且 stderr 含 `23514` 与 `c1` → `rtsql schema` 渲染含 `CONSTRAINT "c1" CHECK (v > 0)`；DROP CONSTRAINT → 此前违反 INSERT exit 0 → `rtsql schema` 不含 `c1`；`rtsql dump` → `rtsql restore` 进新库 → 重放违反写 exit 3 含 `23514` 与 `c1`。S7 的 close 重开/渲染/restore 等价与二次 dump 幂等由 lib 用例 T3 断言。
 
 ### Persisted Evidence
 
+none（默认省略——Plan Context 未设 required，本 Cycle 无白名单情形；全部验证记录由本 Response 承载）。
+
 ### Experience Candidates
 
+None（实施中无 change 范围外的实质缺陷发现；无新的已验证、可重复或高风险操作路径）。
+
 ### 未解决问题
+
+- RTM R4 行 First test 命名与实际 T3 用例不一致（偏差 3）——建议 Plan Review 时由 Plan 同步 RTM 措辞（计划产物，Act 未动）。
+- Minor 两项见「自检」（兜底文案过时、`alter_operation_name` 死臂）——均不阻塞 Acceptance，留 Plan Review 裁量。
 
 ## Plan Review
 

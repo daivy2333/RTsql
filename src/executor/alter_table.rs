@@ -143,6 +143,81 @@ impl Executor for AlterTableExecutor {
                     )),
                 }
             }
+            // MS65 Iter000（T1/R1）：ADD CONSTRAINT … CHECK——存量行校验内联
+            // 在本语句执行器（先例 AddColumn 臂 `:85-113` 同型：此刻未写任何
+            // 目录页/数据页，违反 = 零副作用点名错误；旧 meta 的语句快照取
+            // 全部可见行——窄化在途时扫描 `ensure_readable` 明确拒绝；行宽即
+            // 旧宽行，无新列补位）。编译拒绝已在计划期发生，这里只对存量行
+            // 求值新约束三值门（既有约束由三写口门持续维护，不重评）。
+            crate::executor::AlterTableOp::AddCheck {
+                checks,
+                compiled_checks,
+            } => {
+                if !compiled_checks.is_empty() {
+                    let old_meta = self.database.table_manager.get_table(&node.table_name).await?;
+                    let columns = old_meta.columns.clone();
+                    let mut scan = DataScanExecutor::new(
+                        old_meta.clone(),
+                        self.database.buffer_pool.clone(),
+                        None,
+                        None,
+                        None,
+                        Some(self.database.transaction_manager.clone()),
+                    );
+                    while let Some(item) = scan.next().await? {
+                        let ExecResult::Row(values) = item else {
+                            continue;
+                        };
+                        InsertExecutor::evaluate_check_gate(
+                            compiled_checks,
+                            &values,
+                            old_meta.name.as_str(),
+                            &columns,
+                        )?;
+                    }
+                }
+                // 目录写段入 spawn 任务（AddColumn 先例：语句 future 只等结果
+                // 通道；丢弃它不取消目录写任务——提交或补偿由任务完成）。
+                let table_manager = std::sync::Arc::clone(&self.database.table_manager);
+                let table_name = node.table_name.clone();
+                let checks = checks.clone();
+                let path = self.database.path().to_path_buf();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::mem::drop(tokio::spawn(async move {
+                    let _ = table_manager
+                        .alter_add_check(&table_name, &checks, &path, tx)
+                        .await;
+                }));
+                match rx.await {
+                    Ok(Ok(())) => Ok(Some(ExecResult::AffectedRows(0))),
+                    Ok(Err(error)) => Err(error),
+                    Err(_closed) => Err(crate::storage::StorageError::Internal(
+                        "ADD CONSTRAINT ended before reporting a result".to_string(),
+                    )),
+                }
+            }
+            // MS65 Iter000（T2/R2）：DROP CONSTRAINT——零数据面改动（无行重写、
+            // 无索引改动、无隐式事务），目录写段入 spawn 任务（AddCheck 臂同型
+            // 纪律：语句 future 丢弃不取消目录写任务）。
+            crate::executor::AlterTableOp::DropConstraint { name } => {
+                let table_manager = std::sync::Arc::clone(&self.database.table_manager);
+                let table_name = node.table_name.clone();
+                let name = name.clone();
+                let path = self.database.path().to_path_buf();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::mem::drop(tokio::spawn(async move {
+                    let _ = table_manager
+                        .alter_drop_check(&table_name, &name, &path, tx)
+                        .await;
+                }));
+                match rx.await {
+                    Ok(Ok(())) => Ok(Some(ExecResult::AffectedRows(0))),
+                    Ok(Err(error)) => Err(error),
+                    Err(_closed) => Err(crate::storage::StorageError::Internal(
+                        "DROP CONSTRAINT ended before reporting a result".to_string(),
+                    )),
+                }
+            }
             crate::executor::AlterTableOp::DropColumn {
                 column_name,
                 surviving_checks,

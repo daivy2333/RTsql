@@ -2007,6 +2007,115 @@ impl PlanBuilder {
                     surviving_checks,
                 }
             }
+            // MS65 Iter000（T1/R1）：ADD CONSTRAINT … CHECK——具名/未具名表级
+            // CHECK 经建表臂同一命名与编译单元加入既有约束清单；taken_names
+            // 种子取 builder 通道既有约束清单（`self.table_checks`，
+            // register_table_schema 注入）⇒ ALTER 期新约束名与建表期/此前
+            // ALTER 期加入的全部约束消歧。编译验证趟按当前列清单（语法域四类
+            // 点名拒绝 / 未知列 42703 / 损坏文本 0A000），计划期零副作用；
+            // 非 CHECK 形态维持能力名点名拒绝（零副作用）。
+            sqlparser::ast::AlterTableOperation::AddConstraint(constraint) => match constraint {
+                sqlparser::ast::TableConstraint::Check { name, expr } => {
+                    let mut taken_names: Vec<String> = self
+                        .table_checks
+                        .get(&table_name)
+                        .map(|checks| checks.iter().map(|c| c.name.clone()).collect())
+                        .unwrap_or_default();
+                    let resolved = match name {
+                        Some(ident) => {
+                            let user = ident.value.to_lowercase();
+                            if taken_names.iter().any(|taken| *taken == user) {
+                                return Err(PlanError::InvalidConstraint(format!(
+                                    "duplicate CHECK constraint name '{user}' on table '{table_name}'"
+                                )));
+                            }
+                            taken_names.push(user.clone());
+                            user
+                        }
+                        None => allocate_check_name(&format!("{table_name}_check"), &mut taken_names),
+                    };
+                    let check = StoredCheck {
+                        name: resolved,
+                        expr: expr.to_string(),
+                    };
+                    let compile_columns: Vec<(String, crate::storage::page_format::ColumnType)> =
+                        column_list
+                            .iter()
+                            .enumerate()
+                            .map(|(i, col_name)| {
+                                (
+                                    col_name.clone(),
+                                    self.table_column_types
+                                        .get(&table_name)
+                                        .and_then(|types| types.get(i).cloned())
+                                        .unwrap_or(crate::storage::page_format::ColumnType::String(
+                                            255,
+                                        )),
+                                )
+                            })
+                            .collect();
+                    let compiled = self.compile_check(
+                        &table_name,
+                        &compile_columns,
+                        &check.name,
+                        &check.expr,
+                    )?;
+                    AlterTableOp::AddCheck {
+                        checks: vec![check],
+                        compiled_checks: vec![compiled],
+                    }
+                }
+                sqlparser::ast::TableConstraint::Unique { is_primary, .. } => {
+                    return Err(PlanError::UnsupportedConstraint(if *is_primary {
+                        "PRIMARY KEY in ADD CONSTRAINT"
+                    } else {
+                        "UNIQUE in ADD CONSTRAINT"
+                    }));
+                }
+                sqlparser::ast::TableConstraint::ForeignKey { .. } => {
+                    return Err(PlanError::UnsupportedConstraint("FOREIGN KEY in ADD CONSTRAINT"));
+                }
+                sqlparser::ast::TableConstraint::Index { .. } => {
+                    return Err(PlanError::UnsupportedConstraint("INDEX/KEY in ADD CONSTRAINT"));
+                }
+                sqlparser::ast::TableConstraint::FulltextOrSpatial { .. } => {
+                    return Err(PlanError::UnsupportedConstraint(
+                        "FULLTEXT/SPATIAL in ADD CONSTRAINT",
+                    ));
+                }
+            },
+            // MS65 Iter000（T2/R2）：DROP CONSTRAINT——按名精确移除一条 CHECK
+            // 约束（不按表达式文本匹配）。修饰面诚实化：IF EXISTS / CASCADE
+            // 点名拒绝（A12，ALTER 族既有纪律同面）；名字不在该表约束清单 →
+            // 计划期点名拒绝零副作用（builder 通道既有约束清单判定，与
+            // DropColumn 的列存在性计划期拒绝同位）。
+            sqlparser::ast::AlterTableOperation::DropConstraint {
+                if_exists,
+                name,
+                cascade,
+            } => {
+                if *if_exists {
+                    return Err(PlanError::UnsupportedStatement(
+                        "ALTER TABLE DROP CONSTRAINT IF EXISTS".into(),
+                    ));
+                }
+                if *cascade {
+                    return Err(PlanError::UnsupportedStatement(
+                        "ALTER TABLE DROP CONSTRAINT CASCADE".into(),
+                    ));
+                }
+                let check_name = name.value.to_lowercase();
+                let found = self
+                    .table_checks
+                    .get(&table_name)
+                    .is_some_and(|checks| checks.iter().any(|c| c.name == check_name));
+                if !found {
+                    return Err(PlanError::InvalidConstraint(format!(
+                        "CHECK constraint '{check_name}' not found on table '{table_name}'"
+                    )));
+                }
+                AlterTableOp::DropConstraint { name: check_name }
+            }
             other => {
                 return Err(PlanError::UnsupportedStatement(format!(
                     "ALTER TABLE {} (first version supports ADD COLUMN / DROP COLUMN only)",
