@@ -2161,7 +2161,10 @@ impl TableManager {
             if let Some(key) = &old_pk_key {
                 // MS66（D7）：delete_exact 只删本行条目（哈希派生键下同键可有
                 // 多行，歧义 delete 原语禁用，镜像 DeleteExecutor 升级）。
-                old.index_manager.delete_exact(key.as_bytes(), *rid).await?;
+                // MS66 rework（D12）：PK 通道走重平衡变体。
+                old.index_manager
+                    .delete_exact_rebalancing(key.as_bytes(), *rid)
+                    .await?;
             }
             for (uindex, key) in &old_unique_keys {
                 uindex.delete(key).await?;

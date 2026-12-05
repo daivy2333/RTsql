@@ -916,14 +916,14 @@ impl UpsertExecutor {
         // 索引条目清理在链指针之后——放弃窗口落在链指针之前时，条目仍在位。
         // MS66（D7）：PK 条目按统一派生入口派生键，并以 delete_exact 只删
         // 本冲突行条目（哈希碰撞下同键多行，歧义 delete 原语禁用，镜像
-        // `DeleteExecutor` 升级）。
+        // `DeleteExecutor` 升级）。MS66 rework（D12）：走重平衡变体。
         if let Some(values) = &old_values {
             if let Some(key) =
                 super::insert::derive_pk_key_legacy(&self.table_meta, &values[self.pk_index])
             {
                 self.table_meta
                     .index_manager
-                    .delete_exact(key.as_bytes(), rid)
+                    .delete_exact_rebalancing(key.as_bytes(), rid)
                     .await?;
             }
         } else if let Some(key) = &hit_pk_key {

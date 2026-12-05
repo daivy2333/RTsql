@@ -125,4 +125,63 @@ Step 5 审查通过：无 TBD（修复方案、备选与否决理由已闭合为
 
 ## Act Response
 
-- Status: pending
+- Status: reported
+
+**实际改动**（worktree `/home/daivy/projects/RTsql-changes/2026-12-04-ms66-non-int-key-encoding`，分支 `changes/2026-12-04-ms66-non-int-key-encoding`，7 文件 +250/-7；`tests/` 零改动）
+
+- `src/storage/btree/btree.rs`：新增 PK 通道专用原语 `BTree::delete_exact_rebalancing`（公开入口，尾部与 `delete()` 同构：`MergeInfo` → 根收缩更新 `root_page_id` → 返回 `Some(new_root)`）及私有家族 `delete_exact_rebalancing_from_page` / `_from_leaf` / `_from_internal`——叶臂槽级语义与既有 `delete_exact_from_page` 叶臂逐字节同构（`find_all_matches` + rid 精确匹配 + `delete_slot(idx)`，缺失 `KeyNotFound`），删后欠载检查（`key_count() < MIN_KEYS`）复用既有 `handle_leaf_underflow`（兄弟富余再分配 / `merge_leaves` 合并）；内层沿等值候选子树集合下探，父链上下文（`parent_page_id` / `child_index_in_parent`）沿实际下探路径传递，合并传播尾部与 `delete_from_internal` 同构（`handle_child_merge`，根收缩经 `new_root` 上浮）。
+- `src/storage/btree/node.rs`：`InternalNodeRef` 新增 `equality_candidate_children_indexed(key) -> Vec<(u32, usize)>`（候选子树附父内子索引，供 `sibling_ids` 定位兄弟页）；既有 `equality_candidate_children` 改为委托（共享提取的等价重构，候选序列不变）。
+- `src/storage/btree/index_manager.rs`：新增 `IndexManager::delete_exact_rebalancing`——镜像 `delete()` 发布序（`write_gate` → old_root 读取 → 结构变更 → 暂停点 `AfterStructureChangeBeforeRootPublish` → 新根发布 → D5 条件反向映射清理（同单元）→ 块外 `sync_root_to_catalog` → 有根变更时 `complete_free_release(&[old_root], &anchors)`）；`KeyNotFound` 传播时跳过清理与发布（与既有 `delete_exact` 一致）。既有 `delete_exact` 两层本体与 `:557-558` 契约注释零改动（其语义仍然成立）。
+- 四个 PK 调用点切换（`delete_exact` → `delete_exact_rebalancing`，相邻注释同步点名）：`src/executor/delete.rs:292`（DELETE 条目清理）、`src/executor/update.rs:207`（`reindex_pk_entry` exact 臂）、`src/executor/upsert.rs:926`（UPSERT 冲突清理 values 臂）、`src/storage/data/table_manager.rs:2164`（放弃回收）。
+
+**与计划的偏差**
+
+- 无实质偏差。实现形态取「并列新原语」而非改 `delete_exact` 本体——Implementation Guidance 明示为非实质选择（Act 定）；二级/唯一通道调用面与 MS21 契约因此零扰动，无需契约注释迁移。
+- 观察项（非偏差，供 Plan Review 知悉）：`src/executor/update.rs:548`（键位置 NULL 的 exact 臂）经 PK 通道但不在 Task Definition 四调用点清单内，按执行依据保持 `delete_exact` 不变；其行级语义不变，全仓库唯一的库级页结构断言用例仅 IPO 两文件（均在 B08 通过）。若后续需要一致化属新执行依据范围。
+
+**自检发现 / 已修复 / 遗留 Minor**
+
+- Gate 3 逐 task 通过：diff 无计划外修改；guard 生命周期（显式 drop 后 modify）正确；非 KeyNotFound 错误立即传播；既有 `delete`/`delete_exact`/`handle_*`/`merge_*` 机制本体零改动（diff 核对）；recovery `:1478`、放弃回滚 `manager.rs:422-434`、update 非 exact 臂、upsert 容忍臂、二级/唯一通道调用点零触碰。
+- 遗留 Minor（不蔓延，Plan Review 终审）：仓库既有 `cargo fmt --check` 漂移（60+ 文件，含 update.rs/upsert.rs/table_manager.rs 的非本次编辑区段）与本修复无关，按 Surgical Changes 未触碰；本次编辑区段 fmt 干净（fmt diff 与 `delete_exact_rebalancing`/D12 编辑无重叠，grep 核对）。
+
+**验证命令与实际结果**（全部串行 `--test-threads=1`，退出码 0）
+
+T14-R1（先行测试 RED→GREEN 闭合：RED 为 Cycle 000 分支 `e643206` 同命令三次同点实测，master 同命令 GREEN 归因本 change 引入）：
+
+1. First test：`cargo test --test index_page_ownership_test merged_index_page_enters_the_allocatable_set_once -- --test-threads=1` → `1 passed; 0 failed`（0.24s）。
+2. `cargo test --test index_page_ownership_test --test index_page_ownership_stack_overflow_test -- --test-threads=1` → 1 + 5 passed，`0 failed`（IPO 全文件 5 用例含树级对照两用例）。
+3. `cargo test --lib -- --test-threads=1` → `612 passed; 0 failed; 1 ignored`（含 delete_exact 槽级/候选子树既有单元与 B1/B2 机制回归）。
+4. 定向受影响回归集（10 目标：index_manager/btree/btree_merge/btree_split/btree_scale/full_table_dml/update_index_maintenance/upsert/dml_tombstone_abandon_window/constraint_enforcement）→ 合计 `130 passed; 0 failed`。零翻转 = B01–B07 沿用的生效前提成立。
+
+T14-R2 批次表（runbook m19 续跑序；批计划按执行时 `ls tests/*.rs | sort` 重算，与 Cycle 000 完全一致）：
+
+| 批次 | 目标 | 文件数 | 退出码 | passed | failed | ignored |
+|---|---|---|---|---|---|---|
+| B00（补跑） | `--lib --bins` | lib+bins | 0 | 612（bins 0） | 0 | 1 |
+| B01–B07 | 77 文件 | 77 | 沿用 | 沿用 Cycle 000 Act Response（其 B00–B07 合计 1669 passed / 0 failed / 3 ignored；本 Cycle B00 重跑 612/1 与 Cycle 000 B00 一致，交叉印证沿用有效） | 0 | — |
+| B08（整批复核） | 11 目标一次调用 | 11 | 0 | 89 | 0 | 0（含 `merged_index_page_enters_the_allocatable_set_once` GREEN） |
+| B09 | 12 | 12 | 0 | 83 | 0 | 0 |
+| B10 | 12 | 12 | 0 | 97 | 0 | 0 |
+| B11 | 12 | 12 | 0 | 275 | 0 | 0 |
+| B12 | 12 | 12 | 0 | 105 | 0 | 0 |
+| B13 | 12 | 12 | 0 | 138 | 0 | 0 |
+| B14 | 12 | 12 | 0 | 156 | 0 | 0 |
+| B15 | 11 | 11 | 0 | 141 | 0 | 0 |
+| B16 | 11 | 11 | 0 | 160 | 0 | 0 |
+| B17 | 11 | 11 | 0 | 97 | 0 | 0 |
+
+- 最终覆盖对账：B01–B07（77，沿用）+ B08（11）+ B09–B17（105）= 193 文件全覆盖，missing / extra / duplicate = **0 / 0 / 0**；基准 = 执行时实际 `ls tests/*.rs | sort`（193 文件）+ lib/bins（B00）。
+- 本 Cycle 新跑合计：B00+B08+B09–B17 = 1953 passed / 0 failed / 1 ignored。
+- `network_server_test` 本身含 0 个测试（B10 内 0 passed / 0 failed，退出码 0），文件覆盖计入对账。
+
+**Persisted Evidence**
+
+- none（按 Plan Context；批次计数已入本 Response，失败可低成本复现，未创建 Evidence 目录）。
+
+**Experience Candidates**
+
+- None（父 Cycle Issue 候选 1 已由本 repair T14-R1 承载并修复，按 Plan Context Risks and Notes 不再重复登记；候选 2 explicit_tx :615 偶发不在本续跑清单，交 `experience-recorder` 按用户指令独立分诊；无新 Runbook 候选）。
+
+**未解决问题**
+
+- 无阻塞。`update.rs:548` 保持项与 fmt 既有漂移见上，均不阻塞 Acceptance；Iteration 005 完成与收口由 Plan Review 判定。

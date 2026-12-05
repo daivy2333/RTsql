@@ -189,7 +189,8 @@ impl UpdateExecutor {
     }
 
     /// MS66（T15）：PK 条目维护单点——`exact`（定位核验在位 / 全表枚举自身
-    /// rid）走 `delete_exact(key, old_row_id)` + `insert(new_key, new_row_id)`，
+    /// rid）走 `delete_exact_rebalancing(key, old_row_id)`（MS66 rework D12：
+    /// 重平衡变体，欠载叶恢复合并释放）+ `insert(new_key, new_row_id)`，
     /// 只作用本行条目；直呼构造旧形态保持既有歧义原语逐字节：同键 `update`
     /// 换指、异键 `delete` + `insert`（delete 先于 insert 的反向映射次序约束
     /// 不变）。
@@ -204,7 +205,7 @@ impl UpdateExecutor {
         if exact {
             self.table_meta
                 .index_manager
-                .delete_exact(key, old_row_id)
+                .delete_exact_rebalancing(key, old_row_id)
                 .await?;
             self.table_meta
                 .index_manager
