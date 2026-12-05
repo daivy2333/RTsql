@@ -597,9 +597,10 @@ impl PlanBuilder {
     }
 
     /// MS24 Iteration 001 (D4): resolve an explicit single-column conflict
-    /// target. Only an INT declared PK column or a UNIQUE index column is
-    /// arbitrable — `to_key` yields a key for Int values only, so a non-INT
-    /// declared PK has no index entry to arbitrate against.
+    /// target. Only a PK column or a UNIQUE index column is arbitrable.
+    /// MS66（T3）：非 INT 声明主键同样可仲裁——统一派生入口为其建立索引条目，
+    /// 执行器仲裁按 `search_all` + 回表值核验裁决冲突（不再依赖 `to_key`
+    /// 仅 Int 的前提）。UNIQUE 列仍限 INT（Iteration 002 放开）。
     fn resolve_conflict_target(&self, table_name: &str, column: &str) -> Result<usize, PlanError> {
         let table_name_lower = table_name.to_lowercase();
         let table_columns = self.tables.get(&table_name_lower).ok_or_else(|| {
@@ -615,16 +616,13 @@ impl PlanBuilder {
             .get(&table_name_lower)
             .map(|s| s.as_str())
             .unwrap_or("");
-        let is_int_pk = !pk.is_empty()
-            && pk == column.to_lowercase()
-            && self.primary_key_types.get(&table_name_lower)
-                == Some(&crate::storage::page_format::ColumnType::Int);
+        let is_pk = !pk.is_empty() && pk == column.to_lowercase();
         let is_unique = self
             .table_unique_columns
             .get(&table_name_lower)
             .is_some_and(|cols| cols.contains(&pos));
 
-        if is_int_pk || is_unique {
+        if is_pk || is_unique {
             Ok(pos)
         } else {
             Err(conflict_target_mismatch())
@@ -1486,28 +1484,25 @@ impl PlanBuilder {
         // Extract primary key
         let primary_key = self.extract_primary_key(columns, constraints)?;
 
-        // change 2026-10-03-practical-core-gaps T2 (R4/D2): an explicit
-        // PRIMARY KEY declaration must be INTEGER — non-INTEGER explicit PKs
-        // were accepted but never enforced (keyless-row semantics), violating
-        // the honest-constraint face. Rejected at plan time via the existing
-        // UnsupportedConstraint channel. Implicit first-column PK (no
-        // declaration) and every pre-existing table are untouched.
-        if let Some(pk_col) = primary_key.as_deref() {
-            if let Some(pk_def) = column_defs.iter().find(|c| c.name == pk_col) {
-                // MS61 D4（ISS53）: Decimal/Blob 例外已删除——BLOB 值 to_key()
-                // 为 None、DECIMAL 不产索引键，主键声明过去不生效（重复可插）。
-                // 主键仅接受 INTEGER 声明类型，与既有五类型拒绝矩阵同面。
-                if pk_def.data_type != ColumnType::Int {
-                    return Err(PlanError::UnsupportedConstraint("NON-INTEGER PRIMARY KEY"));
-                }
-            }
-        }
+        // MS66（R1/S15，design D5）：显式主键声明类型为全部可键控类型
+        // （Int、String、Date、Timestamp、Bool、Float、Decimal、Blob——
+        // `ColumnType` 全部变体）时建表成功，PK 树照常建立；键派生与唯一性
+        // 由运行期统一派生入口承载（T1 `derive_index_key`）。2026-10-03 T2
+        // 的「必须 INTEGER」计划期门随之删除——非 INTEGER 显式主键在 MS66
+        // 起真实生效。隐式首列主键通道（A1）不受影响。
+        let pk_declared_type = primary_key.as_deref().and_then(|pk_col| {
+            column_defs
+                .iter()
+                .find(|c| c.name == pk_col)
+                .map(|c| c.data_type.clone())
+        });
 
-        // MS61 Iteration 001（R7/S14）：AUTOINCREMENT 位置校验——PK 类型门
-        // 之后（顺序固定：`id TEXT PRIMARY KEY AUTOINCREMENT` 先落上面的
-        // NON-INTEGER PRIMARY KEY 门）。声明 AUTOINCREMENT 的列必须就是显式
-        // 声明的主键列；`id INT AUTOINCREMENT`（未声明 PK）在此拒绝。隐式
-        // 首列主键表不满足——create 路径的 PK 必须显式声明。
+        // MS61 Iteration 001（R7/S14）：AUTOINCREMENT 位置校验——声明
+        // AUTOINCREMENT 的列必须就是显式声明的主键列；`id INT AUTOINCREMENT`
+        // （未声明 PK）在此拒绝。隐式首列主键表不满足——create 路径的 PK
+        // 必须显式声明。MS66（S15）：主键类型门删除后，AUTOINCREMENT 的
+        // 「INTEGER only」前提在本门显式承载——主键列声明类型非 INT 时以
+        // 既有文案点名拒绝（错误面与次序不变）。
         let auto_increment_column = column_defs.iter().find_map(|col| {
             col.constraints
                 .iter()
@@ -1515,7 +1510,9 @@ impl PlanBuilder {
                 .then(|| col.name.clone())
         });
         if let Some(ai_col) = &auto_increment_column {
-            if primary_key.as_deref() != Some(ai_col.as_str()) {
+            if primary_key.as_deref() != Some(ai_col.as_str())
+                || !matches!(pk_declared_type, Some(ColumnType::Int))
+            {
                 return Err(PlanError::UnsupportedConstraint(
                     "AUTOINCREMENT (INTEGER PRIMARY KEY columns only)",
                 ));

@@ -225,7 +225,12 @@ impl DeleteExecutor {
         }
 
         // 索引条目清理在链指针之后——放弃窗口落在链指针之前时，条目仍在位。
-        self.table_meta.index_manager.delete(key).await?;
+        // MS66（D7）：改用 delete_exact(key, rid) 只删本行条目——哈希派生键
+        // 下同键可有多行（碰撞），歧义 `delete` 原语可能误删同键他行条目。
+        // INT 主键键值一一对应，删除的条目与修复前逐字节相同。
+        if let Some(rid) = row_id {
+            self.table_meta.index_manager.delete_exact(key, rid).await?;
+        }
 
         // MS23 Iteration 001 (2.7/D7): 删 PK 条目同区逐唯一列移除条目——
         // 不移除则残留条目使后续同值插入假阳性 DuplicateKey。

@@ -147,7 +147,90 @@ Step 5 审查通过；RTM 无 Missing，无 Simplified；设计闭合；Cycle �
 
 ## Act Response
 
-- Status: pending
+- Status: reported
+
+### 实际改动
+
+**T1 键派生基座与核验原语**
+
+- `src/executor/value.rs`：新增 `Value::derive_index_key(columns, values)`（D1 统一入口：全 INT 键列逐字节承载既有单列/世代 1 编码，含非 INT 键列产出 1 字节形状标签 + 15 字节保留 + FNV-1a 128 哈希；NULL 分量、列数不配对、NaN 返回 None）；模块级 `HASHED_KEY_LABEL = 0x01`、`fnv1a128`（偏移基 `0x6c62272e07bb0142_62b821756295c58d`、素数 `2^88+2^8+0x3b`，固定向量锁定）、`key_type_tag`、`canonical_key_bytes`（D3 规范字节：TEXT UTF-8、BLOB 原始、Date i32 BE、Timestamp i64 BE、Bool 1 字节、Float 位模式 BE 且 `-0.0` 归一、DECIMAL 规范形系数 i128 BE + scale、Int i64 BE；NaN → None）、`key_columns_match`（D4 核验原语，按 `Value::equals` 逐列）。既有 `to_key`/`secondary_index_key`/`derive_secondary_index_key`/`secondary_range_bounds` 签名与字节未动。
+- `src/storage/error.rs`：新增 `StorageError::InvalidKeyValue { column, reason }`，Display `invalid key value for column '{column}': {reason}`；SQLSTATE 面不变（无映射）。
+- 首测：value.rs `#[cfg(test)]` 新增 8 个单元测试（INT 既有编码逐字节相等、各类型规范字节固定向量、FNV 固定向量、哈希布局与类型标签进哈希输入、DECIMAL 1.0/1.00 同键、NULL 分量 None、NaN None、`key_columns_match` 区分碰撞值）。RED 观察为测试目标编译失败（API 不存在，39 个 E0425/E0599），实现后 GREEN。途中 FNV 偏移基常量抄写错误（`227e` vs `272e`）被固定向量测试当场拦截，修正后通过——固定向量先于实现独立计算，验证了测试的判错能力。
+
+**T2 计划期放开非 INT 显式主键并建树**
+
+- `src/parser/planner/ddl_dml.rs` `build_create_table`：删除「显式主键必须 INTEGER」计划期门（`UnsupportedConstraint("NON-INTEGER PRIMARY KEY")`），改为记录 `pk_declared_type`；AUTOINCREMENT 门在原位置显式承载「INTEGER only」前提（主键列声明类型非 INT 或非主键列时以既有文案 `AUTOINCREMENT (INTEGER PRIMARY KEY columns only)` 拒绝，错误面与相对次序不变）。隐式首列主键通道（A1）与外键/`ADD COLUMN` 带约束/`ALTER TABLE ADD CONSTRAINT` 拒绝面未动。
+- `src/storage/data/table_manager.rs`：无需改动——`create_table_with_constraints` 的 PK 树建立本就无条件（由新测试 S15 证实）。
+- 首测：新增 `tests/non_int_primary_key_test.rs`（`create_table_text_primary_key_accepted`、`create_table_all_keyable_types_accepted`（含 S15 拒绝面断言）、`autoincrement_on_non_int_pk_still_rejected`）。RED：三用例全失败（建表被拒）。`tests/constraint_enforcement_test.rs` 的 `create_table_non_integer_pk_rejected_side_effect_free` 改写为 `create_table_non_integer_pk_accepted`（六类型建表成功 + INTEGER/隐式通道保持）。
+
+**T3 六个写口键位门、重复预检与索引维护**
+
+- `src/executor/insert.rs`：新增共享辅助 `derive_pk_key`、`derive_pk_key_legacy`（A1/S17 显式性分支：隐式首列主键一律 `to_key` 既有语义）、`value_matches_column`、`gate_pk_value`（NULL 放行、变体不符 `KeyTypeMismatch` expected=声明类型名、NaN → `InvalidKeyValue`）、`pk_value_matches`（消费 `key_columns_match`）、`read_visible_row_values`（墓碑/`SlotNotFound` → None）、`pk_duplicate_exists`（D4：`search_all` + 逐候选回表核验；不可读/墓碑候选保持修复前 search 命中语义判重复——MS21 2.6 REPLACE 容忍臂清理契约与取消回收测试锁定该语义）。INSERT 键位门换用显式性分支 + `gate_pk_value`，重复预检换 `pk_duplicate_exists`，索引条目按派生键。
+- `src/executor/update.rs`：SET 键列门按显式性分支（显式走 `gate_pk_value` + 核验碰撞预检，隐式保持既有 INT 门）；coerce（日期族/DECIMAL/BLOB/FLOAT 升格）移到键位门之前（INT 主键 coerce 恒等，可观察行为不变）；Step 7 四分支派生键改 `derive_pk_key_legacy`。
+- `src/executor/upsert.rs`：`prepare_row`/`apply_do_update` 键位门按显式性分支（DO UPDATE 的 FLOAT 升格移到门之前）；`arbitrate` PK 两臂改 `search_all` + 回表核验（不可读候选按冲突处理）；`insert_row` 预检核验化；PK 条目写入/维护/rekey 全部派生化；`delete_conflict_row` PK 条目删除改 `delete_exact(key, rid)` 只删本行条目。
+- `src/executor/delete.rs`：PK 条目删除由歧义 `delete(key)` 改 `delete_exact(key, rid)`（INT 主键删除的条目与修复前逐字节相同）。
+- `src/storage/data/table_manager.rs` `alter_drop_column` 重写两腿：DELETE 腿旧 PK 条目按派生键 `delete_exact`、INSERT 腿新条目按派生键插入（均带显式性分支）。首测 `text_pk_table_rewritable_after_drop_column`：RED（重写后索引条目悬在墓碑槽上，全表 DELETE 清掉悬空条目而存活行不可达），修复后 GREEN。
+- `src/parser/planner/ddl_dml.rs` `resolve_conflict_target`：`ON CONFLICT (pk)` 目标不再要求 INT 声明主键——非 INT 主键已有索引条目且执行器仲裁按值核验（`upsert_test::replace_dangling_slot_entry_removed_by_hit_key` 因此要求仲裁保留不可读候选命中语义）。
+- 首测：`non_int_primary_key_test.rs` 追加 9 用例（六写口重复拒绝零副作用、全类型唯一性与相等、NaN 执行器级拒绝、键位类型不匹配 expected=声明类型、NULL 无键行、UPDATE 改键成功与碰撞零副作用、DELETE 后重插、UPSERT/REPLACE 三形态、并发同键、取消后索引自洽）。RED：9 失败（唯一性不强制等），GREEN 后全绿。
+
+**T4 计划面等值路由与索引执行器核验**
+
+- `src/executor/plan.rs`：`IndexScanNode` 新增 `pk_probe: Option<Value>`。
+- `src/parser/planner/query.rs`：`pk_type_known_non_int` 前提改「不可派生键」（显式主键全部可键控类型不再分流，隐式非 INT 首列仍分流，S17）；`extract_pk_from_where` 按注册键列声明类型经统一派生入口派生（显式主键或 INT 列；隐式与未注册回退 `to_key`），UPDATE/DELETE 计划臂因此获得非 INT 主键定位能力；新增 `extract_pk_probe_from_where`/`extract_pk_probe_from_where_gated`（定位键 + 探测值形态，SELECT 臂专用）；`has_non_keyable_pk_literal_leg` 的字面量可键控性改按派生判定（显式主键仅 NULL 字面量不可派生）；`IndexScan` 构造携带 `pk_probe: Some(literal)`。
+- `src/pipeline.rs`：`IndexScan` 执行器装配注入 `with_pk_probe(node.pk_probe)`。
+- `src/executor/index_scan.rs`：新增探测值形态——`search_all` 全候选逐个读回可见行按 `Value::equals` 核验只返回匹配行（快照臂/非快照臂读回与既有逐字节同型，结果物化后逐 `next()` 产出）；`None` 探测值保持旧单候选形态（直呼构造行为不变）。
+- 首测：`text_pk_equality_uses_index_scan`（EXPLAIN 含 `IndexScan t`、结果正确、WHERE 形态 UPDATE/DELETE 可达）与 `hashed_key_collision_equality_returns_only_matching_row`（lib 级条目移植构造碰撞态——FNV-1a 128 下诚实输入不可构造碰撞，计划 Risks and Notes 授权测试专用钩子，实际采用夹具移植而非产品钩子）。RED：前者失败（数据页臂无 IndexScan、WHERE DML 计划期拒绝）；后者当时经数据页臂即绿——路由正确性由前者的 EXPLAIN 断言锁定，两者同夹具形状，T4 后碰撞查询实际走核验后的索引路径并保持绿。`keyless_eq_routing_test` 无需改写：其全部夹具为隐式键列或 lib 直建（`explicit_primary_key=false`）表，旧分流预期在新前提下依然成立（与计划「改写旧分流用例」的预期不同，见偏差）。
+
+### 与计划的偏差及原因
+
+1. **T2 改写既有测试的唯一性断言移至 T3**：T2 First test 要求 `create_table_non_integer_pk_rejected_side_effect_free` 改写为「建表成功且唯一性生效」，但唯一性强制是 T3 写路径的行为；T2 后先断言建表成功（S15 面），T3 补齐重复拒绝断言（T3 期间同文件由新用例覆盖六写口重复拒绝）。两任务 Verification 命令在其各自边界全绿。
+2. **T3 每任务先测中未列的三个计划范围内修复**（均先测后改，RED→GREEN）：
+   - `alter_drop_column` 重写腿按 `to_key` 派生，在非 INT 主键表上丢失条目维护（T3 Targets 列明 `table_manager.rs` 键派生调用点）；
+   - `resolve_conflict_target` 的 INT 前提翻转（「非 INT 主键无索引条目」前提不再成立，UPSERT (pk) 目标形态是 S16 的可达面）；
+   - 隐式首列主键通道的显式性分支（S17/A1）：T3 初版实现把唯一性强制扩散到隐式非 INT 首列表，`create_table_non_integer_pk_accepted` 与 `legacy_non_integer_pk_table_still_usable` 当场失败暴露，分支修复后恢复。
+3. **T3 中 `keyless_eq_routing_test` 未按计划改写**：计划预期「断言旧分流行为的用例改为新路由预期」，实际该文件全部夹具是隐式键列/lib 直建表（`explicit_primary_key=false`），旧分流预期在新前提下本就成立，逐条核对后无需改动。
+4. **UPDATE 键位门与 coerce 的次序**：既有次序是键位门在前、coerce 在后；统一门按声明类型裁决值变体，要求门看 coerce 对齐后的值（否则 DATE/DECIMAL/FLOAT 主键的合法 UPDATE 被误拒），故 coerce 移到门之前。INT 主键 coerce 恒等，既有错误面逐字节保持（`key_type_conformance_test` 全绿证实）。
+5. **重复预检/仲裁对不可读候选的语义**：D4 字面是「读回可见行按值比对」，但 MS21 2.6 的 REPLACE 悬空条目清理契约（`upsert_test` 在 T3 保持绿清单内）要求不可读候选保持修复前「search 命中即冲突/重复」语义；按值核验只改变可读候选的裁决（碰撞正确性），不可读候选语义逐字节保持。
+6. **T1 RED 观察形态**：静态类型语言下新 API 不存在，RED 表现为测试目标编译失败（39 个错误），非断言失败；固定向量先经 Python 独立计算后写入测试。
+
+### 自检发现、已修复内容与遗留 Minor 问题
+
+- 已修复（见上）：FNV 偏移基常量抄写错误、隐式通道唯一性扩散回归、DROP COLUMN 重写条目维护缺失、REPLACE 悬空条目契约回退、NULL 键位探针测试夹具的两处测试自身错误（`expect_count` 探针改 not-found 断言；窄化后 INSERT 列数）。
+- 遗留 Minor（记录不处理，均不阻塞 Acceptance）：
+  - `table_manager.rs` 放弃回收的键位无键判定（`values[pk_index].to_key().is_none()`）把显式非 INT 主键行归为无键链头——回收提前停止、旧版本多保留（保守方向，无正确性损失）；放弃回收统一派生是 Iteration 001（T5）范围。
+  - 哈希碰撞态下 UPDATE/DELETE 的定位（`search` 首候选）与 PK 条目 `update` 原语是值无关的——诚实 SQL 不可构造碰撞，该形态只在夹具/损坏态可达；彻底修复需把探测值穿入 `UpdateNode`/`DeleteNode`（计划面结构改动），本 Iteration 未做，候选问题登记见 Experience Candidates。
+  - 显式非 INT 主键表上 NULL 键位行不入索引，全表扫描的索引枚举臂看不到该行——与 INT 主键表既有语义同族（INT 表 NULL 键位行同样仅数据页臂可见），按 A2 文档化语义归一。
+
+### 验证命令与实际结果
+
+- `cargo test --lib value:: -- --test-threads=1`：T1 红（编译失败 39 错）→ 绿（22 passed）。
+- `cargo test --lib -- --test-threads=1`：**608 passed, 0 failed, 1 ignored**（T1 与 Cycle 收口各跑一次，均绿）。
+- `cargo test --test non_int_primary_key_test -- --test-threads=1`：T2 红（3 failed）→ T3 红（9 failed）→ T4 红（1 failed）→ 绿（**16 passed**）。
+- `cargo test --test non_int_primary_key_test --test constraint_enforcement_test -- --test-threads=1`（T2 Verification）：28 + 3 全绿。
+- `cargo test --test non_int_primary_key_test --test key_type_conformance_test --test write_type_conformance_test --test update_index_maintenance_test --test upsert_test --test keyless_row_test -- --test-threads=1`（T3 Verification）：8/4/13→14/11/36/13 全绿（途中 `upsert_test::replace_dangling_slot_entry_removed_by_hit_key` 失败暴露不可读候选语义回退，按偏差 5 修复后 36 passed）。
+- `cargo test --test non_int_primary_key_test --test keyless_eq_routing_test -- --test-threads=1`（T4 Verification）：**16 + 14 passed, 0 failed**。
+- 受影响回归集串行全档（Cycle 收口）：`non_int_primary_key_test`(16) + `constraint_enforcement_test`(28) + `key_type_conformance_test`(8) + `write_type_conformance_test`(13) + `update_index_maintenance_test`(11) + `upsert_test`(36) + `keyless_row_test`(13) + `keyless_eq_routing_test`(14)，全部 0 failed。
+- 真实 CLI 端到端（`cargo build` 后 `rtsql new <db>` + 逐语句，观察输出与退出码）：
+  - `CREATE TABLE t(code TEXT PRIMARY KEY, v INT)` → `{"affected_rows":0}`，exit 0；
+  - `INSERT INTO t VALUES ('A',1)` → `{"affected_rows":1}`，exit 0；
+  - `INSERT INTO t VALUES ('A',2)` → `Execution error: Duplicate key`，exit 3（非零）；
+  - `SELECT v FROM t WHERE code='A'` → `{"rows":[[1]]}`，exit 0；
+  - `EXPLAIN SELECT v FROM t WHERE code='A'` → `IndexScan t (key=01000000000000000000000000000000e378…)`（哈希派生键：标签 `01` + 15 零保留 + FNV-128），exit 0。
+
+### Persisted Evidence
+
+省略（Plan 设为 `none`；所有验证命令可低成本重跑，无白名单情形）。
+
+### Experience Candidates
+
+- Issue 候选（只报告不登记）：哈希碰撞态下 UPDATE/DELETE 定位与 PK 条目 `update` 原语的值无关性——定位用 `search` 首候选、`update(key, rid)` 在同键多行下歧义；诚实 SQL 不可达（碰撞需夹具或损坏态），彻底修复需计划面把探测值穿入 `UpdateNode`/`DeleteNode`。证据：本 Response「遗留 Minor」第二条与 `src/executor/update.rs`/`src/executor/delete.rs` 当前实现。建议 Iteration 002（唯一约束）或专门处置时由 Recorder 登记。
+- Runbook 候选：None（本轮验证命令均为既有测试命令的单次执行，无可登记的高风险可重复操作路径）。
+
+### 未解决问题
+
+- 断言旧拒绝面的既有测试（`planner_test.rs` 三处、`legacy_compat_test.rs:770`、`decimal_blob_test.rs` 四处、`cli_test.rs` 两个 dump 用例、`tests/fixtures/legacy/README.md` 三条文案）与 SQLite 差分白名单（`sql_differential_test.rs::KNOWN_DIVERGENCES`）尚未随行为翻转更新——change 级任务 T13（Iteration 004）的范围，不在本 Iteration Verification 命令清单内。
+- 放弃回收与 `truncate_table` 的统一派生对齐、恢复重建、dump/restore 渲染——Iteration 001（T5、T6）范围。
+- 唯一约束与组合 UNIQUE——Iteration 002；二级索引面——Iteration 003。
 
 ## Plan Review
 

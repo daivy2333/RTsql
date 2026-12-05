@@ -3294,6 +3294,7 @@ pub(crate) fn create_executor_from_plan<'a>(
                         node.key.as_bytes().to_vec(),
                         snapshot,
                     )
+                    .with_pk_probe(node.pk_probe)
                     .with_projection(node.projection),
                 ) as Box<dyn Executor + Send>)
             }

@@ -692,6 +692,52 @@ impl Value {
         Some(Key::new(&encoded))
     }
 
+    /// MS66 D1：统一索引键派生入口——按索引键列类型集合决定形态。
+    ///
+    /// 全部键列为 `Int`：字节与既有编码逐字节一致（单列是 `to_key` 的 8 字节
+    /// 大端；多列是世代 1 的翻转符号位有序分量拼接）。含任一非 INT 键列：
+    /// 32 字节派生键 = 1 字节形状标签 + 15 字节保留 + FNV-1a 128 位哈希
+    /// （D2，哈希输入按列序拼接「1 字节类型标签 + 4 字节长度 + D3 规范字节」，
+    /// 不保序）。任一分量 NULL、列数不配对、空列清单或 NaN 分量（规范字节
+    /// 为 `None`）返回 `None`——NULL 保持无键行语义，NaN 由写路径点名拒绝。
+    pub fn derive_index_key(
+        columns: &[crate::storage::page_format::ColumnType],
+        values: &[Value],
+    ) -> Option<Key> {
+        use crate::storage::page_format::ColumnType as SchemaColumnType;
+        if columns.is_empty() || columns.len() != values.len() {
+            return None;
+        }
+        if columns.iter().all(|column| {
+            matches!(column, SchemaColumnType::Int)
+        }) {
+            // 全 INT 键列：既有编码逐字节承载。
+            if columns.len() == 1 {
+                return values[0].to_key();
+            }
+            let mut encoded = Vec::new();
+            for (column, value) in columns.iter().zip(values.iter()) {
+                append_ordered_component(&mut encoded, column, value)?;
+            }
+            return Some(Key::new(&encoded));
+        }
+        // 含非 INT 键列：带标签分量拼接后整体哈希。
+        let mut input = Vec::new();
+        for (column, value) in columns.iter().zip(values.iter()) {
+            if value.is_null() {
+                return None;
+            }
+            let bytes = canonical_key_bytes(value)?;
+            input.push(key_type_tag(column));
+            input.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            input.extend_from_slice(&bytes);
+        }
+        let mut key_bytes = [0u8; MAX_KEY_LEN];
+        key_bytes[0] = HASHED_KEY_LABEL;
+        key_bytes[16..].copy_from_slice(&fnv1a128(&input).to_be_bytes());
+        Some(Key::new(&key_bytes))
+    }
+
     /// 由前缀约束计算世代 1 的范围哨兵。
     ///
     /// 除最后一列外必须是等值。最后一列可以是等值，或带包含标记的上下界。
@@ -866,6 +912,85 @@ fn append_ordered_component(
     }
     buf.extend(part);
     Some(())
+}
+
+// MS66 D1/D2/D3：哈希派生键基座。
+//
+// 形状标签只区分「哈希派生形态」；全 INT 键列不进本形态，键内无标签字节。
+// 类型标签只进哈希输入（区分同字节不同类型的分量），不进键字节。
+pub(crate) const HASHED_KEY_LABEL: u8 = 0x01;
+
+const FNV1A128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+// 已发布的 FNV-1a 128 位素数：2^88 + 2^8 + 0x3b。
+const FNV1A128_PRIME: u128 = (1u128 << 88) + (1u128 << 8) + 0x3b;
+
+/// MS66 D2：FNV-1a 128 位——键字节随库持久，算法与常量跨版本稳定，
+/// 由固定向量单元测试锁定；不用 `DefaultHasher`（不保证跨版本稳定）。
+fn fnv1a128(bytes: &[u8]) -> u128 {
+    let mut hash = FNV1A128_OFFSET_BASIS;
+    for byte in bytes {
+        hash ^= u128::from(*byte);
+        hash = hash.wrapping_mul(FNV1A128_PRIME);
+    }
+    hash
+}
+
+/// 哈希输入的类型标签（值只要求彼此可区分，不出现在键字节里）。
+fn key_type_tag(column: &crate::storage::page_format::ColumnType) -> u8 {
+    use crate::storage::page_format::ColumnType as SchemaColumnType;
+    match column {
+        SchemaColumnType::Int => 1,
+        SchemaColumnType::String(_) => 2,
+        SchemaColumnType::Float => 3,
+        SchemaColumnType::Bool => 4,
+        SchemaColumnType::Date => 5,
+        SchemaColumnType::Timestamp => 6,
+        SchemaColumnType::Decimal { .. } => 7,
+        SchemaColumnType::Blob => 8,
+    }
+}
+
+/// MS66 D3：规范字节——键相等性严格等于 `Value::equals` 的哈希输入映像。
+/// TEXT 取 UTF-8 字节、BLOB 取原始字节、Date i32 大端、Timestamp i64 大端、
+/// Bool 1 字节、Float 取 `-0.0` 归一 `+0.0` 后的位模式大端（NaN 返回
+/// `None`）、DECIMAL 取 `canonical_decimal` 后系数 i128 大端加 scale 1 字节、
+/// Int 取 i64 大端。NULL 返回 `None`（派生入口先裁决 NULL，此处防御兜底）。
+pub(crate) fn canonical_key_bytes(value: &Value) -> Option<Vec<u8>> {
+    let bytes = match value {
+        Value::Int(n) => n.to_be_bytes().to_vec(),
+        Value::String(text) => text.as_bytes().to_vec(),
+        Value::Float(f) => {
+            if f.is_nan() {
+                return None;
+            }
+            // `-0.0 == 0.0` 为真，据此归一；NaN 已排除。
+            let normalized = if *f == 0.0 { 0.0f64 } else { *f };
+            normalized.to_bits().to_be_bytes().to_vec()
+        }
+        Value::Bool(b) => vec![u8::from(*b)],
+        Value::Date(d) => d.to_be_bytes().to_vec(),
+        Value::Timestamp(t) => t.to_be_bytes().to_vec(),
+        Value::Decimal(payload) => {
+            let (coefficient, scale) = unpack_decimal(payload);
+            let (coefficient, scale) = canonical_decimal(coefficient, scale);
+            let mut bytes = coefficient.to_be_bytes().to_vec();
+            bytes.push(scale);
+            bytes
+        }
+        Value::Blob(payload) => payload.clone(),
+        Value::Null => return None,
+    };
+    Some(bytes)
+}
+
+/// MS66 D4：核验原语——按 `Value::equals` 逐列比对，长度不同即不匹配。
+/// 等值命中与唯一性判定共用：键只定位候选，行值比对裁决相等。
+pub(crate) fn key_columns_match(stored: &[Value], probe: &[Value]) -> bool {
+    stored.len() == probe.len()
+        && stored
+            .iter()
+            .zip(probe.iter())
+            .all(|(stored_value, probe_value)| stored_value.equals(probe_value))
 }
 
 /// 包含下界和不包含上界补零；不包含下界和包含上界补 `FF`。
@@ -1339,6 +1464,231 @@ mod tests {
 
     fn eq_int_null() -> IndexColumnBound {
         IndexColumnBound::Eq(Value::Null)
+    }
+
+    // ===========================================================================
+    // MS66 T1：键派生基座与核验原语
+    // ===========================================================================
+
+    #[test]
+    fn int_derivation_matches_existing_encodings() {
+        use crate::storage::page_format::ColumnType as SchemaColumnType;
+        // 单列 INT：与 to_key 既有 8 字节大端逐字节一致。
+        for n in [0i64, -1, 1, i64::MIN, i64::MAX] {
+            let derived = Value::derive_index_key(
+                &[SchemaColumnType::Int],
+                &[Value::Int(n)],
+            )
+            .unwrap_or_else(|| panic!("{n} single int derivation"));
+            let legacy = Value::Int(n).to_key().unwrap();
+            assert_eq!(derived.as_bytes(), legacy.as_bytes());
+        }
+        // 多列 INT：与世代 1 既有有序分量编码逐字节一致。
+        for (a, b) in [(1i64, i64::MAX), (i64::MIN, i64::MAX), (0, -1)] {
+            let derived = Value::derive_index_key(
+                &[SchemaColumnType::Int, SchemaColumnType::Int],
+                &[Value::Int(a), Value::Int(b)],
+            )
+            .unwrap_or_else(|| panic!("({a}, {b}) composite int derivation"));
+            let legacy = derive_ints(&[a, b], 1).unwrap();
+            assert_eq!(derived.as_bytes(), legacy.as_bytes());
+        }
+        // INT 列收到非 Int 变体：不派生（调用方键位门负责拒绝）。
+        assert!(
+            Value::derive_index_key(
+                &[SchemaColumnType::Int],
+                &[Value::String("1".into())],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn canonical_bytes_fixed_vectors_per_type() {
+        assert_eq!(
+            canonical_key_bytes(&Value::String("ab".into())).unwrap(),
+            vec![0x61, 0x62]
+        );
+        assert_eq!(
+            canonical_key_bytes(&Value::Blob(vec![0x00, 0xFF])).unwrap(),
+            vec![0x00, 0xFF]
+        );
+        assert_eq!(
+            canonical_key_bytes(&Value::Date(10)).unwrap(),
+            vec![0, 0, 0, 10]
+        );
+        assert_eq!(
+            canonical_key_bytes(&Value::Timestamp(1)).unwrap(),
+            vec![0, 0, 0, 0, 0, 0, 0, 1]
+        );
+        assert_eq!(canonical_key_bytes(&Value::Bool(true)).unwrap(), vec![1]);
+        assert_eq!(canonical_key_bytes(&Value::Bool(false)).unwrap(), vec![0]);
+        // Float：1.5 的 IEEE-754 位模式 0x3FF8000000000000 大端。
+        assert_eq!(
+            canonical_key_bytes(&Value::Float(1.5)).unwrap(),
+            0x3FF8000000000000u64.to_be_bytes().to_vec()
+        );
+        // Float：-0.0 归一为 +0.0。
+        assert_eq!(
+            canonical_key_bytes(&Value::Float(-0.0)).unwrap(),
+            vec![0u8; 8]
+        );
+        // DECIMAL：canonical_decimal 后系数 i128 大端 + scale 1 字节；
+        // 1.0 与 1.00 同规范字节。
+        let one_point_zero = Value::decimal(10, 1);
+        let one_point_zero_zero = Value::decimal(100, 2);
+        let expected = {
+            let mut bytes = 1i128.to_be_bytes().to_vec();
+            bytes.push(0);
+            bytes
+        };
+        assert_eq!(canonical_key_bytes(&one_point_zero).unwrap(), expected);
+        assert_eq!(
+            canonical_key_bytes(&one_point_zero_zero).unwrap(),
+            expected
+        );
+        // Int：i64 大端（组合键内部使用）。
+        assert_eq!(
+            canonical_key_bytes(&Value::Int(5)).unwrap(),
+            vec![0, 0, 0, 0, 0, 0, 0, 5]
+        );
+        // NULL 不是规范字节的输入（派生入口先裁决 NULL）。
+        assert!(canonical_key_bytes(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn fnv1a128_fixed_vectors() {
+        // 空输入 = 偏移基（0x6c62272e07bb0142_62b821756295c58d）。
+        assert_eq!(fnv1a128(b""), 0x6c62272e07bb0142_62b821756295c58d);
+        assert_eq!(fnv1a128(b"a"), 279349696671665264231447081680185756004);
+        assert_eq!(fnv1a128(b"abc"), 221385952392736673300661266466068201275);
+        assert_eq!(
+            fnv1a128(b"hello"),
+            302907886228425533802623465673358913971
+        );
+    }
+
+    #[test]
+    fn hashed_derivation_layout_is_label_reserved_hash() {
+        use crate::storage::page_format::ColumnType as SchemaColumnType;
+        // 单列 TEXT 'ab'：输入 = tag(2) + u32 长度(2) + b"ab"。
+        let key = Value::derive_index_key(
+            &[SchemaColumnType::String(255)],
+            &[Value::String("ab".into())],
+        )
+        .expect("hashed derivation");
+        let bytes = key.as_bytes();
+        assert_eq!(bytes.len(), MAX_KEY_LEN, "hashed key is full width");
+        assert_eq!(bytes[0], HASHED_KEY_LABEL, "shape label");
+        assert!(
+            bytes[1..16].iter().all(|b| *b == 0),
+            "reserved bytes are zero"
+        );
+        assert_eq!(
+            &bytes[16..],
+            &[0x28, 0xf3, 0xcd, 0xf7, 0xa1, 0x4f, 0xf7, 0x8c, 0x1b, 0xf5, 0x6f, 0xc0, 0x16, 0x53, 0x90, 0x88],
+            "hash of tagged component input"
+        );
+        // 类型标签进哈希输入：同字节不同类型的派生键不同。
+        let blob_key = Value::derive_index_key(
+            &[SchemaColumnType::Blob],
+            &[Value::Blob(b"ab".to_vec())],
+        )
+        .expect("blob hashed derivation");
+        assert_ne!(blob_key.as_bytes(), key.as_bytes());
+        // 组合键按列序拼接带标签分量后整体哈希。
+        let composite = Value::derive_index_key(
+            &[SchemaColumnType::String(8), SchemaColumnType::Int],
+            &[Value::String("a".into()), Value::Int(1)],
+        )
+        .expect("composite hashed derivation");
+        assert_ne!(composite.as_bytes(), key.as_bytes());
+    }
+
+    #[test]
+    fn decimal_scale_spellings_share_derived_key() {
+        use crate::storage::page_format::ColumnType as SchemaColumnType;
+        let column = SchemaColumnType::Decimal { precision: 10, scale: 2 };
+        let a = Value::derive_index_key(&[column.clone()], &[Value::decimal(10, 1)])
+            .expect("1.0");
+        let b = Value::derive_index_key(&[column], &[Value::decimal(100, 2)])
+            .expect("1.00");
+        assert_eq!(a.as_bytes(), b.as_bytes(), "1.0 与 1.00 同规范字节同键");
+    }
+
+    #[test]
+    fn hashed_derivation_is_none_on_null_component() {
+        use crate::storage::page_format::ColumnType as SchemaColumnType;
+        assert!(
+            Value::derive_index_key(
+                &[SchemaColumnType::String(8)],
+                &[Value::Null],
+            )
+            .is_none()
+        );
+        assert!(Value::derive_index_key(
+            &[SchemaColumnType::String(8), SchemaColumnType::Int],
+            &[Value::Null, Value::Int(1)],
+        )
+        .is_none());
+        assert!(Value::derive_index_key(
+            &[SchemaColumnType::String(8), SchemaColumnType::Int],
+            &[Value::String("a".into()), Value::Null],
+        )
+        .is_none());
+        // 列数不配对与空列清单不派生。
+        assert!(Value::derive_index_key(
+            &[SchemaColumnType::Int],
+            &[Value::Int(1), Value::Int(2)],
+        )
+        .is_none());
+        assert!(Value::derive_index_key(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn nan_key_canonical_bytes_are_none() {
+        use crate::storage::page_format::ColumnType as SchemaColumnType;
+        assert!(canonical_key_bytes(&Value::Float(f64::NAN)).is_none());
+        assert!(
+            Value::derive_index_key(
+                &[SchemaColumnType::Float],
+                &[Value::Float(f64::NAN)],
+            )
+            .is_none(),
+            "NaN 键值不派生键（写入路径点名拒绝）"
+        );
+    }
+
+    #[test]
+    fn key_columns_match_distinguishes_collision_values() {
+        // 碰撞假设：两个不同值共享同一派生键——核验原语必须按 Value::equals
+        // 逐列区分，不依赖键字节。
+        assert!(key_columns_match(
+            &[Value::String("a".into())],
+            &[Value::String("a".into())]
+        ));
+        assert!(!key_columns_match(
+            &[Value::String("a".into())],
+            &[Value::String("b".into())]
+        ));
+        // DECIMAL 规范相等（1.0 == 1.00）判同值。
+        assert!(key_columns_match(
+            &[Value::decimal(10, 1)],
+            &[Value::decimal(100, 2)]
+        ));
+        // equals 的跨类型臂（Int ↔ Float）保持。
+        assert!(key_columns_match(&[Value::Int(1)], &[Value::Float(1.0)]));
+        // 不同类型同字节判不等。
+        assert!(!key_columns_match(
+            &[Value::String("a".into())],
+            &[Value::Blob(b"a".to_vec())]
+        ));
+        // 列数不一致不匹配。
+        assert!(!key_columns_match(
+            &[Value::Int(1)],
+            &[Value::Int(1), Value::Int(2)]
+        ));
+        assert!(key_columns_match(&[], &[]));
     }
 
     #[test]

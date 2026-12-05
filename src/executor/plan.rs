@@ -217,6 +217,10 @@ pub struct IndexScanNode {
     pub columns: Vec<String>,
     /// MS10-T01 Iter001: 输出投影（空 = 恒等，产出全 schema 行）
     pub projection: Vec<usize>,
+    /// MS66（D4）：键位等值的探测值——执行器 `search_all` 取全部候选后按
+    /// `Value::equals` 回表核验，只返回键位值与探测值相等的行（哈希派生键
+    /// 下同键可有多行）。`None` = 直呼构造的旧形态（单候选返回，不核验）。
+    pub pk_probe: Option<Value>,
 }
 
 /// 非唯一索引扫描节点（返回所有匹配行）

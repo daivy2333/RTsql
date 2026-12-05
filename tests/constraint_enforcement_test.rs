@@ -721,32 +721,35 @@ async fn update_set_int_unique_column_to_non_int_rejected_keeps_old_value() {
 }
 
 // ===========================================================================
-// change 2026-10-03-practical-core-gaps T2（R4）— 非 INTEGER PRIMARY KEY
-// 计划期拒绝（诚实化面：显式声明被接受但永不强制的一致性缺口收口）
+// MS66（R1/S15）— 非 INTEGER PRIMARY KEY 计划期放开：显式主键声明类型为
+// 可键控类型时建表成功（键派生与唯一性由 MS66 运行期承载，T3 起强制）。
+// 原 change 2026-10-03-practical-core-gaps T2 的计划期拒绝面随之翻转。
 // ===========================================================================
 
-/// 显式非 INTEGER PK：五类型 × 列级/表级计划期点名拒绝、零副作用
-/// （被拒表名随后可查「不存在」）；INTEGER 声明形态与隐式主键语义保持。
+/// 显式非 INTEGER PK：五类型 × 列级/表级建表成功、插入可达；
+/// INTEGER 声明形态与隐式主键语义保持。
 #[tokio::test]
-async fn create_table_non_integer_pk_rejected_side_effect_free() {
+async fn create_table_non_integer_pk_accepted() {
     let dir = TempDir::new().unwrap();
     let db = Database::open(&db_path(&dir)).await.unwrap();
 
-    for (i, ddl) in [
-        "CREATE TABLE s1 (name TEXT PRIMARY KEY, v INT)",
-        "CREATE TABLE s2 (name TEXT, v INT, PRIMARY KEY(name))",
-        "CREATE TABLE s3 (f FLOAT PRIMARY KEY, v INT)",
-        "CREATE TABLE s4 (b BOOLEAN PRIMARY KEY, v INT)",
-        "CREATE TABLE s5 (d DATE PRIMARY KEY, v INT)",
-        "CREATE TABLE s6 (ts TIMESTAMP PRIMARY KEY, v INT)",
-    ]
-    .iter()
-    .enumerate()
-    {
-        expect_error(&db, ddl, "NON-INTEGER PRIMARY KEY").await;
-        // 零副作用：被拒表不存在（Table not found 点名表名）。
-        let probe = format!("SELECT COUNT(*) FROM s{}", i + 1);
-        expect_error(&db, &probe, "not found").await;
+    let inserts = [
+        ("s1", "CREATE TABLE s1 (name TEXT PRIMARY KEY, v INT)", "'a'"),
+        ("s2", "CREATE TABLE s2 (name TEXT, v INT, PRIMARY KEY(name))", "'b'"),
+        ("s3", "CREATE TABLE s3 (f FLOAT PRIMARY KEY, v INT)", "1.5"),
+        ("s4", "CREATE TABLE s4 (b BOOLEAN PRIMARY KEY, v INT)", "TRUE"),
+        ("s5", "CREATE TABLE s5 (d DATE PRIMARY KEY, v INT)", "'2024-01-15'"),
+        (
+            "s6",
+            "CREATE TABLE s6 (ts TIMESTAMP PRIMARY KEY, v INT)",
+            "'2024-01-15 10:00:00'",
+        ),
+    ];
+    for (table, ddl, literal) in inserts {
+        to_response(db.execute_sql(ddl).await);
+        expect_affected(&db, &format!("INSERT INTO {table} VALUES ({literal}, 1)"), 1)
+            .await;
+        expect_count(&db, table, 1).await;
     }
 
     // INTEGER 声明全形态保持可达且强制生效（含表级形态、INT 别名拼写）。
@@ -773,11 +776,11 @@ async fn create_table_non_integer_pk_rejected_side_effect_free() {
         expect_count(&db, t, 1).await;
     }
 
-    // 隐式主键（无 PK 声明）不受检查波及：INT 首列仍强制重复拒绝。
+    // 隐式主键（无 PK 声明）不受影响：INT 首列仍强制重复拒绝。
     to_response(db.execute_sql("CREATE TABLE imp (id INT, v INT)").await);
     expect_affected(&db, "INSERT INTO imp VALUES (1, 10)", 1).await;
     expect_error(&db, "INSERT INTO imp VALUES (1, 11)", "Duplicate key").await;
-    // 非 INT 首列的隐式主键 = 无键行语义（重复合法，逐字节保持）。
+    // 非 INT 首列的隐式主键 = 无键行语义（重复合法，逐字节保持，S17）。
     to_response(
         db.execute_sql("CREATE TABLE imp_txt (name TEXT, v INT)")
             .await,

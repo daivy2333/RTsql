@@ -3,9 +3,12 @@
 use super::datetime::coerce_datetime_write;
 use crate::executor::{CompiledCheck, ExecResult, Executor, Ternary, Value};
 use crate::storage::data::TableManager;
-use crate::storage::page_format::{compute_tuple_size, serialize_tuple, ColumnType};
+use crate::storage::page_format::{
+    compute_tuple_size, deserialize_row, serialize_tuple, ColumnType, Key,
+};
 use crate::storage::{
-    write_tuple_to_data_page, BufferPool, PageId, Result, StorageError, TableMeta,
+    read_tuple_from_data_page, write_tuple_to_data_page, BufferPool, PageId, Result, RowId,
+    StorageError, TableMeta,
 };
 use crate::transaction::{TransactionManager, VersionHeader};
 use crate::wal::{WALBuffer, WalRecord};
@@ -30,7 +33,7 @@ fn key_value_type_name(v: &Value) -> &'static str {
 
 /// MS24 Iteration 000 (D3): 列声明类型的点名名（`ColumnTypeMismatch` 期望
 /// 类型文案用，与 `KeyTypeMismatch` 的 `INT` 大写形态一致）。
-fn column_type_name(ct: &ColumnType) -> &'static str {
+pub(crate) fn column_type_name(ct: &ColumnType) -> &'static str {
     match ct {
         ColumnType::Int => "INT",
         ColumnType::String(_) => "STRING",
@@ -41,6 +44,137 @@ fn column_type_name(ct: &ColumnType) -> &'static str {
         ColumnType::Decimal { .. } => "DECIMAL",
         ColumnType::Blob => "BLOB",
     }
+}
+
+/// MS66（D1/D7）：单列主键派生键——按 PK 列声明类型走统一派生入口。
+/// INT 主键字节与既有编码逐字节一致；非 INT 主键为哈希派生键。
+pub(crate) fn derive_pk_key(table_meta: &TableMeta, pk_value: &Value) -> Option<Key> {
+    let column = &table_meta.columns[table_meta.pk_index].1;
+    Value::derive_index_key(std::slice::from_ref(column), std::slice::from_ref(pk_value))
+}
+
+/// MS66（A1/S17）：主键派生的显式性分支——显式声明主键走统一派生入口
+/// （全部可键控类型）；隐式首列主键通道保持既有语义（仅 Int 值经 `to_key`
+/// 键控并强制唯一，其余一律无键行、重复合法），派生键字节与既有行为逐字节
+/// 一致。
+pub(crate) fn derive_pk_key_legacy(table_meta: &TableMeta, pk_value: &Value) -> Option<Key> {
+    if table_meta.explicit_primary_key {
+        derive_pk_key(table_meta, pk_value)
+    } else {
+        pk_value.to_key()
+    }
+}
+
+/// MS66（D7）：值变体与列声明类型一致矩阵（键位门与一般类型门同判据；
+/// 日期族/DECIMAL/BLOB/FLOAT 升格已由调用方 coerce 前置完成）。
+pub(crate) fn value_matches_column(value: &Value, column: &ColumnType) -> bool {
+    matches!(
+        (value, column),
+        (Value::Null, _)
+            | (Value::Int(_), ColumnType::Int)
+            | (Value::String(_), ColumnType::String(_))
+            | (Value::Float(_), ColumnType::Float)
+            | (Value::Bool(_), ColumnType::Bool)
+            | (Value::Date(_), ColumnType::Date)
+            | (Value::Timestamp(_), ColumnType::Timestamp)
+            | (Value::Decimal(_), ColumnType::Decimal { .. })
+            | (Value::Blob(_), ColumnType::Blob)
+    )
+}
+
+/// MS66（D7/S9/R8）：键位门——NULL 放行为无键行；值变体与列声明类型不符
+/// 以 `KeyTypeMismatch` 点名拒绝（`expected` 为列声明类型名，不再硬编码
+/// `INT`）；类型一致但派生不出键（当前唯一来源是 Float NaN）以
+/// `InvalidKeyValue` 点名拒绝。返回 `Some(key)` 表示该行可派生键。
+pub(crate) fn gate_pk_value(
+    table_meta: &TableMeta,
+    declared: &ColumnType,
+    pk_value: &Value,
+) -> Result<Option<Key>> {
+    if pk_value.is_null() {
+        return Ok(None);
+    }
+    let column_name = table_meta.pk_column.clone();
+    if !value_matches_column(pk_value, declared) {
+        return Err(StorageError::KeyTypeMismatch {
+            column: column_name,
+            expected: column_type_name(declared).to_string(),
+            actual: key_value_type_name(pk_value).to_string(),
+        });
+    }
+    match derive_pk_key(table_meta, pk_value) {
+        Some(key) => Ok(Some(key)),
+        None => Err(StorageError::InvalidKeyValue {
+            column: column_name,
+            reason: "NaN is not a valid key value".to_string(),
+        }),
+    }
+}
+
+/// MS66（D4）：键位值核验——单列主键按 `key_columns_match` 原语比对
+/// （组合唯一约束在 Iteration 002 直接消费多列切片形态）。
+pub(crate) fn pk_value_matches(stored: &Value, probe: &Value) -> bool {
+    super::value::key_columns_match(std::slice::from_ref(stored), std::slice::from_ref(probe))
+}
+
+/// MS66（D4）：读回候选 RowId 的可见行全宽值——墓碑（deleted 标记）与不可
+/// 读槽（`SlotNotFound`，取消/回收窗口的悬空条目）返回 `None`；其余读取
+/// 错误上抛。
+pub(crate) async fn read_visible_row_values(
+    buffer_pool: &BufferPool,
+    row_id: RowId,
+    schema: &[ColumnType],
+    defaults: &[Option<Value>],
+) -> Result<Option<Vec<Value>>> {
+    let deleted = match read_tuple_from_data_page(buffer_pool, row_id, |vh, bytes| {
+        Ok((vh.is_deleted(), bytes.to_vec()))
+    })
+    .await
+    {
+        Ok((deleted, bytes)) => {
+            if deleted {
+                return Ok(None);
+            }
+            bytes
+        }
+        Err(StorageError::SlotNotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    deserialize_row(&deleted, schema, defaults).map(Some)
+}
+
+/// MS66（D4）：主键重复预检——`search_all(派生键)` 取全部候选 RowId，逐个
+/// 读回可见行并按 `Value::equals` 比对键位值；命中即重复。哈希碰撞下不同
+/// 值共享派生键，键命中不判重复，行值比对才是唯一性裁决。
+///
+/// 不可读/墓碑候选保持修复前 `search` 命中语义（判重复）：条目在位而行不可
+/// 读本身是取消/回收窗口或悬空条目态，按值放行会让同一键积累多个条目；
+/// 该语义由 REPLACE 的容忍臂清理契约（MS21 2.6）与取消回收测试锁定。
+pub(crate) async fn pk_duplicate_exists(
+    table_meta: &TableMeta,
+    buffer_pool: &BufferPool,
+    key: &Key,
+    pk_value: &Value,
+) -> Result<bool> {
+    let schema: Vec<ColumnType> = table_meta
+        .columns
+        .iter()
+        .map(|(_, ct)| ct.clone())
+        .collect();
+    for row_id in table_meta.index_manager.search_all(key.as_bytes()).await? {
+        let Some(values) =
+            read_visible_row_values(buffer_pool, row_id, &schema, &table_meta.defaults).await?
+        else {
+            return Ok(true);
+        };
+        let Some(stored) = values.get(table_meta.pk_index) else {
+            continue;
+        };
+        if pk_value_matches(stored, pk_value) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub struct InsertExecutor {
@@ -256,34 +390,38 @@ impl Executor for InsertExecutor {
 
             let pk_value = &coerced[self.pk_index];
 
-            // MS16 Iteration 000 (design D3): Int 键列只接受 Int 或 NULL 键位
-            // 值——越界类型在此拒绝（先于 DuplicateKey 预检，非法类型无需
-            // 访问索引），否则按值打 tag 落库为无键行、键位等值点查静默漏行
-            // （I046 同族）。非 Int 键列不新增拒绝；NULL 保持无键行语义。
-            if matches!(self.schema[self.pk_index], ColumnType::Int)
-                && !matches!(pk_value, Value::Int(_) | Value::Null)
-            {
-                return Err(StorageError::KeyTypeMismatch {
-                    column: self.table_meta.pk_column.clone(),
-                    expected: "INT".to_string(),
-                    actual: key_value_type_name(pk_value).to_string(),
-                });
-            }
+            // MS66（D1/D7/S9/R8）：显式主键键位门——NULL 放行；值变体与列
+            // 声明类型不符以 KeyTypeMismatch 点名（expected = 声明类型名）；
+            // Float NaN 以 InvalidKeyValue 点名。INT 主键的既有错误面逐字节
+            // 保持（expected 仍为 `INT`）。先于 DuplicateKey 预检，非法类型
+            // 无需访问索引。
+            //
+            // A1/S17：隐式首列主键通道保持既有语义——Int 首列只接受 Int/NULL
+            // （既有门逐字节），非 INT 首列一律无键行（重复合法，无 NaN 门）。
+            let pk_key = if self.table_meta.explicit_primary_key {
+                gate_pk_value(&self.table_meta, &self.schema[self.pk_index], pk_value)?
+            } else {
+                if matches!(self.schema[self.pk_index], ColumnType::Int)
+                    && !matches!(pk_value, Value::Int(_) | Value::Null)
+                {
+                    return Err(StorageError::KeyTypeMismatch {
+                        column: self.table_meta.pk_column.clone(),
+                        expected: "INT".to_string(),
+                        actual: key_value_type_name(pk_value).to_string(),
+                    });
+                }
+                pk_value.to_key()
+            };
 
             // MS10-T05 001-rework (T8-R1): rows whose key-position value has
-            // no B-Tree key (NULL / non-Int) are stored but not indexed —
-            // no duplicate check and no index entry (documented semantics,
-            // SQLite NULL-PK precedent). Keyed rows keep the exact path below.
-            let key = pk_value.to_key();
-
-            if let Some(key) = key.as_ref() {
-                if self
-                    .table_meta
-                    .index_manager
-                    .search(key.as_bytes())
-                    .await?
-                    .is_some()
-                {
+            // no B-Tree key (NULL) are stored but not indexed — no duplicate
+            // check and no index entry (documented semantics, SQLite NULL-PK
+            // precedent). Keyed rows keep the exact path below.
+            //
+            // MS66（D4）：重复预检改为派生键 search_all + 逐候选回表核验——
+            // 哈希碰撞下键命中不再直接判重复，行值比对才是唯一性裁决。
+            if let Some(key) = pk_key.as_ref() {
+                if pk_duplicate_exists(&self.table_meta, &self.buffer_pool, key, pk_value).await? {
                     return Err(StorageError::DuplicateKey);
                 }
             }
@@ -392,7 +530,7 @@ impl Executor for InsertExecutor {
                 .await;
 
             // T8-R1: keyless rows skip the index insert (stored, not indexed)
-            if let Some(key) = key.as_ref() {
+            if let Some(key) = pk_key.as_ref() {
                 self.table_meta
                     .index_manager
                     .insert(key.as_bytes(), row_id)

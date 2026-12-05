@@ -182,55 +182,26 @@ impl UpdateExecutor {
             resolved.push((col_idx, raw));
         }
 
-        // Step 4 (T9): per-assignment 门序（语句序）——NOT NULL → 键列类型门
-        // （含 rekey 碰撞预检）→ 日期族 coerce。既有单列门序与错误面文本
-        // 逐字节承载；任何写入前（预检类失败零副作用）。
+        // Step 4 (T9): per-assignment 门序（语句序）——NOT NULL → coerce
+        // （日期族/DECIMAL/BLOB/FLOAT 键位升格，键位门按对齐后值裁决）→
+        // 键列类型门（含 rekey 碰撞预检）。既有单列门序与错误面文本承载；
+        // INT 主键的 coerce 为恒等、门序可观察行为不变（MS66 注：键位门从
+        // coerce 前移到 coerce 后，是统一派生按声明类型裁决值变体的前提）；
+        // 任何写入前（预检类失败零副作用）。
         for (col_idx, raw) in resolved.iter_mut() {
             let column_name = self.table_meta.columns[*col_idx].0.clone();
 
-            // MS23-T02: SET 目标列为 NOT NULL 时拒绝置 NULL——先于键列门
-            // （既有顺序）；表达式臂对求值结果强制。
+            // MS23-T02: SET 目标列为 NOT NULL 时拒绝置 NULL——先于 coerce 与
+            // 键列门；表达式臂对求值结果强制。
             if matches!(*raw, Value::Null) && self.table_meta.not_null[*col_idx] {
                 return Err(StorageError::NullConstraintViolation {
                     column: column_name,
                 });
             }
 
-            // MS16 Iteration 000 (design D3): SET 目标列为键列时，新值类型必须
-            // 与键列声明类型同族——Int 键列只接受 Int/NULL。NULL 放行走既有
-            // I037 删旧键分支。
-            if column_name == self.table_meta.pk_column {
-                let pk_declared_int =
-                    matches!(self.table_meta.columns[*col_idx].1, ColumnType::Int);
-                if pk_declared_int && !matches!(*raw, Value::Int(_) | Value::Null) {
-                    return Err(StorageError::KeyTypeMismatch {
-                        column: self.table_meta.pk_column.clone(),
-                        expected: "INT".to_string(),
-                        actual: key_value_type_name(raw).to_string(),
-                    });
-                }
-
-                // MS16 Iteration 001 (design D4): rekey 碰撞预检——新值可键控且
-                // 新键与旧键字节不同时，任何写入之前以新键查索引，命中即拒绝
-                // （与 INSERT 先查后写同一模式，拒绝零副作用）。同键字节相等
-                // 走既有 update 路径，不做预检。
-                if let Some(new_key) = raw.to_key() {
-                    if new_key.as_bytes() != key
-                        && self
-                            .table_meta
-                            .index_manager
-                            .search(new_key.as_bytes())
-                            .await?
-                            .is_some()
-                    {
-                        return Err(StorageError::DuplicateKey);
-                    }
-                }
-            }
-
             // MS13 T4（决策 2）：SET 目标列为日期族时强制解析/拒绝（同族值/
-            // Null 原样、String 强制解析、其余 InvalidDateTime）。既有顺序：
-            // 键列门之后、唯一碰撞预检之前。
+            // Null 原样、String 强制解析、其余 InvalidDateTime）。MS66：先于
+            // 键位门——键位门按 coerce 对齐后的值裁决。
             *raw = crate::executor::datetime::coerce_datetime_write(
                 raw,
                 &self.table_meta.columns[*col_idx].1,
@@ -240,6 +211,54 @@ impl UpdateExecutor {
                 &self.table_meta.columns[*col_idx].1,
                 &self.table_meta.columns[*col_idx].0,
             )?;
+            // MS24 Iteration 000 (1.3/D3)：FLOAT 列整数值无损升格（键位门
+            // 按升格后值裁决；下方 assigned_cols 一般类型门的升格对已升格值
+            // 恒等）。
+            if matches!(self.table_meta.columns[*col_idx].1, ColumnType::Float) {
+                if let Value::Int(n) = *raw {
+                    *raw = Value::Float(n as f64);
+                }
+            }
+
+            // MS66（D7/S9/R8）：SET 目标列为键列时按声明类型裁决——NULL 放行
+            // （走既有 I037 删旧键分支）；值变体不符 KeyTypeMismatch（expected
+            // = 声明类型名，INT 主键文案逐字节保持）；NaN 以 InvalidKeyValue
+            // 点名。派生成功且新键与定位键字节不同时，任何写入之前 search_all
+            // + 回表核验（MS16 Iteration 001 D4 的碰撞核验升级，拒绝零副作用）；
+            // 同键字节相等走既有 update 路径，不做预检。
+            //
+            // A1/S17：隐式首列主键通道保持既有语义——Int 首列既有门逐字节，
+            // 非 INT 首列无键行（重复合法），派生一律 `to_key`。
+            if column_name == self.table_meta.pk_column {
+                let declared = self.table_meta.columns[*col_idx].1.clone();
+                let new_key = if self.table_meta.explicit_primary_key {
+                    super::insert::gate_pk_value(&self.table_meta, &declared, raw)?
+                } else {
+                    if matches!(declared, ColumnType::Int)
+                        && !matches!(*raw, Value::Int(_) | Value::Null)
+                    {
+                        return Err(StorageError::KeyTypeMismatch {
+                            column: self.table_meta.pk_column.clone(),
+                            expected: "INT".to_string(),
+                            actual: key_value_type_name(raw).to_string(),
+                        });
+                    }
+                    raw.to_key()
+                };
+                if let Some(new_key) = new_key {
+                    if new_key.as_bytes() != key
+                        && super::insert::pk_duplicate_exists(
+                            &self.table_meta,
+                            &self.buffer_pool,
+                            &new_key,
+                            raw,
+                        )
+                        .await?
+                    {
+                        return Err(StorageError::DuplicateKey);
+                    }
+                }
+            }
         }
 
         // MS23 Iteration 001 (2.6/D7): 唯一列旧值快照——改值前捕获，供碰撞
@@ -400,7 +419,12 @@ impl UpdateExecutor {
                 .update(key, new_row_id)
                 .await?;
         } else {
-            let new_key = values[pk_col_idx.unwrap()].to_key();
+            // MS66（D1）：新键按统一派生入口派生（INT 主键字节不变，非 INT
+            // 主键为哈希派生键；隐式首列主键通道保持 `to_key` 语义，A1/S17）。
+            let new_key = super::insert::derive_pk_key_legacy(
+                &self.table_meta,
+                &values[pk_col_idx.unwrap()],
+            );
             match new_key {
                 None => self.table_meta.index_manager.delete(key).await?,
                 Some(k) if k.as_bytes() == key => {

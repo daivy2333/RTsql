@@ -2385,7 +2385,9 @@ impl PlanBuilder {
                     table_name: table_name.clone(),
                     projection: proj_or_empty.clone(),
                 })
-            } else if let Some(key) = self.extract_pk_from_where_gated(&table_name, where_expr)? {
+            } else if let Some((key, pk_probe)) =
+                self.extract_pk_probe_from_where_gated(&table_name, where_expr)?
+            {
                 // Try to extract primary key from WHERE clause for index scan
                 // Simple PK equality check - use index scan
                 // Note: This is a simplification. A more sophisticated optimizer would
@@ -2409,6 +2411,7 @@ impl PlanBuilder {
                             base_schema.clone().unwrap_or_default()
                         },
                         projection: proj_or_empty.clone(),
+                        pk_probe: Some(pk_probe),
                     })
                 } else {
                     // Complex WHERE with PK - use Filter over Scan
@@ -3781,11 +3784,10 @@ impl PlanBuilder {
     }
 
     /// MS15-T01 (I036): Check whether any PK-equality leg compares the key
-    /// column against a non-keyable literal (String/Float/Bool/NULL —
-    /// `Value::to_key()` is `None`). Those legs make index routing unsound:
-    /// keyless rows never enter the index, so `Filter(Scan)` traversal
-    /// silently drops them and the predicate must be evaluated on the data
-    /// page instead.
+    /// column against a non-keyable literal. MS66（D6）：可键控性按统一派生
+    /// 入口判定——不可派生（NULL 字面量、类型未注册回退形态）的腿使索引
+    /// 路由不可靠（无键行不入索引，`Filter(Scan)` 遍历会静默丢行），谓词须
+    /// 在数据页求值；显式主键的全部可键控类型非 NULL 字面量都可派生。
     ///
     /// Traversal mirrors `has_pk_equality` (Eq legs + AND recursion; OR is
     /// conservative `false`). A leg whose non-key side is not an
@@ -3825,7 +3827,27 @@ impl PlanBuilder {
                     if is_placeholder_value(v) {
                         return Ok(false);
                     }
-                    return Ok(value_from_sqlparser(v)?.to_key().is_none());
+                    let value = value_from_sqlparser(v)?;
+                    // MS66（D6）：字面量可键控性按注册的键列声明类型经统一
+                    // 派生入口判定——显式主键全部可键控类型的非 NULL 字面量
+                    // 都可派生（哈希形态）；隐式通道与类型未注册回退 `to_key`
+                    // 既有判定。
+                    return Ok(match self.primary_key_types.get(table_name) {
+                        Some(ct)
+                            if self.explicit_primary_keys.contains(table_name)
+                                || matches!(
+                                    ct,
+                                    crate::storage::page_format::ColumnType::Int
+                                ) =>
+                        {
+                            Value::derive_index_key(
+                                std::slice::from_ref(ct),
+                                std::slice::from_ref(&value),
+                            )
+                            .is_none()
+                        }
+                        _ => value.to_key().is_none(),
+                    });
                 }
                 Ok(false)
             }
@@ -3881,14 +3903,18 @@ impl PlanBuilder {
         }
     }
 
-    /// MS16 Iteration 000 (I046): 键列声明类型是否已知且非 Int
-    /// （Float/String/Bool）。此时全部存储行必为无键行（`Value::to_key()`
-    /// 仅 Int 有值），键位等值任何形态都不可路由索引遍历——统一分流到
-    /// 数据页臂（design D1）。类型未注册（派生表别名）视同未知，不分流、
+    /// MS16 Iteration 000 (I046): 键列声明类型是否已知且**不可派生键**。
+    /// MS66（D6）：前提由「键列非 Int」改为「键列不可派生键」——显式声明
+    /// 主键的全部可键控类型（含非 INT）都可派生键（非 INT 为哈希派生键），
+    /// 不再分流数据页；隐式首列主键通道保持既有语义（非 Int 首列全部无键
+    /// 行，S17），仍分流数据页。类型未注册（派生表别名）视同未知，不分流、
     /// 回退既有路由。
     fn pk_type_known_non_int(&self, table_name: &str) -> bool {
         match self.primary_key_types.get(table_name) {
-            Some(ct) => !matches!(ct, crate::storage::page_format::ColumnType::Int),
+            Some(ct) => {
+                !matches!(ct, crate::storage::page_format::ColumnType::Int)
+                    && !self.explicit_primary_keys.contains(table_name)
+            }
             None => false,
         }
     }
@@ -3896,15 +3922,15 @@ impl PlanBuilder {
     /// MS16 Iteration 000 (I046): `extract_pk_from_where` 判定门（design D1
     /// 门 1）——键列已知非 Int 时跳过索引键提取（视同 None），键位等值
     /// 流入下方非 PK 臂；类型未知或 Int 时保持原提取行为。
-    fn extract_pk_from_where_gated(
+    fn extract_pk_probe_from_where_gated(
         &self,
         table_name: &str,
         expr: &Expr,
-    ) -> Result<Option<crate::storage::page_format::Key>, PlanError> {
+    ) -> Result<Option<(crate::storage::page_format::Key, Value)>, PlanError> {
         if self.pk_type_known_non_int(table_name) {
             return Ok(None);
         }
-        self.extract_pk_from_where(table_name, expr)
+        self.extract_pk_probe_from_where(table_name, expr)
     }
 
     /// 二级索引等值或范围路由。不能被同一个索引前缀完全解释时返回 `None`，
@@ -3949,6 +3975,11 @@ impl PlanBuilder {
     /// Extract primary key from WHERE clause
     ///
     /// Only supports: pk_column = value
+    ///
+    /// MS66（D6）：定位键按注册的键列声明类型经统一派生入口派生——显式
+    /// 非 INT 主键为哈希派生键；INT 主键字节与 `to_key` 逐字节一致；隐式
+    /// 首列主键通道与类型未注册（派生表别名等）形态回退 `to_key` 既有行为
+    /// （可键控性由 `pk_type_known_non_int` 门先行分流）。
     pub(crate) fn extract_pk_from_where(
         &self,
         table_name: &str,
@@ -3958,6 +3989,17 @@ impl PlanBuilder {
         let pk_column = match self.primary_keys.get(table_name) {
             Some(pk) => pk.clone(),
             None => return Ok(None),
+        };
+
+        // 键列声明类型已注册且（显式主键或 INT 列）时按统一派生入口派生。
+        let derivable_type = match self.primary_key_types.get(table_name) {
+            Some(ct)
+                if self.explicit_primary_keys.contains(table_name)
+                    || matches!(ct, crate::storage::page_format::ColumnType::Int) =>
+            {
+                Some(ct.clone())
+            }
+            _ => None,
         };
 
         // Check for binary operation: column = value or value = column
@@ -3977,7 +4019,13 @@ impl PlanBuilder {
                             return Ok(None);
                         }
                         let value = value_from_sqlparser(v)?;
-                        return Ok(value.to_key());
+                        return Ok(match &derivable_type {
+                            Some(ct) => Value::derive_index_key(
+                                std::slice::from_ref(ct),
+                                std::slice::from_ref(&value),
+                            ),
+                            None => value.to_key(),
+                        });
                     }
                 }
             }
@@ -3990,13 +4038,71 @@ impl PlanBuilder {
                             return Ok(None);
                         }
                         let value = value_from_sqlparser(v)?;
-                        return Ok(value.to_key());
+                        return Ok(match &derivable_type {
+                            Some(ct) => Value::derive_index_key(
+                                std::slice::from_ref(ct),
+                                std::slice::from_ref(&value),
+                            ),
+                            None => value.to_key(),
+                        });
                     }
                 }
             }
         }
 
         // Unsupported WHERE clause
+        Ok(None)
+    }
+
+    /// MS66（D4/T4）：`extract_pk_from_where` 的定位键加探测值形态——
+    /// SELECT 计划臂构造 `IndexScanNode.pk_probe`，执行器据此回表核验。
+    /// 门与派生与 [`Self::extract_pk_from_where`] 完全一致。
+    fn extract_pk_probe_from_where(
+        &self,
+        table_name: &str,
+        expr: &Expr,
+    ) -> Result<Option<(crate::storage::page_format::Key, Value)>, PlanError> {
+        let pk_column = match self.primary_keys.get(table_name) {
+            Some(pk) => pk.clone(),
+            None => return Ok(None),
+        };
+        let derivable_type = match self.primary_key_types.get(table_name) {
+            Some(ct)
+                if self.explicit_primary_keys.contains(table_name)
+                    || matches!(ct, crate::storage::page_format::ColumnType::Int) =>
+            {
+                Some(ct.clone())
+            }
+            _ => None,
+        };
+        if let Expr::BinaryOp {
+            left,
+            op: sqlparser::ast::BinaryOperator::Eq,
+            right,
+        } = expr
+        {
+            for (ident_expr, literal_expr) in [(left, right), (right, left)] {
+                if let Expr::Identifier(ident) = ident_expr.as_ref() {
+                    if ident.value.to_lowercase() != pk_column {
+                        continue;
+                    }
+                    if let Expr::Value(v) = literal_expr.as_ref() {
+                        if is_placeholder_value(v) {
+                            return Ok(None);
+                        }
+                        let value = value_from_sqlparser(v)?;
+                        let key = match &derivable_type {
+                            Some(ct) => Value::derive_index_key(
+                                std::slice::from_ref(ct),
+                                std::slice::from_ref(&value),
+                            ),
+                            None => value.to_key(),
+                        };
+                        return Ok(key.map(|key| (key, value)));
+                    }
+                }
+            }
+        }
         Ok(None)
     }
 

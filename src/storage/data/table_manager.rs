@@ -1892,7 +1892,17 @@ impl TableManager {
                 &old_schema,
                 &old.defaults,
             )?;
-            let old_pk_key = old_values[old.pk_index].to_key();
+            // MS66（T3）：显式主键按统一派生入口派生（非 INT 主键为哈希派生
+            // 键，修复前 `to_key` 对非 Int 值为 None，窄化重写丢失条目维护）；
+            // 隐式首列主键通道保持 `to_key` 语义（A1/S17）。
+            let old_pk_key = if old.explicit_primary_key {
+                crate::executor::Value::derive_index_key(
+                    std::slice::from_ref(&old.columns[old.pk_index].1),
+                    std::slice::from_ref(&old_values[old.pk_index]),
+                )
+            } else {
+                old_values[old.pk_index].to_key()
+            };
             let old_unique_keys: Vec<(Arc<IndexManager>, Vec<u8>)> = old
                 .unique_indexes
                 .iter()
@@ -1960,7 +1970,9 @@ impl TableManager {
 
             // 索引条目清理在链指针之后——放弃窗口落在链指针之前时，条目仍在位。
             if let Some(key) = &old_pk_key {
-                old.index_manager.delete(key.as_bytes()).await?;
+                // MS66（D7）：delete_exact 只删本行条目（哈希派生键下同键可有
+                // 多行，歧义 delete 原语禁用，镜像 DeleteExecutor 升级）。
+                old.index_manager.delete_exact(key.as_bytes(), *rid).await?;
             }
             for (uindex, key) in &old_unique_keys {
                 uindex.delete(key).await?;
@@ -1998,7 +2010,16 @@ impl TableManager {
             self.buffer_pool
                 .clear_all_visible(PageId(new_rid.page_id as u64));
 
-            let new_pk_key = new_values[new_meta.pk_index].to_key();
+            // MS66（T3）：新条目按显式性分支派生（显式主键统一派生入口；
+            // 隐式首列主键 `to_key`，A1/S17）。
+            let new_pk_key = if new_meta.explicit_primary_key {
+                crate::executor::Value::derive_index_key(
+                    std::slice::from_ref(&new_meta.columns[new_meta.pk_index].1),
+                    std::slice::from_ref(&new_values[new_meta.pk_index]),
+                )
+            } else {
+                new_values[new_meta.pk_index].to_key()
+            };
             if let Some(key) = &new_pk_key {
                 new_meta
                     .index_manager
