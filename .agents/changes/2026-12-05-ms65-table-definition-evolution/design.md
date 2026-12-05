@@ -15,7 +15,7 @@
 
 ### D1 ALTER 计划臂扩展形态
 
-`AlterTableOp`（`src/executor/plan.rs:648`）新增三变体：`AddCheck { name, expr, compiled }`、`DropConstraint { name }`、`RenameTable { new_name }`。拒绝矩阵保持单操作白名单纪律——多操作 / `IF EXISTS` / `ONLY` / `CASCADE` 修饰逐一点名拒绝（既有 `:1710-1724` 同型），`AddConstraint` 携带非 CHECK 的 `TableConstraint`（Unique / ForeignKey / PrimaryKey / Index / FulltextOrSpatial）点名拒绝（能力名，A12）。
+`AlterTableOp`（`src/executor/plan.rs:648`）新增三变体：`AddCheck { checks, compiled_checks }`（双清单——文本清单随目录约束节持久、编译产物供执行器对存量行求值；2026-12-05 Iter000 Review 同步为已实现形态，单条同源同序）、`DropConstraint { name }`、`RenameTable { new_name }`。拒绝矩阵保持单操作白名单纪律——多操作 / `IF EXISTS` / `ONLY` / `CASCADE` 修饰逐一点名拒绝（既有 `:1710-1724` 同型），`AddConstraint` 携带非 CHECK 的 `TableConstraint`（Unique / ForeignKey / PrimaryKey / Index / FulltextOrSpatial）点名拒绝（能力名，A12）。
 
 - 备选：为 RENAME 另立 `PhysicalPlan` 直包变体。否——RENAME 与 CHECK 增删同属 ALTER 语句族，共享直包臂的 in-tx 拒绝（0A000 先于副作用）与 `bump_schema_version` 时序，拆开会复制这两条纪律；新增 `AlterTableOp` 变体是纯扩展。
 - 理由：MS23 首版的单操作白名单注释即预留扩展位（「first version supports」）；三变体全部落在同一计划臂函数内编译期校验（表存在性经 builder 注册通道既有防御臂）。

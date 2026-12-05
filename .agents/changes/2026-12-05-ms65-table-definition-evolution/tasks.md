@@ -12,7 +12,7 @@
 | T3 | 约束增删持久化与渲染面：关闭重开保持、`schema`/`dump` 渲染、`restore` 重建生效、经 ADD CONSTRAINT 加入的约束与建表期约束写口行为无差别 | R3、R4 | S7 |
 | T4 | FK 声明计划面与目录承载：CREATE TABLE 列级/表级 FK 接受、声明期校验矩阵（父表/引用列/类型/越界形态）、目录尾段 + `TableMeta.foreign_keys`、持久化通道 | R5、R15 | S8 |
 | T5 | 子表写口引用检查：INSERT / UPSERT / UPDATE / INSERT … SELECT / CALL `write_row` 五写口 FK 门（父索引派生 + `search_all` + 回表核验）、NULL 豁免、23503 点名零副作用 | R6、R15 | S9、S10 |
-| T6 | 父行 DELETE/UPDATE 引用检查与处置：RESTRICT / NO ACTION 拒绝、CASCADE 波次级联（含多级与自引用）、SET NULL（NOT NULL 回滚）、语句快照可见性、受影响键值集合一趟扫描 | R7、R15 | S11–S15 |
+| T6 | 父行 DELETE/UPDATE 引用检查与处置（含 REPLACE 冲突删除与 DO UPDATE 改被引用键入口——2026-12-05 Iteration 展开期闭合的组合路径缺口）：RESTRICT / NO ACTION 拒绝、CASCADE 波次级联（含多级与自引用）、SET NULL（NOT NULL 回滚）、语句快照可见性、受影响键值集合一趟扫描、四父突变入口同一两段机制 | R7、R15 | S11–S15 |
 | T7 | FK 持久化与边界面：关闭重开、崩溃恢复一致、`schema`/`dump` 渲染 FOREIGN KEY、`restore` 重建生效、父表 DROP/TRUNCATE 依赖拒绝（2BP01）、FK 键列 DROP COLUMN 拒绝、删子表无残留 | R8、R15 | S16、S17 |
 | T8 | `ALTER TABLE … RENAME TO` 计划臂与执行器：目标冲突拒绝（TOCTOU 复检）、零数据搬移、目录六步改写序（D10）、`tables` 键迁移、同名 no-op、失败补偿 | R9 | S18、S19 |
 | T9 | RENAME 引用同步：视图定义（catalog 行 + 内存注册表）AST 改写、CHECK 限定引用改写、子表 FK 父名改写、渲染新名 | R10 | S20–S22、S24 |
@@ -90,7 +90,7 @@
 | R1 ADD CONSTRAINT CHECK | T1 | `alter_add_check_validates_existing_rows_and_enforces_writes`（Iteration 000；RED = 现拒绝臂下语句失败） |
 | R2 DROP CONSTRAINT | T2 | `alter_drop_constraint_removes_and_names_missing`（Iteration 000） |
 | R3 ADD CONSTRAINT 与建表期无差别 | T1、T3 | `added_check_matches_table_level_check_across_writes_dump_restore`（Iteration 000） |
-| R4 约束增删持久 | T1、T2、T3 | `check_constraints_persist_across_reopen_and_crash`（Iteration 000） |
+| R4 约束增删持久 | T1、T2、T3 | `added_check_matches_table_level_check_across_writes_dump_restore`（Iteration 000；2026-12-05 Review 同步——持久半面（重开/渲染/restore/移除后消失）由 T3 用例承载，原行名 `check_constraints_persist_across_reopen_and_crash` 未建成实际用例） |
 | R5 FK 声明 | T4 | `create_table_foreign_key_declaration_matrix`（Iteration 001） |
 | R6 子表写口引用检查 | T5 | `fk_child_write_missing_parent_rejected_23503_side_effect_free`（Iteration 001） |
 | R7 父行 DELETE/UPDATE 处置 | T6 | `fk_parent_delete_and_update_action_matrix`（Iteration 001） |

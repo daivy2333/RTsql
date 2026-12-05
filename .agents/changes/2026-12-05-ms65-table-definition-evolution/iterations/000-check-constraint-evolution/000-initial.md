@@ -189,18 +189,48 @@ None（实施中无 change 范围外的实质缺陷发现；无新的已验证�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-**Acceptance Gaps**
+独立阅读增量 `efd4d30..254a4e6`（纯追加 401 行 + 测试 566 行 + Cycle 文档；唯一删除行为本文件 Act Response 的占位行）与上下文代码，Act Response 声明与代码逐项一致。偏差分类（全部非阻塞）：
+
+1. plan_format.rs 渲染臂未入 Investigation Facts/Targets——**Plan 遗漏**（未预见新枚举变体的穷尽 match 编译要求）。非实质：EXPLAIN 渲染形态属非实质实现选择，Act 在执行依据范围内处理，行为无影响。
+2. T3 First test 的 RED 观察点按「T1/T2 前运行」定义——**Plan 遗漏**（未考虑 task 顺序使该形态不可复现）。等价 RED 已由 T1/T2 先行测试在同一 ALTER 计划期拒绝断言上真实观察到（TDD 铁律对每次产品变更均有先行 RED 满足；T3 零产品改动，其用例断言首跑失败由用例自身缺陷承担，见 5）。
+3. RTM R4 行 First test 名 `check_constraints_persist_across_reopen_and_crash` 与实际用例不符——**Plan 错误**（RTM 单元命名了未建成的用例名；R4 持久半面实际由 T3 用例完整承载）。已由 Plan 同步 RTM 单元为实际用例名（tasks.md，本 Review 提交内）。
+4. design D1 草图 `AddCheck { name, expr, compiled }` 标量形态与实现双清单不符——**Plan 错误**（草图措辞；Plan Context Implementation Guidance 的双清单形态为权威执行依据且已正确执行）。已由 Plan 同步 D1 措辞为已实现形态（design.md，本 Review 提交内）。
+5. 两处测试自身缺陷修复（restore 后立即取二次 dump；CLI 用例补 `rtsql new` 前置）——**诚实自纠核实通过**：读 T3 用例确认二次 dump 在 restore 后、任何写入前取得（幂等断言语义保持完整——restore 重建的库 dump 必须与源 dump 逐字节一致）；两条 CLI 用例均有 `rtsql new` 前置且断言 exit 0。两处均为用例缺陷而非产品缺陷的判断与代码现场吻合。
+
+非阻塞 Minor finding（不创建修复，记录留档）：
+
+- M1：兜底拒绝文案 `first version supports ADD COLUMN / DROP COLUMN only` 对 RENAME 等其余操作事实过时。裁定：留待 Iteration 002——T8 把 RENAME 落在该臂，文案自然修订；本 Cycle Preserve 纪律（既有臂逐字节不变）正确地未动它。
+- M2：`alter_operation_name` 的 `AddConstraint`/`DropConstraint` 两臂因新匹配臂接管而语义不可达。裁定：同 M1 留待 Iteration 002 同区修订；非本次改动产生的孤儿（函数仍被兜底臂消费，仅两臂失去调用路径），不触发 Surgical Changes 清理义务。
+- M3（Review 独立观察）：T1 用例断言 23514 与约束名点名，未断言违反值文本——违反值渲染由 MS63 `evaluate_check_gate` 既有通道承载（本 Cycle 零改动），且 `constraint_enforcement_test` 回归批（28 passed）持续覆盖该渲染面。不构成 Acceptance 缺口。
+
+重点核对结论（全部通过）：
+
+- **存量行校验先于任何写**：AddCheck 臂内联 `DataScanExecutor`（语句快照，经 `transaction_manager` 注入）+ `evaluate_check_gate` 逐行求值完成后才 spawn 目录写任务；签名与调用序核对一致（`insert.rs:356` 四参形态，AddCheck 无新列不补位——与 AddColumn 先例唯一实质差异即此处，正确）；窄化在途由 `ensure_readable` 拒绝（先例行为，Plan Risks 预告）。
+- **catalog-first 失败补偿与窄化等待**：`alter_add_check`/`alter_drop_check` 与 `alter_add_column` 骨架逐段同型——锁外窄化等待 → `tables` 写锁 → `add_column_must_wait` 重查循环 → `update_table_checks` 失败补偿恢复旧清单（保留原始错误）→ `outcome.is_closed()` 回退不换入 → 全字段保持仅换 `checks`（narrowing 令牌与自增计数器共享同一状态单元同型）。纯约束节变更无列行/列数提交点，单目录写无排序窗口——与先例的提交点纪律不冲突（先例提交点为列布局专用）。
+- **错误面**：具名重名文案与建表期 `:1553-1557` 逐字同型；未具名 `allocate_check_name` 与建表期共用；未知名拒绝文案为 Plan 预留的 Act 裁量（建表期无对应形态，无「同文案」基准）；`taken_names` 种子取 builder 通道 `table_checks`（含建表期列级 CHECK 全量，`register_table_schema` 注入单源）。
+- **DROP 后重加同名**：T2 用例断言成立（重加立即生效）。
+- **语句级并发纪律**：写闸门（MS62）按写形状语句持至语句完成，ALTER 校验段与目录写段同一持锁窗口，存量校验与窄化的交错窗口由既有闸门 + `add_column_must_wait` 重查闭合，无新增竞态。
+- **直包臂继承**：`bump_schema_version`（`pipeline.rs:563-570` 成功失败都清）与 in-tx 0A000（`pipeline.rs:1667-1671`）对新两臂结构性生效，未新增失效点。
+- **验证结论沿用**：Act 报告的 RED→GREEN、三批回归集、lib 612、缩进自纠后定向重跑（`alter_table.rs` 终态零删除行、既有臂逐字节一致——覆盖未变化）全部沿用，未重跑（工作区自 Act 运行后无变化，git 只读核对确认）。
 
 **Evidence**
 
+- `git diff efd4d30..254a4e6`：`plan.rs` +11、`plan_format.rs` +14、`ddl_dml.rs` +109、`alter_table.rs` +75、`table_manager.rs` +192、测试 +566；代码合计 401 行纯追加（与 Act 自述一致）。
+- 关键现场：`alter_table.rs:146-218`（两新臂，校验先于 spawn）；`table_manager.rs:1801-1995`（两新方法，补偿与 is_closed 回退段）；`ddl_dml.rs:2010-2119`（两计划臂）；`ddl_dml.rs::allocate_check_name:37-52` 与建表期提取臂 `:1540-1570` 同型对照；`insert.rs:356`（gate 签名）；`pipeline.rs:563-570/1667-1671`（直包臂继承）；`database.rs:350-370`（写闸门）。
+- Act Response「验证」节全部结论沿用（来源注明，覆盖未失效）。
+
 **Follow-up Decision**
 
-**Iteration Plan Update**
+接受：S1–S7 全部 Acceptance 条件有真实运行证据且与代码一致；五项偏差与三条 Minor 均非阻塞；无产品缺陷。Iteration 000 完成。
 
 **Next Cycle**
 
+None。
+
 **Next Iteration**
+
+`iterations/001-foreign-keys/000-initial.md`（已展开，Gate 2 通过后 ready）。
