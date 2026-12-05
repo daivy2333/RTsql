@@ -100,4 +100,38 @@ Step 5 审查通过：无 TBD（修复 = 单臂原语替换，机制、备选与
 
 ## Act Response
 
-- Status: pending
+- Status: reported
+
+**实际改动**（worktree `/home/daivy/projects/RTsql-changes/2026-12-04-ms66-non-int-key-encoding`，分支 `changes/2026-12-04-ms66-non-int-key-encoding`；2 文件 +45/-1；D12 机制本体与既有测试零改动）
+
+- `src/executor/update.rs`（`update_row_at` 键位 NULL 分支 exact 臂，:546-553）：`delete_exact(key, old_row_id)` → `delete_exact_rebalancing(key, old_row_id)`，+2 行相邻注释点名（句式对齐 delete.rs:291 / table_manager.rs:2164 先例「MS66 rework（D12）：PK 通道走重平衡变体」，附 T14-R3 第五调用点补齐说明）；非 exact 臂 `delete(key)`、门序/错误面/affected rows/唯一二级维护区与其余代码逐字节不变。
+- `tests/index_page_ownership_test.rs`：IPO R1/R2 节内（:296 之后）纯新增 +42 行用例 `update_pk_null_exact_arm_releases_the_merged_page`——复用文件级夹具（`Database::open` 真实文件库、`seed_table` 200 行 = 4×50 叶、`markers_before == 0` 预置断言、单事务 `execute_in_tx` 150 × `UPDATE t SET id = NULL WHERE id = {id}`、commit、`release_completion_limit()` 前后断言、`assert_allocatable_set_has_no_duplicate`）；既有用例与文件头覆盖清单零改动。
+
+**与计划的偏差**
+
+- 无实质偏差。用例名取 Plan 建议名；插入位置、断言形态与 First test 形态、命令与 Task Definition/Verification 逐字一致；注释点名对齐四调用点先例句式。
+
+**自检发现 / 已修复 / 遗留 Minor**
+
+- Gate 3 通过（需求符合 + code quality）：
+  - 五调用点收拢经全仓 grep 盘点证实——`delete_exact_rebalancing` 实调用点恰五处（`delete.rs:295`、`update.rs:208`、`update.rs:551`（本次切换）、`table_manager.rs:2166`、`upsert.rs:926`）；update.rs PK 通道残留的非重平衡 `delete_exact` 清零，其余 `.delete_exact(` 全部位于 Excluded scope（二级/唯一通道 update.rs:622/627、upsert.rs:796/804/947、delete.rs:309、table_manager.rs:2173；恢复重放 transaction/manager.rs:497-508；机制本体 index_manager.rs:574 委托与单元测试）。
+  - Invariants 核对：行级与错误语义面（门序、KeyNotFound、affected rows、唯一/二级维护区）零触碰（diff 仅两块）；IPO R1/R2 经该臂经真实 SQL 入口成立（新用例断言链 GREEN）；D12 原语本体（btree.rs/index_manager.rs/node.rs）与四已切换调用点零改动（diff stat 仅 2 文件）。
+  - 测试不因错误原因通过：RED 观察于目标断言本体（`markers_after > markers_before` 失败、标记保持 0；前置 `markers_before == 0` 通过）；GREEN 时「标记数 == 被释放页数」与「可分配集合无重复页号」对账同时通过——UPDATE 写新版本的新增数据页分配经高水位逻辑正确隔离（`< hwm` 判定复用），释放通道对账成立。
+- 遗留 Minor（不蔓延，Plan Review 终审）：仓库既有 `cargo fmt --check` 漂移（update.rs :232/:399/:414/:535 等非本次编辑区段、cli/key_cache.rs 等）为先前 Cycle 已记录的仓库现状——四处漂移 hunk 与本次 diff 无重叠（本次仅 +2 注释行与原语名替换），新测试文件不在漂移清单（新增行 fmt 干净）。维持 Cycle 001 Act Response 处置：按 Surgical Changes 不触碰。
+
+**验证命令与实际结果**（全部串行 `--test-threads=1`，worktree 实跑）
+
+1. First test RED（实现前）：`cargo test --test index_page_ownership_test update_pk_null_exact_arm -- --test-threads=1` → `test update_pk_null_exact_arm_releases_the_merged_page ... FAILED`，panic 于 `tests/index_page_ownership_test.rs:332:5`「the update must have released at least one merged page」（150 条目移除后标记保持 0——确定性 RED，与 Investigation Facts 预测形态一致；`1 failed; 5 filtered out`）。
+2. First test GREEN（实现后，同命令）：`1 passed; 0 failed`（0.13s）。
+3. `cargo test --test index_page_ownership_test --test index_page_ownership_stack_overflow_test -- --test-threads=1` → IPO 全文件 6 passed（既有 5 + 新增 1）/ 0 failed；stack_overflow 1 passed / 0 failed（既有用例零翻转）。
+4. `cargo test --lib -- --test-threads=1` → `612 passed; 0 failed; 1 ignored`（与 Cycle 001 结论一致，零翻转）。
+5. 定向回归集 `cargo test --test update_index_maintenance_test --test gc_test --test full_table_dml_test --test constraint_enforcement_test -- --test-threads=1` → 四目标合计 64 passed（28+12+13+11）/ 0 failed / 0 ignored，零翻转。
+- 沿用声明：Cycle 001 已过批次（B00–B17，1953 passed / 0 failed / 1 ignored，`8896286`）与全部已过验证不重跑；沿用生效前提 = 本次定向集（①–④）零翻转——成立（默认档不升全量，理由见本 Cycle Verification 节）。A-R8 成立。
+
+**Experience Candidates**
+
+- None（本轮无满足白名单的新候选：修复路径与 D12 机制均已在父 Cycle 承载并验证；候选 4 的处置材料由本 Response 与 diff 承载，登记与关闭归 `experience-recorder` 按用户指令；候选 1/2/3 处置不受本 Cycle 影响）。
+
+**未解决问题**
+
+- 无阻塞。A-R7 三项（First test RED→GREEN 闭合、IPO 全文件与 stack_overflow 全绿、五调用点切换完整经 diff 盘点证实）与 A-R8（定向集 + lib 零翻转）全部满足；A-R9 关闭条件就绪（待本 Cycle Plan Review `accepted` 后，Recorder 处置清单第 4 项可按「已由 002-rework 修复待登记关闭」处置）。fmt 既有漂移见上，不阻塞。

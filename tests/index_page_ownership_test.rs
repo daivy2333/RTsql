@@ -295,6 +295,48 @@ async fn merged_index_page_enters_the_allocatable_set_once() {
     assert_allocatable_set_has_no_duplicate(&storage, markers_before, markers_after).await;
 }
 
+/// 库级形态（真实入口）：UPDATE 将主键列赋 NULL（exact 臂，MS66 rework
+/// T14-R3：`update_row_at` 键位 NULL 分支的 `delete_exact_rebalancing` 调用点
+/// ）使主键索引的叶发生兄弟合并——被合并掉的页只进入待释放集合一次，提升后
+/// 的可分配集合中同一页号不出现两次。
+#[tokio::test]
+async fn update_pk_null_exact_arm_releases_the_merged_page() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("test.db");
+    let db = Database::open(&path).await.unwrap();
+    seed_table(&db, "t", 200).await;
+
+    let storage = db.buffer_pool.storage().clone();
+    let markers_before = storage.release_completion_limit();
+    assert_eq!(
+        markers_before, 0,
+        "precondition: no page was released before the update"
+    );
+
+    // 主键索引键位 NULL 的 exact 臂（一个事务内的逐行 UPDATE，避免中途的
+    // 提交边界）。
+    let tx = db.begin().await.unwrap();
+    for id in 0..150i64 {
+        let resp = to_response(
+            db.execute_in_tx(&format!("UPDATE t SET id = NULL WHERE id = {id}"), &tx)
+                .await,
+        );
+        assert!(
+            !matches!(resp, Response::Error { .. }),
+            "UPDATE must succeed: {resp:?}"
+        );
+    }
+    db.commit(tx).await.unwrap();
+
+    let markers_after = storage.release_completion_limit();
+    assert!(
+        markers_after > markers_before,
+        "the update must have released at least one merged page"
+    );
+
+    assert_allocatable_set_has_no_duplicate(&storage, markers_before, markers_after).await;
+}
+
 /// 树级形态（真实文件库 + 真实 `BTree`）：一次批量删除使多片叶发生兄弟合并
 /// ——每个被合并掉的页只带一次释放完成标记，可分配集合中同一页号不出现两次。
 #[tokio::test]

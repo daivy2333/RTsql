@@ -544,9 +544,11 @@ impl UpdateExecutor {
                 // ——I037，unchanged）。
                 None => {
                     if exact {
+                        // MS66 rework（D12）：PK 通道走重平衡变体，欠载叶恢复
+                        // 既有合并释放（T14-R3 第五调用点补齐）。
                         self.table_meta
                             .index_manager
-                            .delete_exact(key, old_row_id)
+                            .delete_exact_rebalancing(key, old_row_id)
                             .await?;
                     } else {
                         self.table_meta.index_manager.delete(key).await?;
