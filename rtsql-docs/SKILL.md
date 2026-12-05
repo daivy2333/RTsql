@@ -434,8 +434,8 @@ A path-opened database can have sidecars beside its main file:
 
 ```text
 /path/demo.db
-/path/demo.db.wal
-/path/demo.db.checkpoint
+/path/demo.wal
+/path/demo.checkpoint
 ```
 
 The `.wal` file stores redo records. The `.checkpoint` file stores the safe replay position and transaction watermark. Do not edit or delete either file independently while RTsql is running. After a clean shutdown the main file alone is complete; RTsql recreates missing sidecars on the next open.
