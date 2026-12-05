@@ -183,4 +183,46 @@ None（未发现 change 范围外、有证据的实质缺陷；未产生新的�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立阅读增量 `b851103..c0d5311`（src 七文件 + tests 七文件）与上下文代码（`explain_index`/`merge_column`/`strictest_*`/`needs_omitted_scan` 路由全链、`derive_secondary_index_key`/`derive_hashed_index_key`/`key_columns_match`、`IndexScanAllExecutor` 可见性与探针臂、`pipeline` 装配臂、`legacy_int_range_stays_scan` 直呼构造、`value_from_sqlparser` 字面量集），Act Response 声明与代码一致。偏差分类如下，全部非阻塞：
+
+1. **偏差 1（`merge_column` 等值快路径）——Act 偏离，必要机制**。Required behavior 要求「超容量长字符串等值走 `IndexScanAll` 并命中」，既有 `merge_column` 把 Eq 折入有序界经 `secondary_range_bounds` 编码，30 字节上限使超长探针（及 Float/Bool 等类型不配对探针）在派生之前即放弃路由，世代 2 派生臂无法触及——快路径是该项 Required behavior 的必要机制，位于 Target 文件声明的路由区。失败方向安全：配对不匹配（含 NULL）返回 `None` → 不路由 → 扫描回退，结果不变；世代 0/1 行为经派生容量门保持（超长探针在 `derive_secondary_index_key` 世代 0/1 臂返回 `None` → 仍不路由）。多等值、带范围端点的列仍走既有 `strictest`/矛盾区间通道。既有不路由断言面（`string_index_unrouted_predicates_stays_scan` 回退臂：`name = 1`、`name = NULL` 等）保持全绿。
+2. **偏差 2（`range_order_usable` 实现为 `generation == 1 && 全部键列为 Int`）——Act 偏离，对 Plan 速记的必要精化**。纯「全部键列为 Int」类型判据会为直呼构造的 gen-0 INT 索引（`legacy_int_range_stays_scan`，期望未被列为翻转面）打开范围臂，且 `secondary_range_bounds` 的 Int 符号翻转哨兵编码与 gen-0 树内 `to_key` 字节不一致，产生错误哨兵与错误结果——与 Task Definition Preserve「全 INT 索引的范围路由不变」直接冲突，Plan 速记与 Preserve 存在张力，Act 取 Preserve 侧正确。合取后：计划臂可达状态（T10 后 all_int ⇒ gen 1）与纯类型判据等价（gen-1 全 INT 可路由不变、gen-2 不可路由不变）；gen-0 全 String 与 gen-1 混型的范围臂按 D6 关闭（受支持库不可达，D10）；gen-0 INT 形态行为不变（该测试未改动且保持全绿，即 Preserve 证明）。
+3. **偏差 3（T11 先行测试 RED 按实际面记录）——Plan 预留义务的执行**（Task Definition 明确「以 T10 后实际面记录 RED 现象」）。混型组合范围断言改为「混型索引不被点名使用（`!contains("index=idx_mix")`）+ 行集与建索引前基线一致」合理：同表全 INT `idx_n` 可合法承载 `n > 0` 的范围路由；R5/S6 的可观察面由 TEXT 单列用例（无其他索引可承载）锁定（EXPLAIN 无 `IndexRangeScan`/`IndexScanAll` + 基线行集）。
+4. **偏差 4（授权批内的既有期望翻转）——全部落在 Plan Risks and Notes 预授权的「同批行为翻转的期望更新」内**，逐项核对有新行为验证背书、无断言降级：
+   - `secondary_index_test`：BOOLEAN 拒绝 → 世代 2 接受，新增世代读回断言 + 布尔等值行数断言 + 既有 INT 索引面保持（强化）。
+   - `string_index_runtime_test`：超长等值 `assert_data_scan` → `assert_named_index`，行级精确值断言保持（不截断的行为证明）；删除的 `assert_data_scan` 确无残留引用。
+   - `string_index_sql_test`：BOOLEAN/FLOAT 建索引翻转为成功并断言世代 2 + 等值行数正确；4 处超长等值翻转为 named index，行级「不串值」断言保持；`name > 'a'` 翻转为扫描回退；删除的 `unsupported_column_message` 确无残留引用。
+   - `composite_index_lifecycle_test`（7 用例）：世代断言 1/0→2；树内容期望按世代 2 哈希派生重算（NULL 分量行不入树，与 `derive_hashed_index_key` 的 `value.rs:753` NULL→None 一致；超长行入树，期望条目数 3→4、1→2）；混型前缀等值 EXPLAIN 翻转为扫描；INT 单列世代 1 有序键断言保持，并新增「哈希键 ≠ 旧转义编码」`assert_ne`。**与 catalog 尾段「零格式改动」声明一致**：diff 不含 `src/storage/catalog.rs`；gen 2 经既有世代尾段单字节承载（`generation != 0` 写出条件，读取无取值校验），生命周期用例断言的是经既有 catalog API 读回的世代值与树内容，非格式。
+   - `index_range_routing_test`：超长组合等值翻转为 `IndexScanAll` 命中并新增行数断言（强化）；`string_range_includes_overlong` 翻转为扫描；`legacy_int_range_stays_scan` 未改动（见偏差 2）。
+
+5. **验证结论沿用**（来源：Act Response「验证命令与实际结果」，最终代码状态、串行真实运行，覆盖面与 Iteration 003 Verification boundary 清单一致，未失效）：T10 集合 5/5/27/8/6 全绿；T11 集合 6/7/5/3/12 全绿；邻接 `composite_index_lifecycle_test` 7 全绿；lib 612 passed / 0 failed / 1 ignored（与 Iteration 002 基线一致，固定向量与 gen-0/gen-1 单元未动）。先行 RED 有记录（T10 类型门 2 FAILED；T11 碰撞等值返回两行、超容量等值 `DataScan`）。本轮独立读码未发现可疑点，不触发定向重跑；两道不可默认检查满足（完成声明背后有真实 GREEN 运行；本 Review 独立阅读完整 diff 并核对声明与代码一致）。
+
+Minor finding（非阻塞，记录性）：
+
+- Act Response「自检」节标题写为「自检发现、已修复与遗留 Minor」，与模板标题词不同，内容完整——表面偏差，不要求修正。
+- `probe_value_matches_column` 现列 Int/String/Float/Bool——与 `value_from_sqlparser` 实际字面量集（Number→Int/Float、SingleQuotedString、Null、Boolean）精确同面；Date/Timestamp/DECIMAL/BLOB 字面量 → `UnsupportedValue` → 扫描回退且结果正确（与 Iteration 000 已接受的 PK 探针同面）。未来扩字面量集合时该函数是唯一需同批放行的点（Act 已记录，失败方向安全）。
+- 碰撞态夹具的移植条目只存在于测试进程内 tempdir，无持久副作用；按键维护原语在碰撞态的既有歧义残余不变（002 Review 已记录同类），本 Cycle 未在碰撞态执行维护操作。
+
+无阻塞 Acceptance 的 finding；无 change 范围外的实质缺陷，无 Issue 候选。
+
+**Evidence**
+
+- 代码核对：`src/parser/planner/query.rs`（`explain_index` full_equality 与探针装配、`merge_column` 快路径、`probe_value_matches_column`、`range_order_usable`、`needs_omitted_scan` 未动）；`src/parser/planner/ddl_dml.rs`（类型门 `is_some()` 放开 + 防御臂文案、`generation = if all_int { 1 } else { 2 }`、all_int >4 列拒绝门未动）；`src/executor/value.rs`（世代 2 臂转发、世代 0/1 臂逐字节未动、`derive_hashed_index_key` NULL→None、`key_columns_match` 按 `Value::equals` 逐列）；`src/executor/index_scan_all.rs`（快照/非快照臂可见性语义保持、探针 `None` 时行为不变、`index_name: None` 构造路径字段恒 `None`）；`src/pipeline.rs` 装配臂；`src/executor/plan.rs` `SecondaryEqualityProbe`。
+- 测试核对：新增 `tests/non_int_secondary_index_test.rs` 5 用例与 Acceptance 五面逐项对应（世代面、重开持久面、超容量命中面、范围回退基线面、碰撞核验面；碰撞夹具前置经 `search_all` len 2 断言）；翻转用例逐项核对（见 Findings 4）。
+- 验证沿用：Act Response 验证节全部命令与结果（见 Findings 5），不重复运行。
+
+**Follow-up Decision**
+
+Acceptance 五面（S7 二级索引列、S6、R4 二级索引等值核验、类型与世代面、持久面）全部满足，五个首测用例断言与 Required behavior 逐项对应；四项偏差均为非阻塞，且偏差 1 为必要机制、偏差 2 为必要精化、偏差 3/4 在 Plan 预授权内；Iteration Plan 保持不变。→ 接受本 Cycle，按 Map 展开 Iteration 004。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/004-library-dump-restore/000-initial.md`（本轮展开，T16、T17：库模式 dump/restore 入口）
