@@ -24,6 +24,10 @@ mod drop_index;
 mod drop_table;
 mod drop_view;
 mod executor_trait;
+/// MS65 Iteration 001（D7/D8）：FK 门与父侧处置共享单元——子侧五写口父
+/// 存在性门、父侧两段（检查先于写 + 处置波次）机制。pipeline 经
+/// `resolve_fk_parents` 与处置入口消费。
+pub(crate) mod foreign_key;
 mod explain;
 mod filter;
 mod function;

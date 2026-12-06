@@ -207,6 +207,15 @@ pub struct PlanBuilder {
     /// per-statement at the pipeline's plan stage for ALTER TABLE ... ADD
     /// COLUMN — the input to the `NOT NULL`-without-DEFAULT rejection.
     pub(crate) table_has_live_rows: HashMap<String, bool>,
+    /// MS65 Iter001（T7）：表名 -> 本表 FK 声明（列序号形态；
+    /// `register_table_schema` 注入）。DROP COLUMN 的 FK 键列计划期拒绝
+    /// 消费（子列面：被删列是本表任一 FK 的键列）。
+    pub(crate) table_foreign_keys: HashMap<String, Vec<crate::storage::data::ForeignKeyMeta>>,
+    /// MS65 Iter001（T7）：ALTER 目标表的消费 FK 清单（子表名 + 声明）——
+    /// plan_stage ALTER 臂语句级注入（`TableManager::referencing_foreign_
+    /// keys` 反查）。DROP COLUMN 的父列面计划期拒绝消费（被删列是任一消费
+    /// FK 的被引用列）。非 ALTER 语句恒空。
+    pub(crate) table_consumed_by: Vec<(String, crate::storage::data::ForeignKeyMeta)>,
     /// Set of inner table names when building a subquery (for detecting outer references).
     /// None when building a top-level query.
     pub(crate) inner_table_names: Option<Vec<String>>,
@@ -275,6 +284,12 @@ pub struct PlanBuilder {
     /// 据此编译装配进 `InsertNode`/`UpsertNode`，只读臂不消费。加性通道：
     /// 无注入时写语句装配空清单，行为逐字节不变。
     pub(crate) table_checks: HashMap<String, Vec<StoredCheck>>,
+    /// MS65 Iter002（T8/R9）：全库基表名清单（小写归一，pipeline 从 catalog
+    /// 注入）。`ALTER TABLE … RENAME TO` 的计划期目标冲突检查消费（目标名与
+    /// 任何基表冲突 → 点名拒绝零副作用；`self.tables` 只含本语句引用注册，
+    /// 不覆盖基表冲突面）。加性通道：无注入（空集）时其余语句行为逐字节
+    /// 不变（`existing_index_names` 先例同型）。
+    pub(crate) existing_table_names: std::collections::HashSet<String>,
 }
 
 /// MS21 Iter005 (T5-b/D12)：一个已注册的持久化视图定义。列名清单 = 显式
@@ -312,6 +327,8 @@ impl PlanBuilder {
             table_column_types: HashMap::new(),
             existing_index_names: std::collections::HashSet::new(),
             table_has_live_rows: HashMap::new(),
+            table_foreign_keys: HashMap::new(),
+            table_consumed_by: Vec::new(),
             inner_table_names: None,
             building_subquery: false,
             building_from_derived: false,
@@ -328,6 +345,7 @@ impl PlanBuilder {
             join_order: None,
             operations: HashMap::new(),
             table_checks: HashMap::new(),
+            existing_table_names: std::collections::HashSet::new(),
         }
     }
 
@@ -443,10 +461,35 @@ impl PlanBuilder {
         self.table_checks.insert(name.to_lowercase(), checks);
     }
 
+    /// MS65 Iter001（T7）：注入本表 FK 声明（register_table_schema 通道）。
+    pub fn set_table_foreign_keys(
+        &mut self,
+        name: &str,
+        foreign_keys: Vec<crate::storage::data::ForeignKeyMeta>,
+    ) {
+        self.table_foreign_keys
+            .insert(name.to_lowercase(), foreign_keys);
+    }
+
+    /// MS65 Iter001（T7）：注入 ALTER 目标表的消费 FK 清单（plan_stage
+    /// ALTER 臂语句级反查）。
+    pub fn set_table_consumed_by(
+        &mut self,
+        consumed_by: Vec<(String, crate::storage::data::ForeignKeyMeta)>,
+    ) {
+        self.table_consumed_by = consumed_by;
+    }
+
     /// MS21 Iter002 (T2-c/T2-f/D14): Inject the library-wide secondary index
     /// name set (plan_stage does the async gather before `build_plan`).
     pub fn set_existing_index_names(&mut self, names: std::collections::HashSet<String>) {
         self.existing_index_names = names;
+    }
+
+    /// MS65 Iter002（T8/R9）：注入全库基表名清单（plan_stage 做 async 收集
+    /// 后一次性置换，`set_existing_index_names` 同型）。键为小写归一表名。
+    pub(crate) fn set_existing_table_names(&mut self, names: std::collections::HashSet<String>) {
+        self.existing_table_names = names;
     }
 
     /// MS21 Iter003 (T3-b/D9): inject the target table's live-row flag

@@ -127,6 +127,17 @@ pub enum StorageError {
         detail: String,
     },
 
+    /// MS65 Iteration 001（D8/D13）：外键违反——`constraint` 点名约束名，
+    /// `table` 点名子表，`detail` 渲染 FK 列违反值（`render_check_violation_
+    /// values` 同型）。pipeline `storage_error_sqlstate` 单点映射 SQLSTATE
+    /// 23503；违反行所在语句经既有 DML 事务臂回滚（零副作用）。
+    #[error("FOREIGN KEY constraint '{constraint}' violated for table '{table}': {detail}")]
+    ForeignKeyViolation {
+        table: String,
+        constraint: String,
+        detail: String,
+    },
+
     #[error("invalid {expected} value: '{value}'")]
     InvalidDateTime {
         value: String,
@@ -153,6 +164,14 @@ pub enum StorageError {
 
     #[error("reserved table name: {0} (cannot be used by user tables)")]
     ReservedTableName(String),
+
+    /// MS65 Iter002 rework（T10-R1/D18）：pending 改名名守卫——名字命中「已
+    /// 提交未收敛」改名登记的旧名集合时点名拒绝（checkpoint 截断前该名归属
+    /// 未定，同名重建会让恢复收敛 / checkpoint 发布按名解析错改写重建对象）。
+    /// 拒绝零副作用；无 SQLSTATE 映射（D13「无映射」行，与 DuplicateTable
+    /// 同面）。
+    #[error("name '{0}' is awaiting rename convergence; run checkpoint to release it")]
+    PendingRenameName(String),
 
     #[error("constraint violation: {0}")]
     ConstraintViolation(String),
@@ -182,6 +201,13 @@ pub enum StorageError {
 
     #[error("WAL error: {0}")]
     WalError(String),
+
+    /// MS65 Iteration 001（D13/T7）：依赖对象在位——被引用父表 DROP/TRUNCATE
+    /// 与 FK 键列 DROP COLUMN 的点名拒绝（`object` 点名对象——表或
+    /// `表.列`，`dependents` 渲染依赖方清单）。pipeline `storage_error_
+    /// sqlstate` 单点映射 SQLSTATE 2BP01（dependent_objects_still_exist）。
+    #[error("'{object}' is referenced by foreign key constraint(s) of table(s): {dependents}")]
+    DependentObjectsExist { object: String, dependents: String },
 
     #[error("internal error: {0}")]
     Internal(String),

@@ -281,6 +281,24 @@ fn describe(plan: &PhysicalPlan) -> String {
                     node.table_name, column_name
                 )
             }
+            // MS65 Iter000（T1）：ADD CONSTRAINT … CHECK 的 EXPLAIN 渲染
+            //（约束名取文本清单首条）。
+            AlterTableOp::AddCheck { checks, .. } => format!(
+                "AlterTable {} (ADD CONSTRAINT {})",
+                node.table_name,
+                checks
+                    .first()
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("-")
+            ),
+            // MS65 Iter000（T2）：DROP CONSTRAINT 的 EXPLAIN 渲染。
+            AlterTableOp::DropConstraint { name } => {
+                format!("AlterTable {} (DROP CONSTRAINT {})", node.table_name, name)
+            }
+            // MS65 Iter002（T8）：RENAME TO 的 EXPLAIN 渲染。
+            AlterTableOp::RenameTable { new_name } => {
+                format!("AlterTable {} (RENAME TO {})", node.table_name, new_name)
+            }
         },
         PhysicalPlan::DropTable(node) => format!(
             "DropTable {} (if_exists={})",

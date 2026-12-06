@@ -88,6 +88,14 @@ pub enum WalRecordType {
     /// （0x0A 的编码、解码、语义零改动，既有单元保持全绿）。恢复期据此按
     /// 名发布（部分中间态重跑幂等收敛——D2/D4）。
     ColumnNarrowingV2 = 0x0E,
+    /// MS65 Iteration 002（T10/R11）：`ALTER TABLE … RENAME TO` 意图记录——
+    /// 六步目录改写序的步骤 1（语句**首个持久动作**，先于步骤 2 任何目录
+    /// 改写并等待写盘）。新类型**追加**，既有 `0x01`–`0x0E` 的编码与语义零
+    /// 改动（0x0A/0x0E 窄化意图通道行为与字节面零改动）。恢复期按当前
+    /// catalog 状态幂等收敛（表行已新名 → 校验性跳过；仍旧名 → 重做改写），
+    /// 收敛后旧名与新名恰有一个存在且全语义（S23）；checkpoint 截断前先
+    /// 收敛或保留意图（先例同型门控）。
+    TableRename = 0x0F,
 }
 
 impl TryFrom<u8> for WalRecordType {
@@ -109,6 +117,7 @@ impl TryFrom<u8> for WalRecordType {
             0x0C => Ok(WalRecordType::GroupDecision),
             0x0D => Ok(WalRecordType::DbIdentity),
             0x0E => Ok(WalRecordType::ColumnNarrowingV2),
+            0x0F => Ok(WalRecordType::TableRename),
             _ => Err(WalError::InvalidRecordType(value)),
         }
     }
@@ -223,6 +232,20 @@ pub enum WalRecord {
         /// 变化时 `Some` 并在载荷尾部写出。
         surviving_checks: Option<Vec<StoredCheck>>,
     },
+    /// MS65 Iteration 002（T10/R11）：**表改名意图**——`ALTER TABLE … RENAME
+    /// TO` 的六步目录改写序步骤 1。与该语句的 `CommitTxn` 在同一次持久化中
+    /// 落地（意图先持久〔`append_and_wait_checked` 等待写盘〕，提交记录随后
+    /// 组提交）⇒ 恢复期只有**已提交**的意图发布收敛；提交点未达的意图随
+    /// 事务未决/中止自然失效（不发布——目录改写仅存脏页，崩溃后旧名保留
+    /// 零半状态）。载荷 = `tx_id(8)|old(str)|new(str)`（0x0E 载荷纪律：
+    /// tx_id + 两个字符串，无数据面载荷——纯目录面文本，M19 层向纪律）。
+    TableRename {
+        tx_id: u64,
+        /// 改名前的表名（收敛判定与 redo 名翻译的键）。
+        old_name: String,
+        /// 改名后的表名（收敛目标）。
+        new_name: String,
+    },
 }
 
 impl WalRecord {
@@ -243,6 +266,7 @@ impl WalRecord {
             WalRecord::GroupDecision { .. } => WalRecordType::GroupDecision,
             WalRecord::DbIdentity { .. } => WalRecordType::DbIdentity,
             WalRecord::ColumnNarrowingV2 { .. } => WalRecordType::ColumnNarrowingV2,
+            WalRecord::TableRename { .. } => WalRecordType::TableRename,
         }
     }
 
@@ -260,6 +284,7 @@ impl WalRecord {
             WalRecord::AbortTxn { tx_id } => *tx_id,
             WalRecord::ColumnNarrowing { tx_id, .. } => *tx_id,
             WalRecord::ColumnNarrowingV2 { tx_id, .. } => *tx_id,
+            WalRecord::TableRename { tx_id, .. } => *tx_id,
             WalRecord::GroupPrepare { tx_id, .. } => *tx_id,
             // 非事务生命周期记录：`Checkpoint` 先例。
             WalRecord::GroupDecision { .. } => 0,
@@ -497,6 +522,17 @@ impl WalRecord {
                         serialize_string(&mut data, &check.expr);
                     }
                 }
+            }
+            WalRecord::TableRename {
+                tx_id,
+                old_name,
+                new_name,
+            } => {
+                // 载荷 = tx_id | old(str) | new(str)（0x0E 载荷纪律同型，无
+                // 数据面载荷——纯目录面文本）。
+                data.extend_from_slice(&tx_id.to_le_bytes());
+                serialize_string(&mut data, old_name);
+                serialize_string(&mut data, new_name);
             }
             WalRecord::GroupDecision {
                 group_id,
@@ -753,6 +789,22 @@ impl WalRecord {
                     surviving_checks,
                 })
             }
+            WalRecordType::TableRename => {
+                // body: tx_id(8B) + old(str) + new(str)（0x0E 载荷纪律同型）。
+                if buf.len() < 8 {
+                    return Err(WalError::IncompleteRecord);
+                }
+                let tx_id = u64::from_le_bytes([
+                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                ]);
+                let (old_name, consumed1) = read_string(&buf[8..])?;
+                let (new_name, _consumed2) = read_string(&buf[8 + consumed1..])?;
+                Ok(WalRecord::TableRename {
+                    tx_id,
+                    old_name,
+                    new_name,
+                })
+            }
             WalRecordType::GroupPrepare => {
                 // body: group_id(8B) + tx_id(8B) + primary_path_len(2B) + path
                 if buf.len() < 16 {
@@ -952,6 +1004,17 @@ impl fmt::Display for WalRecord {
                     f,
                     "GroupDecision(group={}, verdict={}, participants={:?}, ts={})",
                     group_id, verdict, participants, timestamp
+                )
+            }
+            WalRecord::TableRename {
+                tx_id,
+                old_name,
+                new_name,
+            } => {
+                write!(
+                    f,
+                    "TableRename(tx={}, old={}, new={})",
+                    tx_id, old_name, new_name
                 )
             }
             WalRecord::DbIdentity { .. } => {
@@ -1243,14 +1306,19 @@ mod tests {
             WalRecordType::try_from(0x0C).unwrap(),
             WalRecordType::GroupDecision
         );
-        // 版本门槛语义：0x0F+ 仍显式拒绝（0x0D 自 MS62 T2 起为 DbIdentity；
+        // 版本门槛语义：0x10+ 仍显式拒绝（0x0D 自 MS62 T2 起为 DbIdentity；
         // 0x0E 自 fix-batch-call-arg-and-drop-rewrite Iter001 起为
-        // ColumnNarrowingV2——追加纪律逐次抬门）。
+        // ColumnNarrowingV2；0x0F 自 MS65 Iter002 T10 起为 TableRename——
+        // 追加纪律逐次抬门）。
         assert_eq!(
             WalRecordType::try_from(0x0E).unwrap(),
             WalRecordType::ColumnNarrowingV2
         );
-        assert!(WalRecordType::try_from(0x0F).is_err());
+        assert_eq!(
+            WalRecordType::try_from(0x0F).unwrap(),
+            WalRecordType::TableRename
+        );
+        assert!(WalRecordType::try_from(0x10).is_err());
     }
 
     /// change ms62-quiesced-backup-and-single-writer-guard Iteration 000 /
@@ -1290,6 +1358,30 @@ mod tests {
             group_id: 7,
             primary_path: "/tmp/primary.db".to_string(),
         };
+        let serialized = record.serialize();
+        let (deserialized, consumed) = WalRecord::deserialize(&serialized).unwrap();
+        assert_eq!(consumed, serialized.len());
+        assert_eq!(record, deserialized);
+
+        let (lsn, with_lsn, used) =
+            WalRecord::deserialize_with_lsn(&record.serialize_with_lsn(77)).unwrap();
+        assert_eq!(lsn, 77);
+        assert_eq!(used, record.serialize_with_lsn(77).len());
+        assert_eq!(with_lsn, record);
+    }
+
+    /// MS65 Iter002（T10/R11）：TableRename（0x0F）变体级 roundtrip——载荷
+    /// `tx_id(8)|old(str)|new(str)`，普通与带 LSN 帧双形态。
+    #[test]
+    fn test_table_rename_variant_roundtrip() {
+        let record = WalRecord::TableRename {
+            tx_id: 42,
+            old_name: "t".to_string(),
+            new_name: "t2".to_string(),
+        };
+        assert_eq!(record.record_type() as u8, 0x0F);
+        assert_eq!(record.tx_id(), 42);
+
         let serialized = record.serialize();
         let (deserialized, consumed) = WalRecord::deserialize(&serialized).unwrap();
         assert_eq!(consumed, serialized.len());

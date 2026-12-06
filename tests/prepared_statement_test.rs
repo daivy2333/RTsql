@@ -423,6 +423,115 @@ async fn t10_prepare_rejects_multi_statement_and_parse_errors() {
     );
 }
 
+// ===== MS65 Iteration 005 / T13：计划缓存对账（R14/S27）=====
+
+/// S27：预编译语句在本 change 四类新 DDL 臂（ADD CONSTRAINT / DROP
+/// CONSTRAINT / RENAME TO / ADD COLUMN 带 UNIQUE）执行后重执行透明重规划、
+/// 旧语义不复活——各臂均路由既有 `bump_schema_version` 单点（D14 结构承载），
+/// 本用例为对账见证（无产品改动）。
+#[tokio::test]
+async fn prepared_statement_replans_after_alter_evolution() {
+    let (db, _dir) = empty_db().await;
+    db.execute_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
+        .await
+        .unwrap();
+
+    // 各臂执行前 prepare——重执行结果只取决于臂后失效重规划是否发生。
+    let ins = db.prepare("INSERT INTO t VALUES (?, ?)").await.unwrap();
+    let sel = db.prepare("SELECT * FROM t").await.unwrap();
+
+    // 臂 1：ADD CONSTRAINT——臂前预编译计划重执行后新约束门生效（旧语义不复活）。
+    db.execute_sql("ALTER TABLE t ADD CONSTRAINT ck CHECK (v > 0)")
+        .await
+        .unwrap();
+    assert_eq!(
+        affected(&ins.execute(&[Value::Int(1), Value::Int(10)]).await.unwrap()),
+        1,
+        "满足写通过"
+    );
+    let violation = ins.execute(&[Value::Int(2), Value::Int(-5)]).await.unwrap_err();
+    assert_eq!(
+        error_sqlstate(&violation).as_deref(),
+        Some("23514"),
+        "违反写 23514: {}",
+        error_message(&violation)
+    );
+    assert!(
+        error_message(&violation).contains("ck"),
+        "23514 点名 ck: {}",
+        error_message(&violation)
+    );
+    let after_gate = rows(&sel.execute(&[]).await.unwrap());
+    assert_eq!(after_gate.len(), 1, "违反写零副作用，只见满足写的那行");
+
+    // 臂 2：DROP CONSTRAINT——门消失，先前被拒的值经同一预编译语句通过。
+    db.execute_sql("ALTER TABLE t DROP CONSTRAINT ck")
+        .await
+        .unwrap();
+    assert_eq!(
+        affected(&ins.execute(&[Value::Int(3), Value::Int(-7)]).await.unwrap()),
+        1,
+        "门消失后先前被拒值通过（移除语义经旧计划生效）"
+    );
+    assert_eq!(rows(&sel.execute(&[]).await.unwrap()).len(), 2);
+
+    // 臂 3：RENAME TO——旧名计划不复活（42P01，与直接执行同面），新名语义生效。
+    db.execute_sql("ALTER TABLE t RENAME TO t2").await.unwrap();
+    let old_err = sel.execute(&[]).await.unwrap_err();
+    let direct_err = db.execute_sql("SELECT * FROM t").await.unwrap_err();
+    assert_eq!(
+        error_sqlstate(&old_err).as_deref(),
+        Some("42P01"),
+        "旧名预编译计划 42P01: {}",
+        error_message(&old_err)
+    );
+    assert_eq!(
+        error_message(&old_err),
+        error_message(&direct_err),
+        "旧名错误面与直接执行一致"
+    );
+    let sel_new = db.prepare("SELECT * FROM t2").await.unwrap();
+    assert_eq!(rows(&sel_new.execute(&[]).await.unwrap()).len(), 2, "新名语义生效");
+
+    // 臂 4：ADD COLUMN 带 UNIQUE——臂前预编译计划重执行反映新列，新列唯一性生效。
+    db.execute_sql("ALTER TABLE t2 ADD COLUMN u INTEGER UNIQUE")
+        .await
+        .unwrap();
+    let widened = rows(&sel_new.execute(&[]).await.unwrap());
+    assert_eq!(widened.len(), 2, "行数不变");
+    assert_eq!(widened[0].len(), 3, "重执行反映新 schema（三列）");
+    let ins_new = db.prepare("INSERT INTO t2 VALUES (?, ?, ?)").await.unwrap();
+    assert_eq!(
+        affected(
+            &ins_new
+                .execute(&[Value::Int(4), Value::Int(40), Value::Int(7)])
+                .await
+                .unwrap()
+        ),
+        1,
+        "UNIQUE 初值通过"
+    );
+    assert_eq!(
+        affected(
+            &ins_new
+                .execute(&[Value::Int(5), Value::Int(50), Value::Int(8)])
+                .await
+                .unwrap()
+        ),
+        1,
+        "不同值第二行通过"
+    );
+    let dup = ins_new
+        .execute(&[Value::Int(6), Value::Int(60), Value::Int(7)])
+        .await
+        .unwrap_err();
+    assert!(
+        error_message(&dup).contains("Duplicate key"),
+        "新列唯一性拒绝重复值: {}",
+        error_message(&dup)
+    );
+}
+
 /// T10：DDL 可预编译——执行触发版本 bump，后续执行透明 re-plan（幂等）。
 #[tokio::test]
 async fn t10_ddl_can_be_prepared_and_executed() {

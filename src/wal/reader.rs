@@ -60,11 +60,11 @@ impl WalReader {
     /// 旧格式无内嵌 LSN，退化为读取时的文件偏移。
     ///
     /// 格式判别（逐帧无歧义）：新格式帧首字节是内嵌 LSN 的最低有效字节，
-    /// 当文件偏移低字节落在合法 type 值域 (0x01-0x0E) 时，byte[0] 无法单独
+    /// 当文件偏移低字节落在合法 type 值域 (0x01-0x0F) 时，byte[0] 无法单独
     /// 判别格式——先按新格式解析并以 CRC32 为接受判据，失败则 seek 回帧首
     /// 按旧格式重试；两路皆败显式报错。非歧义偏移（byte[0] 非合法 type）
-    /// 必为新格式。fix-batch-call-arg-and-drop-rewrite Iter001：值域注释随
-    /// `ColumnNarrowingV2 = 0x0E` 追加同步（0x0D 先例）。
+    /// 必为新格式。MS65 Iter002 T10：值域注释随 `TableRename = 0x0F` 追加
+    /// 同步（`ColumnNarrowingV2 = 0x0E` 0x0D 先例同型）。
     pub fn read_next_with_lsn(&mut self) -> Result<Option<(u64, WalRecord)>, WalError> {
         let start = self
             .file

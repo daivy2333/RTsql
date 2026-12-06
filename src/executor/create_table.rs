@@ -93,10 +93,81 @@ impl Executor for CreateTableExecutor {
             }
         }
 
+        // MS65 Iter001（D5）：FK 父表 TOCTOU 执行期复检 + 列序号解析（计划
+        // 期经 builder 通道判定的同名矩阵在语句与执行之间仍可能漂移；父表
+        // 在本臂取不到即计划期「父表存在」前提失效，点名拒绝零副作用——
+        // 此刻尚未写任何目录页/数据页）。自引用声明的父列按本新表列清单
+        // 解析（父表即本语句正在建的表）；列名失配点名 Internal（计划期
+        // 类型/存在矩阵已验证，漂移属内部一致性破坏）。解析产物为列序号
+        // 形态（CatalogForeignKey），随目录 FK 尾段持久。
+        let mut foreign_keys = Vec::with_capacity(node.foreign_keys.len());
+        for fk in &node.foreign_keys {
+            let mut child_columns = Vec::with_capacity(fk.columns.len());
+            for name in &fk.columns {
+                let idx = columns
+                    .iter()
+                    .position(|(col, ..)| col == name)
+                    .ok_or_else(|| {
+                        StorageError::Internal(format!(
+                            "create_table: foreign key '{}' column '{}' not in table '{}'",
+                            fk.name, name, node.table_name
+                        ))
+                    })?;
+                child_columns.push(idx as u32);
+            }
+            let parent_columns_resolved: Vec<u32> = if fk.parent_table == node.table_name {
+                let mut resolved = Vec::with_capacity(fk.parent_columns.len());
+                for name in &fk.parent_columns {
+                    let idx = columns
+                        .iter()
+                        .position(|(col, ..)| col == name)
+                        .ok_or_else(|| {
+                            StorageError::Internal(format!(
+                                "create_table: foreign key '{}' parent column '{}' not in self-referenced table '{}'",
+                                fk.name, name, node.table_name
+                            ))
+                        })?;
+                    resolved.push(idx as u32);
+                }
+                resolved
+            } else {
+                let parent_meta = self
+                    .database
+                    .table_manager
+                    .get_table(&fk.parent_table)
+                    .await
+                    .map_err(|_| StorageError::TableNotFound(fk.parent_table.clone()))?;
+                let mut resolved = Vec::with_capacity(fk.parent_columns.len());
+                for name in &fk.parent_columns {
+                    let idx = parent_meta
+                        .columns
+                        .iter()
+                        .position(|(col, _)| col == name)
+                        .ok_or_else(|| {
+                            StorageError::Internal(format!(
+                                "create_table: foreign key '{}' parent column '{}' not in table '{}'",
+                                fk.name, name, fk.parent_table
+                            ))
+                        })?;
+                    resolved.push(idx as u32);
+                }
+                resolved
+            };
+            foreign_keys.push(crate::storage::catalog::CatalogForeignKey {
+                name: fk.name.clone(),
+                columns: child_columns,
+                parent_table: fk.parent_table.clone(),
+                parent_columns: parent_columns_resolved,
+                on_delete: fk.on_delete,
+                on_update: fk.on_update,
+            });
+        }
+
         // 调用 TableManager::create_table_with_constraints。MS63（D8）：建表
         // 声明提取的 CHECK 约束文本清单随第六参数透传 TableMeta.checks。
         // MS66（D5/D6）：组合 UNIQUE 约束列名清单随第七参数透传，承载面
-        // 登记进 catalog 扩展唯一约束节。
+        // 登记进 catalog 扩展唯一约束节。MS65（D4）：外键清单（列序号形态）
+        // 随第八参数透传，承载面随 catalog FK 尾段持久。
         self.database
             .table_manager
             .create_table_with_constraints(
@@ -107,6 +178,7 @@ impl Executor for CreateTableExecutor {
                 node.auto_increment_column.is_some(),
                 node.checks.clone(),
                 node.unique_constraints.clone(),
+                foreign_keys,
             )
             .await?;
 

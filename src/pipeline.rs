@@ -286,6 +286,49 @@ async fn plan_stage_impl(
             if let Some(route) = route {
                 mark_attached_ddl_targets(&mut plan_builder, stmt, route);
             }
+            // MS65 Iter001（D5/T4）：纯 CREATE TABLE 的 FK 父表 schema 语句级
+            // 注入——从 AST 收集全部 FK 父表名（列级 + 表级；去重、排除本表
+            // 自引用），`get_table` 成功即 `register_table_schema` 注入
+            // （ALTER `table_has_live_rows` 先例同型：语句级直查，不经
+            // `register_table`——后者对纯 CREATE TABLE 无表通道可用）。失败
+            // （父表不存在）保留拒绝判定在 `build_create_table` 声明矩阵内
+            // 点名（零副作用）。
+            if let Statement::CreateTable {
+                name,
+                columns,
+                constraints,
+                ..
+            } = stmt
+            {
+                let self_name = crate::parser::ast::object_name_to_table_name(name);
+                let mut parent_names: Vec<String> = Vec::new();
+                for col in columns {
+                    for option in &col.options {
+                        if let sqlparser::ast::ColumnOption::ForeignKey { foreign_table, .. } =
+                            &option.option
+                        {
+                            parent_names
+                                .push(crate::parser::ast::object_name_to_table_name(foreign_table));
+                        }
+                    }
+                }
+                for constraint in constraints {
+                    if let sqlparser::ast::TableConstraint::ForeignKey { foreign_table, .. } =
+                        constraint
+                    {
+                        parent_names
+                            .push(crate::parser::ast::object_name_to_table_name(foreign_table));
+                    }
+                }
+                for parent in parent_names {
+                    if parent == self_name || plan_builder.tables.contains_key(&parent) {
+                        continue;
+                    }
+                    if let Ok(parent_meta) = database.table_manager.get_table(&parent).await {
+                        register_table_schema(&mut plan_builder, &parent, &parent_meta);
+                    }
+                }
+            }
             plan_builder.build_plan(stmt).map_err(PlanFailure::from)
         }
         // MS21 Iter005 (T5-b/D12)：CREATE VIEW 专用臂——视图通道注入（重名
@@ -357,6 +400,32 @@ async fn plan_stage_impl(
             // MS21 Iter003 (T3-b/D9)：ALTER TABLE 目标表的行存在性注入
             // （NOT NULL 无 DEFAULT × 非空的计划期判定输入）。
             if let Statement::AlterTable { name, .. } = stmt {
+                // MS65 Iter002（T8/R9）：RENAME TO 计划期目标冲突检查的全库基
+                // 表名清单（`set_existing_index_names` 先例同型——builder 无
+                // catalog 通道，plan 阶段收集一次性置换）。
+                let table_names: std::collections::HashSet<String> = match database
+                    .table_manager
+                    .catalog()
+                    .scan_tables()
+                    .await
+                {
+                    Ok(rows) => rows
+                        .into_iter()
+                        .filter(|row| {
+                            !matches!(row.kind, crate::storage::catalog::CatalogKind::View)
+                        })
+                        .map(|row| row.table_name)
+                        .collect(),
+                    // 目录扫描失败诚实化上抛（页损坏不得吞成「无冲突」放行——
+                    // MS37 T3（A3）同名纪律）。
+                    Err(e) => {
+                        return Err(PlanFailure {
+                            message: format!("failed to scan catalog: {e}"),
+                            sqlstate: "58000",
+                        })
+                    }
+                };
+                plan_builder.set_existing_table_names(table_names);
                 let table_name = crate::parser::ast::object_name_to_table_name(name);
                 // MS37 T3（A3）：**页损坏错误必须到达使用者**——吞成 `false`
                 // 会让「该表为空」的失真判断放行 ALTER TABLE 的计划期判定
@@ -377,6 +446,75 @@ async fn plan_stage_impl(
                     Err(_) => false,
                 };
                 plan_builder.set_table_has_live_rows(&table_name, has_rows);
+                // MS65 Iter001（T7）：DROP COLUMN 的消费 FK 反查注入（父列面
+                // 计划期拒绝输入；其余 ALTER 形态零消费）。
+                let consumed_by = database
+                    .table_manager
+                    .referencing_foreign_keys(&table_name)
+                    .await
+                    .into_iter()
+                    .map(|(meta, fk)| (meta.name.clone(), fk))
+                    .collect();
+                plan_builder.set_table_consumed_by(consumed_by);
+                // MS65 Iter003（T12/R13）：ADD COLUMN 列级 FK 的父表 schema
+                // 语句级注入——CREATE TABLE 纯建表分支的 FK 父表注入先例同型
+                //（从 AST 收集 FK 父表名，`get_table` 成功即
+                // `register_table_schema` 注入；失败保留拒绝判定在计划臂矩阵
+                // 内点名，零副作用）。自引用排除——本表由下方 `register_table`
+                // 注册。
+                if let sqlparser::ast::Statement::AlterTable { operations, .. } = stmt {
+                    let mut fk_parent_names: Vec<String> = Vec::new();
+                    for op in operations {
+                        if let sqlparser::ast::AlterTableOperation::AddColumn {
+                            column_def, ..
+                        } = op
+                        {
+                            for option in &column_def.options {
+                                if let sqlparser::ast::ColumnOption::ForeignKey {
+                                    foreign_table,
+                                    ..
+                                } = &option.option
+                                {
+                                    fk_parent_names.push(
+                                        crate::parser::ast::object_name_to_table_name(
+                                            foreign_table,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for parent in fk_parent_names {
+                        if parent == table_name || plan_builder.tables.contains_key(&parent) {
+                            continue;
+                        }
+                        if let Ok(parent_meta) = database.table_manager.get_table(&parent).await {
+                            register_table_schema(&mut plan_builder, &parent, &parent_meta);
+                        }
+                    }
+                }
+                // MS65 Iter002（T8/R9）：RENAME TO 目标名的附加库引用标记——
+                // 限定段命中注册别名时标记（CREATE TABLE/DROP TABLE 的
+                // mark_attached_ddl_targets 先例同型），计划臂
+                // reject_attached_write 点名（附加库一期只读）。目标不是
+                // ALTER 的表引用，register_table 路由不覆盖，须独立标记。
+                if let Some(route) = route {
+                    if let sqlparser::ast::Statement::AlterTable { operations, .. } = stmt {
+                        for op in operations {
+                            if let sqlparser::ast::AlterTableOperation::RenameTable {
+                                table_name,
+                            } = op
+                            {
+                                let parts =
+                                    crate::parser::ast::object_name_parts(table_name);
+                                if parts.len() >= 2 && route.is_registered(&parts[0]) {
+                                    plan_builder
+                                        .mark_attached_table(&parts.join("."));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             register_table(database, &mut plan_builder, stmt, route, routed).await?;
             if let Some(start) = table_lookup_start {
@@ -1243,13 +1381,14 @@ async fn execute_ctas_routed(
         // MS61 Iteration 001：CTAS 无 AUTOINCREMENT 声明面（列清单 + query
         // 混合形态已计划期拒绝）——恒 false。MS63：CTAS 表约束维持既有
         // 拒绝（design D8），无 CHECK 声明面——空清单。MS66：无组合 UNIQUE
-        // 声明面——空清单。
+        // 声明面——空清单。MS65 Iter001：无 FK 声明面——空清单。
         .create_table_with_constraints(
             &node.table_name,
             columns,
             &pk,
             false,
             false,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         )
@@ -2169,6 +2308,11 @@ fn storage_error_sqlstate(e: &StorageError) -> Option<String> {
     match e {
         StorageError::QueryMemoryExceeded { .. } => Some("53200".to_string()),
         StorageError::CheckViolation { .. } => Some("23514".to_string()),
+        // MS65 Iter001（D13）：外键违反 → 23503（foreign_key_violation，
+        // 单点新增映射）；依赖对象在位（DROP/TRUNCATE/DROP COLUMN 依赖拒
+        // 绝）→ 2BP01（dependent_objects_still_exist，单点新增映射）。
+        StorageError::ForeignKeyViolation { .. } => Some("23503".to_string()),
+        StorageError::DependentObjectsExist { .. } => Some("2BP01".to_string()),
         _ => None,
     }
 }
@@ -2189,14 +2333,15 @@ fn executor_creation_error(e: StorageError) -> SqlError {
     }
 }
 
-/// MS63（D4/D7 Review follow-up）：write_row 执行循环错误映射——仅 CHECK
-/// 违反经 `storage_error_sqlstate` 单点分类 23514（裸文案为 CALL 写面既有
-/// 约定；SQL DML 臂为 `Execution error: ` 前缀 + 23514，`execute_executor`
-/// 同面）。其余全部错误原样经 `executor_creation_error`（QueryMemoryExceeded
-/// 保持既有前缀 + 53200，其余裸文案无分类），既有错误合同逐字节不变。
+/// MS63（D4/D7 Review follow-up）/ MS65 Iter001（T5 Targets）：write_row
+/// 执行循环错误映射——CHECK 违反（23514）与 FK 违反（23503）经
+/// `storage_error_sqlstate` 单点分类（裸文案为 CALL 写面既有约定；SQL DML
+/// 臂为 `Execution error: ` 前缀 + 分类，`execute_executor` 同面）。其余
+/// 全部错误原样经 `executor_creation_error`（QueryMemoryExceeded 保持既有
+/// 前缀 + 53200，其余裸文案无分类），既有错误合同逐字节不变。
 fn write_row_execution_error(e: StorageError) -> SqlError {
     match &e {
-        StorageError::CheckViolation { .. } => SqlError {
+        StorageError::CheckViolation { .. } | StorageError::ForeignKeyViolation { .. } => SqlError {
             message: e.to_string(),
             sqlstate: storage_error_sqlstate(&e),
         },
@@ -3390,6 +3535,11 @@ pub(crate) fn create_executor_from_plan<'a>(
             PhysicalPlan::Insert(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
+                // MS65 Iter001（D8）：FK 门父表 meta 执行器构造期解析（每语句
+                // 一次；无 FK 表空清单零开销直通）。
+                let fk_parents =
+                    crate::executor::foreign_key::resolve_fk_parents(&db.table_manager, &table_meta)
+                        .await?;
                 Ok(Box::new(
                     InsertExecutor::with_table_manager(
                         table_meta,
@@ -3401,13 +3551,18 @@ pub(crate) fn create_executor_from_plan<'a>(
                         db.wal_buffer.clone(),
                     )
                     // MS63（D7）：计划期编译的 CHECK 约束产物装配进求值门。
-                    .with_checks(node.checks),
+                    .with_checks(node.checks)
+                    .with_foreign_key_parents(fk_parents),
                 ) as Box<dyn Executor + Send>)
             }
 
             PhysicalPlan::Upsert(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
+                // MS65 Iter001（D8）：FK 门父表 meta 执行器构造期解析。
+                let fk_parents =
+                    crate::executor::foreign_key::resolve_fk_parents(&db.table_manager, &table_meta)
+                        .await?;
                 Ok(Box::new(
                     UpsertExecutor::with_table_manager(
                         table_meta,
@@ -3421,13 +3576,18 @@ pub(crate) fn create_executor_from_plan<'a>(
                         db.wal_buffer.clone(),
                     )
                     // MS63（D7）：计划期编译的 CHECK 约束产物装配进两臂求值门。
-                    .with_checks(node.checks),
+                    .with_checks(node.checks)
+                    .with_foreign_key_parents(fk_parents),
                 ) as Box<dyn Executor + Send>)
             }
 
             PhysicalPlan::Update(node) => {
                 let db = routed_db(routed, database, &node.table_name).0;
                 let table_meta = load_table_meta(routed, database, &node.table_name).await?;
+                // MS65 Iter001（D8）：FK 门父表 meta 执行器构造期解析。
+                let fk_parents =
+                    crate::executor::foreign_key::resolve_fk_parents(&db.table_manager, &table_meta)
+                        .await?;
                 Ok(Box::new(
                     UpdateExecutor::new(
                         table_meta,
@@ -3443,7 +3603,11 @@ pub(crate) fn create_executor_from_plan<'a>(
                     // 匹配行（直呼构造缺省 `None`，行为不变）。
                     .with_pk_probe(node.pk_probe)
                     // MS63（D7）：计划期编译的 CHECK 约束产物装配进求值门。
-                    .with_checks(node.checks),
+                    .with_checks(node.checks)
+                    .with_foreign_key_parents(fk_parents)
+                    // MS65 Iter001（T6）：语句级 TableManager 注入（FK 消费者
+                    // 反查与处置段）。
+                    .with_table_manager(db.table_manager.clone()),
                 ) as Box<dyn Executor + Send>)
             }
 
@@ -3461,7 +3625,10 @@ pub(crate) fn create_executor_from_plan<'a>(
                         db.wal_buffer.clone(),
                     )
                     // MS66（T15/D4）：键位等值探测值注入（同 UPDATE 臂）。
-                    .with_pk_probe(node.pk_probe),
+                    .with_pk_probe(node.pk_probe)
+                    // MS65 Iter001（T6）：语句级 TableManager 注入（FK 消费者
+                    // 反查与处置段）。
+                    .with_table_manager(db.table_manager.clone()),
                 ) as Box<dyn Executor + Send>)
             }
 
@@ -4739,6 +4906,9 @@ fn register_table_schema(
     // MS63（D6）：传递 CHECK 约束文本清单（声明序），写臂计划期编译装配；
     // 只读臂不消费（零行为变化）。
     builder.set_table_checks(key, table_meta.checks.clone());
+    // MS65 Iter001（T7）：传递本表 FK 声明（列序号形态），DROP COLUMN 的
+    // FK 键列计划期拒绝消费（子列面）；其余语句零消费（零行为变化）。
+    builder.set_table_foreign_keys(key, table_meta.foreign_keys.clone());
     builder.set_table_secondary_indexes(
         key,
         table_meta

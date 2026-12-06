@@ -604,6 +604,11 @@ pub struct CreateTableNode {
     /// 登记 catalog 扩展唯一约束节。单列表级 UNIQUE 已折叠为列标志，不经
     /// 本字段。
     pub unique_constraints: Vec<Vec<String>>,
+    /// MS65 Iteration 001（D4/D5）：建表声明的外键清单（声明序，纯文本
+    /// 结构——`StoredCheck` 同型纪律：列名形式，列序号解析在执行器侧完成，
+    /// 父表 meta 的 TOCTOU 复检臂同点）。执行器解析列序号后透传
+    /// `create_table_with_constraints` 随 catalog FK 尾段持久。
+    pub foreign_keys: Vec<crate::storage::catalog::StoredForeignKey>,
 }
 
 /// CTAS 节点（MS20 T4）：`CREATE TABLE <name> AS <SELECT>` 物化到主库
@@ -654,6 +659,17 @@ pub enum AlterTableOp {
         column_type: ColumnType,
         not_null: bool,
         default_value: Option<Value>,
+        /// MS65 Iter003（T11/R12）：列级 UNIQUE 声明——执行臂存量行校验 +
+        /// `alter_add_column` 唯一树回填登记（INT 新列 positional 段、非 INT
+        /// 新列扩展节，open 一致性双轨）。
+        unique: bool,
+        /// MS65 Iter003（T11/R12）：列级 PRIMARY KEY 声明——PK 身份迁移
+        /// （新树回填 + catalog 表行身份面 + 旧 PK 树页释放）。
+        primary_key: bool,
+        /// MS65 Iter003（T12/R13）：列级 FOREIGN KEY 声明（列名形态，
+        /// `StoredForeignKey` 纪律）——D5 矩阵计划期校验后随计划节点下发，
+        /// 父表 TOCTOU 复检与列序号解析在执行器完成（建表臂同型）。
+        foreign_keys: Vec<crate::storage::catalog::StoredForeignKey>,
         /// MS63 Iter002（R8/D9）：ADD COLUMN 声明的 CHECK 约束——文本清单
         /// 随列持久化（存储只持文本），编译产物清单供执行器对存量行求值；
         /// 与文本清单同源同序，无 CHECK 时两清单为空（既有路径行为不变）。
@@ -670,6 +686,21 @@ pub enum AlterTableOp {
         /// 空清单（全链行为与字节面不变）。
         surviving_checks: Vec<crate::storage::catalog::StoredCheck>,
     },
+    /// MS65 Iter000（T1）：`ADD [CONSTRAINT <名>] CHECK (<expr>)`——双清单
+    /// 同型 AddColumn 的 `checks`/`compiled_checks`（文本清单随目录约束节
+    /// 持久，编译产物供执行器对存量行求值；同源同序，单条）。
+    AddCheck {
+        checks: Vec<crate::storage::catalog::StoredCheck>,
+        compiled_checks: Vec<CompiledCheck>,
+    },
+    /// MS65 Iter000（T2）：`DROP CONSTRAINT <名>`——纯按名移除（无编译产物，
+    /// 与 DropColumn 的 `surviving_checks` 纯文本形态同理由：DROP 不求值）。
+    /// 零数据面改动（无行重写、无索引改动、无隐式事务）。
+    DropConstraint { name: String },
+    /// MS65 Iter002（T8/R9）：`RENAME TO <新名>`——零数据面目录改名（数据页、
+    /// 树根、页链、索引条目全部不动，R9）。目标名计划期小写归一；目标与旧名
+    /// 相同 = 计划期 no-op 形态（执行臂直接成功返回，零目录触碰，A8）。
+    RenameTable { new_name: String },
 }
 
 /// ALTER TABLE 节点（MS21 Iter003 T3-b/c）

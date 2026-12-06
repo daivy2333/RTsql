@@ -202,23 +202,13 @@ async fn add_column_not_null_without_default_rejected() {
     assert_eq!(rows.len(), 3);
 }
 
-/// R1-S5：ADD COLUMN 声明 PK/UNIQUE/CHECK 计划期点名拒绝。
-#[tokio::test]
-async fn add_column_constraint_declarations_rejected() {
-    let (db, _dir) = open_db().await;
-    seed_two_col(&db).await;
-
-    for (sql, what) in [
-        ("ALTER TABLE t ADD COLUMN u INT UNIQUE", "unique"),
-        ("ALTER TABLE t ADD COLUMN p INT PRIMARY KEY", "primary key"),
-    ] {
-        expect_plan_error(to_response(db.execute_sql(sql).await), what, "Unsupported");
-    }
-}
-
 // ===========================================================================
 // MS63 Iteration 002（R8-S11 / R7 / R12 / R11）：ADD COLUMN 带 CHECK
 // ===========================================================================
+
+// MS65 Iter003（T11/R12）：R1-S5 的 ADD COLUMN UNIQUE/PK 拒绝断言已随计划
+// 矩阵放开翻正——两断言移入 tests/add_column_constraint_test.rs（成功面 +
+// 存量校验拒绝面 + 持久化往返）。本文件其余计划期拒绝断言面不变。
 
 /// MS63 / R8-S11（First test / A12）：ADD COLUMN 带 CHECK 按存量行校验——
 /// 违反行零副作用点名错误（约束名 + 违反值含新列 + 23514）。存量行新列取

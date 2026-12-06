@@ -848,7 +848,12 @@ async fn table_ddl_for_row(db: &Database, row: &CatalogRow) -> Result<String, St
         .await
         .map_err(|e| e.to_string())?;
     columns.sort_by_key(|col| col.column_index);
-    Ok(create_table_sql(row, &columns))
+    // MS65 Iter001（T7/D12）：FK 渲染父列名解析表——单表 DDL 面按该行 FK
+    // 的父表清单构建（无 FK 行零扫描）。
+    let parent_columns = crate::dump_restore::fk_parent_column_names(catalog, std::slice::from_ref(row))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(create_table_sql(row, &columns, &parent_columns))
 }
 
 /// 一个库全部用户表的 DDL，按 catalog 顺序，每表一行。

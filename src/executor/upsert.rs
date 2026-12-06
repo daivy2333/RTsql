@@ -73,6 +73,10 @@ pub struct UpsertExecutor {
     /// DO UPDATE 合并行（`apply_do_update`）既有预检之后、写之前求值；
     /// DO NOTHING 不求值。空清单零开销直通。
     checks: Vec<CompiledCheck>,
+    /// MS65 Iter001（D8）：FK 门——子表每条 `TableMeta.foreign_keys` 声明
+    /// 对齐一条父表 meta 快照（pipeline 计划臂构造期解析；直呼构造缺省空
+    /// 清单）。插入臂恒门；DO UPDATE 臂仅 SET 清单触及 FK 列时对合并行门。
+    fk_gate: super::foreign_key::ForeignKeyGate,
 }
 
 impl UpsertExecutor {
@@ -108,6 +112,7 @@ impl UpsertExecutor {
             executed: false,
             wal_buffer,
             checks: Vec::new(),
+            fk_gate: super::foreign_key::ForeignKeyGate::default(),
         }
     }
 
@@ -116,6 +121,56 @@ impl UpsertExecutor {
     pub fn with_checks(mut self, checks: Vec<CompiledCheck>) -> Self {
         self.checks = checks;
         self
+    }
+
+    /// MS65 Iter001（D8）：装配 FK 门父表 meta 快照清单（与
+    /// `TableMeta.foreign_keys` 声明序对齐；pipeline 计划臂构造期解析注入，
+    /// 直呼构造缺省空清单——FK 表直呼写入在该门点名 Internal，不静默放行）。
+    pub fn with_foreign_key_parents(mut self, parents: Vec<Arc<TableMeta>>) -> Self {
+        self.fk_gate = super::foreign_key::ForeignKeyGate::new(parents);
+        self
+    }
+
+    /// FK 检查段的 DO UPDATE 合并行预演（只读，T6 检查段输入）：镜像
+    /// `apply_do_update` 的赋值解析面——Literal / `excluded`（取自插入行）/
+    /// `Old`（取自冲突行旧值快照），逐赋值日期族强制解析，touched 列 NOT
+    /// NULL 与 FLOAT 列 Int 升格。写路径权威实现仍在 `apply_do_update`
+    ///（PK 键位门/碰撞预检/类型门/CHECK 门不复制——检查段只做取值预演）。
+    fn preview_do_update_row(&self, old_values: &[Value], inserted: &[Value]) -> Vec<Value> {
+        let mut values = old_values.to_vec();
+        let ConflictAction::DoUpdate(assignments) = &self.action else {
+            return values;
+        };
+        let mut touched: Vec<usize> = Vec::with_capacity(assignments.len());
+        for assignment in assignments {
+            let col_idx = assignment.column;
+            let raw = match &assignment.expr {
+                UpsertValueExpr::Literal(v) => v.clone(),
+                UpsertValueExpr::Excluded(idx) => inserted[*idx].clone(),
+                UpsertValueExpr::Old(idx) => old_values[*idx].clone(),
+                // 参数槽位在 pipeline 物化后才构造执行器（apply 臂同款防御）。
+                UpsertValueExpr::Param(_) => continue,
+            };
+            let coerced = match crate::executor::datetime::coerce_datetime_write(
+                &raw,
+                &self.schema[col_idx],
+            ) {
+                Ok(v) => v,
+                Err(_) => raw,
+            };
+            values[col_idx] = coerced;
+            if !touched.contains(&col_idx) {
+                touched.push(col_idx);
+            }
+        }
+        for col_idx in &touched {
+            if matches!(self.schema[*col_idx], ColumnType::Float) {
+                if let Value::Int(n) = values[*col_idx] {
+                    values[*col_idx] = Value::Float(n as f64);
+                }
+            }
+        }
+        values
     }
 
     /// 前置门：日期族强制解析 → FLOAT 列整数值无损升格 → AUTOINCREMENT 分配
@@ -266,6 +321,49 @@ impl UpsertExecutor {
             }
             ConflictArbiter::Column(idx) => {
                 let idx = *idx;
+                // MS65 T16（D17）：单列唯一条目存在时优先经该条目仲裁
+                //（复用 MS66 既有实现）——隐式主键表首列 UNIQUE（本 Cycle
+                // 收窄后新登记面）产生 `[pk_index]` 单列条目，该列唯一性由
+                // 自有树承载而非（空的）legacy PK 树；无条目时维持原路由
+                //（pk 列 → PK 臂；非 pk 列 → Internal error 原样）。收窄前
+                // 任何表不可能有 `[pk_index]` 单列条目，条目优先分支只影响
+                // 本 Cycle 新登记面。
+                if let Some(entry) = self
+                    .table_meta
+                    .unique_indexes
+                    .iter()
+                    .find(|entry| entry.columns.as_slice() == [idx])
+                {
+                    // MS66 Iter002（D4/D7/R8）：单列唯一目标按声明类型派生 +
+                    // search_all 全候选 + 回表核验（PK Column 臂同款仲裁面）。
+                    let Some(key) =
+                        super::insert::gate_unique_values(&self.table_meta, &entry.columns, row)?
+                    else {
+                        return Ok(Vec::new());
+                    };
+                    let probe: Vec<Value> = entry.columns.iter().map(|&i| row[i].clone()).collect();
+                    let mut hits = Vec::new();
+                    for rid in entry.index.search_all(key.as_bytes()).await? {
+                        let Some(values) = super::insert::read_visible_row_values(
+                            &self.buffer_pool,
+                            rid,
+                            &self.schema,
+                            &self.table_meta.defaults,
+                        )
+                        .await?
+                        else {
+                            // 不可读候选按冲突处理（PK 臂同款语义）。
+                            hits.push(rid);
+                            continue;
+                        };
+                        let stored: Vec<Value> =
+                            entry.columns.iter().map(|&i| values[i].clone()).collect();
+                        if crate::executor::key_columns_match(&stored, &probe) {
+                            hits.push(rid);
+                        }
+                    }
+                    return Ok(hits);
+                }
                 if idx == self.pk_index {
                     if let Some(key) =
                         super::insert::derive_pk_key_legacy(&self.table_meta, &row[idx])
@@ -299,46 +397,10 @@ impl UpsertExecutor {
                     }
                     return Ok(Vec::new());
                 }
-                let entry = self
-                    .table_meta
-                    .unique_indexes
-                    .iter()
-                    .find(|entry| entry.columns.as_slice() == [idx])
-                    .ok_or_else(|| {
-                        StorageError::Internal(format!(
-                            "ON CONFLICT target column '{}' carries no UNIQUE index",
-                            self.table_meta.columns[idx].0
-                        ))
-                    })?;
-                // MS66 Iter002（D4/D7/R8）：单列唯一目标按声明类型派生 +
-                // search_all 全候选 + 回表核验（PK Column 臂同款仲裁面）。
-                let Some(key) =
-                    super::insert::gate_unique_values(&self.table_meta, &entry.columns, row)?
-                else {
-                    return Ok(Vec::new());
-                };
-                let probe: Vec<Value> = entry.columns.iter().map(|&i| row[i].clone()).collect();
-                let mut hits = Vec::new();
-                for rid in entry.index.search_all(key.as_bytes()).await? {
-                    let Some(values) = super::insert::read_visible_row_values(
-                        &self.buffer_pool,
-                        rid,
-                        &self.schema,
-                        &self.table_meta.defaults,
-                    )
-                    .await?
-                    else {
-                        // 不可读候选按冲突处理（PK 臂同款语义）。
-                        hits.push(rid);
-                        continue;
-                    };
-                    let stored: Vec<Value> =
-                        entry.columns.iter().map(|&i| values[i].clone()).collect();
-                    if crate::executor::key_columns_match(&stored, &probe) {
-                        hits.push(rid);
-                    }
-                }
-                Ok(hits)
+                Err(StorageError::Internal(format!(
+                    "ON CONFLICT target column '{}' carries no UNIQUE index",
+                    self.table_meta.columns[idx].0
+                )))
             }
         }
     }
@@ -427,6 +489,14 @@ impl UpsertExecutor {
             self.table_meta.name.as_str(),
             &self.table_meta.columns,
         )?;
+
+        // MS65 Iter001（D8）：FK 门——CHECK 门之后、serialize 之前（无冲突
+        // 路径与 REPLACE 冲突行删除后的插入序列共用本臂，一门覆盖两个写口
+        // 形态；DO NOTHING 不经本臂）。违反零副作用拒绝（REPLACE 已删除的
+        // 冲突行随整语句事务臂回滚）。
+        self.fk_gate
+            .gate_row(&self.table_meta, &self.buffer_pool, row_values)
+            .await?;
 
         let size = compute_tuple_size(row_values, &self.schema);
         let mut buf = vec![0u8; size];
@@ -676,6 +746,18 @@ impl UpsertExecutor {
             self.table_meta.name.as_str(),
             &self.table_meta.columns,
         )?;
+
+        // MS65 Iter001（D8）：FK 门——仅 SET 清单触及 FK 列时对合并行门
+        // （未触及列保持原值——子行既有值已过门，不重查）。CHECK 门之后、
+        // serialize 之前，违反零副作用拒绝。
+        if self
+            .fk_gate
+            .touches_columns(&self.table_meta, &touched_columns)
+        {
+            self.fk_gate
+                .gate_row(&self.table_meta, &self.buffer_pool, &values)
+                .await?;
+        }
 
         let size = compute_tuple_size(&values, &self.schema);
         let mut buf = vec![0u8; size];
@@ -970,31 +1052,165 @@ impl Executor for UpsertExecutor {
         self.executed = true;
 
         let mut count = 0u64;
+
+        // MS65 Iter001（T6，design D7/D9）：本表是被引用父表且动作会突变
+        // 父行（REPLACE 冲突删除 / DO UPDATE 改被引用键）→ 同一两段机制
+        // 覆盖第三/第四父突变入口——检查段（phase 1：冲突定位 + 受影响行
+        // 值物化，零写）先于冲突删除/合并写；处置段（CASCADE / SET NULL）
+        // 在检查段全部通过后执行。DO NOTHING 不突变父行、无消费者表零新增
+        // 开销——两者逐字节既有逐行路径。
+        let consumers = match (&self.table_manager, &self.action) {
+            (Some(tm), ConflictAction::Replace | ConflictAction::DoUpdate(_)) => {
+                tm.referencing_foreign_keys(&self.table_meta.name).await
+            }
+            _ => Vec::new(),
+        };
+        if consumers.is_empty() {
+            for row_values in &self.values {
+                let prepared = self.prepare_row(row_values).await?;
+                let conflicts = self.arbitrate(&prepared).await?;
+
+                if !conflicts.is_empty() {
+                    match &self.action {
+                        ConflictAction::DoNothing => continue,
+                        ConflictAction::DoUpdate(assignments) => {
+                            self.apply_do_update(&prepared, assignments, conflicts[0])
+                                .await?;
+                            count += 1;
+                            continue;
+                        }
+                        ConflictAction::Replace => {
+                            // 全部约束上的冲突行去重后逐行删除（同一行可能同时被
+                            // PK 与唯一索引命中）。
+                            let mut deleted: Vec<RowId> = Vec::new();
+                            for rid in conflicts {
+                                if !deleted.contains(&rid) {
+                                    deleted.push(rid);
+                                }
+                            }
+                            // MS21 Iter000 (design D2)：仲裁命中的 PK 键穿入冲突
+                            // 删除——slot 不可读容忍臂据此按键清理条目。
+                            // MS66（D1）：按统一派生入口派生。
+                            let hit_pk_key = super::insert::derive_pk_key_legacy(
+                                &self.table_meta,
+                                &prepared[self.pk_index],
+                            )
+                            .map(|k| k.as_bytes().to_vec());
+                            for rid in deleted {
+                                self.delete_conflict_row(rid, hit_pk_key.clone()).await?;
+                            }
+                        }
+                    }
+                }
+
+                self.insert_row(&prepared).await?;
+                count += 1;
+            }
+
+            return Ok(Some(ExecResult::AffectedRows(count)));
+        }
+
+        // —— FK 消费者在场：两段纪律（T6）——
+        // Phase 1（检查段，零写）：逐行 prepare + 仲裁；REPLACE 物化全部
+        // 冲突行值（受影响集合）；DO UPDATE 物化冲突行旧值 + 赋值预演
+        //（旧→新对——D9 改键判定的检查段输入）。
+        let mut plans = Vec::with_capacity(self.values.len());
+        let mut affected_rows: Vec<Vec<Value>> = Vec::new();
+        let mut replacement_rows: Vec<Vec<Value>> = Vec::new();
+        let mut seen_conflicts: std::collections::HashSet<RowId> =
+            std::collections::HashSet::new();
         for row_values in &self.values {
             let prepared = self.prepare_row(row_values).await?;
             let conflicts = self.arbitrate(&prepared).await?;
-
-            if !conflicts.is_empty() {
-                match &self.action {
-                    ConflictAction::DoNothing => continue,
-                    ConflictAction::DoUpdate(assignments) => {
-                        self.apply_do_update(&prepared, assignments, conflicts[0])
-                            .await?;
-                        count += 1;
-                        continue;
+            match &self.action {
+                ConflictAction::Replace => {
+                    for rid in &conflicts {
+                        if seen_conflicts.insert(*rid) {
+                            if let Some(values) = super::insert::read_visible_row_values(
+                                &self.buffer_pool,
+                                *rid,
+                                &self.schema,
+                                &self.table_meta.defaults,
+                            )
+                            .await?
+                            {
+                                affected_rows.push(values);
+                            }
+                        }
                     }
-                    ConflictAction::Replace => {
-                        // 全部约束上的冲突行去重后逐行删除（同一行可能同时被
-                        // PK 与唯一索引命中）。
+                }
+                ConflictAction::DoUpdate(_) => {
+                    if let Some(&rid) = conflicts.first() {
+                        // 不可读槽：合并臂稍后按同一读取面报错（语句失败），
+                        // 检查段不重复裁决。
+                        if let Some(old_values) = super::insert::read_visible_row_values(
+                            &self.buffer_pool,
+                            rid,
+                            &self.schema,
+                            &self.table_meta.defaults,
+                        )
+                        .await?
+                        {
+                            let new_values = self.preview_do_update_row(&old_values, &prepared);
+                            affected_rows.push(old_values);
+                            replacement_rows.push(new_values);
+                        }
+                    }
+                }
+                ConflictAction::DoNothing => {}
+            }
+            plans.push((prepared, conflicts));
+        }
+        let kind = match &self.action {
+            ConflictAction::Replace => super::foreign_key::ParentMutationKind::Delete,
+            _ => super::foreign_key::ParentMutationKind::UpdateKey,
+        };
+        let references = super::foreign_key::check_parent_mutation(
+            &self.table_meta,
+            &consumers,
+            kind,
+            &self.buffer_pool,
+            &self.tx_manager,
+            &affected_rows,
+            if matches!(self.action, ConflictAction::DoUpdate(_)) {
+                Some(&replacement_rows)
+            } else {
+                None
+            },
+        )
+        .await?;
+
+        match &self.action {
+            ConflictAction::Replace => {
+                // 处置段先于冲突删除与新行插入（检查段已通过；CASCADE/SET
+                // NULL 对冲突行的引用子行处置后，冲突行删除与新行插入照常
+                // 推进——处置目标是子表行，与本表删除/插入无序约束）。
+                let mut processed: std::collections::HashSet<(String, RowId)> =
+                    seen_conflicts
+                        .into_iter()
+                        .map(|rid| (self.table_meta.name.clone(), rid))
+                        .collect();
+                if let Some(tm) = self.table_manager.as_ref() {
+                    super::foreign_key::dispose_parent_mutation(
+                        tm,
+                        &self.buffer_pool,
+                        &self.tx_manager,
+                        self.wal_buffer.as_ref(),
+                        self.tx_id,
+                        super::foreign_key::ParentMutationKind::Delete,
+                        references,
+                        &mut processed,
+                    )
+                    .await?;
+                }
+                for (prepared, conflicts) in plans {
+                    if !conflicts.is_empty() {
                         let mut deleted: Vec<RowId> = Vec::new();
                         for rid in conflicts {
                             if !deleted.contains(&rid) {
                                 deleted.push(rid);
                             }
                         }
-                        // MS21 Iter000 (design D2)：仲裁命中的 PK 键穿入冲突
-                        // 删除——slot 不可读容忍臂据此按键清理条目。
-                        // MS66（D1）：按统一派生入口派生。
                         let hit_pk_key = super::insert::derive_pk_key_legacy(
                             &self.table_meta,
                             &prepared[self.pk_index],
@@ -1004,11 +1220,44 @@ impl Executor for UpsertExecutor {
                             self.delete_conflict_row(rid, hit_pk_key.clone()).await?;
                         }
                     }
+                    self.insert_row(&prepared).await?;
+                    count += 1;
                 }
             }
-
-            self.insert_row(&prepared).await?;
-            count += 1;
+            ConflictAction::DoUpdate(_) => {
+                for (prepared, conflicts) in plans {
+                    if !conflicts.is_empty() {
+                        let ConflictAction::DoUpdate(assignments) = &self.action else {
+                            unreachable!("matched DoUpdate arm");
+                        };
+                        self.apply_do_update(&prepared, assignments, conflicts[0])
+                            .await?;
+                        count += 1;
+                        continue;
+                    }
+                    self.insert_row(&prepared).await?;
+                    count += 1;
+                }
+                // 处置段在全部父行改键写之后——CASCADE 子值改写走 D8 门，
+                // 新值须在父索引可见后方可过闸。
+                let mut processed = std::collections::HashSet::new();
+                if let Some(tm) = self.table_manager.as_ref() {
+                    super::foreign_key::dispose_parent_mutation(
+                        tm,
+                        &self.buffer_pool,
+                        &self.tx_manager,
+                        self.wal_buffer.as_ref(),
+                        self.tx_id,
+                        super::foreign_key::ParentMutationKind::UpdateKey,
+                        references,
+                        &mut processed,
+                    )
+                    .await?;
+                }
+            }
+            ConflictAction::DoNothing => {
+                // 不突变父行——消费者判定已排除（不可达防御臂）。
+            }
         }
 
         Ok(Some(ExecResult::AffectedRows(count)))

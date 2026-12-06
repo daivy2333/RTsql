@@ -23,6 +23,180 @@ const REJECT_NOW: &str = "CHECK NONDETERMINISTIC FUNCTION NOW";
 const REJECT_PLACEHOLDER: &str = "CHECK PLACEHOLDER";
 const REJECT_FOREIGN_QUALIFIER: &str = "CHECK FOREIGN TABLE REFERENCE";
 
+/// A14（design D21 定值）：CHECK 表达式嵌套深度上限（层）。低于最小观测
+/// 溢出阈值（2MiB 线程 ~30 子句）留 2 倍安全余量——上限内表达式在任何栈
+/// 语境下 walker / `Expr::to_string()` 渲染递归均有界；不得上调。
+const CHECK_EXPR_DEPTH_LIMIT: usize = 16;
+
+/// A14（D21）：CHECK 表达式嵌套深度守卫——计划面单点判定，超限走既有
+/// [`PlanError::UnsupportedExpression`] 0A000 点名拒绝（文案点名约束、表、
+/// 上限并指路 IN 改写）。
+///
+/// 调用位（五处，全部先于无界递归点）：
+/// - 四个物化点前置——`ddl_dml.rs` 建表期列级/表级 CHECK 提取臂（两处）、
+///   ADD COLUMN 列级 CHECK 臂、ADD CONSTRAINT CHECK 臂，均在
+///   `Expr::to_string()` 物化 StoredCheck 文本之前对已解析 Expr 判定
+///   （封死 Display 渲染递归残余窗）；
+/// - [`PlanBuilder::compile_check`] 咽喉点——重解析取回 Expr 之后、
+///   [`walk_check_expr`] 之前（单一编译咽喉点：写路径
+///   `compile_table_checks` 装配与再编译面共用，walker 只此一外部调用位）。
+pub(crate) fn check_expr_depth(
+    expr: &Expr,
+    table_name: &str,
+    name: &str,
+) -> Result<(), PlanError> {
+    if expr_depth_within(expr, CHECK_EXPR_DEPTH_LIMIT, 0) {
+        Ok(())
+    } else {
+        Err(PlanError::UnsupportedExpression(format!(
+            "CHECK EXPRESSION DEPTH: constraint '{name}' on table '{table_name}': \
+             expression nesting exceeds the depth limit of {CHECK_EXPR_DEPTH_LIMIT}; \
+             rewrite long equality disjunctions as IN"
+        )))
+    }
+}
+
+/// [`check_expr_depth`] 的 cap-first 下钻：`depth` 为该节点之上已计的容器
+/// 层数，入口先判 `depth > limit` 即刻短路返回 `false`，不再访问子表达式
+/// （判定自身栈深 ≤ limit + 常数，无新的无界递归）。计法：每层容器构造
+/// （BinaryOp / Nested / 函数参数等）计 1，叶子不计——原子比较 `v <> 0`
+/// 深度 1，N 子句扁平 OR 链（sqlparser 左折叠）深度 N。
+///
+/// 容器变体与语法域 walker（[`walk_check_expr`]）逐一对应——新增携带子
+/// 表达式的变体时两处同步维护。叶子与 walker 的原样保留组（聚合/窗口/
+/// 构造形态）不携带可下钻 Expr 子节点；子查询四形态计一层、不进入 Query
+/// 内部（其内嵌表达式的渲染/解析递归属 D21 已记录残余暴露，且该形态在
+/// compile_check 被 walker 点名拒绝）。
+fn expr_depth_within(expr: &Expr, limit: usize, depth: usize) -> bool {
+    if depth > limit {
+        return false;
+    }
+    let down = |e: &Expr| expr_depth_within(e, limit, depth + 1);
+    let opt = |o: &Option<Box<Expr>>| o.as_ref().map(|e| down(e)).unwrap_or(true);
+    let many = |list: &[Expr]| list.iter().all(|e| down(e));
+    match expr {
+        // —— 叶子 + 原样保留组（与 walker 分组同形）——
+        Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_)
+        | Expr::Value(_)
+        | Expr::IntroducedString { .. }
+        | Expr::TypedString { .. }
+        | Expr::Wildcard
+        | Expr::QualifiedWildcard(_)
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::ArraySubquery(_)
+        | Expr::ListAgg(_)
+        | Expr::ArrayAgg(_)
+        | Expr::GroupingSets(_)
+        | Expr::Cube(_)
+        | Expr::Rollup(_)
+        | Expr::Struct { .. }
+        | Expr::Array(_)
+        | Expr::Interval(_)
+        | Expr::MatchAgainst { .. } => true,
+        // —— 容器：逐子表达式下钻（与 walker 重建臂逐一对应）——
+        Expr::JsonAccess { left, right, .. } => down(left) && down(right),
+        Expr::CompositeAccess { expr: inner, .. } => down(inner),
+        Expr::IsFalse(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotUnknown(inner) => down(inner),
+        Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => down(a) && down(b),
+        Expr::InList { expr: inner, list, .. } => down(inner) && many(list),
+        Expr::InUnnest {
+            expr: inner,
+            array_expr,
+            ..
+        } => down(inner) && down(array_expr),
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => down(inner) && down(low) && down(high),
+        Expr::BinaryOp { left, right, .. } => down(left) && down(right),
+        Expr::Like { expr: inner, pattern, .. }
+        | Expr::ILike { expr: inner, pattern, .. }
+        | Expr::SimilarTo { expr: inner, pattern, .. } => down(inner) && down(pattern),
+        Expr::RLike { expr: inner, .. } => down(inner),
+        Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+            down(left) && down(right)
+        }
+        Expr::UnaryOp { expr: inner, .. } => down(inner),
+        Expr::Convert { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::TryCast { expr: inner, .. }
+        | Expr::SafeCast { expr: inner, .. } => down(inner),
+        // AtTimeZone.time_zone 在本 sqlparser 版本为 String（walker 包 Box
+        // 持有），非可下钻 Expr——只下钻 timestamp。
+        Expr::AtTimeZone { timestamp, .. } => down(timestamp),
+        Expr::Extract { expr: inner, .. } | Expr::Ceil { expr: inner, .. } => down(inner),
+        Expr::Floor { expr: inner, .. } => down(inner),
+        Expr::Position { expr: inner, r#in } => down(inner) && down(r#in),
+        Expr::Substring {
+            expr: inner,
+            substring_from,
+            substring_for,
+            ..
+        } => down(inner) && opt(substring_from) && opt(substring_for),
+        Expr::Trim {
+            expr: inner,
+            trim_what,
+            trim_characters,
+            ..
+        } => {
+            down(inner)
+                && opt(trim_what)
+                && trim_characters
+                    .as_ref()
+                    .map(|list| many(list))
+                    .unwrap_or(true)
+        }
+        Expr::Overlay {
+            expr: inner,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => down(inner) && down(overlay_what) && down(overlay_from) && opt(overlay_for),
+        Expr::Collate { expr: inner, .. } => down(inner),
+        Expr::Nested(inner) => down(inner),
+        Expr::MapAccess { column, keys } => down(column) && many(keys),
+        Expr::AggregateExpressionWithFilter { expr: inner, filter } => {
+            down(inner) && down(filter)
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => opt(operand) && many(conditions) && many(results) && opt(else_result),
+        Expr::Tuple(items) => many(items),
+        Expr::Named { expr: inner, .. } => down(inner),
+        Expr::ArrayIndex { obj, indexes } => down(obj) && many(indexes),
+        Expr::OuterJoin(inner) => down(inner),
+        Expr::Function(function) => {
+            for arg in &function.args {
+                let inner = match arg {
+                    sqlparser::ast::FunctionArg::Unnamed(inner) => inner,
+                    sqlparser::ast::FunctionArg::Named { arg, .. } => arg,
+                };
+                if let sqlparser::ast::FunctionArgExpr::Expr(e) = inner {
+                    if !down(e) {
+                        return false;
+                    }
+                }
+            }
+            opt(&function.filter)
+        }
+    }
+}
+
 impl PlanBuilder {
     /// 把一条 CHECK 约束表达式文本编译为 [`CompiledCheck`]。
     ///
@@ -60,6 +234,10 @@ impl PlanBuilder {
 
         let column_names: Vec<&str> = columns.iter().map(|(n, _)| n.as_str()).collect();
         let mut referenced: Vec<usize> = Vec::new();
+        // A14/D21：深度守卫先行于语法域 walker（单一编译咽喉点——写路径
+        // `compile_table_checks` 装配与再编译面共用）：嵌套超上限在此点名
+        // 拒绝，walker 与后续编译递归不可达。
+        check_expr_depth(&expr, table_name, name)?;
         let rewritten = walk_check_expr(
             &expr,
             table_name,
@@ -880,6 +1058,49 @@ mod tests {
         assert!(
             err.to_string().contains("CHECK PLACEHOLDER"),
             "rejection must name the capability: {err}"
+        );
+    }
+
+    /// A14/D21（S31 写路径咽喉点）：超限 CHECK 文本在 `compile_check` 重解析
+    /// 取回 Expr 后、walker 之前被深度守卫点名拒绝（0A000）——写路径
+    /// `compile_table_checks`（pipeline `compile_checks_from_meta` 装配单点）
+    /// 经同一咽喉点，存量超限约束在其表下一次写口编译时同名点拒绝。文本
+    /// 形态 = 声明臂 `Expr::to_string()` 同源（扁平 OR 链，30 子句 > 16）。
+    #[test]
+    fn deep_check_text_rejected_at_compile_check_throat() {
+        let text = std::iter::repeat("v <> 0")
+            .take(30)
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let err = compile("t", &[("v", ColumnType::Int)], "legacy_deep", &text)
+            .expect_err("over-limit CHECK text must be rejected at compile_check");
+        assert!(
+            matches!(err, PlanError::UnsupportedExpression(ref m)
+                if m.contains("legacy_deep") && m.contains("'t'") && m.contains("depth limit of 16")),
+            "depth rejection must name constraint, table and limit: {err}"
+        );
+        assert_eq!(err.sqlstate(), "0A000");
+    }
+
+    /// A14 上限边界钉死：恰 16 层（16 子句扁平链）编译通过、17 层拒绝——
+    /// 上限 16 为 design D21 定值。
+    #[test]
+    fn check_expr_depth_limit_is_sixteen() {
+        let within = std::iter::repeat("v <> 0")
+            .take(16)
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        compile("t", &[("v", ColumnType::Int)], "ok16", &within)
+            .expect("depth-16 chain must compile (within the limit)");
+        let over = std::iter::repeat("v <> 0")
+            .take(17)
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let err = compile("t", &[("v", ColumnType::Int)], "over17", &over)
+            .expect_err("depth-17 chain must be rejected");
+        assert!(
+            err.to_string().contains("depth limit of 16"),
+            "rejection must name the limit: {err}"
         );
     }
 }

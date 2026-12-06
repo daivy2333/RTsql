@@ -7,7 +7,7 @@ use tokio::sync::{oneshot, RwLock};
 use crate::executor::Value;
 use crate::storage::btree::{CatalogRootSlot, IndexManager, LEAF_NODE};
 use crate::storage::catalog::{
-    Catalog, CatalogColumnRow, CatalogKind, CatalogRow, CatalogSecondaryIndex,
+    Catalog, CatalogColumnRow, CatalogForeignKey, CatalogKind, CatalogRow, CatalogSecondaryIndex,
     CatalogUniqueConstraint, StoredCheck, COLUMNS_PAGE_ID, COLUMNS_SYSTEM_NAME, TABLES_PAGE_ID,
     TABLES_SYSTEM_NAME,
 };
@@ -377,6 +377,28 @@ fn narrowed_meta(old: &Arc<TableMeta>, removed: usize, checks: Vec<StoredCheck>)
             index: s.index.clone(),
         })
         .collect();
+    // MS65 Iter001（D4）：FK 子列序号随列清单平移（被删列本身是 FK 列的
+    // 形态由计划臂/执行臂点名拒绝，此处不达；自引用声明的父列序号是同一
+    // 张表的列位，同面平移）。
+    let new_foreign_keys: Vec<ForeignKeyMeta> = old
+        .foreign_keys
+        .iter()
+        .map(|fk| {
+            let shift = |idx: usize| if idx > removed { idx - 1 } else { idx };
+            ForeignKeyMeta {
+                name: fk.name.clone(),
+                columns: fk.columns.iter().copied().map(shift).collect(),
+                parent_table: fk.parent_table.clone(),
+                parent_columns: if fk.parent_table == old.name {
+                    fk.parent_columns.iter().copied().map(shift).collect()
+                } else {
+                    fk.parent_columns.clone()
+                },
+                on_delete: fk.on_delete,
+                on_update: fk.on_update,
+            }
+        })
+        .collect();
     Arc::new(TableMeta {
         name: old.name.clone(),
         columns: new_columns,
@@ -398,6 +420,8 @@ fn narrowed_meta(old: &Arc<TableMeta>, removed: usize, checks: Vec<StoredCheck>)
         // MS63：窄化布局的 CHECK 约束文本清单由调用方传入——正常路径为
         // 存活清单（被引用约束已连带移除，R10），恢复期发布为意图携带清单。
         checks,
+        // MS65 Iter001（D4）：FK 子列序位随列清单平移（自引用父列同面）。
+        foreign_keys: new_foreign_keys,
     })
 }
 
@@ -497,6 +521,39 @@ fn converged_meta(
             })
         })
         .collect();
+    // MS65 Iter001（D4）：FK 子列序位按名重算（收敛定义序）；子列任一列
+    // 不在收敛定义中的条目剔除（unique/secondary「引用被删列即剔除」同型
+    // ——FK 列被删的形态在正常路径被点名拒绝，此处只收敛恢复中间态）。
+    // 自引用声明的父列序位同面重算；他表父列序位不受本表窄化影响。
+    let foreign_keys: Vec<ForeignKeyMeta> = old
+        .foreign_keys
+        .iter()
+        .filter_map(|fk| {
+            let mut columns = Vec::with_capacity(fk.columns.len());
+            for &idx in &fk.columns {
+                let name = old.columns.get(idx)?.0.clone();
+                columns.push(position_of(&name)?);
+            }
+            let parent_columns = if fk.parent_table == old.name {
+                let mut remapped = Vec::with_capacity(fk.parent_columns.len());
+                for &idx in &fk.parent_columns {
+                    let name = old.columns.get(idx)?.0.clone();
+                    remapped.push(position_of(&name)?);
+                }
+                remapped
+            } else {
+                fk.parent_columns.clone()
+            };
+            Some(ForeignKeyMeta {
+                name: fk.name.clone(),
+                columns,
+                parent_table: fk.parent_table.clone(),
+                parent_columns,
+                on_delete: fk.on_delete,
+                on_update: fk.on_update,
+            })
+        })
+        .collect();
     Arc::new(TableMeta {
         name: old.name.clone(),
         columns,
@@ -516,6 +573,7 @@ fn converged_meta(
         auto_increment: old.auto_increment,
         auto_increment_counter: old.auto_increment_counter.clone(),
         checks,
+        foreign_keys,
     })
 }
 
@@ -558,6 +616,41 @@ pub struct UniqueIndexMeta {
     /// extended-constraints section `[ordinal]` (two independent ordinal
     /// spaces, both aligned with the catalog row sections).
     pub slot: CatalogRootSlot,
+}
+
+/// MS65 Iteration 001（D4）：一条外键声明的内存投影——列以序号承载（子列
+/// 序号相对本表 `columns`，父列序号相对父表 `columns`；声明序）。目录 FK
+/// 节是其唯一权威（`__tables` 行尾段），本结构随建表写入、open 读回；无
+/// FK 表与旧行读空。列序号在写入/open 两侧按列清单守卫（越界 Internal
+/// 点名——ext 唯一节先例同型）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyMeta {
+    /// 约束名（用户名或自动名，建表期已消歧；与 CHECK 共享命名空间）。
+    pub name: String,
+    /// 子表 FK 列序号（本表 `columns` 下标，声明序）。
+    pub columns: Vec<usize>,
+    /// 被引用父表名（小写归一；自引用 = 本表名）。
+    pub parent_table: String,
+    /// 父表被引用列序号（父表 `columns` 下标，声明序）。
+    pub parent_columns: Vec<usize>,
+    pub on_delete: crate::storage::catalog::StoredReferentialAction,
+    pub on_update: crate::storage::catalog::StoredReferentialAction,
+}
+
+/// MS65 Iter003（T11/T12）：带约束 ADD COLUMN 的语句前目录面快照——unique
+/// 双轨节、FK 尾段与 pk 身份的 catalog 行原文。提交点失败补偿与放弃回退按
+/// 原文整体回写（`restore_pk`/`restore_fk` 标记本语句写入了对应面；未写入
+/// 时不做同值重写，补偿序列保持最小触碰）。
+struct AddColumnSectionSnapshot {
+    unique_constraints: Vec<CatalogUniqueConstraint>,
+    unique_roots: Vec<u32>,
+    foreign_keys: Vec<CatalogForeignKey>,
+    pk_column: String,
+    pk_index: u32,
+    index_root_page_id: u32,
+    explicit_primary_key: bool,
+    restore_pk: bool,
+    restore_fk: bool,
 }
 
 /// Table metadata: schema, primary key, per-table index, data page chain.
@@ -611,6 +704,9 @@ pub struct TableMeta {
     /// （M21 层向：编译产物只活在 plan 节点）；catalog 尾段持久，open 重建；
     /// 无约束表与旧行读空。
     pub checks: Vec<StoredCheck>,
+    /// MS65 Iteration 001（D4）：外键声明清单（声明序，列序号形态）。
+    /// catalog FK 尾段持久，open 读回；无 FK 表与旧行读空。
+    pub foreign_keys: Vec<ForeignKeyMeta>,
 }
 
 impl TableMeta {
@@ -991,6 +1087,10 @@ pub struct TableManager {
     ///
     /// 纯内存登记面：不持久化、不进 WAL / 目录 ⇒ 磁盘格式不变。
     committed_narrowings: Mutex<HashMap<String, CommittedNarrowing>>,
+    /// MS65 Iter002（T10/R11）：已提交未收敛的表改名意图登记——checkpoint
+    /// 截断 WAL 前先收敛并撤回（`committed_narrowings` 先例同型）。键 = 旧
+    /// 表名。
+    committed_renames: Mutex<HashMap<String, CommittedRename>>,
 }
 
 /// change 2026-10-25-ms37-defect-ledger-closure
@@ -1011,6 +1111,17 @@ pub struct CommittedNarrowing {
     /// 目录定义（含原始序位）——登记携带列名，发布按名改写（与 WAL V2
     /// 意图同源：`PendingColumnDrop.removed_column`）。
     pub dropped_column: CatalogColumnRow,
+}
+
+/// MS65 Iteration 002（T10/R11）：一条**已提交但 checkpoint 尚未收敛确认**的
+/// 表改名意图——checkpoint 在**截断 WAL 之前**先收敛（幂等、目录已新名时为
+/// 零写确认）并撤回登记；登记与提交之间无让出点（窄化先例 `register_
+/// committed_narrowing` 同型同步纪律）。键 = 旧表名（收敛以载荷 old/new 为准，
+/// 「意图期间表名已变」的键语义由此承载）。
+#[derive(Debug, Clone)]
+pub struct CommittedRename {
+    pub old_name: String,
+    pub new_name: String,
 }
 
 impl TableManager {
@@ -1035,6 +1146,7 @@ impl TableManager {
             catalog,
             persisted_catalog_rows: RwLock::new(Vec::new()),
             committed_narrowings: Mutex::new(HashMap::new()),
+            committed_renames: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -1229,6 +1341,60 @@ impl TableManager {
                 });
             }
 
+            // MS65 Iteration 001（D4）：FK 声明自 catalog FK 尾段读回（声明
+            // 序）。子列号按本表列数守卫；父列号按父表列行数守卫（父表列行
+            // 缺失 = 写者面不可达的异常，同臂 Internal 点名——ext 唯一节越
+            // 界先例同型）。解析层损坏已在 deserialize 兜底整节读空，此处
+            // 只守序号范围。旧行（缺节）读空。父表列行按名缓存（同父多子表
+            // / 自引用只扫一次）。
+            let mut parent_column_cache: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            let mut foreign_keys = Vec::with_capacity(row.foreign_keys.len());
+            for (ordinal, fk) in row.foreign_keys.iter().enumerate() {
+                if fk
+                    .columns
+                    .iter()
+                    .any(|col| *col as usize >= cols.len())
+                {
+                    return Err(StorageError::Internal(format!(
+                        "table '{}': foreign key {} references child column ordinal out of range ({} columns)",
+                        row.table_name,
+                        ordinal,
+                        cols.len()
+                    )));
+                }
+                let parent_len = if fk.parent_table == row.table_name {
+                    cols.len()
+                } else {
+                    match parent_column_cache.get(&fk.parent_table) {
+                        Some(len) => *len,
+                        None => {
+                            let parent_cols = self
+                                .catalog
+                                .scan_columns(&fk.parent_table)
+                                .await?
+                                .len();
+                            parent_column_cache.insert(fk.parent_table.clone(), parent_cols);
+                            parent_cols
+                        }
+                    }
+                };
+                if fk.parent_columns.iter().any(|col| *col as usize >= parent_len) {
+                    return Err(StorageError::Internal(format!(
+                        "table '{}': foreign key {} references parent column ordinal out of range on table '{}' ({} columns)",
+                        row.table_name, ordinal, fk.parent_table, parent_len
+                    )));
+                }
+                foreign_keys.push(ForeignKeyMeta {
+                    name: fk.name.clone(),
+                    columns: fk.columns.iter().map(|col| *col as usize).collect(),
+                    parent_table: fk.parent_table.clone(),
+                    parent_columns: fk.parent_columns.iter().map(|col| *col as usize).collect(),
+                    on_delete: fk.on_delete,
+                    on_update: fk.on_update,
+                });
+            }
+
             let table_meta = Arc::new(TableMeta {
                 name: row.table_name.clone(),
                 not_null: cols.iter().map(|c| c.not_null).collect(),
@@ -1253,6 +1419,9 @@ impl TableManager {
                 // MS63（D5）：CHECK 约束文本自 catalog 表行约束节读回（声明
                 // 序）；旧行（缺节）读空——flag-only 语义，直接打开旧文件可用。
                 checks: row.checks.clone(),
+                // MS65 Iter001（D4）：FK 声明自 catalog FK 节读回（声明序）；
+                // 旧行（缺节）读空。
+                foreign_keys,
             });
             tables.insert(row.table_name, table_meta);
         }
@@ -1277,8 +1446,17 @@ impl TableManager {
             .into_iter()
             .map(|(col_name, col_type)| (col_name, col_type, false, false, None))
             .collect();
-        self.create_table_with_constraints(name, columns, pk, false, false, Vec::new(), Vec::new())
-            .await
+        self.create_table_with_constraints(
+            name,
+            columns,
+            pk,
+            false,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
     }
 
     /// Register a new table, persisting per-column NOT NULL / UNIQUE flags to
@@ -1307,6 +1485,10 @@ impl TableManager {
     /// catalog 行扩展唯一约束节持久化；列级非 INT UNIQUE 标志同样进入扩展
     /// 节。positional 单列（INT ∧ unique ∧ 非 PK）保持旧段。
     ///
+    /// MS65 Iteration 001（D4）：签名再增一个尾参 `foreign_keys` — 建表声明
+    /// 的外键清单（列序号已由执行器侧解析，声明序），随 catalog 行 FK 尾段
+    /// 持久并装入 `TableMeta.foreign_keys`。仅非空写出（无 FK 表字节面与
+    /// 旧版逐字节一致）。
     /// # Errors
     /// Same as [`TableManager::create_table`].
     #[allow(clippy::too_many_arguments)]
@@ -1323,6 +1505,8 @@ impl TableManager {
         checks: Vec<StoredCheck>,
         // MS66（D5/D6）：建表声明的组合 UNIQUE 约束（列名清单，声明序）。
         unique_constraints: Vec<Vec<String>>,
+        // MS65（D4）：建表声明的外键清单（列序号形态，声明序）。
+        foreign_keys: Vec<CatalogForeignKey>,
     ) -> Result<()> {
         // --- reserved name guard (BEFORE duplicate check) ---
         if name == TABLES_SYSTEM_NAME || name == COLUMNS_SYSTEM_NAME {
@@ -1335,6 +1519,16 @@ impl TableManager {
             if tables.contains_key(name) {
                 return Err(StorageError::DuplicateTable(name.to_string()));
             }
+        }
+
+        // --- MS65 Iter002 rework（T10-R1/D18）：pending 改名名守卫（重复名
+        // --- 检查臂同位）---
+        // 已提交改名意图存续期内（checkpoint 收敛撤回前），登记键（旧名）
+        // 的归属未定：同名重建会让恢复收敛 / checkpoint 发布按名解析错改写
+        // 重建对象（D18）。只读守卫在任何目录写之前拒绝，零副作用；登记为
+        // 空或不含目标名时行为逐字节不变。
+        if self.name_is_pending_rename(name) {
+            return Err(StorageError::PendingRenameName(name.to_string()));
         }
 
         // --- validate PK column ---
@@ -1415,13 +1609,18 @@ impl TableManager {
                 });
             }
         }
-        // MS66（D5）：扩展登记 = 列级非 INT 非 PK UNIQUE 标志（升序列序）
+        // MS66（D5）：扩展登记 = 列级非 INT UNIQUE 标志（升序列序）
         // + 组合约束（声明序）；键列逐项升序。列名解析失败点名
         // ColumnNotFound（零副作用，建树之前的守卫）。
+        // MS65 Iter003（T16/D17）：显式主键列的 UNIQUE 消费 PK 树既有唯一性
+        // （免冗余树，仍跳过）；无显式主键表的隐式首列没有 PK 树承载，声明
+        // UNIQUE 必须登记专属扩展条目——否则旗标进 TableMeta 但无索引，写口
+        // 失明（S29 缺陷）。INT 位置段守卫与本谓词有意不联动（存量库
+        // unique_roots 计数一致性校验，A13 不追溯）。
         let mut extended_registrations: Vec<Vec<usize>> = Vec::new();
         for (idx, (_, col_type, _, unique, _)) in columns.iter().enumerate() {
             if *unique
-                && idx != pk_index
+                && (idx != pk_index || !explicit_primary_key)
                 && !matches!(col_type, ColumnType::Int)
                 && !extended_registrations.iter().any(|cols| cols == &[idx])
             {
@@ -1511,6 +1710,18 @@ impl TableManager {
             auto_increment_counter: Arc::new(Mutex::new(AutoIncrementCounter::Unseeded)),
             // MS63（D8）：建表声明的 CHECK 约束文本清单（声明序）。
             checks: checks.clone(),
+            // MS65（D4）：建表声明的外键清单（声明序，列序号形态）。
+            foreign_keys: foreign_keys
+                .iter()
+                .map(|fk| ForeignKeyMeta {
+                    name: fk.name.clone(),
+                    columns: fk.columns.iter().map(|col| *col as usize).collect(),
+                    parent_table: fk.parent_table.clone(),
+                    parent_columns: fk.parent_columns.iter().map(|col| *col as usize).collect(),
+                    on_delete: fk.on_delete,
+                    on_update: fk.on_update,
+                })
+                .collect(),
         });
 
         // --- atomically insert under write lock (TOCTOU-safe double-check) ---
@@ -1551,6 +1762,9 @@ impl TableManager {
             // MS66（D5）：扩展唯一约束登记随表行扩展节持久（仅非空写出；
             // 无扩展登记表字节面不变）。
             unique_constraints: unique_constraint_registrations,
+            // MS65（D4）：外键声明随表行 FK 尾段持久（仅非空写出；无 FK 表
+            // 字节面不变）。
+            foreign_keys,
         };
         let catalog_cols: Vec<CatalogColumnRow> = columns
             .iter()
@@ -1614,6 +1828,27 @@ impl TableManager {
             .ok_or_else(|| StorageError::TableNotFound(name.to_string()))
     }
 
+    /// MS65 Iter001（D7）：按 parent_table 名反查全部基表的 FK 声明——
+    /// 父侧 DELETE/UPDATE 语句级一次的反查辅助（`tables` 读锁单次扫描）。
+    /// 返回 (子表 meta, FK 声明) 对，按 (子表名, 约束名) 排序保证确定性
+    ///（处置与错误面不随 HashMap 遍历序漂移）。
+    pub async fn referencing_foreign_keys(
+        &self,
+        parent_table: &str,
+    ) -> Vec<(Arc<TableMeta>, ForeignKeyMeta)> {
+        let tables = self.tables.read().await;
+        let mut out: Vec<(Arc<TableMeta>, ForeignKeyMeta)> = Vec::new();
+        for meta in tables.values() {
+            for fk in &meta.foreign_keys {
+                if fk.parent_table == parent_table {
+                    out.push((meta.clone(), fk.clone()));
+                }
+            }
+        }
+        out.sort_by(|(a, fa), (b, fb)| (&a.name, &fa.name).cmp(&(&b.name, &fb.name)));
+        out
+    }
+
     /// MS21 Iter003 (T3-b/D9): ALTER TABLE ADD COLUMN metadata evolution —
     /// persist the new column row and the incremented `column_count`, then
     /// swap in a rebuilt `TableMeta` whose index-aligned vectors (`columns`,
@@ -1631,7 +1866,10 @@ impl TableManager {
         column_name: &str,
         column_type: ColumnType,
         not_null: bool,
+        unique: bool,
+        primary_key: bool,
         default_value: Option<Value>,
+        new_foreign_keys: &[CatalogForeignKey],
         new_checks: &[StoredCheck],
         db_path: &Path,
         outcome: oneshot::Sender<Result<()>>,
@@ -1666,21 +1904,160 @@ impl TableManager {
             let checks_changed = !new_checks.is_empty();
             let mut target_checks = old.checks.clone();
             target_checks.extend(new_checks.iter().cloned());
+            // MS65 Iter003（T11）：UNIQUE 旗标随列行持久（PRIMARY KEY 不经列行
+            // 旗标——create_table 先例，pk 独立持久化于 catalog pk_column）。
             let col_row = CatalogColumnRow {
                 table_name: old.name.clone(),
                 column_index: count_before,
                 column_name: column_name.to_string(),
                 column_type: column_type.clone(),
                 not_null,
-                unique: false,
+                unique,
                 default_value: default_value.clone(),
             };
+            // MS65 Iter003（T11）：语句前目录面快照——带约束语句的提交点失败
+            // 补偿与放弃回退按原文整体恢复 unique 双轨节与 pk 身份（catalog
+            // 行读与表锁无交互；无约束语句为 `None`，补偿面与现状逐字节一致）。
+            let section_snapshot = if unique || primary_key || !new_foreign_keys.is_empty() {
+                let row = self
+                    .catalog
+                    .scan_tables()
+                    .await?
+                    .into_iter()
+                    .find(|r| r.table_name == table)
+                    .ok_or_else(|| StorageError::TableNotFound(table.to_string()))?;
+                Some(AddColumnSectionSnapshot {
+                    unique_constraints: row.unique_constraints,
+                    unique_roots: row.unique_roots,
+                    foreign_keys: row.foreign_keys,
+                    pk_column: row.pk_column,
+                    pk_index: row.pk_index,
+                    index_root_page_id: row.index_root_page_id,
+                    explicit_primary_key: row.explicit_primary_key,
+                    restore_pk: primary_key,
+                    restore_fk: !new_foreign_keys.is_empty(),
+                })
+            } else {
+                None
+            };
+            // MS65 Iter003（T11）：树分配 + 全量回填（CREATE INDEX 契约：先建
+            // 后登记；此刻未触任何目录面，失败零副作用可重试）。回填在写锁内
+            // 执行——登记与回填之间无并发写窗口（较 CREATE INDEX 无锁回填的
+            // 登记间隙更紧）；positional（INT 新列）与扩展（非 INT 新列）双轨
+            // 段落按 open 一致性谓词落段（ Investigations Facts 接口语义）。
+            let mut built_trees: Vec<Arc<IndexManager>> = Vec::new();
+            let mut unique_registration: Option<(Arc<IndexManager>, CatalogRootSlot)> = None;
+            let mut unique_entry: Option<CatalogUniqueConstraint> = None;
+            let mut unique_root_entry: Option<u32> = None;
+            if unique {
+                let bp = self.buffer_pool.clone();
+                let tree = match tokio::task::spawn_blocking(move || IndexManager::new(bp)).await {
+                    Ok(Ok(manager)) => Arc::new(manager),
+                    Ok(Err(e)) => {
+                        return self.abort_add_column_trees(&built_trees, outcome, e).await;
+                    }
+                    Err(e) => {
+                        return self
+                            .abort_add_column_trees(
+                                &built_trees,
+                                outcome,
+                                StorageError::Internal(format!("unique tree spawn failed: {e}")),
+                            )
+                            .await;
+                    }
+                };
+                built_trees.push(tree.clone());
+                if let Err(e) = Self::backfill_added_column_tree(
+                    &self.buffer_pool,
+                    &old,
+                    &tree,
+                    count_before as usize,
+                    column_type.clone(),
+                    default_value.as_ref(),
+                )
+                .await
+                {
+                    return self.abort_add_column_trees(&built_trees, outcome, e).await;
+                }
+                let root = tree.root_page_id().0 as u32;
+                if matches!(column_type, ColumnType::Int) {
+                    // INT 新列（idx = count_before ≠ pk_index）：positional 段
+                    // 追加根，open 一致性计数同步 +1。
+                    let ordinal = old
+                        .unique_indexes
+                        .iter()
+                        .filter(|entry| matches!(entry.slot, CatalogRootSlot::Unique { .. }))
+                        .count();
+                    unique_root_entry = Some(root);
+                    unique_registration = Some((
+                        tree.clone(),
+                        CatalogRootSlot::Unique {
+                            table: table.to_string(),
+                            ordinal,
+                        },
+                    ));
+                } else {
+                    // 非 INT 新列：扩展节追加条目（单列键清单升序）。
+                    let ordinal = old
+                        .unique_indexes
+                        .iter()
+                        .filter(|entry| {
+                            matches!(entry.slot, CatalogRootSlot::UniqueConstraint { .. })
+                        })
+                        .count();
+                    unique_entry = Some(CatalogUniqueConstraint {
+                        root,
+                        generation: 0,
+                        columns: vec![count_before],
+                    });
+                    unique_registration = Some((
+                        tree.clone(),
+                        CatalogRootSlot::UniqueConstraint {
+                            table: table.to_string(),
+                            ordinal,
+                        },
+                    ));
+                }
+            }
+            let mut new_pk_tree: Option<Arc<IndexManager>> = None;
+            if primary_key {
+                let bp = self.buffer_pool.clone();
+                let tree = match tokio::task::spawn_blocking(move || IndexManager::new(bp)).await {
+                    Ok(Ok(manager)) => Arc::new(manager),
+                    Ok(Err(e)) => {
+                        return self.abort_add_column_trees(&built_trees, outcome, e).await;
+                    }
+                    Err(e) => {
+                        return self
+                            .abort_add_column_trees(
+                                &built_trees,
+                                outcome,
+                                StorageError::Internal(format!("pk tree spawn failed: {e}")),
+                            )
+                            .await;
+                    }
+                };
+                built_trees.push(tree.clone());
+                if let Err(e) = Self::backfill_added_column_tree(
+                    &self.buffer_pool,
+                    &old,
+                    &tree,
+                    count_before as usize,
+                    column_type.clone(),
+                    default_value.as_ref(),
+                )
+                .await
+                {
+                    return self.abort_add_column_trees(&built_trees, outcome, e).await;
+                }
+                new_pk_tree = Some(tree);
+            }
             // change 2026-10-25-ms37-defect-ledger-closure
             // Iteration 006 / Cycle 000（T7 / ISS28）：列行写入失败 ⇒ 同样补偿
             // （行可能已部分写入；补偿是幂等的——找不到该行即无操作）。此刻
             // 约束节尚未被本语句触及，无需恢复（MS63 Iter002）。
             if let Err(e) = self.catalog.insert_column_row(&col_row).await {
-                self.compensate_column_add(table, col_row.column_index, count_before, None)
+                self.compensate_column_add(table, col_row.column_index, count_before, None, None)
                     .await;
                 if !outcome.is_closed() {
                     let _ = outcome.send(Err(e));
@@ -1703,6 +2080,7 @@ impl TableManager {
                         col_row.column_index,
                         count_before,
                         Some(&old.checks),
+                        None,
                     )
                     .await;
                     if !outcome.is_closed() {
@@ -1721,16 +2099,43 @@ impl TableManager {
             // Iteration 006 / Cycle 000（T7 / ISS28）：提交前失败 ⇒ **补偿**已发出的
             // 目录面变更（列定义 + 列数同时回退）——否则失败语句留下的抬高端列数
             // 与新增列行会在**下一次成功刷盘**时落盘 ⇒ 重开库可见该列（ISS28）。
-            if let Err(e) = self
-                .catalog
-                .update_table_column_count_ddl(table, count_before + 1)
-                .await
-            {
+            //
+            // MS65 Iter003（T11）：带 UNIQUE/PK 语句的提交点走
+            // `add_column_commit_ddl`——新目录面（unique 双轨节 / pk 身份）与
+            // 列数在同一次行改写里原子承载（无「新面 + 旧列数」中间行副本：
+            // 经 eviction/checkpoint 提前落盘时重开命中越界节 / 失配计数 /
+            // 越界 pk_index 砖化面），其余脏页由提交点一并发布（单发布点纪律
+            // 不变）。无约束语句走既有通道，路径与现状逐字节一致。
+            let commit_result = if unique || primary_key || !new_foreign_keys.is_empty() {
+                self.catalog
+                    .add_column_commit_ddl(
+                        table,
+                        count_before + 1,
+                        unique_entry,
+                        unique_root_entry,
+                        new_pk_tree.as_ref().map(|tree| {
+                            (
+                                column_name.to_string(),
+                                count_before,
+                                tree.root_page_id().0 as u32,
+                                true,
+                            )
+                        }),
+                        new_foreign_keys.to_vec(),
+                    )
+                    .await
+            } else {
+                self.catalog
+                    .update_table_column_count_ddl(table, count_before + 1)
+                    .await
+            };
+            if let Err(e) = commit_result {
                 self.compensate_column_add(
                     table,
                     col_row.column_index,
                     count_before,
                     checks_changed.then_some(&old.checks),
+                    section_snapshot.as_ref(),
                 )
                 .await;
                 if !outcome.is_closed() {
@@ -1749,6 +2154,7 @@ impl TableManager {
                 // 接收端已关闭：不换入活布局，不交回成功。回退刷盘失败时也不再补偿。
                 // MS63 Iter002：提交点已把新约束随列数一并发布到盘 ⇒ 回退同样
                 // 先恢复约束节旧清单（None 时回退面与现状逐字节一致）。
+                // MS65 Iter003（T11）：unique 双轨节与 pk 身份恢复同序前置。
                 let _ = self
                     .catalog
                     .rollback_abandoned_add_column(
@@ -1756,9 +2162,52 @@ impl TableManager {
                         col_row.column_index,
                         count_before,
                         checks_changed.then(|| old.checks.clone()),
+                        section_snapshot
+                            .as_ref()
+                            .map(|s| s.unique_constraints.clone()),
+                        section_snapshot.as_ref().map(|s| s.unique_roots.clone()),
+                        section_snapshot.as_ref().filter(|s| s.restore_pk).map(|s| {
+                            (
+                                s.pk_column.clone(),
+                                s.pk_index,
+                                s.index_root_page_id,
+                                s.explicit_primary_key,
+                            )
+                        }),
+                        section_snapshot
+                            .as_ref()
+                            .filter(|s| s.restore_fk)
+                            .map(|s| s.foreign_keys.clone()),
                     )
                     .await;
                 return Ok(());
+            }
+
+            // MS65 Iter003（T11）：登记树挂接 catalog 根上下文（根分裂随
+            // checkpoint 持久——register_secondary_index 先例同位；新 PK 树
+            // 挂 PrimaryKey 槽，create_table 先例同款）。
+            if let Some((tree, slot)) = &unique_registration {
+                tree.set_catalog_context(self.catalog.clone(), slot.clone());
+            }
+            if let Some(tree) = &new_pk_tree {
+                tree.set_catalog_context(
+                    self.catalog.clone(),
+                    CatalogRootSlot::PrimaryKey {
+                        table: table.to_string(),
+                    },
+                );
+            }
+            // MS65 Iter003（T11）：旧 PK 树页释放（PK 身份迁移；提交点已发布
+            // 新身份，旧树无目录引用——释放 best-effort，失败仅泄漏；放弃路径
+            // 不释放：回退仍引用旧树）。drop_table 释放先例同型。
+            if let Some(old_index) = primary_key.then(|| old.index_manager.clone()) {
+                let mut released: Vec<PageId> = Vec::new();
+                for page in old_index.collect_all_pages_tolerant().await {
+                    if self.buffer_pool.free_page(page).await.is_ok() {
+                        released.push(page);
+                    }
+                }
+                self.buffer_pool.complete_free_release(&released, &[]);
             }
 
             let mut columns = old.columns.clone();
@@ -1768,16 +2217,57 @@ impl TableManager {
             let mut defaults = old.defaults.clone();
             defaults.push(default_value);
 
+            // MS65 Iter003（T11）：PK 身份迁移换入（新列即显式主键，新树为
+            // PK 树）；UNIQUE 条目换入（写口唯一预检与 UPSERT 冲突目标自动
+            // 拾取——消费面零改动）。
+            let mut unique_indexes = old.unique_indexes.clone();
+            if let Some((tree, slot)) = &unique_registration {
+                unique_indexes.push(UniqueIndexMeta {
+                    columns: vec![count_before as usize],
+                    index: tree.clone(),
+                    slot: slot.clone(),
+                });
+            }
+            // MS65 Iter003（T12）：FK 声明随布局换入（列序号形态已由执行器
+            // TOCTOU 复检点解析；写口 FK 门与父侧处置自动拾取——消费面零改动）。
+            let mut foreign_keys = old.foreign_keys.clone();
+            for fk in new_foreign_keys {
+                foreign_keys.push(ForeignKeyMeta {
+                    name: fk.name.clone(),
+                    columns: fk.columns.iter().map(|&i| i as usize).collect(),
+                    parent_table: fk.parent_table.clone(),
+                    parent_columns: fk.parent_columns.iter().map(|&i| i as usize).collect(),
+                    on_delete: fk.on_delete,
+                    on_update: fk.on_update,
+                });
+            }
+            let (pk_column, pk_index, explicit_primary_key, index_manager) =
+                if let Some(tree) = &new_pk_tree {
+                    (
+                        column_name.to_string(),
+                        count_before as usize,
+                        true,
+                        tree.clone(),
+                    )
+                } else {
+                    (
+                        old.pk_column.clone(),
+                        old.pk_index,
+                        old.explicit_primary_key,
+                        old.index_manager.clone(),
+                    )
+                };
+
             let meta = Arc::new(TableMeta {
                 name: old.name.clone(),
                 columns,
                 not_null: not_nulls,
                 defaults,
-                pk_column: old.pk_column.clone(),
-                pk_index: old.pk_index,
-                explicit_primary_key: old.explicit_primary_key,
-                index_manager: old.index_manager.clone(),
-                unique_indexes: old.unique_indexes.clone(),
+                pk_column,
+                pk_index,
+                explicit_primary_key,
+                index_manager,
+                unique_indexes,
                 secondary_indexes: old.secondary_indexes.clone(),
                 data_page_head: old.data_page_head,
                 data_page_tail: Mutex::new(*old.data_page_tail.lock().unwrap()),
@@ -1789,7 +2279,328 @@ impl TableManager {
                 // MS63 Iter002：换入布局的 CHECK 清单 = 既有 + 新增（声明序）；
                 // 无 CHECK 时 `target_checks` 即既有清单克隆（行为与现状一致）。
                 checks: target_checks,
+                // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段
+                // 补行，行为零变化）；MS65 Iter003（T12）：新 FK 声明并入。
+                foreign_keys,
+            });
+            tables.insert(table.to_string(), meta);
+            // 发送失败说明接收端刚关闭。活布局已经换入，不再回退。
+            let _ = outcome.send(Ok(()));
+            return Ok(());
+        }
+    }
 
+    /// MS65 Iter003（T11）：树阶段失败零副作用出口——此刻未触任何目录面
+    ///（先建后登记，CREATE INDEX 契约）；未登记树页 best-effort 释放
+    ///（CREATE INDEX 失败臂先例同型），错误经结果通道传播。
+    async fn abort_add_column_trees(
+        &self,
+        trees: &[Arc<IndexManager>],
+        outcome: oneshot::Sender<Result<()>>,
+        error: StorageError,
+    ) -> Result<()> {
+        let mut released: Vec<PageId> = Vec::new();
+        for tree in trees {
+            for page in tree.collect_all_pages_tolerant().await {
+                if self.buffer_pool.free_page(page).await.is_ok() {
+                    released.push(page);
+                }
+            }
+        }
+        self.buffer_pool.complete_free_release(&released, &[]);
+        if !outcome.is_closed() {
+            let _ = outcome.send(Err(error));
+        }
+        Ok(())
+    }
+
+    /// MS65 Iter003（T11）：加列唯一树 / PK 树全量回填——链尾 live 行扫描
+    /// （窄化改写扫描同型：指向者抑制 + 墓碑排除），宽 schema DEFAULT
+    /// overlay 读回（CREATE INDEX T3-a 契约同源：窄行按声明 DEFAULT 入树），
+    /// MS66 统一派生入口按键列清单派生（单列 INT 与 `to_key` 逐字节一致）。
+    /// NULL 与不可容纳值不入树（CREATE INDEX 回填同款；NULL 豁免与键位门
+    /// 由写口持续承载）。存量行校验已在执行臂 spawn 之前完成——本回填只做
+    /// 树装载。
+    async fn backfill_added_column_tree(
+        buffer_pool: &Arc<BufferPool>,
+        old: &TableMeta,
+        tree: &Arc<IndexManager>,
+        column_index: usize,
+        column_type: ColumnType,
+        default_value: Option<&Value>,
+    ) -> Result<()> {
+        let mut live_rows: Vec<RowId> = Vec::new();
+        let mut pointed: HashSet<RowId> = HashSet::new();
+        let mut page_id = Some(old.data_page_head);
+        while let Some(pid) = page_id {
+            let (next_page, rids) = buffer_pool
+                .with_page_data(pid, |data| -> Result<(u32, Vec<RowId>)> {
+                    let slotted = SlottedPageRef::new(data);
+                    // MS37 T17: 页头槽数越界 ⇒ 明确错误（取槽**之前**判；否则
+                    // 槽目录定位下溢 ⇒ 越界切片 panic ⇒ 进程 abort）。
+                    if slotted.slot_count_exceeds_capacity() {
+                        return Err(corrupted_data_page_slot_count_error(
+                            pid.0,
+                            slotted.slot_count(),
+                        ));
+                    }
+                    let mut rids = Vec::new();
+                    for index in 0..slotted.slot_count() {
+                        let Some(slot) = slotted.get_slot(index) else {
+                            continue;
+                        };
+                        // MS37 T3: 越界槽 ⇒ 明确错误（不得跳过——跳过 = 静默错读）。
+                        let slot_data = slotted
+                            .get_slot_data_checked(&slot)
+                            .ok_or_else(|| corrupted_data_page_slot_error(pid.0, index, &slot))?;
+                        if slot_data.len() < VersionHeader::SIZE {
+                            continue;
+                        }
+                        let Some(vh) = VersionHeader::from_bytes(&slot_data[..VersionHeader::SIZE])
+                        else {
+                            continue;
+                        };
+                        // Iteration 003（MTV R1 / ISS24 的 M2）：抑制集合只承认
+                        // 「指向者未被回滚」的链接——已回滚（`create_tx_id == 0`）
+                        // 的指向者不抑制其前驱版本（窄化改写扫描同源）。
+                        if vh.create_tx_id() != 0 {
+                            if let Some(target) = vh.next_version() {
+                                pointed.insert(target);
+                            }
+                        }
+                        if !vh.is_deleted() {
+                            rids.push(RowId::new(pid.0 as u32, slot.logical_id));
+                        }
+                    }
+                    Ok((slotted.header().next_page_id, rids))
+                })
+                .await?;
+            live_rows.extend(rids);
+            page_id = if next_page == 0 {
+                None
+            } else {
+                Some(PageId(next_page as u64))
+            };
+        }
+        live_rows.retain(|rid| !pointed.contains(rid));
+        if live_rows.is_empty() {
+            return Ok(());
+        }
+
+        let mut wide_schema: Vec<ColumnType> =
+            old.columns.iter().map(|(_, ct)| ct.clone()).collect();
+        wide_schema.push(column_type);
+        let mut wide_defaults = old.defaults.clone();
+        wide_defaults.push(default_value.cloned());
+
+        for rid in &live_rows {
+            let bytes = read_tuple_from_data_page(buffer_pool, *rid, |_, b| Ok(b.to_vec())).await?;
+            let values =
+                crate::storage::page_format::deserialize_row(&bytes, &wide_schema, &wide_defaults)?;
+            if let Some(key) = Value::derive_index_key(
+                std::slice::from_ref(&wide_schema[column_index]),
+                std::slice::from_ref(&values[column_index]),
+            ) {
+                tree.insert(key.as_bytes(), *rid).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// MS65 Iter000（T1）：ALTER TABLE ADD CONSTRAINT … CHECK 的目录与内存
+    /// 换入面——catalog-first 约束节追加 + 失败补偿 + TableMeta 换入。
+    ///
+    /// `alter_add_column` 骨架同型（窄化等待 → 写锁 → `add_column_must_wait`
+    /// 重查 → 换入），差别只有变更面：无列行、无列数面，目录写只有一次
+    /// `update_table_checks_ddl`（变长跨页更新 + 语句提交点有序刷盘，T3-R1 /
+    /// D19——先例族：create_table / update_table_column_count_ddl）。失败补偿
+    /// = 恢复旧约束清单（缓冲池页变更，无存储 IO，幂等——
+    /// `compensate_column_add` 约束恢复段同款纪律）；接收端已关闭（语句
+    /// future 被丢弃）时同样回退目录页变更，不换入活布局。纯约束节变更：
+    /// 树、根与页指针不动；成功返回即提交点页已落盘（语句边界持久纪律，
+    /// checkpoint 前崩溃保持）。
+    pub async fn alter_add_check(
+        &self,
+        table: &str,
+        new_checks: &[StoredCheck],
+        db_path: &Path,
+        outcome: oneshot::Sender<Result<()>>,
+    ) -> Result<()> {
+        loop {
+            if let Ok(existing) = self.get_table(table).await {
+                let narrowing = Arc::clone(&existing.narrowing);
+                drop(existing);
+                self.wait_out_same_table_narrowing(&narrowing, db_path)
+                    .await;
+            }
+
+            let mut tables = self.tables.write().await;
+            if tables
+                .get(table)
+                .is_some_and(|meta| meta.narrowing.add_column_must_wait())
+            {
+                drop(tables);
+                continue;
+            }
+            let old = tables
+                .get(table)
+                .ok_or_else(|| StorageError::TableNotFound(table.to_string()))?;
+
+            let mut target_checks = old.checks.clone();
+            target_checks.extend(new_checks.iter().cloned());
+            if let Err(e) = self
+                .catalog
+                .update_table_checks_ddl(table, target_checks.clone())
+                .await
+            {
+                // 约束节写入可能部分生效 ⇒ 补偿恢复旧清单（不把补偿失败变成
+                // 新的失败源，保留语句原始失败）。
+                let _ = self
+                    .catalog
+                    .update_table_checks(table, old.checks.clone())
+                    .await;
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Err(e));
+                }
+                return Ok(());
+            }
+
+            if outcome.is_closed() {
+                // 接收端已关闭：不换入活布局，不交回成功；目录页变更同样回退。
+                let _ = self
+                    .catalog
+                    .update_table_checks(table, old.checks.clone())
+                    .await;
+                return Ok(());
+            }
+
+            let meta = Arc::new(TableMeta {
+                name: old.name.clone(),
+                columns: old.columns.clone(),
+                not_null: old.not_null.clone(),
+                defaults: old.defaults.clone(),
+                pk_column: old.pk_column.clone(),
+                pk_index: old.pk_index,
+                explicit_primary_key: old.explicit_primary_key,
+                index_manager: old.index_manager.clone(),
+                unique_indexes: old.unique_indexes.clone(),
+                secondary_indexes: old.secondary_indexes.clone(),
+                data_page_head: old.data_page_head,
+                data_page_tail: Mutex::new(*old.data_page_tail.lock().unwrap()),
+                // 同一张表的活布局版本共享同一状态单元（AddColumn 先例同型）。
+                narrowing: old.narrowing.clone(),
+                auto_increment: old.auto_increment,
+                auto_increment_counter: old.auto_increment_counter.clone(),
+                // MS65 Iter000（T1）：换入布局的 CHECK 清单 = 既有 + 新增（声明
+                // 序尾部）；列布局、键与索引面逐字段保持。
+                checks: target_checks,
+                // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段
+                // 补行，行为零变化）。
+                foreign_keys: old.foreign_keys.clone(),
+            });
+            tables.insert(table.to_string(), meta);
+            // 发送失败说明接收端刚关闭。活布局已经换入，不再回退。
+            let _ = outcome.send(Ok(()));
+            return Ok(());
+        }
+    }
+
+    /// MS65 Iter000（T2）：ALTER TABLE DROP CONSTRAINT 的目录与内存换入面
+    /// ——catalog-first 约束节移除 + 失败补偿 + TableMeta 换入。
+    ///
+    /// `alter_add_check` 骨架同型（窄化等待 → 写锁 → `add_column_must_wait`
+    /// 重查 → 换入），差别只有变更方向：目标清单 = 既有清单剔除目标名（其余
+    /// 约束保留、声明序不变）。计划臂已按 builder 通道拒绝未知名，此处为直
+    /// 呼构造的防御臂。零数据面改动：树、根、页指针与行数据全部不动；目录
+    /// 写经 `update_table_checks_ddl` 语句提交点刷盘（T3-R1 / D19），成功
+    /// 返回即移除持久（checkpoint 前崩溃保持）。
+    pub async fn alter_drop_check(
+        &self,
+        table: &str,
+        name: &str,
+        db_path: &Path,
+        outcome: oneshot::Sender<Result<()>>,
+    ) -> Result<()> {
+        loop {
+            if let Ok(existing) = self.get_table(table).await {
+                let narrowing = Arc::clone(&existing.narrowing);
+                drop(existing);
+                self.wait_out_same_table_narrowing(&narrowing, db_path)
+                    .await;
+            }
+
+            let mut tables = self.tables.write().await;
+            if tables
+                .get(table)
+                .is_some_and(|meta| meta.narrowing.add_column_must_wait())
+            {
+                drop(tables);
+                continue;
+            }
+            let old = tables
+                .get(table)
+                .ok_or_else(|| StorageError::TableNotFound(table.to_string()))?;
+
+            let mut target_checks = old.checks.clone();
+            target_checks.retain(|check| check.name != name);
+            if target_checks.len() == old.checks.len() {
+                // 防御臂（计划期已拒绝未知名）：目标不在清单，零副作用返回。
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Err(StorageError::Internal(format!(
+                        "alter_drop_check: check '{name}' not found on table '{table}'"
+                    ))));
+                }
+                return Ok(());
+            }
+            if let Err(e) = self
+                .catalog
+                .update_table_checks_ddl(table, target_checks.clone())
+                .await
+            {
+                // 约束节写入可能部分生效 ⇒ 补偿恢复旧清单（不把补偿失败变成
+                // 新的失败源，保留语句原始失败）。
+                let _ = self
+                    .catalog
+                    .update_table_checks(table, old.checks.clone())
+                    .await;
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Err(e));
+                }
+                return Ok(());
+            }
+
+            if outcome.is_closed() {
+                // 接收端已关闭：不换入活布局，不交回成功；目录页变更同样回退。
+                let _ = self
+                    .catalog
+                    .update_table_checks(table, old.checks.clone())
+                    .await;
+                return Ok(());
+            }
+
+            let meta = Arc::new(TableMeta {
+                name: old.name.clone(),
+                columns: old.columns.clone(),
+                not_null: old.not_null.clone(),
+                defaults: old.defaults.clone(),
+                pk_column: old.pk_column.clone(),
+                pk_index: old.pk_index,
+                explicit_primary_key: old.explicit_primary_key,
+                index_manager: old.index_manager.clone(),
+                unique_indexes: old.unique_indexes.clone(),
+                secondary_indexes: old.secondary_indexes.clone(),
+                data_page_head: old.data_page_head,
+                data_page_tail: Mutex::new(*old.data_page_tail.lock().unwrap()),
+                // 同一张表的活布局版本共享同一状态单元（AddColumn 先例同型）。
+                narrowing: old.narrowing.clone(),
+                auto_increment: old.auto_increment,
+                auto_increment_counter: old.auto_increment_counter.clone(),
+                // MS65 Iter000（T2）：换入布局的 CHECK 清单 = 既有剔除目标名
+                // （其余保留、声明序不变）；列布局、键与索引面逐字段保持。
+                checks: target_checks,
+                // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段
+                // 补行，行为零变化）。
+                foreign_keys: old.foreign_keys.clone(),
             });
             tables.insert(table.to_string(), meta);
             // 发送失败说明接收端刚关闭。活布局已经换入，不再回退。
@@ -1823,6 +2634,340 @@ impl TableManager {
         }
     }
 
+    /// MS65 Iter002（T8/R9）：`ALTER TABLE … RENAME TO` 的目录与内存换入面
+    /// ——零数据搬移（数据页、树根、页链、索引条目全部不动），六步目录改写
+    /// 序（design D10）：
+    ///
+    /// 1. **意图记录**（T10 接入；本 Iteration 内 T8/T9 交付期间为挂点桩位
+    ///    ——中间态崩溃窗口由 T10 在本 Iteration 内闭合，Iteration Acceptance
+    ///    在 T10 后统一判定，Iter001 T4→T7 同型）。
+    /// 2. 子表 FK 父名改写（T9）。
+    /// 3. 本表 CHECK 限定引用改写（T9）。
+    /// 4. 视图行 `view_sql` 扫描改写（T9）。
+    /// 5. `__columns` 行 `table_name` 改写（每列一行，先行于表行）。
+    /// 6. `__tables` 行改名（**提交点**——表行先行会产生「新名表行 + 旧名列
+    ///    行」中间态，open `open_or_init` 按名找不到列行即表损坏；列行先行 +
+    ///    表行收尾 ⇒ 任何目录写错误按已完成步骤逆序回退，旧名保留零半状态）。
+    /// 7. 内存换入（新名 insert / 旧名 remove / `meta.name` 更新，机械字段
+    ///    保持先例 `alter_add_check` swap-in 同型）。
+    ///
+    /// 补偿回退幂等：执行中目录写错误 → 按已完成步骤逆序回退（字段已旧名
+    /// 则跳过），不把补偿失败变成新的失败源（保留语句原始失败）。计划臂已拒
+    /// 绝同名与冲突，此处 old==new 与目标占用为直呼构造的防御臂（执行器侧
+    /// TOCTOU 复检先行）。
+    pub async fn rename_table(
+        &self,
+        old: &str,
+        new: &str,
+        tx_id: u64,
+        wal: Option<Arc<crate::wal::WALBuffer>>,
+        db_path: &Path,
+        outcome: oneshot::Sender<Result<Vec<(String, String)>>>,
+    ) -> Result<()> {
+        loop {
+            if let Ok(existing) = self.get_table(old).await {
+                let narrowing = Arc::clone(&existing.narrowing);
+                drop(existing);
+                self.wait_out_same_table_narrowing(&narrowing, db_path)
+                    .await;
+            }
+
+            // 消费面快照（写锁**之前**——`referencing_foreign_keys` 走读锁，
+            // 不可在本方法持有的写锁内重入）。写闸门串行下快照到写锁之间无
+            // 并发 ALTER。
+            let children: Vec<String> = self
+                .referencing_foreign_keys(old)
+                .await
+                .into_iter()
+                .map(|(meta, _fk)| meta.name.clone())
+                .collect();
+
+            let mut tables = self.tables.write().await;
+            if tables
+                .get(old)
+                .is_some_and(|meta| meta.narrowing.add_column_must_wait())
+            {
+                drop(tables);
+                continue;
+            }
+            let old_meta = tables
+                .get(old)
+                .ok_or_else(|| StorageError::TableNotFound(old.to_string()))?;
+
+            // 直呼构造防御臂（计划期已拒绝同名与冲突）：同名 = 零目录触碰。
+            if old == new {
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Ok(Vec::new()));
+                }
+                return Ok(());
+            }
+            let old_meta = old_meta.clone();
+
+            // 步 1（T10/R11）：**意图记录**——语句的首个持久动作，先于步骤 2
+            // 任何目录改写并**等待写盘**（`append_and_wait_checked`：记录入队
+            // 与等待登记同闸门，按实际写入结果返回，不假 `Ok`）。与该语句的
+            // `CommitTxn` 在同一次持久化中落地 ⇒ 恢复期只有已提交意图发布收敛；
+            // 提交点未达（中止 / 被放弃）的意图随事务未决自然失效（不发布，
+            // 目录改写仅存脏页——崩溃后旧名保留零半状态，S23 态 A）。写失败 ⇒
+            // 零目录触碰直接报错（意图先行 ⇒ 不存在「改写已落盘而意图丢失」
+            // 窗口）。
+            if let Some(wal) = &wal {
+                if let Err(e) = wal
+                    .append_and_wait_checked(
+                        crate::wal::WalRecord::TableRename {
+                            tx_id,
+                            old_name: old.to_string(),
+                            new_name: new.to_string(),
+                        },
+                        tx_id,
+                    )
+                    .await
+                {
+                    if !outcome.is_closed() {
+                        let _ = outcome.send(Err(StorageError::WalError(e.to_string())));
+                    }
+                    return Ok(());
+                }
+            }
+
+            // MS65 Iter002（T10/S23）：意图窗口暂停点（测试支撑，路径限定 +
+            // 一次消费 + 默认不生效）——「意图已持久、提交点未达」的中间态
+            // 注入点（崩溃夹具态 A 停在这里；未布防零行为变化）。
+            crate::executor::ddl_commit_window::pause_at_rename_intent_window(db_path).await;
+
+            // 补偿记录：步 2–4 的已改写面（逆序回退输入；字段已旧名跳过，
+            // 幂等）。
+            let mut changed_children: Vec<String> = Vec::new();
+            let mut checks_changed = false;
+            let mut changed_views: Vec<(String, String)> = Vec::new();
+            // 逆序补偿闭包：视图行 → CHECK → 子表 FK 父名（已完成步骤逆序）。
+            macro_rules! compensate_refs {
+                () => {{
+                    for (view, old_sql) in changed_views.iter().rev() {
+                        let _ = self.catalog.update_view_row_sql(view, old_sql).await;
+                    }
+                    if checks_changed {
+                        let _ = self
+                            .catalog
+                            .update_table_checks(old, old_meta.checks.clone())
+                            .await;
+                    }
+                    for child in changed_children.iter().rev() {
+                        let _ = self
+                            .catalog
+                            .update_table_foreign_keys_parent(child, new, old)
+                            .await;
+                    }
+                }};
+            }
+
+            // 步 2：子表 FK 父名改写（目录尾段结构化字段直接改值，D11 无文本
+            // 解析）。消费面定位 = 写锁前快照的 `referencing_foreign_keys(旧名)`
+            // 反查通道。失败 ⇒ 此前零目录触碰，直接报错。
+            for child in &children {
+                if let Err(e) = self
+                    .catalog
+                    .update_table_foreign_keys_parent(child, old, new)
+                    .await
+                {
+                    if !outcome.is_closed() {
+                        let _ = outcome.send(Err(e));
+                    }
+                    return Ok(());
+                }
+                changed_children.push(child.clone());
+            }
+
+            // 步 3：本表 CHECK 限定引用改写（重解析 → 复合标识符第一段 == 旧名
+            // → 重渲染回写；不引用旧名零字节改动）。重解析失败 = 损坏文本，
+            // 按 CheckConstraintBroken 同族诚实化点名（SQL 层不可达，仅防御）。
+            let mut target_checks = Vec::with_capacity(old_meta.checks.len());
+            for check in &old_meta.checks {
+                match crate::parser::rewrite::rewrite_check_qualifier(&check.expr, old, new) {
+                    Ok(Some(expr)) => {
+                        target_checks.push(StoredCheck {
+                            name: check.name.clone(),
+                            expr,
+                        });
+                        checks_changed = true;
+                    }
+                    Ok(None) => target_checks.push(check.clone()),
+                    Err(reason) => {
+                        compensate_refs!();
+                        if !outcome.is_closed() {
+                            let _ = outcome.send(Err(StorageError::Internal(format!(
+                                "RENAME TO: check '{}' on table '{}' carries a broken expression ({reason})",
+                                check.name, old
+                            ))));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            if checks_changed {
+                if let Err(e) = self
+                    .catalog
+                    .update_table_checks(old, target_checks.clone())
+                    .await
+                {
+                    compensate_refs!();
+                    if !outcome.is_closed() {
+                        let _ = outcome.send(Err(e));
+                    }
+                    return Ok(());
+                }
+            }
+
+            // 步 4：视图行 `view_sql` 扫描改写（kind=View 行逐行重解析，表引用
+            // 名 == 旧名 → 回写新名；不引用旧名的视图行零字节改动）。内存
+            // `Database.views` 同步由执行器臂协调（TableManager 不持有 views）
+            // ——成功值携带 (视图名, 新文本) 清单。
+            let mut renamed_views: Vec<(String, String)> = Vec::new();
+            for row in self.catalog.scan_views().await? {
+                let Some(sql) = &row.view_sql else {
+                    continue;
+                };
+                match crate::parser::rewrite::rewrite_view_table_refs(sql, old, new) {
+                    Ok(Some(new_sql)) => {
+                        if let Err(e) = self
+                            .catalog
+                            .update_view_row_sql(&row.table_name, &new_sql)
+                            .await
+                        {
+                            compensate_refs!();
+                            if !outcome.is_closed() {
+                                let _ = outcome.send(Err(e));
+                            }
+                            return Ok(());
+                        }
+                        changed_views.push((row.table_name.clone(), sql.clone()));
+                        renamed_views.push((row.table_name, new_sql));
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        compensate_refs!();
+                        if !outcome.is_closed() {
+                            let _ = outcome.send(Err(StorageError::Internal(format!(
+                                "RENAME TO: view '{}' carries a broken definition ({reason})",
+                                row.table_name
+                            ))));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+
+            // 步 5：列行表名改写（先行）。失败 ⇒ 逆序回退步 2–4，旧名保留零
+            // 半状态。
+            if let Err(e) = self.catalog.rename_column_rows(old, new).await {
+                compensate_refs!();
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Err(e));
+                }
+                return Ok(());
+            }
+            // 步 6：表行改名（提交点）。失败 ⇒ 逆序回退步 5 → 2–4（列行新名 →
+            // 旧名，已旧名跳过），旧名保留零半状态。
+            if let Err(e) = self.catalog.rename_table_row(old, new).await {
+                let _ = self.catalog.rename_column_rows(new, old).await;
+                compensate_refs!();
+                if !outcome.is_closed() {
+                    let _ = outcome.send(Err(e));
+                }
+                return Ok(());
+            }
+
+            if outcome.is_closed() {
+                // 接收端已关闭：不换入活布局，不交回成功；目录面变更同样回退
+                //（逆序：表行 → 列行 → 视图行 → CHECK → 子表 FK，幂等）。
+                let _ = self.catalog.rename_table_row(new, old).await;
+                let _ = self.catalog.rename_column_rows(new, old).await;
+                compensate_refs!();
+                return Ok(());
+            }
+
+            // 步 7：内存换入——新名 insert / 旧名 remove / `meta.name` 更新；
+            // 机械字段逐字段保持（alter_add_check swap-in 先例同型：树、根、
+            // 页指针、索引实例、窄化单元、自增单元全部携带）。子表 FK 内存
+            // 投影同步换入（消费表投影重建——目录尾段已在步 2 改写）。数据面
+            // 零触碰。
+            let fk_fixed: std::collections::HashSet<&str> =
+                changed_children.iter().map(|s| s.as_str()).collect();
+            let fix_parent = |mut meta: crate::storage::data::TableMeta,
+                              is_child: bool|
+             -> crate::storage::data::TableMeta {
+                if is_child {
+                    for fk in meta.foreign_keys.iter_mut() {
+                        if fk.parent_table == old {
+                            fk.parent_table = new.to_string();
+                        }
+                    }
+                }
+                meta
+            };
+            // 消费表投影换入（除被改表自身——它在下方携带修复后的 FK 一并换入）。
+            for child in &changed_children {
+                if child == old {
+                    continue;
+                }
+                if let Some(meta) = tables.get(child) {
+                    let swapped = Arc::new(fix_parent(
+                        crate::storage::data::TableMeta {
+                            name: meta.name.clone(),
+                            columns: meta.columns.clone(),
+                            not_null: meta.not_null.clone(),
+                            defaults: meta.defaults.clone(),
+                            pk_column: meta.pk_column.clone(),
+                            pk_index: meta.pk_index,
+                            explicit_primary_key: meta.explicit_primary_key,
+                            index_manager: meta.index_manager.clone(),
+                            unique_indexes: meta.unique_indexes.clone(),
+                            secondary_indexes: meta.secondary_indexes.clone(),
+                            data_page_head: meta.data_page_head,
+                            data_page_tail: Mutex::new(*meta.data_page_tail.lock().unwrap()),
+                            narrowing: meta.narrowing.clone(),
+                            auto_increment: meta.auto_increment,
+                            auto_increment_counter: meta.auto_increment_counter.clone(),
+                            checks: meta.checks.clone(),
+                            foreign_keys: meta.foreign_keys.clone(),
+                        },
+                        true,
+                    ));
+                    tables.insert(child.clone(), swapped);
+                }
+            }
+            let renamed = fix_parent(
+                crate::storage::data::TableMeta {
+                    name: new.to_string(),
+                    columns: old_meta.columns.clone(),
+                    not_null: old_meta.not_null.clone(),
+                    defaults: old_meta.defaults.clone(),
+                    pk_column: old_meta.pk_column.clone(),
+                    pk_index: old_meta.pk_index,
+                    explicit_primary_key: old_meta.explicit_primary_key,
+                    index_manager: old_meta.index_manager.clone(),
+                    unique_indexes: old_meta.unique_indexes.clone(),
+                    secondary_indexes: old_meta.secondary_indexes.clone(),
+                    data_page_head: old_meta.data_page_head,
+                    data_page_tail: Mutex::new(*old_meta.data_page_tail.lock().unwrap()),
+                    narrowing: old_meta.narrowing.clone(),
+                    auto_increment: old_meta.auto_increment,
+                    auto_increment_counter: old_meta.auto_increment_counter.clone(),
+                    // CHECK 内存投影与目录文本清单同源——步 3 已改写的清单换入
+                    //（无命中时保持原清单）。
+                    checks: if checks_changed { target_checks } else { old_meta.checks.clone() },
+                    foreign_keys: old_meta.foreign_keys.clone(),
+                },
+                fk_fixed.contains(old),
+            );
+            tables.insert(new.to_string(), Arc::new(renamed));
+            tables.remove(old);
+            // 发送失败说明接收端刚关闭。活布局已经换入，不再回退。
+            let _ = outcome.send(Ok(renamed_views));
+            return Ok(());
+        }
+    }
+
     /// change 2026-10-25-ms37-defect-ledger-closure
     /// Iteration 006 / Cycle 000（T7 / ISS28）：回退一次「已发出但未提交」的
     /// `ALTER TABLE ADD COLUMN` 目录面变更。
@@ -1846,6 +2991,7 @@ impl TableManager {
         column_index: u32,
         count_before: u32,
         restore_checks: Option<&[StoredCheck]>,
+        restore_sections: Option<&AddColumnSectionSnapshot>,
     ) {
         // MS63 Iter002（D9/T7 序）：补偿序扩展——**先**恢复约束节旧清单、
         // **再**降列数、**再**移除列行。陈旧约束驻留表行与列数无关、重开即
@@ -1854,11 +3000,46 @@ impl TableManager {
         // 先恢复约束节 ⇒ 恢复完成后只剩既有 ISS28 已处置的列可见性窗口。
         // 恢复仍只改缓冲池页、无存储 IO、幂等、不成为新失败源（纪律不变）。
         // `None` 时跳过（无 CHECK 路径补偿序列与现状逐字节一致）。
+        //
+        // MS65 Iter003（T11）：unique 双轨节与 pk 身份恢复同序前置（越界节 /
+        // 失配计数 / 越界 pk_index 的重开砖化面同理）——提交点失败时提交
+        // 闭包可能已部分生效（变长副本 + 旧副本删除的脏页）。
         if let Some(old_checks) = restore_checks {
             let _ = self
                 .catalog
                 .update_table_checks(table, old_checks.to_vec())
                 .await;
+        }
+        if let Some(snapshot) = restore_sections {
+            let _ = self
+                .catalog
+                .restore_table_unique_constraints_no_flush(
+                    table,
+                    snapshot.unique_constraints.clone(),
+                )
+                .await;
+            let _ = self
+                .catalog
+                .restore_table_unique_roots_no_flush(table, snapshot.unique_roots.clone())
+                .await;
+            if snapshot.restore_pk {
+                let _ = self
+                    .catalog
+                    .restore_table_pk_identity_no_flush(
+                        table,
+                        &snapshot.pk_column,
+                        snapshot.pk_index,
+                        snapshot.index_root_page_id,
+                        snapshot.explicit_primary_key,
+                    )
+                    .await;
+            }
+            if snapshot.restore_fk {
+                let _ = self
+                    .catalog
+                    .restore_table_foreign_keys_no_flush(table, snapshot.foreign_keys.clone())
+                    .await;
+            }
         }
         if self
             .catalog
@@ -2555,6 +3736,221 @@ impl TableManager {
         Ok(())
     }
 
+    /// MS65 Iteration 002（T10/R11）：登记一条**已提交但 checkpoint 尚未收敛
+    /// 确认**的表改名意图。登记时机 = rename 语句事务**提交成功**之后、语句
+    /// 返回之前。登记是**同步**的 ⇒ 与提交之间没有让出点 ⇒ 不出现「已提交
+    /// 但未登记」的窗口（窄化先例 `register_committed_narrowing` 同型）。
+    pub fn register_committed_rename(&self, old: &str, new: &str) {
+        self.committed_renames.lock().unwrap().insert(
+            old.to_string(),
+            CommittedRename {
+                old_name: old.to_string(),
+                new_name: new.to_string(),
+            },
+        );
+    }
+
+    /// 撤回「已提交未收敛」的改名登记（收敛成功后）。
+    fn forget_committed_rename(&self, old: &str) {
+        self.committed_renames.lock().unwrap().remove(old);
+    }
+
+    /// MS65 Iter002 rework（T10-R1/D18）：pending 改名名守卫——只读查询登记
+    /// 键集合（旧名）。命中即该名「已提交未收敛」：同名复用会让恢复收敛 /
+    /// checkpoint 发布按名解析错改写重建对象（D18），消费入口（建表重复名
+    /// 检查臂同位、CREATE VIEW 与 RENAME TO 的 TOCTOU 同位）拒绝。守卫是纯
+    /// 消费面：不改意图写入、收敛、发布、截断任何行为；checkpoint 发布收敛
+    /// 后撤回登记（`forget_committed_rename`），名字释放。
+    pub fn name_is_pending_rename(&self, name: &str) -> bool {
+        self.committed_renames.lock().unwrap().contains_key(name)
+    }
+
+    /// MS65 Iteration 002（T10/R11）：发布所有**已提交但尚未收敛确认**的改名
+    /// 意图。checkpoint 在**截断 WAL 之前**调用本入口：未收敛确认的意图随
+    /// WAL 截断会**永久丢失**（崩溃重开将无法收敛 ⇒ 目录旧名 + 意图消失 ⇒
+    /// 改名持久性破口）。收敛是幂等的：目录已新名 = 零写确认；截断不再丢失
+    /// 它（发布失败 ⇒ 不截断，意图仍在 WAL）。
+    pub async fn publish_committed_renames(&self) -> Result<()> {
+        let pending: Vec<CommittedRename> = self
+            .committed_renames
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for intent in pending {
+            self.converge_rename(&intent.old_name, &intent.new_name)
+                .await?;
+            self.forget_committed_rename(&intent.old_name);
+        }
+        Ok(())
+    }
+
+    /// MS65 Iteration 002（T10/R11/D10）：按当前 catalog 状态**幂等收敛**一次
+    /// 改名意图——恢复发布（重放读到的已提交意图）与 checkpoint 发布共用。
+    /// 每面独立幂等（已新名跳过、仍旧名重做）：
+    ///
+    /// 2. 子表 FK 父名（目录尾段结构化字段）；
+    /// 3. 本表 CHECK 限定引用（行可能仍旧名或已新名——按在场者定位）；
+    /// 4. 视图行 `view_sql`（扫描匹配改写；改写清单返回给调用方同步内存面）；
+    /// 5. `__columns` 行表名；
+    /// 6. `__tables` 行改名（提交点面——已新名即其余面校验性收敛）。
+    ///
+    /// 内存换入：表键迁移 + 子表 FK 投影修复（`get_table(旧名)` 失败 = 活
+    /// 布局已换入，跳过）。目录既无旧名也无新名 = 表已消失/已前进（陈旧意图
+    /// ——窄化发布先例「不改写」同型），零触碰返回。零数据面触碰（R9）。
+    ///
+    /// 返回：本次收敛实际改写文本的视图清单 `(视图名, 新文本)`（内存
+    /// `Database.views` 同步输入；checkpoint 发布路径的执行器侧已同步，清单
+    /// 为空）。
+    pub async fn converge_rename(&self, old: &str, new: &str) -> Result<Vec<(String, String)>> {
+        // 目录现状：行在旧名还是新名（or 缺席）。
+        let row = self
+            .catalog
+            .scan_tables()
+            .await?
+            .into_iter()
+            .find(|r| r.table_name == old || r.table_name == new);
+        let Some(row) = row else {
+            // 陈旧意图：表已消失（后续 DDL）或目录已前进——零触碰收敛。
+            return Ok(Vec::new());
+        };
+        let row_name = row.table_name.clone();
+
+        // 步 2：子表 FK 父名（消费面 = 内存投影反查；目录侧逐子表幂等改写）。
+        let children: Vec<String> = self
+            .referencing_foreign_keys(old)
+            .await
+            .into_iter()
+            .map(|(meta, _fk)| meta.name.clone())
+            .collect();
+        for child in &children {
+            self.catalog
+                .update_table_foreign_keys_parent(child, old, new)
+                .await?;
+        }
+
+        // 步 3：本表 CHECK 限定引用（按在场行名定位；损坏文本诚实化——
+        // 恢复期不可静默跳过，跳过 = 收敛不完整 + 意图保留也无从再收敛）。
+        let mut checks_changed = false;
+        let mut target_checks = Vec::with_capacity(row.checks.len());
+        for check in &row.checks {
+            match crate::parser::rewrite::rewrite_check_qualifier(&check.expr, old, new) {
+                Ok(Some(expr)) => {
+                    target_checks.push(StoredCheck {
+                        name: check.name.clone(),
+                        expr,
+                    });
+                    checks_changed = true;
+                }
+                Ok(None) => target_checks.push(check.clone()),
+                Err(reason) => {
+                    return Err(StorageError::Internal(format!(
+                        "rename recovery: check '{}' on table '{}' carries a broken expression ({reason})",
+                        check.name, row_name
+                    )));
+                }
+            }
+        }
+        if checks_changed {
+            self.catalog
+                .update_table_checks(&row_name, target_checks.clone())
+                .await?;
+        }
+
+        // 步 4：视图行 view_sql 扫描改写。
+        let mut renamed_views: Vec<(String, String)> = Vec::new();
+        for view in self.catalog.scan_views().await? {
+            let Some(sql) = &view.view_sql else {
+                continue;
+            };
+            match crate::parser::rewrite::rewrite_view_table_refs(sql, old, new) {
+                Ok(Some(new_sql)) => {
+                    self.catalog
+                        .update_view_row_sql(&view.table_name, &new_sql)
+                        .await?;
+                    renamed_views.push((view.table_name, new_sql));
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    return Err(StorageError::Internal(format!(
+                        "rename recovery: view '{}' carries a broken definition ({reason})",
+                        view.table_name
+                    )));
+                }
+            }
+        }
+
+        // 步 5：列行表名（已新名 = 空集零触碰）。
+        self.catalog.rename_column_rows(old, new).await?;
+        // 步 6：表行改名提交点（已新名 = no-op 防御）。
+        self.catalog.rename_table_row(old, new).await?;
+
+        // 内存换入：子表 FK 投影修复 + 表键迁移（活布局已换入 = get_table
+        // 失败，跳过）。机械字段逐字段保持（rename_table 步 7 同型）。
+        let mut tables = self.tables.write().await;
+        let fix_parent = |mut meta: TableMeta| -> TableMeta {
+            for fk in meta.foreign_keys.iter_mut() {
+                if fk.parent_table == old {
+                    fk.parent_table = new.to_string();
+                }
+            }
+            meta
+        };
+        for child in &children {
+            if child == old {
+                continue;
+            }
+            if let Some(meta) = tables.get(child) {
+                let swapped = Arc::new(fix_parent(TableMeta {
+                    name: meta.name.clone(),
+                    columns: meta.columns.clone(),
+                    not_null: meta.not_null.clone(),
+                    defaults: meta.defaults.clone(),
+                    pk_column: meta.pk_column.clone(),
+                    pk_index: meta.pk_index,
+                    explicit_primary_key: meta.explicit_primary_key,
+                    index_manager: meta.index_manager.clone(),
+                    unique_indexes: meta.unique_indexes.clone(),
+                    secondary_indexes: meta.secondary_indexes.clone(),
+                    data_page_head: meta.data_page_head,
+                    data_page_tail: Mutex::new(*meta.data_page_tail.lock().unwrap()),
+                    narrowing: meta.narrowing.clone(),
+                    auto_increment: meta.auto_increment,
+                    auto_increment_counter: meta.auto_increment_counter.clone(),
+                    checks: meta.checks.clone(),
+                    foreign_keys: meta.foreign_keys.clone(),
+                }));
+                tables.insert(child.clone(), swapped);
+            }
+        }
+        // 活布局已换入 = 旧键不存在，跳过换入（幂等）。
+        if let Some(old_meta) = tables.get(old).cloned() {
+            let renamed = fix_parent(TableMeta {
+                name: new.to_string(),
+                columns: old_meta.columns.clone(),
+                not_null: old_meta.not_null.clone(),
+                defaults: old_meta.defaults.clone(),
+                pk_column: old_meta.pk_column.clone(),
+                pk_index: old_meta.pk_index,
+                explicit_primary_key: old_meta.explicit_primary_key,
+                index_manager: old_meta.index_manager.clone(),
+                unique_indexes: old_meta.unique_indexes.clone(),
+                secondary_indexes: old_meta.secondary_indexes.clone(),
+                data_page_head: old_meta.data_page_head,
+                data_page_tail: Mutex::new(*old_meta.data_page_tail.lock().unwrap()),
+                narrowing: old_meta.narrowing.clone(),
+                auto_increment: old_meta.auto_increment,
+                auto_increment_counter: old_meta.auto_increment_counter.clone(),
+                checks: if checks_changed { target_checks } else { old_meta.checks.clone() },
+                foreign_keys: old_meta.foreign_keys.clone(),
+            });
+            tables.insert(new.to_string(), Arc::new(renamed));
+            tables.remove(old);
+        }
+        Ok(renamed_views)
+    }
+
     /// MS21 Iter003 (T3-b/D9): whether the table holds any live row — the
     /// plan-stage input for the `NOT NULL`-without-DEFAULT rejection. Chain
     /// scan (CREATE INDEX backfill shape): a slot is live when it is a chain
@@ -2712,6 +4108,9 @@ impl TableManager {
             // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
             // DROP COLUMN 连带处置属 Iteration 003 范围）。
             checks: old.checks.clone(),
+            // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段补行，
+            // 行为零变化）。
+            foreign_keys: old.foreign_keys.clone(),
 
         });
         tables.insert(name.to_string(), meta);
@@ -2767,6 +4166,9 @@ impl TableManager {
             // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
             // DROP COLUMN 连带处置属 Iteration 003 范围）。
             checks: old.checks.clone(),
+            // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段补行，
+            // 行为零变化）。
+            foreign_keys: old.foreign_keys.clone(),
 
         });
         tables.insert(name.to_string(), meta);
@@ -2848,6 +4250,9 @@ impl TableManager {
             // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
             // DROP COLUMN 连带处置属 Iteration 003 范围）。
             checks: old.checks.clone(),
+            // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段补行，
+            // 行为零变化）。
+            foreign_keys: old.foreign_keys.clone(),
 
         });
         tables.insert(table.to_string(), meta);
@@ -2918,6 +4323,9 @@ impl TableManager {
             // MS63：继承原布局的 CHECK 约束文本清单（窄化/换根不改约束面；
             // DROP COLUMN 连带处置属 Iteration 003 范围）。
             checks: old.checks.clone(),
+            // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段补行，
+            // 行为零变化）。
+            foreign_keys: old.foreign_keys.clone(),
 
         });
         tables.insert(table.clone(), meta.clone());
@@ -2974,6 +4382,22 @@ impl TableManager {
         // Take TableMeta now (clone Arc under read lock); we need its data
         // page head + index manager after the in-memory entry is removed.
         let table_meta = self.get_table(name).await?;
+
+        // MS65 Iter001（T7/R8/S17/A7）：被引用父表依赖拒绝——引用子表集合
+        // 非空时在 catalog 删除**之前**点名拒绝（零副作用：catalog 与内存
+        // 均未动，同表名可重试）。子表 DROP 不经本臂拒绝（本表 FK 声明随
+        // 表行删除消失，A7——无引用残留）。
+        let mut consumers = self.referencing_foreign_keys(name).await;
+        if !consumers.is_empty() {
+            let mut dependents: Vec<String> =
+                consumers.drain(..).map(|(meta, _)| meta.name.clone()).collect();
+            dependents.sort();
+            dependents.dedup();
+            return Err(StorageError::DependentObjectsExist {
+                object: name.to_string(),
+                dependents: dependents.join(", "),
+            });
+        }
 
         // First delete from catalog (idempotent — silently succeeds if absent).
         // The pages this delete actually rewrites are the anchor of the
@@ -3421,6 +4845,21 @@ impl TableManager {
             return Err(StorageError::ReservedTableName(name.to_string()));
         }
         let table_meta = self.get_table(name).await?;
+
+        // MS65 Iter001（T7/R8/S17/A7）：被引用父表 TRUNCATE 依赖拒绝——
+        // 挂点与 `drop_table` 同位（get_table 之后、任何页触碰之前，零副
+        // 作用）。
+        let mut consumers = self.referencing_foreign_keys(name).await;
+        if !consumers.is_empty() {
+            let mut dependents: Vec<String> =
+                consumers.drain(..).map(|(meta, _)| meta.name.clone()).collect();
+            dependents.sort();
+            dependents.dedup();
+            return Err(StorageError::DependentObjectsExist {
+                object: name.to_string(),
+                dependents: dependents.join(", "),
+            });
+        }
         let head = table_meta.data_page_head;
 
         // 1. Free every data page after the head; reset the head in place.
@@ -3722,7 +5161,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 
@@ -3770,7 +5209,7 @@ mod tests {
             false,
             declared.clone(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 
@@ -3819,7 +5258,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 
@@ -3873,7 +5312,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 
@@ -3905,7 +5344,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
         let meta = tm.get_table("pk_unique").await.unwrap();
@@ -3938,7 +5377,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
         let meta1 = tm.get_table("t").await.unwrap();
@@ -3991,7 +5430,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 
@@ -4044,6 +5483,7 @@ mod tests {
             auto_increment: false,
             checks: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
         };
         let cols = vec![
             CatalogColumnRow {
@@ -4118,6 +5558,7 @@ mod tests {
             auto_increment: false,
             checks: declared.clone(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
         };
         let cols = vec![CatalogColumnRow {
             table_name: "t".to_string(),
@@ -4179,7 +5620,7 @@ mod tests {
             false,
             Vec::new(),
             Vec::new(),
-        )
+            Vec::new(),)
         .await
         .unwrap();
 

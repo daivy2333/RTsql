@@ -805,29 +805,10 @@ impl Database {
         let table_manager = TableManager::new(buffer_pool.clone(), storage).await?;
         table_manager.open_or_init().await?;
 
-        // MS21 Iter005 (T5-a/D12): load the persisted view registry —
-        // kind=View catalog rows plus their column-name rows (schema order
-        // = persisted `column_index` order, same hardening as
-        // `open_or_init`; `open_or_init` itself skips view rows).
-        let mut views = HashMap::new();
-        for row in table_manager.catalog().scan_tables().await? {
-            if row.kind != CatalogKind::View {
-                continue;
-            }
-            let mut cols = table_manager
-                .catalog()
-                .scan_columns(&row.table_name)
-                .await?;
-            cols.sort_by_key(|c| c.column_index);
-            views.insert(
-                row.table_name.clone(),
-                ViewMeta {
-                    sql: row.view_sql.unwrap_or_default(),
-                    columns: cols.into_iter().map(|c| c.column_name).collect(),
-                },
-            );
-        }
-        let views = Arc::new(RwLock::new(views));
+        // MS65 Iter002（T10/R11）：持久视图注册表的加载点移到**恢复之后**——
+        // 恢复收敛（Step 1.5b）会改写引用旧名的视图行 `view_sql`（catalog 面）；
+        // 加载点在恢复前会持有旧文本快照（注册表陈旧 = 重开后视图查询失败）。
+        // 同一单次扫描、更晚读点——扫描内容之外的打开行为零变化。
         let transaction_manager = Arc::new(TransactionManager::new());
 
         // 2. Initialize WAL（只读模式不持有 WAL 句柄——R3 零写入）
@@ -928,6 +909,32 @@ impl Database {
 
         // 4. Initialize plan cache
         let plan_cache = Arc::new(PlanCache::new());
+
+        // MS21 Iter005 (T5-a/D12): load the persisted view registry —
+        // kind=View catalog rows plus their column-name rows (schema order
+        // = persisted `column_index` order, same hardening as
+        // `open_or_init`; `open_or_init` itself skips view rows).
+        // MS65 Iter002（T10/R11）：加载点在恢复之后（见上方 open_or_init 后
+        // 的注释）——收敛改写后的视图文本随本扫描进入注册表。
+        let mut views = HashMap::new();
+        for row in table_manager.catalog().scan_tables().await? {
+            if row.kind != CatalogKind::View {
+                continue;
+            }
+            let mut cols = table_manager
+                .catalog()
+                .scan_columns(&row.table_name)
+                .await?;
+            cols.sort_by_key(|c| c.column_index);
+            views.insert(
+                row.table_name.clone(),
+                ViewMeta {
+                    sql: row.view_sql.unwrap_or_default(),
+                    columns: cols.into_iter().map(|c| c.column_name).collect(),
+                },
+            );
+        }
+        let views = Arc::new(RwLock::new(views));
 
         // 5. Initialize checkpoint manager (MS07-T05)（只读模式为 None——R3）
         let checkpoint_manager = if mode == OpenMode::ReadWrite {
@@ -1595,6 +1602,11 @@ impl Database {
         //
         // 发布失败 ⇒ 不截断（返回错误）⇒ 意图仍在 WAL 中。循环此时尚未暂停。
         self.table_manager.publish_committed_narrowings().await?;
+        // MS65 Iter002（T10/R11）：**先收敛「已提交未收敛确认」的改名意图**，
+        // 再让 checkpoint 截断 WAL——未收敛的意图随截断会**永久丢失**（崩溃
+        // 重开无法收敛 ⇒ 改名持久性破口）。收敛幂等：目录已新名 = 零写确认。
+        // 发布失败 ⇒ 不截断（返回错误）⇒ 意图仍在 WAL 中。
+        self.table_manager.publish_committed_renames().await?;
         // T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）：未决
         // 组存在 → 跳过 quiesce 与九步（整体跳过——S8 判据「位点不动或整体
         // 跳过」，WAL 与位点文件字节不动，准备/决议记录物理保留）。集合空 →
@@ -1709,9 +1721,12 @@ impl Database {
             let _session = wal.session_gate().lock().await;
             async {
                 // 与 `checkpoint_under_session_gate` 同序：回收 → 窄化发布 →
-                // 未决组复判 → quiesce → 九步。回收/窄化失败不 quiesce。
+                // 改名收敛 → 未决组复判 → quiesce → 九步。回收/发布失败不
+                // quiesce。MS65 Iter002（T10）：改名收敛幂等（已新名 = 零写
+                // 确认），失败不进入窗口（意图保留在 WAL）。
                 self.reclaim_abandoned_implicit_transactions().await?;
                 self.table_manager.publish_committed_narrowings().await?;
+                self.table_manager.publish_committed_renames().await?;
                 if self.has_pending_groups() {
                     return Err(StorageError::ExecutionError(format!(
                         "backup refused: cross-file transaction groups are pending: {}",

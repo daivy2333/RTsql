@@ -4,6 +4,7 @@ mod async_storage;
 pub mod btree;
 mod buffer_pool;
 pub mod catalog;
+pub mod catalog_commit_flush_window;
 #[cfg(feature = "crypto")]
 pub(crate) mod crypto;
 pub mod data;
@@ -31,7 +32,7 @@ pub use catalog::{
     Catalog, CatalogColumnRow, CatalogKind, CatalogRow, COLUMNS_PAGE_ID, COLUMNS_SYSTEM_NAME,
     TABLES_PAGE_ID, TABLES_SYSTEM_NAME,
 };
-pub use data::{NarrowingGuard, NarrowingState, TableManager, TableMeta};
+pub use data::{ForeignKeyMeta, NarrowingGuard, NarrowingState, TableManager, TableMeta};
 pub use data_page::{
     corrupted_data_page_slot_count_error, corrupted_data_page_slot_error,
     delete_tuple_from_data_page, page_write_error_to_storage_error, read_tuple_from_data_page,

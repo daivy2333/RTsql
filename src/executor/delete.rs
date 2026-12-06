@@ -2,6 +2,7 @@
 
 use crate::executor::{ExecResult, Executor, Value};
 use crate::storage::btree::IndexManager;
+use crate::storage::data::TableManager;
 use crate::storage::page_format::{deserialize_row, ColumnType};
 use crate::storage::{
     read_tuple_from_data_page, update_version_header_in_data_page, write_tuple_to_data_page,
@@ -15,6 +16,9 @@ pub struct DeleteExecutor {
     table_meta: Arc<TableMeta>,
     buffer_pool: Arc<BufferPool>,
     tx_manager: Arc<TransactionManager>,
+    /// MS65 Iter001（T6）：语句级资源注入（pipeline 计划臂；直呼构造缺省
+    /// `None`——无 FK 消费者枚举面，行为不变）。
+    table_manager: Option<Arc<TableManager>>,
     /// 定位键；`None` ＝ 无 WHERE 全表形态（change 2026-10-04-external-review-gaps
     /// T6——`scan_all` 枚举 + 逐行复用既有单行逻辑）
     key: Option<Vec<u8>>,
@@ -38,6 +42,7 @@ impl DeleteExecutor {
     ) -> Self {
         Self {
             table_meta,
+            table_manager: None,
             buffer_pool,
             tx_manager,
             key,
@@ -52,6 +57,14 @@ impl DeleteExecutor {
     /// `DeleteNode.pk_probe` 注入；直呼构造缺省 `None`，行为不变）。
     pub fn with_pk_probe(mut self, probe: Option<Value>) -> Self {
         self.pk_probe = probe;
+        self
+    }
+
+    /// MS65 Iter001（T6）：装配语句级 `TableManager`（pipeline 计划臂注入；
+    /// FK 消费者反查与处置段的子表执行器装配都经它）。直呼构造缺省
+    /// `None`——无 FK 消费者枚举面（有消费者的表只经 pipeline 路径删除）。
+    pub fn with_table_manager(mut self, table_manager: Arc<TableManager>) -> Self {
+        self.table_manager = Some(table_manager);
         self
     }
 
@@ -132,19 +145,45 @@ impl Executor for DeleteExecutor {
         // 同源的可见性快照），按**条目自身 rid** 逐行应用——不按键重查（碰撞
         // 键的第二个条目按键重查会重复定位首候选行），行数汇总为
         // affected_rows。语句中途失败沿 DML 根事务包裹整体回滚。
+        //
+        // MS65 Iter001（T6，design D7）：FK 消费者在场（`table_manager` 注入
+        // 且反查非空）→ 两段纪律——检查段（受影响行被引用列值集合物化 →
+        // `check_parent_mutation`：RESTRICT/NO ACTION 引用行集合非空 → 23503
+        // 点名零副作用）先于本语句任何写；既有删除路径照常执行；处置段
+        //（级联删除波次 / SET NULL，`dispose_parent_mutation`）在删除写之后
+        // 推进。无消费者（含直呼构造 `table_manager: None`）逐字节既有路径。
+        let consumers = match &self.table_manager {
+            Some(tm) => tm.referencing_foreign_keys(&self.table_meta.name).await,
+            None => Vec::new(),
+        };
+        let has_consumers = !consumers.is_empty();
         match self.key.take() {
             Some(key) => {
                 let probe = self.pk_probe.take();
-                let affected = self.delete_row(&key, probe.as_ref()).await?;
-                Ok(Some(ExecResult::AffectedRows(affected)))
+                if has_consumers {
+                    let affected = self
+                        .delete_row_with_reference_check(&key, probe.as_ref(), &consumers)
+                        .await?;
+                    Ok(Some(ExecResult::AffectedRows(affected)))
+                } else {
+                    let affected = self.delete_row(&key, probe.as_ref()).await?;
+                    Ok(Some(ExecResult::AffectedRows(affected)))
+                }
             }
             None => {
                 let entries = self.table_meta.index_manager.scan_all().await?;
-                let mut affected = 0u64;
-                for (key, rid) in entries {
-                    affected += self.delete_row_at(&key, Some(rid)).await?;
+                if has_consumers {
+                    let affected = self
+                        .delete_all_with_reference_check(entries, &consumers)
+                        .await?;
+                    Ok(Some(ExecResult::AffectedRows(affected)))
+                } else {
+                    let mut affected = 0u64;
+                    for (key, rid) in entries {
+                        affected += self.delete_row_at(Some(&key), Some(rid)).await?;
+                    }
+                    Ok(Some(ExecResult::AffectedRows(affected)))
                 }
-                Ok(Some(ExecResult::AffectedRows(affected)))
             }
         }
     }
@@ -160,12 +199,125 @@ impl DeleteExecutor {
             .collect()
     }
 
+    /// 单行形态 + FK 消费者在场（T6）：定位 → 读行值 → 检查段（RESTRICT
+    /// 拒绝零副作用）→ 既有 `delete_row_at` 删除序 → 处置段（级联波次 /
+    /// SET NULL）。未命中零副作用早退（无引用可谈）。
+    async fn delete_row_with_reference_check(
+        &mut self,
+        key: &[u8],
+        probe: Option<&Value>,
+        consumers: &[(Arc<crate::storage::data::TableMeta>, crate::storage::data::ForeignKeyMeta)],
+    ) -> Result<u64> {
+        let Some(row_id) = self.locate_row(key, probe).await? else {
+            return Ok(0);
+        };
+        let schema = self.schema();
+        let Some(values) = super::insert::read_visible_row_values(
+            &self.buffer_pool,
+            row_id,
+            &schema,
+            &self.table_meta.defaults,
+        )
+        .await?
+        else {
+            // 不可读槽（墓碑容忍面）：既有删除序照常，无引用行值可检查
+            //（值已不存在——消费者不可能引用不存在的值）。
+            return self.delete_row_at(Some(key), Some(row_id)).await;
+        };
+        let references = super::foreign_key::check_parent_mutation(
+            &self.table_meta,
+            consumers,
+            super::foreign_key::ParentMutationKind::Delete,
+            &self.buffer_pool,
+            &self.tx_manager,
+            std::slice::from_ref(&values),
+            None,
+        )
+        .await?;
+        let affected = self.delete_row_at(Some(key), Some(row_id)).await?;
+        let mut processed = std::collections::HashSet::from([(
+            self.table_meta.name.clone(),
+            row_id,
+        )]);
+        if let Some(tm) = self.table_manager.as_ref() {
+            super::foreign_key::dispose_parent_mutation(
+                tm,
+                &self.buffer_pool,
+                &self.tx_manager,
+                self.wal_buffer.as_ref(),
+                self.tx_id,
+                super::foreign_key::ParentMutationKind::Delete,
+                references,
+                &mut processed,
+            )
+            .await?;
+        }
+        Ok(affected)
+    }
+
+    /// 全表形态 + FK 消费者在场（T6）：全部条目行值先物化（检查段先于本
+    /// 语句任何写——批量违反零副作用），既有删除循环照常，处置段其后推进。
+    /// 不可读槽从受影响集合剔除（值已不存在）但照常删除（既有行为）。
+    async fn delete_all_with_reference_check(
+        &mut self,
+        entries: Vec<(Vec<u8>, RowId)>,
+        consumers: &[(Arc<crate::storage::data::TableMeta>, crate::storage::data::ForeignKeyMeta)],
+    ) -> Result<u64> {
+        let schema = self.schema();
+        let mut affected_rows: Vec<Vec<Value>> = Vec::new();
+        let mut deleted: Vec<(Vec<u8>, RowId)> = Vec::new();
+        let mut processed: std::collections::HashSet<(String, RowId)> =
+            std::collections::HashSet::new();
+        for (key, rid) in entries {
+            deleted.push((key, rid));
+            processed.insert((self.table_meta.name.clone(), rid));
+            if let Some(values) = super::insert::read_visible_row_values(
+                &self.buffer_pool,
+                rid,
+                &schema,
+                &self.table_meta.defaults,
+            )
+            .await?
+            {
+                affected_rows.push(values);
+            }
+        }
+        let references = super::foreign_key::check_parent_mutation(
+            &self.table_meta,
+            consumers,
+            super::foreign_key::ParentMutationKind::Delete,
+            &self.buffer_pool,
+            &self.tx_manager,
+            &affected_rows,
+            None,
+        )
+        .await?;
+        let mut affected_count = 0u64;
+        for (key, rid) in deleted {
+            affected_count += self.delete_row_at(Some(&key), Some(rid)).await?;
+        }
+        if let Some(tm) = self.table_manager.as_ref() {
+            super::foreign_key::dispose_parent_mutation(
+                tm,
+                &self.buffer_pool,
+                &self.tx_manager,
+                self.wal_buffer.as_ref(),
+                self.tx_id,
+                super::foreign_key::ParentMutationKind::Delete,
+                references,
+                &mut processed,
+            )
+            .await?;
+        }
+        Ok(affected_count)
+    }
+
     /// 单行定位（MS66 T15）：探测值在位——`search_all` 全候选 + 回表按键位
     /// 值核验（`pk_value_matches`），只接受值匹配行，无匹配维持未命中零副
     /// 作用（affected 0）；探测值缺席——既有 `search` 首候选定位逐字节
     /// （直呼构造行为不变）。
-    async fn delete_row(&mut self, key: &[u8], probe: Option<&Value>) -> Result<u64> {
-        let row_id = match probe {
+    async fn locate_row(&self, key: &[u8], probe: Option<&Value>) -> Result<Option<RowId>> {
+        match probe {
             Some(probe) => {
                 let schema = self.schema();
                 let mut located = None;
@@ -188,18 +340,35 @@ impl DeleteExecutor {
                         break;
                     }
                 }
-                located
+                Ok(located)
             }
-            None => self.table_meta.index_manager.search(key).await?,
-        };
-        self.delete_row_at(key, row_id).await
+            None => Ok(self.table_meta.index_manager.search(key).await?),
+        }
+    }
+
+    /// 单行定位 + 删除（MS66 T15）：探测值在位时定位核验只删值匹配行；
+    /// 既有首候选定位逐字节（直呼构造行为不变）。
+    async fn delete_row(&mut self, key: &[u8], probe: Option<&Value>) -> Result<u64> {
+        let row_id = self.locate_row(key, probe).await?;
+        self.delete_row_at(Some(key), row_id).await
     }
 
     /// 既有单行删除路径逐字节承载（T6 提取共享——禁止复制墓碑/索引清理序）：
     /// 未命中零副作用早退、墓碑写、版本登记、链指针补写、PK/唯一/二级条目
     /// 清理、WAL。返回实际删除行数（命中 1 / 未命中 0）。MS66（T15）：全表
     /// 形态按枚举条目自身 rid 直接进入本路径，每行恰一次。
-    async fn delete_row_at(&mut self, key: &[u8], row_id: Option<RowId>) -> Result<u64> {
+    ///
+    /// MS65 Iter001（T6）：`key` 泛化为 `Option`（FK 级联删除通道）——无键
+    /// 行（NULL/非 INT 隐式首列主键，无 PK 索引条目）按 rid 直接删除，PK
+    /// 条目清理自然跳过（无条目可清）；唯一/二级条目清理仍按行值派生执行
+    ///（`unique_keys_of_row` 同一提取趟）。键控行 `Some(key)` 逐字节既有
+    /// 行为。`pub(crate)` 供 FK 处置单元（`foreign_key::delete_child_row`）
+    /// 复用同一删除序——不复制第二套墓碑/索引清理序。
+    pub(crate) async fn delete_row_at(
+        &mut self,
+        key: Option<&[u8]>,
+        row_id: Option<RowId>,
+    ) -> Result<u64> {
         // 未命中键零副作用早退（MS21 Iter001 D16）：定位未命中时返回
         // affected 0，不触碰墓碑/唯一/PK 条目/WAL。此前无条件
         // `index_manager.delete` 会以「首个 ≥」插入位误删邻近条目；键大于
@@ -289,7 +458,9 @@ impl DeleteExecutor {
         // 下同键可有多行（碰撞），歧义 `delete` 原语可能误删同键他行条目。
         // INT 主键键值一一对应，删除的条目与修复前逐字节相同。
         // MS66 rework（D12）：PK 通道走重平衡变体，欠载叶恢复既有合并释放。
-        if let Some(rid) = row_id {
+        // MS65 Iter001（T6）：key 泛化 Option——无键行（FK 级联通道按 rid
+        // 删除）无 PK 条目可清，自然跳过；键控行逐字节既有行为。
+        if let (Some(rid), Some(key)) = (row_id, key) {
             self.table_meta
                 .index_manager
                 .delete_exact_rebalancing(key, rid)

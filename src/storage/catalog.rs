@@ -103,6 +103,71 @@ pub struct StoredCheck {
     pub expr: String,
 }
 
+/// MS65 Iteration 001（D4/D5）：FK referential action——声明矩阵只接受
+/// RESTRICT / NO ACTION / CASCADE / SET NULL（A2；SET DEFAULT 计划期点名
+/// 拒绝，不入库）。目录尾段 u8 编码：0=Restrict / 1=NoAction / 2=Cascade /
+/// 3=SetNull；缺省声明（未写 ON DELETE / ON UPDATE）归一 NoAction。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredReferentialAction {
+    Restrict,
+    NoAction,
+    Cascade,
+    SetNull,
+}
+
+impl StoredReferentialAction {
+    /// u8 解码；越界编码（写者面不可达）返回 `None`，调用方按损坏条目处置。
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(StoredReferentialAction::Restrict),
+            1 => Some(StoredReferentialAction::NoAction),
+            2 => Some(StoredReferentialAction::Cascade),
+            3 => Some(StoredReferentialAction::SetNull),
+            _ => None,
+        }
+    }
+
+    /// u8 编码（D4 布局）。
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            StoredReferentialAction::Restrict => 0,
+            StoredReferentialAction::NoAction => 1,
+            StoredReferentialAction::Cascade => 2,
+            StoredReferentialAction::SetNull => 3,
+        }
+    }
+}
+
+/// MS65 Iteration 001（D5）：一条外键声明——纯文本数据单元（plan 节点
+/// 载荷，`StoredCheck` 同型纪律：storage/plan 节点只持文本，列序号解析在
+/// 执行器侧完成）。列名小写归一，声明序。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredForeignKey {
+    /// 约束名（用户名或 D5 自动名，建表期已消歧；与 CHECK 共享命名空间）。
+    pub name: String,
+    /// 子表 FK 列名清单（声明序）。
+    pub columns: Vec<String>,
+    /// 被引用父表名（小写归一；自引用 = 本表名）。
+    pub parent_table: String,
+    /// 父表被引用列名清单（声明序；与 `columns` 等长、类型逐一一致）。
+    pub parent_columns: Vec<String>,
+    pub on_delete: StoredReferentialAction,
+    pub on_update: StoredReferentialAction,
+}
+
+/// MS65 Iteration 001（D4）：FK 目录尾段条目——列以序号编码（子列序号相对
+/// 子表列清单，父列序号相对父表列清单；声明序）。列名 → 序号解析在建表
+/// 执行器侧完成（父表 meta 的 TOCTOU 复检臂同点）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogForeignKey {
+    pub name: String,
+    pub columns: Vec<u32>,
+    pub parent_table: String,
+    pub parent_columns: Vec<u32>,
+    pub on_delete: StoredReferentialAction,
+    pub on_update: StoredReferentialAction,
+}
+
 /// One row in the `__tables` SlottedPage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRow {
@@ -148,6 +213,11 @@ pub struct CatalogRow {
     /// 读空（不 reject 行，自增标记不误读——非空节至少 `4 + n×11` 字节，
     /// 与旧 1 字节自增尾不歧义）。
     pub unique_constraints: Vec<CatalogUniqueConstraint>,
+    /// MS65 Iteration 001（D4）：外键声明清单（声明序）。节追加在扩展唯一
+    /// 约束节之后成为新末节，仅非空写出；缺段（旧行）读空，截断/损坏条目
+    /// 整节读空（不 reject 行）。列序号范围守卫在 open 侧（ext 唯一节先例
+    /// 同型：越界 Internal 点名）。
+    pub foreign_keys: Vec<CatalogForeignKey>,
 }
 
 /// MS66 Iteration 002（D5）：一条扩展唯一约束登记——树根、世代与键列清单
@@ -317,11 +387,38 @@ impl Catalog {
     /// page(s) in order. A crash mid-sequence then never leaves a durable
     /// catalog row pointing at pages that never reached disk: the commit row
     /// is either absent (statement视同未发生) or fully consistent.
+    ///
+    /// MS65 Iter004（T17/D20）：变长目录更新的提交点调用位把删除旧副本的
+    /// 修改页殿后追加进同一序列（`assemble_commit_flush_sequence` 组装，
+    /// 本体签名与两相语义零改动）——两相之间崩溃 ⇒ 删除与新副本均未落盘
+    /// （旧态完整 = 语句视同未发生）；相 2 内提交页已落、删除页未落 ⇒ 磁盘
+    /// 双副本由 `collapse_newest_same_name` 收敛为语句前/后某一完整态。表
+    /// 定义不再因变长更新的两相刷盘中途崩溃丢失。
     async fn flush_commit_point(&self, commit_pages: &[PageId]) -> Result<()> {
         let exclude: std::collections::HashSet<PageId> = commit_pages.iter().copied().collect();
         self.buffer_pool.flush_all_except(&exclude).await?;
+        // MS65 Iter004（T17/D20）测试支撑：两相之间的受控暂停点（一次消费、
+        // 默认不生效——未布防时立即返回，产品行为零变化）。
+        crate::storage::catalog_commit_flush_window::pause_at_catalog_commit_flush_window().await;
         self.buffer_pool.flush_pages(commit_pages).await?;
         Ok(())
+    }
+
+    /// MS65 Iter004（T17/D20）：提交点有序刷盘序列组装——提交页前置（既有
+    /// prev_tail 判据与顺序原样保持），删除页殿后；删除页与提交页求交时交集
+    /// 页归提交段（同页新副本与旧副本删除在同一次落盘里原子生效）。就地形态
+    /// `delete_pages` 为空 ⇒ 序列与既有形态逐字节同形。
+    fn assemble_commit_flush_sequence(
+        commit_pages: Vec<PageId>,
+        delete_pages: &[PageId],
+    ) -> Vec<PageId> {
+        let mut sequence = commit_pages;
+        for page in delete_pages {
+            if !sequence.contains(page) {
+                sequence.push(*page);
+            }
+        }
+        sequence
     }
 
     /// Delete all rows for `table_name` from both chains. Returns the pages
@@ -447,10 +544,11 @@ impl Catalog {
             kind: CatalogKind::View,
             view_sql: Some(sql.to_string()),
             explicit_primary_key: false,
-            // 视图行不是基表——无自增面、无约束面、无唯一约束登记。
+            // 视图行不是基表——无自增面、无约束面、无唯一约束登记、无 FK 面。
             auto_increment: false,
             checks: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
         };
         self.insert_table(&meta, columns).await
     }
@@ -481,7 +579,10 @@ impl Catalog {
     /// readable.
     pub async fn update_table_column_count_ddl(&self, name: &str, new_count: u32) -> Result<()> {
         let _guard = self.lock.lock().await;
-        let page = update_field_in_chain(
+        // MS65 Iter004（T17/D20）：载体随 tracked 签名——列数为定长字段，
+        // 更新走就地形态、删除页恒空，组装序列与既有 `[page]` 逐字节同形
+        // （实际刷盘行为零变化）。
+        let update = update_field_in_chain_tracked(
             &self.buffer_pool,
             &self.storage,
             PageId(TABLES_PAGE_ID),
@@ -496,10 +597,192 @@ impl Catalog {
             },
         )
         .await?;
-        if let Some(page) = page {
-            self.flush_commit_point(&[page]).await?;
+        if let Some(page) = update.commit_page {
+            let sequence =
+                Self::assemble_commit_flush_sequence(vec![page], &update.delete_pages);
+            self.flush_commit_point(&sequence).await?;
         }
         Ok(())
+    }
+
+    /// MS65 Iter003（T11）：ADD COLUMN 带约束的提交点——列数与新增目录面
+    ///（扩展唯一约束条目 / positional 唯一根 / pk 身份）在**同一次行改写**
+    /// 里原子承载。单行版本化消除中间行副本：独立先写唯一节或 pk 身份会在
+    /// 「新面 + 旧列数」行副本经常规刷盘路径（eviction/checkpoint）提前落盘
+    /// 时，重开命中新砖化面（扩展节越界 Internal、unique_roots 计数失配
+    /// Internal、pk_index 越界）——折叠进提交闭包后面与列数同生同灭。
+    ///
+    /// 刷盘序沿 `update_table_checks_ddl` 的 T3-R1 判据：本通道可能变长
+    /// （节追加）落链尾新副本，新副本落新分配页时前尾页链接字节属提交点；
+    /// 其余脏页（列行、树页）经 `flush_commit_point` 先于提交页发布。无
+    /// 任何附加面的调用不得走本通道（走 `update_table_column_count_ddl`，
+    /// 既有路径字节面不变）。表不存在时 no-op（先例族同款）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_column_commit_ddl(
+        &self,
+        name: &str,
+        new_count: u32,
+        append_unique_constraint: Option<CatalogUniqueConstraint>,
+        append_unique_root: Option<u32>,
+        set_pk_identity: Option<(String, u32, u32, bool)>,
+        append_foreign_keys: Vec<CatalogForeignKey>,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        let prev_tail = chain_head(&self.buffer_pool, PageId(TABLES_PAGE_ID)).await?;
+        // MS65 Iter004（T17/D20）：tracked 取完整页集——变长形态删除旧副本的
+        // 修改页殿后追加进提交序列（交集页归提交段）；就地形态删除页空、
+        // 序列与既有逐字节同形。
+        let update = update_field_in_chain_tracked(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.column_count = new_count;
+                if let Some(entry) = &append_unique_constraint {
+                    row.unique_constraints.push(entry.clone());
+                }
+                if let Some(root) = append_unique_root {
+                    row.unique_roots.push(root);
+                }
+                if let Some((pk_column, pk_index, root, explicit)) = &set_pk_identity {
+                    row.pk_column = pk_column.clone();
+                    row.pk_index = *pk_index;
+                    row.index_root_page_id = *root;
+                    row.explicit_primary_key = *explicit;
+                }
+                row.foreign_keys.extend(append_foreign_keys.iter().cloned());
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await?;
+        if let Some(page) = update.commit_page {
+            let mut commit_pages = vec![page];
+            if page != prev_tail {
+                commit_pages.push(prev_tail);
+            }
+            let sequence =
+                Self::assemble_commit_flush_sequence(commit_pages, &update.delete_pages);
+            self.flush_commit_point(&sequence).await?;
+        }
+        Ok(())
+    }
+
+    /// MS65 Iter003（T12）：**非刷盘**恢复 FK 尾段为语句前清单——带 FK 的
+    /// ADD COLUMN 提交点失败补偿 / 放弃回退用（补偿纪律同族）。表不存在时
+    /// no-op（先例族同款）。
+    pub async fn restore_table_foreign_keys_no_flush(
+        &self,
+        name: &str,
+        foreign_keys: Vec<CatalogForeignKey>,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.foreign_keys = foreign_keys.clone();
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// MS65 Iter003（T11）：**非刷盘**恢复扩展唯一约束节为语句前清单——
+    /// 带约束 ADD COLUMN 提交点失败补偿 / 放弃回退用（补偿纪律：只改缓冲
+    /// 池页、幂等、不成为新失败源）。表不存在时 no-op（先例族同款）。
+    pub async fn restore_table_unique_constraints_no_flush(
+        &self,
+        name: &str,
+        constraints: Vec<CatalogUniqueConstraint>,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.unique_constraints = constraints.clone();
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// MS65 Iter003（T11）：**非刷盘**恢复 positional 唯一根节为语句前清单
+    /// ——语义与消费面同 `restore_table_unique_constraints_no_flush`。
+    pub async fn restore_table_unique_roots_no_flush(
+        &self,
+        name: &str,
+        roots: Vec<u32>,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.unique_roots = roots.clone();
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// MS65 Iter003（T11）：**非刷盘**恢复表行 pk 身份四字段为语句前值
+    /// ——PK 身份迁移提交点失败补偿 / 放弃回退用。表不存在时 no-op。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restore_table_pk_identity_no_flush(
+        &self,
+        name: &str,
+        pk_column: &str,
+        pk_index: u32,
+        index_root_page_id: u32,
+        explicit_primary_key: bool,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.pk_column = pk_column.to_string();
+                row.pk_index = pk_index;
+                row.index_root_page_id = index_root_page_id;
+                row.explicit_primary_key = explicit_primary_key;
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+        .map(|_| ())
     }
 
     /// 在同一次表行序列化里下调列数，并把大于被删位置的二级列号减一。
@@ -513,7 +796,10 @@ impl Catalog {
         new_count: u32,
     ) -> Result<()> {
         let _guard = self.lock.lock().await;
-        let page = update_field_in_chain(
+        // MS65 Iter004（T17/D20）：tracked 取完整页集——类型变化使行变长时
+        // 走变长形态，删除旧副本的修改页殿后追加进提交序列（交集页归提交
+        // 段）；就地形态删除页空、序列与既有逐字节同形。
+        let update = update_field_in_chain_tracked(
             &self.buffer_pool,
             &self.storage,
             PageId(TABLES_PAGE_ID),
@@ -551,8 +837,10 @@ impl Catalog {
             },
         )
         .await?;
-        if let Some(page) = page {
-            self.flush_commit_point(&[page]).await?;
+        if let Some(page) = update.commit_page {
+            let sequence =
+                Self::assemble_commit_flush_sequence(vec![page], &update.delete_pages);
+            self.flush_commit_point(&sequence).await?;
         }
         Ok(())
     }
@@ -617,6 +905,10 @@ impl Catalog {
         column_index: u32,
         count_before: u32,
         restore_checks: Option<Vec<StoredCheck>>,
+        restore_unique_constraints: Option<Vec<CatalogUniqueConstraint>>,
+        restore_unique_roots: Option<Vec<u32>>,
+        restore_pk_identity: Option<(String, u32, u32, bool)>,
+        restore_foreign_keys: Option<Vec<CatalogForeignKey>>,
     ) -> Result<()> {
         let _guard = self.lock.lock().await;
         // MS63 Iter002（D9/T7 序）：约束节**先**恢复——提交点已把新约束随列数
@@ -624,6 +916,12 @@ impl Catalog {
         // 引用不存在列的陈旧约束使该表写入计划期 42703 点名失败——砖化面），
         // 再降列数、移除列行，并把恢复写随回退一并刷盘。`None` 时跳过（无
         // CHECK 路径回退面与现状逐字节一致）。
+        //
+        // MS65 Iter003（T11/T12）：unique 双轨节、pk 身份与 FK 尾段恢复同序
+        // 前置——提交点已把新面随列数一并发布 ⇒ 回退同样先恢复（越界节/
+        // 失配计数/越界 pk_index/越界 FK 子列的重开砖化面同理），再降列数、
+        // 移除列行。`None` 时跳过（无约束路径回退面与现状逐字节一致）。
+        let mut sections_pages: Vec<PageId> = Vec::new();
         let checks_pages: Vec<PageId> = match restore_checks {
             Some(checks) => update_field_in_chain(
                 &self.buffer_pool,
@@ -644,6 +942,82 @@ impl Catalog {
             .collect(),
             None => Vec::new(),
         };
+        sections_pages.extend(checks_pages);
+        if let Some(constraints) = restore_unique_constraints {
+            let page = update_field_in_chain(
+                &self.buffer_pool,
+                &self.storage,
+                PageId(TABLES_PAGE_ID),
+                name,
+                |data| {
+                    let mut row = deserialize_catalog_row(data)?;
+                    if row.table_name != name {
+                        return Ok(None);
+                    }
+                    row.unique_constraints = constraints.clone();
+                    Ok(Some(serialize_catalog_row(&row)))
+                },
+            )
+            .await?;
+            sections_pages.extend(page);
+        }
+        if let Some(roots) = restore_unique_roots {
+            let page = update_field_in_chain(
+                &self.buffer_pool,
+                &self.storage,
+                PageId(TABLES_PAGE_ID),
+                name,
+                |data| {
+                    let mut row = deserialize_catalog_row(data)?;
+                    if row.table_name != name {
+                        return Ok(None);
+                    }
+                    row.unique_roots = roots.clone();
+                    Ok(Some(serialize_catalog_row(&row)))
+                },
+            )
+            .await?;
+            sections_pages.extend(page);
+        }
+        if let Some((pk_column, pk_index, root, explicit)) = restore_pk_identity {
+            let page = update_field_in_chain(
+                &self.buffer_pool,
+                &self.storage,
+                PageId(TABLES_PAGE_ID),
+                name,
+                |data| {
+                    let mut row = deserialize_catalog_row(data)?;
+                    if row.table_name != name {
+                        return Ok(None);
+                    }
+                    row.pk_column = pk_column.clone();
+                    row.pk_index = pk_index;
+                    row.index_root_page_id = root;
+                    row.explicit_primary_key = explicit;
+                    Ok(Some(serialize_catalog_row(&row)))
+                },
+            )
+            .await?;
+            sections_pages.extend(page);
+        }
+        if let Some(foreign_keys) = restore_foreign_keys {
+            let page = update_field_in_chain(
+                &self.buffer_pool,
+                &self.storage,
+                PageId(TABLES_PAGE_ID),
+                name,
+                |data| {
+                    let mut row = deserialize_catalog_row(data)?;
+                    if row.table_name != name {
+                        return Ok(None);
+                    }
+                    row.foreign_keys = foreign_keys.clone();
+                    Ok(Some(serialize_catalog_row(&row)))
+                },
+            )
+            .await?;
+            sections_pages.extend(page);
+        }
         let count_page = update_field_in_chain(
             &self.buffer_pool,
             &self.storage,
@@ -670,7 +1044,7 @@ impl Catalog {
         )
         .await?;
         let count_pages: Vec<PageId> = count_page.into_iter().collect();
-        self.buffer_pool.flush_pages(&checks_pages).await?;
+        self.buffer_pool.flush_pages(&sections_pages).await?;
         self.buffer_pool.flush_pages(&count_pages).await?;
         self.buffer_pool.flush_pages(&column_pages).await?;
         Ok(())
@@ -865,7 +1239,10 @@ impl Catalog {
         entry: &CatalogSecondaryIndex,
     ) -> Result<()> {
         let _guard = self.lock.lock().await;
-        let page = update_field_in_chain(
+        // MS65 Iter004（T17/D20）：tracked 取完整页集——目录节追加使行变长
+        // 时走变长形态，删除旧副本的修改页殿后追加进提交序列（交集页归提交
+        // 段）；就地形态删除页空、序列与既有逐字节同形。
+        let update = update_field_in_chain_tracked(
             &self.buffer_pool,
             &self.storage,
             PageId(TABLES_PAGE_ID),
@@ -880,8 +1257,10 @@ impl Catalog {
             },
         )
         .await?;
-        if let Some(page) = page {
-            self.flush_commit_point(&[page]).await?;
+        if let Some(page) = update.commit_page {
+            let sequence =
+                Self::assemble_commit_flush_sequence(vec![page], &update.delete_pages);
+            self.flush_commit_point(&sequence).await?;
         }
         Ok(())
     }
@@ -916,6 +1295,56 @@ impl Catalog {
         .await
     }
 
+    /// MS65 Iter000 rework（T3-R1 / D19）：整体替换既有表行的 CHECK 约束清单，
+    /// 并在语句提交点有序刷盘——`ALTER TABLE ADD/DROP CONSTRAINT … CHECK` 的
+    /// 语句边界持久（create_table / `update_table_column_count_ddl` /
+    /// `append_secondary_index` 先例族同型：其余脏页先、提交页最后，成功返回
+    /// 即约束增删已落盘，checkpoint 前崩溃保持）。
+    ///
+    /// 更新通道与 `update_table_checks` 同型（`update_field_in_chain`）：就地
+    /// 更新返回变更页；变长更新落链尾新副本——新副本落在新分配页时，前尾页
+    /// 的链接字节属提交点（`insert_table` 同判据），漏刷会让重开的链走停在
+    /// 旧尾、新副本不可见。`update_table_checks` 的既有签名与其余消费面零
+    /// 改动（ADD COLUMN 带 CHECK / DROP COLUMN 连带删约束由同语句列数提交点
+    /// 覆盖；rename 由意图通道承载）。表不存在时 no-op（先例族同款）。
+    pub async fn update_table_checks_ddl(
+        &self,
+        name: &str,
+        checks: Vec<StoredCheck>,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        let prev_tail = chain_head(&self.buffer_pool, PageId(TABLES_PAGE_ID)).await?;
+        // MS65 Iter004（T17/D20）：tracked 取完整页集——CHECK 文本增删使行
+        // 变长时走变长形态，删除旧副本的修改页殿后追加进提交序列（交集页归
+        // 提交段）；就地形态删除页空、序列与既有逐字节同形。两相之间崩溃 ⇒
+        // 删除与新副本均未落盘（旧态完整）；表定义不再因中途崩溃丢失（S30）。
+        let update = update_field_in_chain_tracked(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.checks = checks.clone();
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await?;
+        if let Some(page) = update.commit_page {
+            let mut commit_pages = vec![page];
+            if page != prev_tail {
+                commit_pages.push(prev_tail);
+            }
+            let sequence =
+                Self::assemble_commit_flush_sequence(commit_pages, &update.delete_pages);
+            self.flush_commit_point(&sequence).await?;
+        }
+        Ok(())
+    }
+
     /// MS21 Iteration 002 (D4): remove the named secondary-index registration
     /// from an existing row in `__tables` (DROP INDEX). The remaining entries
     /// keep their relative order; positions after the removed one shift down
@@ -939,6 +1368,194 @@ impl Catalog {
                     return Ok(None);
                 }
                 row.secondary_indexes.retain(|e| e.name != index_name);
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+    }
+
+    /// MS65 Iter002（T8/R9）：`ALTER TABLE … RENAME TO` 的表行改名——`__tables`
+    /// 链上按旧名定位的单行变长更新（`update_field_in_chain` 通道；行名即行
+    /// 身份，改名后新副本落链尾、旧名残余副本由既有 `delete_named_copies_except`
+    /// 清除）。本行是 rename 语句的**提交点**（D10 六步序第 6 步）：此前每一步
+    /// 的目录改写都以本行为收尾顺序。
+    ///
+    /// No-op if the row does not exist (defensive pass-through — the statement
+    /// path has located the table beforehand).
+    pub async fn rename_table_row(&self, old: &str, new: &str) -> Result<Option<PageId>> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            old,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != old {
+                    return Ok(None);
+                }
+                // 幂等：已新名（恢复收敛重跑）零字节回写。
+                if row.table_name == new {
+                    return Ok(None);
+                }
+                row.table_name = new.to_string();
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+    }
+
+    /// MS65 Iter002（T8/R9）：`ALTER TABLE … RENAME TO` 的列行改名——`__columns`
+    /// 链上全部 `table_name == old` 的行批量改写为新名（D10 六步序第 5 步，
+    /// 先于表行提交点；多行共享同一表名首字段，按名定位的单行通道不适用，
+    /// 须整链收集后逐行改写）。其他表的列行零字节改动；已新名的行零改动
+    ///（恢复收敛重跑幂等）。
+    ///
+    /// 变长改写形态沿 bulk 重写先例（`rewrite_column_rows_drop`）：删除旧槽 +
+    /// 新负载落链尾（scan/open 全部按名过滤 + column_index 排序消费，物理位
+    /// 置无消费者）；链头缓存随追加推进。
+    pub async fn rename_column_rows(&self, old: &str, new: &str) -> Result<Vec<PageId>> {
+        let _guard = self.lock.lock().await;
+        // 单遍收集：旧名的全部列行（页、logical_id、原负载字节）。
+        let mut rows: Vec<(PageId, u16, Vec<u8>)> = Vec::new();
+        let mut current = Some(PageId(COLUMNS_PAGE_ID));
+        let mut visited = std::collections::HashSet::new();
+        while let Some(page_id) = current {
+            if !visited.insert(page_id.0) {
+                break;
+            }
+            let found: Vec<(u16, Vec<u8>)> = self
+                .buffer_pool
+                .with_page_data(page_id, |data| -> Result<Vec<(u16, Vec<u8>)>> {
+                    let slotted = SlottedPageRef::new(data);
+                    check_catalog_page_slot_count(&slotted, page_id.0)?;
+                    let mut out = Vec::new();
+                    for i in 0..slotted.slot_count() {
+                        let Some(slot) = slotted.get_slot(i) else {
+                            continue;
+                        };
+                        let bytes = catalog_slot_payload(&slotted, page_id.0, i, &slot)?;
+                        if matches_catalog_column_row_table_name(bytes, old) {
+                            out.push((slot.logical_id, bytes.to_vec()));
+                        }
+                    }
+                    Ok(out)
+                })
+                .await?;
+            for (lid, bytes) in found {
+                rows.push((page_id, lid, bytes));
+            }
+            let next = self
+                .buffer_pool
+                .with_page_data(page_id, |data| -> Result<u32> {
+                    let slotted = SlottedPageRef::new(data);
+                    Ok(slotted.header().next_page_id)
+                })
+                .await?;
+            current = if next == 0 {
+                None
+            } else {
+                Some(PageId(next as u64))
+            };
+        }
+
+        // 逐行：旧槽删除 + 新负载落链尾（变长改写；同长度情形也走同一路径，
+        // bulk 重写先例同型——列行无 (页,logical_id) 稳定消费者）。
+        let mut changed: Vec<PageId> = Vec::new();
+        for (page_id, lid, bytes) in &rows {
+            let row = deserialize_catalog_column_row(bytes)?;
+            let mut renamed = row.clone();
+            renamed.table_name = new.to_string();
+            let new_bytes = serialize_catalog_column_row(&renamed);
+            {
+                let guard = self.buffer_pool.get_page(*page_id).await?;
+                let failed: Option<String> = guard.modify_page(|page| {
+                    let mut slotted = SlottedPage::new(page);
+                    if let Err(e) = slotted.delete_slot_by_logical_id(*lid) {
+                        return Some(format!("logical_id {lid}: {e}"));
+                    }
+                    None
+                });
+                if let Some(e) = failed {
+                    return Err(StorageError::Internal(format!(
+                        "catalog column-row rename of table '{old}' failed to remove old copy ({e})"
+                    )));
+                }
+            }
+            changed.push(*page_id);
+            let columns_root = *self.columns_root.lock().await;
+            let (appended_page, _lid) =
+                append_to_chain(&self.buffer_pool, &self.storage, columns_root, &new_bytes)
+                    .await
+                    .map_err(|e| {
+                        StorageError::Internal(format!(
+                            "catalog column-row rename of table '{old}' failed to append renamed copy: {e}"
+                        ))
+                    })?;
+            *self.columns_root.lock().await =
+                chain_head(&self.buffer_pool, columns_root).await?;
+            changed.push(appended_page);
+        }
+        Ok(changed)
+    }
+
+    /// MS65 Iter002（T9/R10）：子表 FK 尾段父名改写——按子表名定位 `__tables`
+    /// 行，全部 `parent_table == old` 的 FK 条目改写为新名（结构化字段直接改
+    /// 值，D11 无文本解析）。无命中（子表不引用旧名，或恢复收敛重跑已新名）
+    /// 返回 `None` 零字节回写（幂等）。
+    pub async fn update_table_foreign_keys_parent(
+        &self,
+        child: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<Option<PageId>> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            child,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != child {
+                    return Ok(None);
+                }
+                let mut changed = false;
+                for fk in row.foreign_keys.iter_mut() {
+                    if fk.parent_table == old {
+                        fk.parent_table = new.to_string();
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return Ok(None);
+                }
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+    }
+
+    /// MS65 Iter002（T9/R10）：视图行 `view_sql` 改写——按视图名定位 kind=View
+    /// 行，整体替换定义文本（扫描匹配在调用方完成：引用旧名的判定在行内容
+    /// `view_sql` 上，`update_field_in_chain` 按名定位不适用于该面，调用方先
+    /// `scan_views` + 文本改写单元命中后逐视图调用本通道回写）。
+    pub async fn update_view_row_sql(&self, view: &str, new_sql: &str) -> Result<Option<PageId>> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            view,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != view {
+                    return Ok(None);
+                }
+                if row.kind != CatalogKind::View {
+                    return Ok(None);
+                }
+                row.view_sql = Some(new_sql.to_string());
                 Ok(Some(serialize_catalog_row(&row)))
             },
         )
@@ -1215,6 +1832,17 @@ where
     Ok(changed)
 }
 
+/// MS65 Iter004（T17/D20）：`update_field_in_chain` 的扩载返回——提交点调用
+/// 位组装「提交页前置、删除页殿后」有序刷盘序列所需的全部页集。
+///
+/// - `commit_page`：更新落点页（就地形态 = 改写页；变长形态 = 新副本页；
+///   行不存在的 no-op = `None`，既有 no-op 契约不变）。
+/// - `delete_pages`：变长形态删除同名旧副本时实际改写的页（就地形态恒空）。
+struct CatalogFieldUpdate {
+    commit_page: Option<PageId>,
+    delete_pages: Vec<PageId>,
+}
+
 /// Update the bytes of a row whose name matches `target_name`, using
 /// `updater` to produce the new payload from the current bytes.
 ///
@@ -1235,6 +1863,10 @@ where
 /// page the updated bytes landed on (`Some`) — the in-place page for an
 /// equal-length rewrite, the freshly-appended copy page otherwise. An
 /// update that cannot be persisted never reports success.
+///
+/// MS65 Iter004（T17/D20）：提交点调用位走 [`update_field_in_chain_tracked`]
+/// 取完整页集组装 D20 有序刷盘序列；本 wrapper 保留原签名，非提交点消费面
+/// （恢复通道、RENAME 改写、窄化等）只取落点页、零适配改动。
 async fn update_field_in_chain<F>(
     bp: &BufferPool,
     storage: &Arc<dyn AsyncStorage>,
@@ -1242,6 +1874,24 @@ async fn update_field_in_chain<F>(
     target_name: &str,
     updater: F,
 ) -> Result<Option<PageId>>
+where
+    F: Fn(&[u8]) -> Result<Option<Vec<u8>>>,
+{
+    Ok(update_field_in_chain_tracked(bp, storage, root, target_name, updater)
+        .await?
+        .commit_page)
+}
+
+/// [`update_field_in_chain`] 的扩载形态（T17/D20）：同时返回变长形态删除
+/// 旧副本所改写的页，供提交点调用位把删除页殿后追加进有序刷盘序列。其余
+/// 行为与 wrapper 逐字节一致（同一实现体）。
+async fn update_field_in_chain_tracked<F>(
+    bp: &BufferPool,
+    storage: &Arc<dyn AsyncStorage>,
+    root: PageId,
+    target_name: &str,
+    updater: F,
+) -> Result<CatalogFieldUpdate>
 where
     F: Fn(&[u8]) -> Result<Option<Vec<u8>>>,
 {
@@ -1286,7 +1936,10 @@ where
 
     // Row absent: existing no-op contract.
     let Some((page_id, lid, old_len, new_bytes)) = target else {
-        return Ok(None);
+        return Ok(CatalogFieldUpdate {
+            commit_page: None,
+            delete_pages: Vec::new(),
+        });
     };
 
     if new_bytes.len() == old_len {
@@ -1311,7 +1964,10 @@ where
                 )));
             }
         }
-        return Ok(Some(page_id));
+        return Ok(CatalogFieldUpdate {
+            commit_page: Some(page_id),
+            delete_pages: Vec::new(),
+        });
     }
 
     let (new_page, new_lid) = append_to_chain(bp, storage, root, &new_bytes)
@@ -1321,19 +1977,28 @@ where
                 "catalog update of table '{target_name}' failed: {e}"
             ))
         })?;
-    delete_named_copies_except(bp, root, target_name, (new_page.0, new_lid)).await?;
-    Ok(Some(new_page))
+    let delete_pages = delete_named_copies_except(bp, root, target_name, (new_page.0, new_lid))
+        .await?;
+    Ok(CatalogFieldUpdate {
+        commit_page: Some(new_page),
+        delete_pages,
+    })
 }
 
 /// Delete every same-name row in the chain except the copy identified by
 /// `keep (page_id, logical_id)`. Collect-then-delete per page keeps the delete
 /// targets valid while the page is being mutated.
+///
+/// MS65 Iter004（T17/D20）：返回本次实际删除过同名副本的页（`to_delete` 非空
+/// 的修改页，链序）——提交点调用位把这些页殿后追加进「提交页前置、删除页
+/// 殿后」的有序刷盘序列；其余消费面忽略返回值即可。
 async fn delete_named_copies_except(
     bp: &BufferPool,
     root: PageId,
     target_name: &str,
     keep: (u64, u16),
-) -> Result<()> {
+) -> Result<Vec<PageId>> {
+    let mut modified: Vec<PageId> = Vec::new();
     let mut current = Some(root);
     let mut visited = std::collections::HashSet::new();
     while let Some(page_id) = current {
@@ -1380,6 +2045,7 @@ async fn delete_named_copies_except(
                     "catalog update of table '{target_name}' failed to remove stale copy ({e})"
                 )));
             }
+            modified.push(page_id);
         }
 
         current = if next == 0 {
@@ -1388,7 +2054,7 @@ async fn delete_named_copies_except(
             Some(PageId(next as u64))
         };
     }
-    Ok(())
+    Ok(modified)
 }
 
 /// Collapse same-name `__tables` rows, keeping the copy with the greatest
@@ -1440,6 +2106,11 @@ fn collapse_newest_same_name(rows: Vec<(u16, CatalogRow)>) -> Vec<CatalogRow> {
 ///         [ MS66 Iter002 appended, only when unique_constraints is non-empty:
 ///           u32 count | count × (u32 root | u8 generation | u16 col_count |
 ///           col_count × u32 column) ]
+///         [ MS65 Iter001 appended, only when foreign_keys is non-empty:
+///           u32 count | count × (u16 name_len | name | u16 col_count |
+///           col_count × u32 col | u16 parent_len | parent |
+///           u16 pcol_count | pcol_count × u32 pcol | u8 on_delete |
+///           u8 on_update) ]
 pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
     let name_bytes = row.table_name.as_bytes();
     let pk_bytes = row.pk_column.as_bytes();
@@ -1472,6 +2143,26 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
             .map(|c| 4 + 1 + 2 + 4 * c.columns.len())
             .sum::<usize>()
     };
+    // MS65（D4）：FK 节仅非空写出，每项
+    // 2+name+2+4×cols+2+parent+2+4×pcols+2（无 FK 表字节面与旧版逐字节一致）。
+    let foreign_keys_bytes: usize = if row.foreign_keys.is_empty() {
+        0
+    } else {
+        4 + row
+            .foreign_keys
+            .iter()
+            .map(|fk| {
+                2 + fk.name.len()
+                    + 2
+                    + 4 * fk.columns.len()
+                    + 2
+                    + fk.parent_table.len()
+                    + 2
+                    + 4 * fk.parent_columns.len()
+                    + 2
+            })
+            .sum::<usize>()
+    };
     let total = 2
         + name_bytes.len()
         + 4
@@ -1491,7 +2182,8 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
         + secondary_generation_tail_len(&row.secondary_indexes)
         + checks_bytes
         + usize::from(row.auto_increment)
-        + unique_constraints_bytes;
+        + unique_constraints_bytes
+        + foreign_keys_bytes;
     let mut buf = Vec::with_capacity(total);
     buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
     buf.extend_from_slice(name_bytes);
@@ -1554,6 +2246,31 @@ pub(crate) fn serialize_catalog_row(row: &CatalogRow) -> Vec<u8> {
             for column in &constraint.columns {
                 buf.extend_from_slice(&column.to_le_bytes());
             }
+        }
+    }
+    // MS65（D4）：FK 节在扩展唯一约束节之后行末写出（仅非空——新末节）。
+    // 布局：u16 name_len | name | u16 col_count | col_count × u32 col |
+    //       u16 parent_len | parent | u16 pcol_count | pcol_count × u32 pcol |
+    //       u8 on_delete | u8 on_update
+    if !row.foreign_keys.is_empty() {
+        buf.extend_from_slice(&(row.foreign_keys.len() as u32).to_le_bytes());
+        for fk in &row.foreign_keys {
+            let name_bytes = fk.name.as_bytes();
+            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(name_bytes);
+            buf.extend_from_slice(&(fk.columns.len() as u16).to_le_bytes());
+            for column in &fk.columns {
+                buf.extend_from_slice(&column.to_le_bytes());
+            }
+            let parent_bytes = fk.parent_table.as_bytes();
+            buf.extend_from_slice(&(parent_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(parent_bytes);
+            buf.extend_from_slice(&(fk.parent_columns.len() as u16).to_le_bytes());
+            for column in &fk.parent_columns {
+                buf.extend_from_slice(&column.to_le_bytes());
+            }
+            buf.push(fk.on_delete.code());
+            buf.push(fk.on_update.code());
         }
     }
     debug_assert_eq!(buf.len(), total);
@@ -1725,6 +2442,139 @@ fn parse_unique_constraint_section(
     Some((parsed, off))
 }
 
+/// MS65 Iteration 001（D4）：FK 节解析——`u32 count | count × (u16 name_len |
+/// name | u16 col_count | col_count × u32 col | u16 parent_len | parent |
+/// u16 pcol_count | pcol_count × u32 pcol | u8 on_delete | u8 on_update)`。
+/// 返回 `(条目清单, 消费字节数)`；任一条目越界、文本非 UTF-8 或 action 编码
+/// 越界返回 `None`（调用方整节读空）。count/col_count 均不预分配容量（不可信
+/// 输入，`unique_roots`/扩展节读取同纪律）。父列号相对父表列清单，本行解析
+/// 无父列数可用——范围守卫在 open 侧（越界 Internal 点名，ext 唯一节先例）。
+fn parse_foreign_key_section(data: &[u8]) -> Option<(Vec<CatalogForeignKey>, usize)> {
+    if data.len() < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let mut off = 4usize;
+    let mut parsed = Vec::new();
+    for _ in 0..count {
+        if data.len() < off + 2 {
+            return None;
+        }
+        let name_len = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if data.len() < off + name_len {
+            return None;
+        }
+        let name = std::str::from_utf8(&data[off..off + name_len])
+            .ok()?
+            .to_string();
+        off += name_len;
+        if data.len() < off + 2 {
+            return None;
+        }
+        let col_count = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if data.len() < off + col_count * 4 {
+            return None;
+        }
+        let mut columns = Vec::new();
+        for _ in 0..col_count {
+            columns.push(u32::from_le_bytes([
+                data[off],
+                data[off + 1],
+                data[off + 2],
+                data[off + 3],
+            ]));
+            off += 4;
+        }
+        if data.len() < off + 2 {
+            return None;
+        }
+        let parent_len = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if data.len() < off + parent_len {
+            return None;
+        }
+        let parent_table = std::str::from_utf8(&data[off..off + parent_len])
+            .ok()?
+            .to_string();
+        off += parent_len;
+        if data.len() < off + 2 {
+            return None;
+        }
+        let pcol_count = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if data.len() < off + pcol_count * 4 {
+            return None;
+        }
+        let mut parent_columns = Vec::new();
+        for _ in 0..pcol_count {
+            parent_columns.push(u32::from_le_bytes([
+                data[off],
+                data[off + 1],
+                data[off + 2],
+                data[off + 3],
+            ]));
+            off += 4;
+        }
+        if data.len() < off + 2 {
+            return None;
+        }
+        let on_delete = StoredReferentialAction::from_code(data[off])?;
+        let on_update = StoredReferentialAction::from_code(data[off + 1])?;
+        off += 2;
+        parsed.push(CatalogForeignKey {
+            name,
+            columns,
+            parent_table,
+            parent_columns,
+            on_delete,
+            on_update,
+        });
+    }
+    Some((parsed, off))
+}
+
+/// MS65 Iteration 001（D4）：「[自增标记?][扩展唯一约束节?][FK 节?]」字段
+/// 形态判别——写者按 checks → 自增 → 扩展节 → FK 节固定序追加，读取按同
+/// 序从左向右匹配，每个成功形态都要求恰好耗尽（`unique_roots` 以来三代尾
+/// 段的既有纪律）。返回 `(自增标记, 扩展节, FK 节)`；全形态不成立返回
+/// `None`（调用方按约束节/缺省继续判别）。自增前缀候选 = 首字节恰为 1（与
+/// 旧 MS66 判别同款「计数低位歧义由恰好耗尽校验消解」纪律）。
+fn parse_ext_auto_fk_forms(
+    data: &[u8],
+    column_count: u32,
+) -> Option<(bool, Vec<CatalogUniqueConstraint>, Vec<CatalogForeignKey>)> {
+    // 自增前缀候选 = 首字节恰为 1 且总长 ≥ 5（标记 + 至少一个 4 字节小节
+    // 头）；不满足时只试无前缀形态。候选序：无前缀在前（MS66 判别既有
+    // 优先序——扩展节行不被「自增 + 扩展节」形态误认）。
+    let mut candidate_bodies: [Option<(bool, &[u8])>; 2] = [Some((false, data)), None];
+    if data.first() == Some(&1) && data.len() >= 5 {
+        candidate_bodies[1] = Some((true, &data[1..]));
+    }
+    for candidate in candidate_bodies.into_iter().flatten() {
+        let (auto, body) = candidate;
+        if let Some((ext, consumed)) = parse_unique_constraint_section(body, column_count) {
+            if consumed == body.len() {
+                return Some((auto, ext, Vec::new()));
+            }
+            // 扩展节前缀 + FK 节恰好耗尽（写者固定序：扩展节之后只可能是
+            // FK 节）。
+            if let Some((fk, fk_consumed)) = parse_foreign_key_section(&body[consumed..]) {
+                if consumed + fk_consumed == body.len() {
+                    return Some((auto, ext, fk));
+                }
+            }
+        }
+        if let Some((fk, consumed)) = parse_foreign_key_section(body) {
+            if consumed == body.len() {
+                return Some((auto, Vec::new(), fk));
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
     let mut p = 0usize;
     if data.len() < 2 {
@@ -1890,21 +2740,22 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
     } else {
         false
     };
-    // MS61 Iteration 001（T5-b）/ MS63（D5）/ MS66 Iter002（D5）：读取顺序 =
-    // kind → explicit_primary_key（既有）→ 世代尾段（既有推断逻辑，返回消费
-    // 偏移）→ 剩余 ≥4 字节的判别（优先序保护新末节）：先按扩展唯一约束节
-    // 整体解析（恰好耗尽才认——扩展节行不被约束节的贪婪解析吞掉），未耗尽
-    // 或失败再按约束节解析（条目解析失败整节读空、不读自增——R11/S13 兼容
-    // 语义）；约束节解析成功后剩余字节读为「自增标记 + 扩展唯一约束节」：
-    // 恰 1 字节 → 旧自增标记（旧行，无扩展节）；≥4 字节 → 先按扩展节整体
-    // 解析（无自增行节即行末），失败且首字节为自增标记 1 时按「标记 + 节」
-    // 再试（两种成功形态都要求恰好耗尽）；仍失败或剩余 2–3 字节 → 皆读空/
-    // false（损坏不 reject 行）。各写者形态互不歧义：旧行尾段至多 1 字节；
-    // 非空扩展节至少 4 + n×11 字节；约束节条目含文本长度字段，与扩展节的
-    // 全量程小整数条目形态在实际数据面上不相交。
+    // MS61 Iteration 001（T5-b）/ MS63（D5）/ MS66 Iter002（D5）/ MS65
+    // Iter001（D4）：读取顺序 = kind → explicit_primary_key（既有）→ 世代尾段
+    // （既有推断逻辑，返回消费偏移）→ 剩余 ≥4 字节的判别（优先序保护新末
+    // 节）：先按「[自增标记?][扩展唯一约束节?][FK 节?]」形态判别（`parse_
+    // ext_auto_fk_forms`，各成功形态恰好耗尽——扩展节行不被约束节的贪婪
+    // 解析吞掉，FK 节行不被前序形态吞掉），不成立再按约束节解析（条目解析
+    // 失败整节读空、不读自增——R11/S13 兼容语义）；约束节解析成功后剩余
+    // 字节读为「自增标记 + 扩展节 + FK 节」（同一形态判别入口）；恰 1 字节
+    // → 旧自增标记（旧行）；仍失败或剩余 2–3 字节 → 皆读空/false（损坏不
+    // reject 行）。各写者形态互不歧义：旧行尾段至多 1 字节；非空扩展节至少
+    // 4 + n×11 字节；约束节/FK 节条目含文本长度字段，与扩展节的全量程小
+    // 整数条目形态在实际数据面上不相交。
     let mut auto_increment = false;
     let mut checks: Vec<StoredCheck> = Vec::new();
     let mut unique_constraints: Vec<CatalogUniqueConstraint> = Vec::new();
+    let mut foreign_keys: Vec<CatalogForeignKey> = Vec::new();
     if kind_consumed > 0 {
         let tail_start = kind_consumed + 1;
         if kind_rest.len() > tail_start {
@@ -1912,63 +2763,29 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
             let consumed = read_secondary_generation_tail(&mut secondary_indexes, tail_rest);
             let after_tail = &tail_rest[consumed..];
             if after_tail.len() >= 4 {
-                // MS66（D5）：三形态依次判别——(a) 仅扩展节（自增 false 行），
-                // (b) 自增标记 + 扩展节（首字节 1），各要求节恰好耗尽；写者
-                // 的扩展节行不被约束节贪婪解析吞掉、约束节行不被前两形态误
-                // 认（计数/长度字段字节面互斥 + 列号 < column_count 校验）。
-                // (c) 都不成立时按约束节解析（既有语义；条目解析失败整节读
-                // 空、不读自增——R11/S13 兼容），其后的剩余字节读为「自增
-                // 标记 + 扩展节」：恰 1 字节 → 旧自增标记（旧行，无扩展节）；
-                // ≥4 字节 → 先按扩展节整体解析（无自增行节即行末），失败且
-                // 首字节为 1 时按「标记 + 节」再试（均要求恰好耗尽）；仍失败
-                // 或剩余 2–3 字节 → 皆读空/false（损坏不 reject 行）。
-                // (a) 仅扩展节 / (b) 自增标记 + 扩展节：任一恰好耗尽即成立；
-                // 两形态都不成立才落 (c) 约束节解析（含其后的自增 + 扩展节）。
-                let ext_only = parse_unique_constraint_section(after_tail, column_count)
-                    .filter(|(_, c)| *c == after_tail.len())
-                    .map(|(parsed, _)| parsed);
-                let ext_with_auto = if ext_only.is_none()
-                    && after_tail[0] == 1
-                    && after_tail.len() >= 5
-                {
-                    parse_unique_constraint_section(&after_tail[1..], column_count)
-                        .filter(|(_, c)| *c == after_tail.len() - 1)
-                        .map(|(parsed, _)| parsed)
-                } else {
-                    None
-                };
-                if let Some(parsed) = ext_only {
-                    unique_constraints = parsed;
-                } else if let Some(parsed) = ext_with_auto {
-                    auto_increment = true;
-                    unique_constraints = parsed;
+                if let Some((auto, ext, fk)) = parse_ext_auto_fk_forms(after_tail, column_count) {
+                    auto_increment = auto;
+                    unique_constraints = ext;
+                    foreign_keys = fk;
                 } else if let Some((parsed, section_consumed)) = parse_check_section(after_tail) {
-                        checks = parsed;
-                        let rest = &after_tail[section_consumed..];
-                        if rest.len() == 1 {
-                            auto_increment = rest[0] == 1;
+                    checks = parsed;
+                    let rest = &after_tail[section_consumed..];
+                    if rest.len() == 1 {
+                        auto_increment = rest[0] == 1;
                     } else if rest.len() >= 4 {
-                        if let Some((parsed, section_consumed)) =
-                            parse_unique_constraint_section(rest, column_count)
+                        // 自增标记 + 扩展节 + FK 节（写者固定序的余下全形态）。
+                        if let Some((auto, ext, fk)) =
+                            parse_ext_auto_fk_forms(rest, column_count)
                         {
-                            if section_consumed == rest.len() {
-                                unique_constraints = parsed;
-                            }
-                        } else if rest[0] == 1 && rest.len() >= 5 {
-                            if let Some((parsed, section_consumed)) =
-                                parse_unique_constraint_section(&rest[1..], column_count)
-                            {
-                                if section_consumed == rest.len() - 1 {
-                                    auto_increment = true;
-                                    unique_constraints = parsed;
+                            auto_increment = auto;
+                            unique_constraints = ext;
+                            foreign_keys = fk;
                         }
                     }
+                    // 剩余 2–3 字节 / 解析失败：扩展节、FK 节与自增标记皆
+                    // 缺省（不 reject 行）。
                 }
-                    }
-                    // 剩余 2–3 字节 / 解析失败：扩展节与自增标记皆缺省（不
-                    // reject 行）。
-                }
-                // 三形态都不成立：截断/损坏——整节读空、自增标记不读（不
+                // 两级判别都不成立：截断/损坏——整节读空、自增标记不读（不
                 // reject 行）。
             } else if after_tail.len() == 1 {
                 auto_increment = after_tail[0] == 1;
@@ -1991,6 +2808,7 @@ pub(crate) fn deserialize_catalog_row(data: &[u8]) -> Result<CatalogRow> {
         auto_increment,
         checks,
         unique_constraints,
+        foreign_keys,
     })
 }
 
@@ -2665,6 +3483,7 @@ mod tests {
             auto_increment: false,
             checks: Vec::new(),
             unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
         }
     }
 

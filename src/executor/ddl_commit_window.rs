@@ -80,3 +80,40 @@ pub(crate) async fn pause_at_ddl_commit_window(path: &Path) {
         gate.park().await;
     }
 }
+
+/// 已布防的 RENAME 意图窗口暂停点，按数据库路径索引（与 DDL 提交窗口同一
+/// 句柄形态，键空间独立——两种窗口各自布防互不抢占）。
+static RENAME_ARMED: Mutex<Option<HashMap<PathBuf, Arc<CommitWindowGate>>>> = Mutex::new(None);
+
+/// MS65 Iter002（T10/R11/S23）：布防一次 **RENAME 意图窗口**暂停（路径限定 +
+/// 一次消费 + 默认不生效）。布防后，该库下一次 `ALTER TABLE … RENAME TO` 在
+/// 意图记录刷盘之后、六步目录改写开始之前停住，直到测试放行——「意图已持
+/// 久、提交点未达」的中间态（S23 态 A 的注入点）由此可被崩溃夹具真实观测。
+/// 语句 future 被丢弃/进程终止时窗口状态随进程消失（夹具按崩溃语义 drop）。
+pub fn arm_rename_intent_window(path: &Path) -> Arc<CommitWindowGate> {
+    let gate = Arc::new(CommitWindowGate {
+        reached: AtomicBool::new(false),
+        release: Notify::new(),
+    });
+    let mut guard = RENAME_ARMED.lock().unwrap();
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(path.to_path_buf(), gate.clone());
+    gate
+}
+
+/// 消费该库的 RENAME 意图窗口暂停点（一次消费）——有则停在窗口内直到被放
+/// 行；无则立即返回（默认零行为变化）。调用点 = `rename_table` 步 1 意图
+/// 刷盘之后、步 2 任何目录改写之前。
+pub(crate) async fn pause_at_rename_intent_window(path: &Path) {
+    let gate = {
+        let mut guard = RENAME_ARMED.lock().unwrap();
+        match guard.as_mut() {
+            Some(armed) => armed.remove(path),
+            None => None,
+        }
+    };
+    if let Some(gate) = gate {
+        gate.park().await;
+    }
+}
