@@ -123,7 +123,7 @@ rtsql backup ~/data/demo.db ~/backups/demo.db
 
 由本版本创建或写入过的数据库在文件头携带 v2 配对锚；更早版本的 RTsql 二进制无法打开它们（文件头被按更新的版本拒绝）。这类库的副本是字节级一致的（加密库拷贝的是同一段密文），需要同一把密钥。
 
-Schema 变更在语句边界持久：成功的 `CREATE TABLE`、`CREATE INDEX`、`CREATE VIEW`、`ALTER TABLE ADD COLUMN`、`CREATE TABLE AS SELECT` 在语句返回前即将其 catalog 页有序落盘——`__tables` 行最后落盘作为 commit point——因此进程在其后任何时刻被杀死，重开仍能找到该 schema，数据行由 WAL 重放恢复。剩余的崩溃窗口是 `DROP` 类语句（页释放为 checkpoint 基准）；之后用 `rtsql check <db>` 校验，或重新取一份 `rtsql backup` / `dump` / `restore`。
+Schema 变更在语句边界持久：成功的 `CREATE TABLE`、`CREATE INDEX`、`CREATE VIEW`、`ALTER TABLE`（`ADD COLUMN`——可带 `PRIMARY KEY` / `UNIQUE` / `FOREIGN KEY`——`ADD CONSTRAINT` / `DROP CONSTRAINT ... CHECK`、`RENAME TO`）、`CREATE TABLE AS SELECT` 随语句提交将其 catalog 变更落盘——因此进程在其后任何时刻被杀死，重开仍能找到该 schema，且只处于语句前或语句后两种状态之一，不会半途——数据行由 WAL 重放恢复。剩余的崩溃窗口是 `DROP` 类语句（页释放为 checkpoint 基准）；之后用 `rtsql check <db>` 校验，或重新取一份 `rtsql backup` / `dump` / `restore`。
 
 `rtsql delete <db>` 删除单个数据库文件族；`./install.sh --uninstall --purge-data` 在卸载时清空整个数据目录。两者均不可通过 RTsql 恢复。
 
@@ -312,7 +312,7 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 
 ## SQL 与引擎能力
 
-- **DDL 与 DML：** `CREATE TABLE`、`DROP TABLE`、`SELECT`、`INSERT`（含 `ON CONFLICT DO NOTHING` / `DO UPDATE` 与 `REPLACE INTO`）、`UPDATE`、`DELETE`。
+- **DDL 与 DML：** `CREATE TABLE`、`ALTER TABLE`（`ADD COLUMN`、`DROP COLUMN`、`ADD CONSTRAINT` / `DROP CONSTRAINT ... CHECK`、`RENAME TO`）、`DROP TABLE`、`SELECT`、`INSERT`（含 `ON CONFLICT DO NOTHING` / `DO UPDATE` 与 `REPLACE INTO`）、`UPDATE`、`DELETE`。
 - **查询：** `WHERE`、`JOIN`、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT`、`OFFSET`。
 - **表达式：** `IN`、`BETWEEN`、`LIKE`、`IS NULL`、`NOT`、`CASE`、`COALESCE`、`CAST` 和算术运算符。
 - **标量函数：** `upper`、`lower`、`length`、`substr`、`replace`、`trim`、`abs`、`round`、`floor`、`ceil`。
@@ -335,10 +335,12 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 `CREATE TABLE` 接受的每一条约束要么被执行面强制，要么在计划期点名拒绝——声明的约束绝不会被静默忽略。
 
 - **NOT NULL** 在 `INSERT` 与 `UPDATE` 强制。违反的写入以 `NOT NULL constraint violation: column '<列名>'` 失败，零副作用。
-- **UNIQUE** 对全部可键控类型——`INTEGER`、`FLOAT`、`TEXT`、`BOOLEAN`、`DATE`、`TIMESTAMP`、`DECIMAL`、`BLOB`——强制，单列与组合（多列）声明皆可，经专属内部唯一索引实现；重复值以 `Duplicate key` 拒绝，`NULL` 豁免（任一约束列为 `NULL` 的行不携带键），且重启与崩溃恢复后强制保持。声明在主键列上的 `UNIQUE` 由主键既有唯一性消费，不建第二索引。一处边界：未声明显式 `PRIMARY KEY` 的表以首列为隐式键，声明在该首列上的 `UNIQUE` 随隐式键走——首列为 `INTEGER` 时强制，其余类型接受声明但不强制（`schema` 与 `dump` 照常渲染该声明）；需要首列上的非整数强制键时，请显式声明 `PRIMARY KEY`。`NaN` 永远不能作为键值：库 API 会点名拒绝 `NaN` 键值（`invalid key value ...: NaN is not a valid key value`）且零副作用，CLI 无法构造出 `NaN`（`CAST('NaN' AS FLOAT)` 求值为 `NULL`）。
+- **UNIQUE** 对全部可键控类型——`INTEGER`、`FLOAT`、`TEXT`、`BOOLEAN`、`DATE`、`TIMESTAMP`、`DECIMAL`、`BLOB`——强制，单列与组合（多列）声明皆可，经专属内部唯一索引实现；重复值以 `Duplicate key` 拒绝，`NULL` 豁免（任一约束列为 `NULL` 的行不携带键），且重启与崩溃恢复后强制保持。声明在主键列上的 `UNIQUE` 由主键既有唯一性消费，不建第二索引。未声明显式 `PRIMARY KEY` 的表，声明在其首列上的 `UNIQUE` 对全部可键控类型同样强制：`INTEGER` 首列随隐式首列键走，非 `INTEGER` 首列经其自有唯一索引强制——这样的列也可作 `UPSERT` 显式冲突目标。`NaN` 永远不能作为键值：库 API 会点名拒绝 `NaN` 键值（`invalid key value ...: NaN is not a valid key value`）且零副作用，CLI 无法构造出 `NaN`（`CAST('NaN' AS FLOAT)` 求值为 `NULL`）。
 - **PRIMARY KEY** 可声明在全部可键控类型——`INTEGER`、`FLOAT`、`TEXT`、`BOOLEAN`、`DATE`、`TIMESTAMP`、`DECIMAL`、`BLOB`——上，且每一种都被强制：重复值以 `Duplicate key` 拒绝，主键等值查询走主键索引（`EXPLAIN` 显示 `IndexScan`；非 `INTEGER` 类型的键字节为 32 字节哈希派生键，因此这类主键上的范围谓词不走索引有序访问，改为带过滤条件的扫描）。未声明主键的表沿用首列隐式主键既有语义：`INTEGER` 首列的重复首列值按主键唯一性拒绝，`FLOAT`、`TEXT` 或 `NULL` 首列允许重复。
-- **CHECK** 在列级或表级声明（可用 `CONSTRAINT <名>` 命名），在 `INSERT`、`UPSERT`、`UPDATE`、`INSERT ... SELECT` 与 `ALTER TABLE ADD COLUMN`（校验存量行）上强制。违反以 `CHECK constraint '<名>' violated for table '<表>': <列> = <值>` 失败，零副作用；`UNKNOWN` 视为满足。定义随目录持久化，重启与崩溃恢复后仍在，由 `rtsql schema` 与 `rtsql dump` 渲染，`rtsql restore` 重建后生效。子查询、`NOW`、占位符与引用其他表列在计划期点名拒绝。
-- **计划期点名拒绝（表不创建）：** `FOREIGN KEY`、方言特定列选项。非 `INTEGER` 主键、全部可键控类型上的 `UNIQUE` 与组合 `UNIQUE` 均已放开并强制（见上）。
+- **CHECK** 在列级或表级声明（可用 `CONSTRAINT <名>` 命名），在 `INSERT`、`UPSERT`、`UPDATE`、`INSERT ... SELECT` 与 `ALTER TABLE ADD COLUMN`（校验存量行）上强制。违反以 `CHECK constraint '<名>' violated for table '<表>': <列> = <值>` 失败，零副作用；`UNKNOWN` 视为满足。定义随目录持久化，重启与崩溃恢复后仍在，由 `rtsql schema` 与 `rtsql dump` 渲染，`rtsql restore` 重建后生效。子查询、`NOW`、占位符与引用其他表列在计划期点名拒绝。`ALTER TABLE ADD CONSTRAINT [<名>] CHECK ...` 先校验存量行——违反以同一消息失败、表保持不变——`ALTER TABLE DROP CONSTRAINT <名>` 移除定义；删除后的约束可以同名重加，重名拒绝，变更在语句提交点持久。嵌套深度超过 16 层的 `CHECK` 表达式在计划期点名拒绝（SQLSTATE `0A000`）——点名约束与表，进程不受影响；长等值析合链应改写为 `IN`。
+- **FOREIGN KEY** 在列级（`pid INTEGER REFERENCES parent(id)`）或表级（`FOREIGN KEY (pid) REFERENCES parent(id) ...`）声明，可具名或自动命名（`<表>_<列>_fkey`），被引用键可为任意可键控类型，且在全部写路径强制——`INSERT`、`UPSERT`（含 `REPLACE INTO` 与 `DO UPDATE`）、`UPDATE`、`INSERT ... SELECT` 与 `CALL` 操作。违反以 `FOREIGN KEY constraint '<名>' violated for table '<表>': <列> = <值>` 失败（退出码 3，SQLSTATE `23503`），零副作用；引用列取 `NULL` 豁免。父侧 `ON DELETE` / `ON UPDATE` 处置：`NO ACTION`（默认）与 `RESTRICT` 以同一错误拒绝父行写入；`CASCADE` 将删除或键变更传播到引用行（级联删除沿链继续向下传播）；`SET NULL` 将引用列置空。存在引用时父表不能 `DROP TABLE` / `TRUNCATE`——错误点名引用表并以 SQLSTATE `2BP01` 失败——外键键列的 `DROP COLUMN` 点名拒绝。声明随目录持久化、重启后保持，由 `rtsql schema` 与 `rtsql dump` 渲染，`rtsql restore` 重建后生效。
+- **`ALTER TABLE` 可在建表之后演进表定义。** `ALTER TABLE ... RENAME TO <新名>` 一条语句完成重命名、不搬移数据：旧名不复存在（查询得到 `42P01`），新名指向原来的行与索引，目标名已存在时拒绝且零副作用，同名重命名是 no-op，引用随改名同步——视图定义、以表名限定列的 `CHECK` 表达式、子表外键中的父表名。`ALTER TABLE ADD CONSTRAINT [<名>] CHECK ...` 与 `ALTER TABLE DROP CONSTRAINT <名>` 增删 `CHECK` 约束（见上）。`ALTER TABLE ADD COLUMN` 接受 `PRIMARY KEY`、`UNIQUE`、`FOREIGN KEY` 列约束：先校验存量行（回填默认值会撞 `UNIQUE` 时以表不变拒绝；存量行没有可用值时拒绝 `PRIMARY KEY`），唯一索引回填，主键身份迁移（重复拒绝、等值查询走主键索引），声明的外键此后强制。列重命名与列类型变更点名拒绝。显式事务内的 `ALTER TABLE` 以 SQLSTATE `0A000` 拒绝。
+- **计划期点名拒绝（表不创建）：** 方言特定列选项、越界外键形态（`ON DELETE` / `ON UPDATE SET DEFAULT`、`DEFERRABLE` 族特性）、跨附加库外键、嵌套深度超 16 层的 `CHECK` 表达式。非 `INTEGER` 主键、全部可键控类型上的 `UNIQUE`、组合 `UNIQUE` 与单库外键均已放开并强制（见上）。
 - **存量兼容：** 旧库与旧 dump 的支持范围按**系统表目录行的布局代际**划分（`G1` 最旧：`__tables` 行止于数据链尾指针；`G3` 当前：行上还带唯一根段、二级索引段与表类型字节），**不按文件格式版本划分**——版本号是产品格式契约，唯一版本 `v1`，只声明产品写出的布局。范围内：旧库可打开、可查询、可写入、可通过完整性扫描、打开时可重建、可导出 dump；带未决写入日志的旧库能恢复出已提交行；旧 dump 可恢复到新库且行数据等价，恢复出的库使用当前格式、可继续写入、可再次导出。写入有一处可见后果：**被写到的**表的目录行被重写为当前布局，未被写到的表保持各自原有代际。声明了非整数 `PRIMARY KEY`、非 `INT` 列 `UNIQUE` 或组合 `UNIQUE` 的旧 dump 原样恢复进当前格式：声明落入 catalog，`dump` / `schema` 照常渲染，并在恢复出的库中强制。范围外：输入被明确拒绝并定位到语句——`NOT NULL` 列含 `NULL`（`NOT NULL constraint violation: column '<列名>'`）以退出码 3 结束 restore，点名拒绝原因并给出失败语句序号；在 `NOT NULL` 强制落地前写入的、「NOT NULL 列含 NULL」的存量行因该原因失败。迁移路径：回填该行的 `NULL` 后重新 restore，或删除该行后重新 restore。格式版本高于当前支持版本的文件被拒绝（`NewerFileVersion`，退出码 1），不含文件头的文件被拒绝（`NotADatabase`，退出码 1）——产品不做旧格式嗅探，也不做猜测性迁移。
 
 ### 写面
