@@ -158,3 +158,35 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO（跨页构造标定
 **未解决问题**
 
 - none（Iteration 005 收口未展开，不属本 Cycle；上列 Issue 候选按只报告纪律留 Recorder/Plan 处置）。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+- **F-1（非阻塞 Minor，Plan 遗漏——中途态叙事精度）**：`publish_narrowed_table_row` / `append_secondary_index` 两站（四变长位中未跟踪 prev_tail 的两站——各站既有提交集组成 `[page]` 原样保持，Task Definition 的「prev_tail 判据原样」按 Act Response 明示只适用于两 tracked 站）在「旧副本不在尾页 ∧ 尾页满分配新页」子 case 的两相之间中途态：prev_tail 链接字节归相 1「其余脏页」先落盘、新副本页未落——重开链含 dangling link 至零页。独立读码核实该中途态**可观察结果仍为「语句视同未发生」**：旧副本页在链序上先于零页被扫描命中（`scan_chain` 顺链遍历，catalog.rs:1672 起）；零页解析为空终止页（slot_count 0 / next_page_id 0——`check_catalog_page_slot_count` :1743 仅查槽数越界，通过、遍历终止）；零尾页后续追加安全（`add_slot_inner` slotted_page.rs:365 起：零头页 = 0 槽 / free_offset 0，正常落位隐式初始化，读写均不报错）。故 D20 可观察不变式（表行存续、语句前/后完整态、表定义不丢失）在全部四变长位成立；Task Definition「两相之间崩溃 ⇒ 删除与新副本均未落盘 ⇒ 旧态完整」的字节级机制叙事在两 tracked 站逐字成立、在两 untracked 站经上述旁路可观察等价成立。该子 case 修复前行为 = 行消失（删除页也在相 1），修复后严格改进。定性：Plan 遗漏（中途态叙事把 tracked 站机制泛化到全家族）——非阻塞，记录不返工（为两站补 prev_tail 跟踪属超出本 Cycle Acceptance 的行为扩展，可观察语义已满足；留档供后续家族面参考）。
+- **F-2（Act 偏差 3 项复核，全部非实质，均在执行依据范围内处理）**：(1) 崩溃机制改用一次性 `IoFailPoint::DataWrite`——`arm_io_failure` 为既有真实 I/O 失败注入点（`src/database.rs:1967` 定义，W2/W3b 同款，不在本 diff）；两条不可达路径论证与代码一致（语句目录写任务停在门上持 Arc 不释放 advisory 锁 ⇒ 直接 drop 不 close 重开被 `DatabaseLocked` 拒；仅放行走放弃路径 ⇒ 相 2 经存活缓冲池写穿成全提交态），夹具磁盘现场 = 「相 1 已落、相 2 零落」的诚实中点，真实 I/O 失败非替身断言；(2) 跨页构造重标定（长 PK 名配方 177 张 + 尾页锚断言钉判据不钉页号）——首轮构造失败恰暴露「旧副本页 = prev_tail 时删除页本就在既有提交集内、窗口不暴露」前提，为修复有效性的反面见证，RED 自证机制按 Implementation Guidance 生效（两次标定不成即 Stop when 的约束未被触及）；(3) 暂停点布防键全局单槽门——Plan 允许的退化形态，理由核实成立（`Catalog` 结构 :254-262 仅 buffer_pool + storage + roots + lock 不持路径，现场核实；M19 串行纪律一次消费消除抢占）。模块纪律核实：一次消费（`ARMED.lock().unwrap().take()`）、默认不生效（未布防立即返回，产品行为零变化）、不携带运行身份（句柄仅 reached/release，无 hash/指纹/revision/run-id/时间戳）、调用点 = `flush_commit_point` 两相之间精确单点。
+- **F-3（Preserve 边界与六调用位逐项核实，全部成立）**：diff 全文阅读（5 文件 +432/−21）+ 现场读码——`flush_commit_point` 本体签名与两相语义零改动（仅暂停钩子 + doc）；`insert_table` 零 hunk（零改动确认位成立）；`alter_add_check`/`alter_drop_check` 调用方与补偿通道零触碰（`table_manager.rs` 不在 diff）；`add_column_commit_ddl` 原子闭包 updater 体零字节改动（diff 仅触调用与返回处理）；`collapse_newest_same_name`/`scan_tables` 零 hunk；`data_page_write_failpoint` 等既有注入点零触碰；测试文件 168 行纯新增零删除；本 Cycle 文件 Plan Context 区零删除行（+67 全为 Act Response 追加——git diff 核实）。六调用位逐一核对：`update_table_column_count_ddl` 序列 = `[page]` 与既有逐字节同形（就地形态）；`add_column_commit_ddl`/`update_table_checks_ddl` prev_tail 判据（`page != prev_tail` push）原样保留；`publish_narrowed_table_row`/`append_secondary_index` 序列 = `[page]` + 删除页（各站既有提交集组成原样）；各站 updater 闭包体零字节改动。`assemble_commit_flush_sequence` 语义核实：提交页前置（既有顺序原样）、删除页按链序殿后、`!sequence.contains` 求交——**交集页归提交段正确**（同页新副本追加与旧副本删除合并为同一次页写原子生效）；`delete_pages` 为空 ⇒ 序列与既有形态逐字节同形。非提交点消费面零适配核实：wrapper 保留原签名 `Result<Option<PageId>>`，21 处 wrapper 调用位零改动（grep 核实），tracked 变体仅 5 提交点位 + wrapper 委托消费；编译与 lib 全绿为旁证。
+- **F-4（RED→GREEN 证据链核实，成立）**：RED 观察（`table 't' vanished from the catalog (the stale-copy deletion reached disk while the new copy did not)`）与 S30 现象逐字吻合；RED 自证跨页构造（锚断言 tail ≠ 页 0 ∧ free < 64——判据钉住、页号不钉）；GREEN 判据不依赖折叠方向（约束面空或恰 `["big"]` 皆判通过 + 列形状 + 可查询 + 填充表存续）。验证结论按来源沿用（HEAD = Act 提交 `03af043`、工作区干净、被覆盖代码未变化——公共规则 › 验证 重跑情形不命中）：First test RED→GREEN、`ddl_layout_publication_test` 19/19、批 A 48（8+6+10+21+3）、批 B 50（27+5+7+11）、cli 162+2i、lib 617+1i、`cargo check` 0 警告。本 Review 独立检查 = diff 全文阅读 + 现场读码 + 本轮探针（见 F-5），未重跑 Act 已覆盖验证。
+- **F-5（Issue 候选落位裁定：范围外实质缺陷成立 → 裁定并入 Iteration 006）**：Act 报告的深层 OR 链 CHECK 表达式栈溢出候选经本 Review 独立复现与定位成立——CLI 真实入口探针（`03af043` 二进制、/tmp 探针库）：100 子句成功（exit 0）/ 150 子句 SIGABRT（`fatal runtime error: stack overflow, aborting`，exit 134，无错误面）；CREATE TABLE 表级 CHECK 500 子句同败（两声明通路可达）；对照 `SELECT … WHERE` 同形 500 子句存活（sqlparser OR 链迭代式解析 + 谓词构造安全——缺陷面限于 CHECK 编译通路）；gdb 栈回溯定位溢出点 = `walk_check_expr`（`check.rs:300`，`:308` 闭包 → `:439` BinaryOp 臂逐层递归）。**裁定：小面修复**（深度上限 16 层 → 计划期点名拒绝 `UnsupportedExpression` 0A000——单守卫函数 + 两声明臂物化点前置 + `compile_check` 咽喉点落位；walker 全项目仅两调用位已 grep 核实；TDD RED = 缺陷签名一次性观察、易构造）——按用户常设指令「中途发现的 iss 直接在当前 change 规划 iter 承载」（goal「要求不变」）**增补 Iteration 006（T18）**，收口 005 编号不动、Depends on 扩入 006（执行序 006 → 005，编号不重排——派发指令载明）。proposal/design/tasks 同步：R19/S31/A14/D21/T18/RTM R19 行/T14 四处清单现场定稿（三处已随 Iter003 翻正核实保持、③ 号 `non_int_primary_key_test.rs:148-153` 为唯一现存陈旧项留 005 翻正）。残余暴露（SQL 文本深括号嵌套的解析器自身递归、非 CHECK 通路深递归）在 D21/S31 记录为范围外不修。登记由 experience-recorder 按用户指令处置。
+- **F-6（Runbook 候选核实，合理）**：「目录提交点两相刷盘中途崩溃」夹具配方（暂停点布防 + 停住 + 一次性 DataWrite + 放行 + 丢弃语句 future + 重试重开，含两条已验证不可达路径）——端到端验证成功、单命令可复现（First test 即配方全流程）、本项目崩溃窗口夹具族可复用——留 experience-recorder 按用户指令收录。
+
+**Evidence**
+
+- diff：`git diff 9a16ce5..03af043`（5 文件 +432/−21——catalog.rs 机制与六位、`catalog_commit_flush_window.rs` 新模块、mod.rs 一行、测试 168 行纯新增、Cycle 文件 Act Response 追加）全文阅读。
+- 现场读码：`scan_chain`/`check_catalog_page_slot_count`（零页解析）、`SlottedPage::add_slot_inner`（零页落位）、`collapse_newest_same_name`（:2063 折叠取最高 lid）、`insert_table` 提交段（:370-383 零 hunk 佐证）、`Catalog` 结构（:254-262 无路径）、`arm_io_failure`（database.rs:1967 既有）、wrapper/tracked 调用位（21 + 5 + 1 委托）、`walk_check_expr` 调用位（2 处）、`bump_schema_version` 调用位（pipeline.rs :677/:696/:707/:718/:737/:744）。
+- 本轮探针（真实入口）：CLI 100/150/500 子句阈值 + CREATE TABLE 通路 + SELECT 对照 + gdb bt 35 帧 + schema 渲染存量文本形态（/tmp 探针库，全程未触主仓库与工作区）。
+- 沿用来源：Act Response 验证节全部结论（HEAD `03af043` 干净、覆盖未失效）；000–003 批次结论（③ 号陈旧败的归因链）。
+
+**Follow-up Decision**
+
+Acceptance 全部满足：S30 RED→GREEN 见证在案、家族同步面六调用位按 D20 序组装核实、控制面（就地形态/`insert_table`/折叠语义/两处刚交付面）逐字节不变核实、映射一致（RTM 名与落点定稿吻合）；偏差 3 项全非实质、Preserve/Forbidden 逐项成立；无既有 Acceptance 未满足项 → **accepted**，Iteration 004 完成。按 Map 展开后继（本轮交付）：(1) 增补 **Iteration 006 / Cycle 000**（T18 CHECK 表达式深度上限，Gate 2 ready——执行序下一 Iteration，F-5 裁定）；(2) 展开 **Iteration 005 / Cycle 000**（收口 T13/T14/T15，Gate 2 ready——Depends on 扩入 006，006 accepted 后执行；005 执行依据不依赖 006 结果，两 Cycle 可安全先后就绪）；(3) proposal/design/tasks 同步完成。不实施代码、不创建 Evidence、不收尾 change。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/006-check-expr-depth/`（T18——执行序先）；`iterations/005-closing/`（收口——006 accepted 后执行；编号不重排，执行序由 Depends on 表达）。两目录与首个 Cycle 均为本 Review 产物，Gate 2 ready。

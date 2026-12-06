@@ -1,7 +1,7 @@
 # MS65 表定义演进 — Design
 
 - Change: `2026-12-05-ms65-table-definition-evolution`
-- 需求与场景见 `proposal.md`（R1–R18、S1–S30、A1–A13）。本文件记录关键技术选择、替代方案与理由；选择理由随 change 归档，是长期决策的权威记录。
+- 需求与场景见 `proposal.md`（R1–R19、S1–S31、A1–A14）。本文件记录关键技术选择、替代方案与理由；选择理由随 change 归档，是长期决策的权威记录。
 
 ## 背景（当前行为 → 目标行为）
 
@@ -221,6 +221,22 @@ Iteration 000（CHECK 增删）→ 001（FK）→ 002（RENAME）→ 003（ADD C
 4. 「提交前两相合一」（删除页与提交页混入同一无序刷盘）——否：丢失段内序保证（删除页先于新副本落盘的形态正是缺陷本体）；本决定的殿后序即其可行形态，故并入决定本体而非独立备选。
 
 TDD 可行性裁定（Iter003 Review，可行）：受控暂停点先例齐备——`ddl_commit_window.rs` / `add_column_count_flush_window.rs` / `data_page_write_failpoint.rs` 均为「路径限定 + 一次消费 + 默认不生效 + 不携带运行身份」测试支撑，消费夹具（`crash()` + park + 重开断言）在 `tests/ddl_layout_publication_test.rs` 全形成型。诚实 RED 构造：布防提交点两相之间的暂停点 → 构造跨页形态变长更新（目标表行处于链中间页或增量超尾页剩余空间 ⇒ 删除页 ≠ 新副本页）→ 停住后崩溃（不 close）→ 重开断言表行存续 ⇒ 修复前 RED（行丢失）、修复后同测试 GREEN（删除页未落盘、旧副本存续）。跨页形态的确定性触发构造（填充链使目标行离尾、增量尺寸相对页容量标定）与用例落点由 Iteration 004 展开期 Cycle 载明。
+
+### D21 CHECK 表达式嵌套深度上限（2026-12-06 Iter004 Review 并入缺陷）
+
+现象（Iter004 Review 独立复现与定位，S31 有全程现场）：深层 OR 链 CHECK 表达式使进程栈溢出 abort——CLI 真实入口 `CHECK (v <> 0 OR … )` 100 子句成功、150 子句起 SIGABRT（exit 134，core dump，无错误面）；#[tokio::test] 2MiB 测试线程 30 子句即中止（Act RED 夹具标定现场，同一夹具 3 子句正常）；gdb 栈回溯定位溢出点 = `walk_check_expr`（`src/parser/planner/check.rs:300` 定义，`:308` 闭包 → `:439` BinaryOp 臂逐层递归——每层两帧、debug 构建帧肥大，8MiB 主栈 ~125 层、2MiB 线程 ~30 层耗尽）；两声明通路均可达（CREATE TABLE 表级 CHECK 500 子句同败）；对照面 `SELECT … WHERE` 同形 500 子句存活——sqlparser 对 OR 链是迭代式左折叠解析、`build_where` 构造在该深度安全，缺陷面限于 CHECK 编译通路内部的 walker 无界递归（`compile_check` 的 `SELECT <expr>` 重解析同通路）。
+
+决定（Scope Control 方案优先序，全局最优）：**深度上限 + 计划期点名拒绝**。上限 16 层（A14）：低于最小观测溢出阈值（~30 层 @2MiB）留 2 倍余量，上限内 walker 栈占用上界 ~1MB（debug）在全部现实施栈语境安全。守卫两处落点：(a) 两声明臂的 CHECK 文本物化点（`Expr::to_string()` 之前——ADD CONSTRAINT 臂 `ddl_dml.rs:2609` 附近、CREATE TABLE CHECK 提取臂同面）对已解析 Expr 做深度判定，超限即拒绝，封死 `to_string` 自身 Display 递归的残余窗（实测 `to_string` 阈值高于 walker ≥4 倍，守卫前置后 SQL 文本可达面无任何无界递归先行于守卫）；(b) `compile_check` 内 walker 调用之前同一守卫（单一编译咽喉点，覆盖写路径 `compile_table_checks` 既有消费面——ADD COLUMN 带 CHECK / 建表期约束——与 RENAME CHECK 文本改写面的再编译）。深度判定本身 cap-first（超限立即返回，不再深入），不引入新的无界递归；walker 内防御性深度参数属 Act 裁量可选。错误面：既有 `PlanError::UnsupportedExpression`（0A000，D13 表达式编译拒绝行）点名约束名、表名、深度上限与 IN 改写指路（`v NOT IN (…)` 是长等值析取的自然等价形态，IN 求值迭代式不占递归深度）。上限内表达式编译、求值、持久化逐字节不变（求值递归深度 ≤ 上限，安全）。
+
+被替代方案：
+
+1. `walk_check_expr` 迭代化（显式栈重写）——否：语法域 walker 结构重写，波及四类点名拒绝与限定引用改写逻辑，爆炸半径远超缺口；递归在深度上限内是安全的，不需要消灭递归本身。
+2. 编译面专用大栈线程——否：为缺陷路径新增执行环境特例，测试线程（2MiB）语境仍暴露，不是修复。
+3. 不设上限、仅文档化——否：进程 abort 无错误面（SIGABRT 连语句级错误补偿都不经过），违反错误语义诚实化纪律。
+
+存量边界（A14）：上限统一适用于写路径编译面——修复前已存的超限 CHECK 在其表的下一次写口约束编译时转为同名点拒绝（诚实错误、表不损坏；无界递归对这些表本来就是每次写都在阈值边缘，点名拒绝严格改进）。16 层内真实约束不受影响；`legacy_compat_test` 的存量样本全部为浅表达式，不触面。
+
+残余暴露（记录不修，范围外）：(a) SQL 文本深括号嵌套对 sqlparser 解析器自身的递归——发生在任何项目代码之前，守卫不可达（与 S31 现象不同面：S31 由 BinaryOp 链触发，解析迭代式安全）；(b) 非 CHECK 表达式通路（视图 SQL、WHERE）的同族深递归阈值更高且未观测到缺陷。两者留 Issue 正文随 Recorder 登记时记述，不在本 change 修复。
 
 ## 风险
 

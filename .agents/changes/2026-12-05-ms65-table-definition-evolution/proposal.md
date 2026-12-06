@@ -41,6 +41,7 @@ MS63 交付的声明式 CHECK 基座（`StoredCheck` 目录尾段、`CompiledChe
 | R16 | `RENAME TO` 与 SQLite 差分对照（语义一致子集场景行为一致）；legacy fixture 期望同步；收尾验证按全量档（M19 分批串行——本 change 新增 FK 目录尾段属 catalog 格式触面） |
 | R17 | 无显式主键表首列声明的单列 `UNIQUE`（列级与表级单列折叠同面）被强制：任意可键控类型首列的重复写被各写口拒绝（Duplicate key）、NULL 豁免、关闭重开保持、`restore` 重建生效、UPSERT 冲突目标生效；INT 首列既有隐式主键强制面、非首列与组合 UNIQUE 既有强制面逐字节不变；存量库（修复前创建）直接打开不追溯强制（A13） |
 | R18 | 目录变长更新的提交点刷盘不留 torn-flush 暴露窗（2026-12-06 并入缺陷）：`update_field_in_chain` 变长形态家族（`append_secondary_index` / `publish_narrowed_table_row` / `update_table_checks_ddl`）在提交点两相刷盘的任意中途崩溃后重开，表行要么保持语句前状态、要么保持语句后状态（D20 删除页后置序），不出现表定义丢失；就地形态、崩溃于成功返回后的既有行为与 `insert_table` 纯追加路径逐字节不变 |
+| R19 | 深层 CHECK 表达式不使进程崩溃（2026-12-06 Iter004 Review 并入缺陷）：CHECK 表达式嵌套深度超过上限（A14）时计划期点名拒绝（`UnsupportedExpression` 0A000 通道，错误点名约束、表与上限并指路 IN 改写），进程不因栈溢出 abort；声明面覆盖 CREATE TABLE CHECK 与 `ADD CONSTRAINT CHECK` 两通路及写路径约束编译面；上限内表达式（含浅链控制面）编译、求值、持久化行为逐字节不变 |
 
 ## 场景草图
 
@@ -215,6 +216,12 @@ MS63 交付的声明式 CHECK 基座（`StoredCheck` 目录尾段、`CompiledChe
 - 结果：表行存续——语句前状态完整（删除页未落盘、旧副本在），表可查询、约束面一致；修复前同测试 RED（重开后表定义丢失）。另一中途态（提交页已落、删除页未落 = 磁盘双副本）由 `scan_tables` 同名折叠取最新收敛为新态，静态语义 + 既有折叠测试承载。
 - 边界：就地形态（等长更新）与崩溃于语句成功返回后的行为不变；`insert_table` 纯追加路径零改动；`update_table_column_count_ddl` 列数就地形态不在暴露面。
 
+### S31 深层 CHECK 表达式点名拒绝（2026-12-06 Iter004 Review 并入缺陷，R19）
+- 前置：实测 RED 现场（2026-12-06 Iter004 Review 独立复现，CLI 真实入口 + /tmp 探针库）：`CHECK (v <> 0 OR v <> 1 OR …)` 链——100 子句成功、150 子句起进程 `fatal runtime error: stack overflow, aborting`（SIGABRT，exit 134，无任何错误面）；#[tokio::test] 2MiB 测试线程 30 子句即中止（Act RED 夹具标定现场）；gdb 栈回溯定位溢出点 = `walk_check_expr`（`src/parser/planner/check.rs:300`，`:308` 闭包 → `:439` BinaryOp 臂逐层递归）；CREATE TABLE 表级 CHECK 500 子句同败（两声明通路可达）；对照面：`SELECT … WHERE` 同形 500 子句存活（解析迭代式 OR 链 + 谓词构造在该深度安全——缺陷面限于 CHECK 编译通路的 walker）。
+- 动作：声明 `ADD CONSTRAINT deep CHECK (<超限表达式>)` 与 `CREATE TABLE d (v INT, CHECK (<超限表达式>))`；随后浅链控制组（上限内表达式）声明、求值、持久化往返。
+- 结果：超限声明计划期点名拒绝（0A000，错误含约束名、表名、深度上限与 IN 改写指路），进程存活、零副作用；上限内表达式行为逐字节不变。
+- 边界：修复前已存的超限 CHECK 在其表的下一次写口约束编译时转为同一点名拒绝（诚实错误非崩溃，A14）；解析器对深括号嵌套的自身递归不在本缺陷修复面（S31 现象由 BinaryOp 链触发，非括号嵌套）。
+
 ## 明确不做
 
 - 显式事务内的 `ALTER TABLE`（保持点名拒绝 0A000——含新增三操作形态）。
@@ -244,6 +251,7 @@ MS63 交付的声明式 CHECK 基座（`StoredCheck` 目录尾段、`CompiledChe
 | A11 | `ADD COLUMN` 带 PRIMARY KEY / UNIQUE / FK 的存量行初值 = 既有 ADD COLUMN 语义（声明 DEFAULT 或 NULL）；校验不满足报错零副作用；唯一索引回填沿用 CREATE INDEX 全量回填先例，不要求大表增量设计（Split signal 不触发）；非空表带 PRIMARY KEY 按存量行校验结果判定（DEFAULT 单值 × 多行必然违反 → 实际仅空表或单行表可过——按校验判定不做特判） | Scope「先检查存量行」原文；PG 语义同型 |
 | A12 | `DROP CONSTRAINT IF EXISTS` 与 `ADD CONSTRAINT` 修饰面按 ALTER 既有诚实化纪律点名拒绝（`IF EXISTS` 全线拒绝先例） | `build_alter_table` 对 IF EXISTS / ONLY / CASCADE 修饰逐一点名拒绝的既有纪律 |
 | A13 | 修复前创建的存量库直接打开不追溯强制首列 UNIQUE（legacy 行 flag-only 语义，沿 MS66 R5-S4 既有纪律）；`dump`→`restore` 副本经当前建表路径自然获得强制（MS66 存量兼容先例同型）；open 通道不做运行时登记回填 | MS66 已定 legacy-open flag-only 纪律；open 是读 + 恢复通道不做运行时写；存量库可能已含重复数据，回填树会直接失败；用户文档（a26a783）已按实测行为记述该边界，产品修复后文档简化由 docs-maintainer 另行处理 |
+| A14 | CHECK 表达式嵌套深度上限 = 16 层（BinaryOp/嵌套结构深度，D21 定值理由：低于最小观测溢出阈值 ~30 层〔2MiB 测试线程〕留 2 倍余量，上限内 walker 栈占用上界 ~1MB debug 构建安全）；超限声明点名拒绝（0A000）非崩溃；上限统一适用于声明两臂与写路径约束编译面——修复前已存的超限 CHECK 在其表下一次写口编译时转为同名点拒绝（诚实错误，不迁移不豁免，walk 无界递归对存量表同样致命）；长等值析取用 IN 改写（求值迭代式，不占递归深度） | 缺陷本体是进程 abort 无错误面（S31 现场）；点名拒绝是唯一与本仓错误语义诚实化纪律一致的最小修复（D21）；16 层嵌套覆盖真实约束形态，等值析取长链有 IN 等价改写通道 |
 
 ## 裁定来源与范围锚点
 
@@ -254,3 +262,4 @@ MS63 交付的声明式 CHECK 基座（`StoredCheck` 目录尾段、`CompiledChe
 - 收尾验证分级：本 change 新增 FK 目录尾段与 RENAME 意图记录，触及 catalog 格式与 WAL 记录这类跨模块公共面——收口 Iteration 按全量档（沿 MS66 的 M19 分批串行先例）；各 Iteration 默认档受影响回归集。
 - 并入授权（2026-12-05）：用户文档同步执行者实跑发现的建表期首列 UNIQUE 缺陷按用户并入指令并入本 change——goal「要求不变」沿用用户对 MS66 的指令「中途发现的 iss 直接在当前 change 规划 iter 承载」；经本 plan 独立复核（读码 + CLI 探针 RED 复现，S29/D17）后落 R17/S29/A13/T16/Iteration 003；不升全量档（登记路径修复，唯一强制机制已被 MS66 全量覆盖）。
 - 并入授权（2026-12-06）：用户补充指令「把发现的那个iss纳入规划解决」——torn-flush 家族候选（b545e30 Review 定性：`update_field_in_chain` 变长形态 + `flush_commit_point` 两相刷盘的中途崩溃暴露，本 change 交付面 `update_table_checks_ddl` 跨页形态在暴露窗内）经 Iter003 Review 独立读码复核成立、TDD 可行性裁定可行（受控暂停点三先例齐备、诚实 RED 可构造）后并入 R18/S30/T17/D20/Iteration 004，收口顺延 Iteration 005；本轮不展开 004 的 Cycle（等 003 accepted 后按 Map 展开）。同批陈旧断言候选（`non_int_primary_key_test.rs:148-153`，Iter000 放开面翻正遗留）并入收口 T14 翻正清单，不登记 Issue、不另建 fix-batch。
+- 并入授权（2026-12-06 Iter004 Review）：用户常设指令「中途发现的 iss 直接在当前 change 规划 iter 承载」（goal「要求不变」同义）——Act RED 夹具标定报告的深层 OR 链 CHECK 表达式栈溢出候选，经 Iter004 Review 独立复现与定位（CLI 真实入口 100/150 子句阈值 + gdb 回溯定位于 `walk_check_expr`，S31 现场）后裁定小面修复（深度上限 → 点名拒绝，D21），并入 R19/S31/A14/T18/Iteration 006；收口 Iteration 005 编号不动、Depends on 扩入 006（执行序 006 → 005），Map 编号不重排（派发指令载明）。登记由后续 experience-recorder 处置。

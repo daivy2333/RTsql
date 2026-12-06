@@ -1,7 +1,7 @@
 # MS65 表定义演进 — Tasks
 
 - Change: `2026-12-05-ms65-table-definition-evolution`
-- 需求与场景见 `proposal.md`（R1–R18、S1–S30、A1–A13），决定见 `design.md`（D1–D20）
+- 需求与场景见 `proposal.md`（R1–R19、S1–S31、A1–A14），决定见 `design.md`（D1–D21）
 
 ## Task 清单
 
@@ -20,10 +20,11 @@
 | T11 | `ADD COLUMN` 带 PRIMARY KEY / UNIQUE：存量行校验、唯一索引回填、PK 身份迁移（空表主路径）、错误面点名、持久化往返 | R12 | S25 |
 | T12 | `ADD COLUMN` 带 FOREIGN KEY：声明校验矩阵复用、存量行引用存在性校验、目录登记、写口生效（复用 T5 门）、持久化往返 | R13 | S26 |
 | T13 | 计划缓存与 schema 版本失效对账：预编译语句与缓存计划在各 DDL 臂后透明重规划、旧计划不复活（收口专项验证，各臂随 Iteration 先行覆盖） | R14 | S27 |
-| T14 | 差分白名单、legacy fixture 与既有测试更新：RENAME TO 与 SQLite 差分对照场景、legacy fixture 期望验证（旧行字节面不变）、旧拒绝面断言翻正（planner_test FK/ADD CONSTRAINT、alter_table_test；non_int_primary_key_test.rs:148-153 ADD CONSTRAINT CHECK 拒绝断言——2026-12-06 Iter003 Review 并入：Iter000 放开面陈旧，干净 HEAD b545e30 stash 实测同败，翻正为成功 + 约束生效断言） | R16 | S28 |
+| T14 | 差分白名单、legacy fixture 与既有测试更新：RENAME TO 与 SQLite 差分对照场景（语义一致子集）、legacy fixture 期望验证（旧行字节面不变）、旧拒绝面断言翻正（四处清单，2026-12-06 Iter004 Review 现场定稿：`alter_table_test.rs:204-215` ADD COLUMN UNIQUE/PK 拒绝断言〔Iter003 已翻正——断言移入 add_column_constraint_test，本处核实保持〕、`non_int_primary_key_test.rs:137-146` ADD COLUMN PK/UNIQUE 形态〔Iter003 已翻正——NULL PK 校验拒绝 + UNIQUE 豁免放行断言在位，核实保持〕、`non_int_primary_key_test.rs:148-153` ADD CONSTRAINT CHECK 拒绝断言〔**唯一现存陈旧项**——Iter000 放开面起陈旧，干净 HEAD b545e30 stash 实测同败，翻正为成功 + 约束生效断言〕、`foreign_key_test.rs:929-935` ADD COLUMN FK 断言〔Iter003 已翻正——NULL 初值豁免成功断言在位，核实保持〕） | R16 | S28 |
 | T15 | 全量档收口：M19 分批串行全量回归（catalog 格式触面——FK 尾段 + RENAME 意图记录）逐批 0 failed、批次表与三项对账 | R16 | S28 |
 | T16 | 建表期首列 UNIQUE 登记守卫修正（2026-12-05 并入缺陷）：无显式主键表非 INT 首列声明的 UNIQUE（列级与表级单列折叠）经扩展唯一约束节登记、五写口强制、UPSERT 冲突目标生效、重开与 restore 保持；INT 位置段与 open qualifying 谓词不动（D17）；存量库不追溯（A13）；UPSERT 显式冲突目标仲裁面单列条目优先路由（2026-12-06 Review 修订执行依据扩入——upsert.rs Column 臂，见 Iter003 Cycle 000 Plan Review） | R17 | S29 |
 | T17 | 目录变长更新提交点刷盘 torn-flush 修复（2026-12-06 并入缺陷）：`update_field_in_chain` 变长形态家族提交点两相序修订——删除页后置提交序（D20），任意中途崩溃后重开表行要么语句前状态要么语句后状态；就地形态、`insert_table` 纯追加路径与 `flush_commit_point` 本体语义不变 | R18 | S30 |
+| T18 | CHECK 表达式嵌套深度上限与点名拒绝（2026-12-06 Iter004 Review 并入缺陷）：两声明臂文本物化点前置深度守卫 + `compile_check` walker 前守卫（D21，上限 16 层 A14）——超限 `UnsupportedExpression` 0A000 点名约束/表/上限并指路 IN 改写，进程不 abort；上限内编译、求值、持久化逐字节不变；写路径约束编译面统一适用（存量超限 CHECK 转同名点拒绝，A14） | R19 | S31 |
 
 ## Iteration Plan
 
@@ -76,11 +77,20 @@
 ### Iteration 005: 收口
 
 - Tasks: T13, T14, T15
-- Depends on: Iteration 000–004 全部 accepted
+- Depends on: Iteration 000–004 及 006 全部 accepted（2026-12-06 Iter004 Review 扩入 006——收口在全部功能 Iteration 之后执行，M19 全量回归覆盖 T18 修复面；编号不重排，执行序 006 → 005，见派发指令与 Map 纪律注记）
 - Stable result: 差分白名单与 legacy fixture 期望与新行为一致（RENAME TO 与 SQLite 语义一致子集对照无白名单外分歧）；旧拒绝面断言全部翻正；全量回归分批串行通过。
-- Verification boundary: 与 SQLite 差分测试（RENAME 场景对照）；legacy fixture 恢复期望验证；按 `.agents/runbooks/m19-batched-full-regression.md` 的分批串行全量回归（193 个 `tests/*.rs` + `--lib --bins`，等分批次规则，批内 `--test-threads=1`），每批 0 failed，批次表 + 覆盖对账（missing 0 / extra 0 / duplicate 0）+ 总数对账。收尾验证按**全量档**：本 change 新增 FK 目录尾段与 `TableRename` WAL 记录类型，触及 catalog 格式与 WAL 帧面这类跨模块公共面（公共规则 › 验证 全量档情形一；沿 MS66 全量档先例）。
+- Verification boundary: 与 SQLite 差分测试（RENAME 场景对照）；legacy fixture 恢复期望验证；按 `.agents/runbooks/m19-batched-full-regression.md` 的分批串行全量回归（执行时实际 `tests/*.rs` 文件数〔Iter004 展开时点 197 个 + `--lib --bins`〕，等分批次规则，批内 `--test-threads=1`），每批 0 failed，批次表 + 覆盖对账（missing 0 / extra 0 / duplicate 0）+ 总数对账。收尾验证按**全量档**：本 change 新增 FK 目录尾段与 `TableRename` WAL 记录类型，触及 catalog 格式与 WAL 帧面这类跨模块公共面（公共规则 › 验证 全量档情形一；沿 MS66 全量档先例）。
 - Diagnostic boundary: 差分白名单条目、legacy fixture README 与期望、旧拒绝面测试断言、全量回归批次归因。
 - Non-goals: 功能改动（发现缺陷按并入纪律走当前 Iteration 的 repair 或 rework Cycle）、用户文档同步（由 docs-maintainer 按用户指令处理）。
+
+### Iteration 006: CHECK 表达式深度上限（2026-12-06 并入）
+
+- Tasks: T18
+- Depends on: Iteration 000–004 全部 accepted（守卫落点的声明臂与 `compile_check` 编译面均为此前 Iteration 已交付面；不依赖 005 的任何产物）
+- Stable result: 深层 CHECK 表达式（嵌套 > 16 层，A14）在两声明通路（CREATE TABLE CHECK / `ADD CONSTRAINT CHECK`）计划期点名拒绝（`UnsupportedExpression` 0A000，点名约束/表/上限并指路 IN 改写），进程不因栈溢出 abort；写路径约束编译面统一适用；上限内表达式编译、求值、持久化逐字节不变。
+- Verification boundary: 新增深链拒绝用例（两声明通路超限拒绝 + 浅链控制组声明/求值/持久化不变 + 存量写路径编译面超限点名拒绝）入 `tests/alter_constraint_evolution_test.rs`（RED = 深链用例使测试进程 abort——缺陷签名一次性观察，S31 现场；GREEN = 同用例断言点名拒绝）；受影响回归集（`alter_constraint_evolution_test`、`constraint_enforcement_test`、`non_int_primary_key_test`、`cli_test`〔schema 渲染面〕）串行全绿。收尾验证按默认档——守卫为计划面单函数 + 两落点，无目录格式、WAL 记录类型或执行面变化。
+- Diagnostic boundary: 深度守卫函数、两声明臂落点、`compile_check` 落点、错误文案。失败在四处定位，不涉及 sqlparser 解析、求值内核与目录面。
+- Non-goals: `walk_check_expr` 迭代化重写（D21 被替代方案 1）；SQL 文本深括号嵌套的解析器自身递归（解析发生在项目代码之前，守卫不可达——D21 残余暴露记录不修）；非 CHECK 表达式通路（视图 SQL、WHERE）的深递归；错误变体新增（沿用既有 `UnsupportedExpression`）。
 
 ## 平衡与拆分审计
 
@@ -90,6 +100,7 @@
 - **Iteration 003（ADD COLUMN 带约束）独立**：依赖 001 的 FK 门与目录面，但故障域（存量行校验 + 回填迁移）独立可验证；带 PK / UNIQUE / FK 三形态共用存量校验骨架，一个 Iteration 交付。
 - **Iteration 003 并入 T16（2026-12-05）**：用户文档同步执行者实跑发现的实质缺陷（无显式主键表首列单列 UNIQUE 声明不被强制）按用户指令并入——goal「要求不变」沿用用户对 MS66 的指令原话「中途发现的 iss 直接在当前 change 规划 iter 承载」。落 003 依据：同一故障域（约束声明 → 唯一索引登记 → 写口强制），验证边界与 003 既有回归集重合（`constraint_enforcement_test`、unique 相关本就在列）；001 已最重（FK）不再加重且域不合，002（RENAME）域不合，000 Cycle 已 ready 冻结不可扩（CHECK 增删域，rework/replan 均不得引入新成果），004 收口不混功能改动；003 并入前仅两任务偏轻，T16 补齐工作量且不破坏内聚结果。Iter000 Cycle 000 的已 ready Plan Context 不含本任务（不可改写纪律），修复随 003 展开进入执行依据。
 - **Iteration 004（torn-flush 修复）独立成 Iteration（2026-12-06 并入）**：用户指令「把发现的那个iss纳入规划解决」——b545e30 Review 定性的家族性缺陷（`update_field_in_chain` 变长形态 + `flush_commit_point` 两相序的中途崩溃暴露，本 change 交付面 `update_table_checks_ddl` 跨页形态在暴露窗内）经 Iter003 Review 独立读码复核成立、TDD 可行性裁定可行（受控暂停点先例齐备、诚实 RED 可构造）。不并入 003 的原因：003 当前 Cycle 已有 T16 仲裁面修订修复在途，再扩入跨故障域（storage 写序）修复会使单 Cycle 双目标违背聚合审计——一次一件事；不并入收口的原因：收口不混功能改动（Map 纪律）。新建 004（任务编号顺延 T17，既有 Iteration 不重编号），收口顺延 005 并依赖全部。
+- **Iteration 006（CHECK 表达式深度上限）独立成 Iteration（2026-12-06 Iter004 Review 并入）**：Act RED 夹具标定报告的栈溢出候选经 Iter004 Review 独立复现与定位（CLI 真实入口阈值 100/150 + gdb 回溯定位于 `walk_check_expr`，S31/D21）后裁定小面修复（深度上限 → 点名拒绝，单守卫函数 + 两落点 + 单编译咽喉点，TDD RED 为缺陷签名一次性观察）——按用户常设指令「中途发现的 iss 直接在当前 change 规划 iter 承载」增补 006，不另建 fix-batch。不并入 005 的原因：收口不混功能改动（Map 纪律）；不并入 004 的原因：004 当前 Cycle 已 reported 待 Review，跨故障域（表达式编译面 vs storage 写序）再扩入违背单 Cycle 单目标聚合审计。编号不重排（006 追加为最高号，派发指令载明），005 的 Depends on 扩入 006——执行序 006 → 005，保证 M19 全量回归覆盖 T18 修复面。006 与 005 的 Cycle 本轮（Iter004 Review）一并展开：006 执行依据完全来自已交付面（无需等待任何后继产物），005 执行依据不依赖 006 的结果（对账面/翻正面/批次规则均既有），两 Cycle 可安全先后就绪。
 - **Iteration 005 只承载对账与回归**，不混功能改动（MS66 Map 纪律同型）；陈旧断言（non_int_primary_key_test.rs:148-153，2026-12-06 Iter003 Review 并入）随 T14 翻正清单承载——不另建 fix-batch（同清单同性质，一处承载）。
 - 没有把「FK 声明面」单独成 Iteration：声明面单独完成不形成可观察的稳定结果（声明了没有执行面 = 不可验收），并入 001。
 - 每个 Iteration 有独立稳定结果、独立验证判据与明确诊断范围；依赖只指向更早 Iteration；全部任务各归属恰一个 Iteration。
@@ -116,5 +127,6 @@
 | R16 差分与全量收口 | T14、T15 | `rename_sqlite_differential_consistent_subset`（Iteration 005）+ M19 批次表 |
 | R17 首列 UNIQUE 强制（无显式主键，2026-12-05 并入） | T16 | `first_column_unique_without_explicit_pk_enforced`（`tests/non_int_unique_constraint_test.rs`，Iteration 003；RED = 缺陷态重复插入成功使拒绝断言失败——2026-12-05 实测探针 exit 0，见 S29/D17） |
 | R18 变长目录更新崩溃安全（2026-12-06 并入） | T17 | `variably_sized_catalog_update_crash_midpoint_keeps_table_row`（Iteration 004；RED = 跨页形态暂停于提交点两相之间崩溃重开后表定义丢失使存续断言失败；用例名与落点在 Iteration 004 展开期 Cycle 定稿，见 S30/D20） |
+| R19 深层 CHECK 表达式点名拒绝（2026-12-06 Iter004 Review 并入） | T18 | `deep_check_expression_rejected_by_depth_limit_not_crash`（`tests/alter_constraint_evolution_test.rs`，Iteration 006；RED = 深链用例使测试进程 abort（S31 缺陷签名一次性观察——CLI 真实入口 150 子句 SIGABRT 独立复现在案）；GREEN = 同用例断言 `UnsupportedExpression` 0A000 点名拒绝 + 浅链控制组不变，见 S31/D21/A14） |
 
-无 `Missing` 映射；无需求简化（R1–R18 全覆盖）。
+无 `Missing` 映射；无需求简化（R1–R19 全覆盖）。
