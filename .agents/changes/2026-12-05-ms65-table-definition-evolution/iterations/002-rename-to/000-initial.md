@@ -219,4 +219,66 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO；无未批准需求
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: rework-required
+
+**Findings**
+
+独立阅读增量 `4a9509a..12362e7`（20 文件 +2239/−53）与上下文代码（`table_manager.rs`、`catalog.rs`、`recovery.rs`、`record.rs`、`rewrite.rs`、`alter_table.rs`、`database.rs`、`pipeline.rs`、`ddl_dml.rs` 全文核对），Act Response 声明与代码逐项一致；Act 报告的验证结论全部沿用（来源：Cycle 000 Act Response「验证」节——rename 8 + 改写单元 4 + 批 A–E + FK 7 + lib 617 全 0 failed；工作区自 Act 运行后无变化，git 只读核对确认）。五项重点核对结论（全部通过）：
+
+1. **六步目录改写序与补偿、TOCTOU 两道、同名 no-op 零目录触碰**：`rename_table`（`table_manager.rs`）六步序与 D10 逐面一致——意图写入（`append_and_wait_checked`，语句首个持久动作，失败零目录触碰）→ 子表 FK 父名 → CHECK 文本 → 视图行 → `rename_column_rows`（列行先行）→ `rename_table_row`（提交点）→ 内存换入；补偿逆序（视图 → CHECK → 子表 FK）且步 6 失败先回退列行；`rename_column_rows` 部分失败可经逆序重调完整回退（按名收集天然幂等）；`outcome.is_closed()` 在提交点后的回退分支完整。同名 no-op 在计划臂（跳过冲突检查）、执行器臂（直接成功）与 `rename_table` 防御臂三处零目录触碰、零意图记录；TOCTOU 执行器复检（`get_table(new) ∨ views.contains(new)` → `DuplicateTable`）与计划期两道（基表 `existing_table_names` + 视图 `self.views`）覆盖名称空间共享（A8）。
+2. **`rewrite.rs` 共享改写单元与 visitor 特性**：视图改写只命中 `TableFactor::Table` 单段名（函数名/列名不经该节点）；CHECK 改写只命中 `CompoundIdentifier` 第一段（`t.t` 末段不触碰——单测在案）；不引用旧名返回 `None` 零字节回写；`SELECT <expr>` 包装重解析与取回形态自洽，异常形态诚实报错。`visitor` 特性只加 `VisitMut` trait 与 derive impl（Cargo.lock 新增 `sqlparser_derive`），解析/Display 运行时零变化——批 C（view 16 + sql_differential 14 + legacy_compat 19）全绿沿用见证。
+3. **`TableRename` 0x0F 编解码、抬门、Step 1.5b、redo 名翻译**：追加纪律（0x0E 零改动）、载荷 `tx_id(8)|old(str)|new(str)`（0x0E 纪律同型、无数据面载荷）、TryFrom 抬门 + 版本门槛测试翻正（0x10 拒绝）+ 变体级 roundtrip（普通与带 LSN 双形态）；reader 值域注释同步（判别逻辑走 TryFrom 零改动）。Step 1.5b 显式收集臂（不因位点裁剪）+ 已提交过滤 + 逐条 `converge_rename`（五面独立幂等：已新名跳过/仍旧名重做/陈旧意图零触碰）核实成立。**redo 名翻译裁定：必要且方向正确**——不翻译则改名前提交记录重放 RedoFailed（态 B 夹具直接依赖）；折叠模型（意图序表单遍）对改名回退 t→t2→t 核实成立，链式 map 自环论证正确。**但发现同名重建角落的歧义缺口**（见阻塞 finding）——翻译与收敛共用「同名即同谱系」前提，缺口修复落 rework，不否定该偏差的必要性与单谱系正确性。
+4. **checkpoint 门控两调用点与 views 后载**：`publish_committed_renames` 并入 checkpoint 会话门（`database.rs:1607` 区域）与备份窗口（`:1729`），与窄化发布同序、失败不 quiesce/不截断；视图注册表加载点移到恢复之后（偏差 5）——同一单次扫描更晚读点，修复了恢复前加载持旧文本快照的缺陷，行为更正确。
+5. **受控摘除实验的 RED 证据链**：摘除对象（意图写入 + Step 1.5b 收敛 = T9 终态现场）与 RED 观察点（态 B 失败于重开 `Table 't2' not found`、态 A 通过对照）与 Task Definition T10 的 RED 定义一致；终态源码与 diff 无实验标记残留（本 Review grep 核对：唯一「摘除」出现在 Act Response 正文）。两次摘除/恢复以标记注释进行并全部移除的自述与终态一致。
+
+偏差九项分类（全部非阻塞）：
+
+1. T10 先行测试时序（实现先于 RED，经受控摘除实验真实观察）——**Act 偏离·记录性**：与 Iter001 T6 的「读码论证」形态不同，本轮 RED 是真实三连跑观察（态 B 失败于收敛缺席 + 态 A 对照），TDD 证明目的真实补齐；「工作区未提交无法 stash 出 T9 终态」的成因诚实记录。非阻塞。
+2. `existing_table_names` 加性 builder 通道——**Plan 遗漏**（Investigation Facts 误判 `self.tables` 覆盖全库基表；实测只含本语句引用注册）。非实质：`existing_index_names` 先例同型加性通道，冲突检查位置与语义不变；pipeline 注入含扫描失败 58000 诚实化上抛（A3 纪律）。核实通过。
+3. 附加库目标标记落点内联（`mark_attached_ddl_targets` 只在 CREATE/DROP 分支调用）——**Plan 遗漏**（未查明该函数调用面）。非实质：语义同型、目标名限定段拒绝语义不变。核实通过。
+4. outcome 载荷 `Result<Vec<(String,String)>>`（改名视图清单）——**Plan 载明的协调点之通道形态**，Act 裁量范围。非实质。
+5. views 注册表加载点后移——**Plan 遗漏**（未指明恢复前快照陈旧）。行为更正确，非实质。
+6. ALTER 族计划期新增一次只读 catalog 扫描——**实现成本面**，批 A 全绿见证无回归。非实质。
+7. redo 名翻译——**Plan 遗漏**（Investigation Facts 无此面）。必要且方向正确（见重点 3）；同名角落缺口落 rework。
+8. S19 冲突文案断言面（计划期 `already exists` / 执行器 `DuplicateTable` 两道各自既有面）——**Plan 措辞**，非实质。
+9. S18 断言面校准（PK/UNIQUE 重复断言既有 `Duplicate key` 文案）——非实质。
+
+自检修复四项核实：注释归属复位、`build_pk_version_maps` 误改恢复（recovery.rs 该处 diff 归零）、提取臂注释落点、两处测试取值/夹具同步（T9 nonneg 取值改 `(-3,5)`、CASCADE 重开行数期望 2→1、态 A advisory 锁同步信号）——逐项与代码现场吻合，诚实且正确。
+
+**阻塞 Acceptance 的实质 finding（本 Review 新发现，Plan 遗漏——组合路径缺口）**：
+
+已提交改名意图（checkpoint 截断前存续于 WAL 与 `committed_renames` 登记）存续期内，以旧名重建对象（CREATE TABLE / CREATE VIEW——提交点刷盘型 DDL，崩溃也持久）后，恢复 Step 1.5b 与 checkpoint `publish_committed_renames`（无崩溃也触发）两路的 `converge_rename` 按「行名 == old ∨ new」定位目标行——同名重建后行歧义不可解：收敛把**崩溃持久的重建表**（列行/视图行/表行三面）错改写为改名目标名，`resolve_name` 把重建表提交的数据记录解析到错误表；重开后守卫缺位使「rename → 重开 → 重建旧名 → 崩溃」序列同样中招（Step 1.5b 收敛不重登记，新会话注册表为空）。违反 R11/S23「恰有一个名字且**全语义**」。偏差分类依据：S23 场景前置只含「RENAME 执行路径受控中断」，本角落是其外的多步状态转换组合（RENAME × 同名重建 × 崩溃/checkpoint）——场景集遗漏（BDD 组合路径扫描缺口），Act 交付与执行依据一致；修复需要新守卫面（建表/建视图/RENAME 目标三入口 + 恢复重登记）、新 Task Definition 与 Gate 2 → 按分类表落 `rework-required`（同 Iteration `001-rework.md`，Iteration Plan 不变）。修复方向已闭合并写入 design D18（pending 名守卫；被替代方案：收敛侧谱系消歧〔结构不可行〕、RENAME 提交点刷盘〔六步多行无单提交页，刷盘中途失败留不可收敛目录态〕、翻译 LSN 门控〔只修半面〕）。附带核对：改名→删新名→崩溃序列**不属本缺陷**——DROP 类「checkpoint 前崩溃 ⇒ 语句丢失」是既有崩溃模型的文档化语义（`drop_persistence_test.rs` 头注与用例锚定），意图通道使已提交 RENAME 在该模型下持久正是 R11 本意。
+
+非阻塞 Minor finding（不创建修复，记录留档）：
+
+- M1：`ddl_commit_window` 的 RENAME 意图窗口注入点——测试支撑（路径限定 + 一次消费 + 默认零行为），与既有 `ddl_commit_window` 同构、键空间独立；可观察锚点仅为夹具同步信号，不构成身份证明机制（无验证归属/判定用途）。留档。
+- M2：执行器臂 `new_name_copy` 克隆形态、ALTER 族计划期扫描成本（偏差 6）。留档。
+- M3：`rename_table_row`/六步各目录写无语句级刷盘——**非缺陷**：RENAME 的崩溃持久由意图 + 收敛通道承载（D10 设计使然），与本 change 之前确立的「DROP 类语句 checkpoint 前可丢失」异质持久模型并存一致（`drop_persistence_test.rs` 文档化）。留档备查。
+- M4：态 B 用例前置段注释载明 ADD CONSTRAINT 刷盘绕开（clean reopen）——随 Iter000 rework（T3-R1）落地后注释事实过时，允许该 rework 同文件注释同步（已写入其 Plan Context Risks）。
+
+**Issue 候选定性（Act Experience Candidates 报告项，本轮裁定）**
+
+`ALTER TABLE ADD/DROP CONSTRAINT … CHECK` 目录写无语句级刷盘——**定性：Iteration 000 既有 Acceptance 的未满足项**（非超出验收边界的新缺陷）。依据：① 代码核实成立——`alter_add_check`/`alter_drop_check`（`table_manager.rs:2018`/`:2111`）经 `update_table_checks`（`catalog.rs:967`，返回页不刷盘）只留脏页，而刷盘先例族四入口（create_table `catalog.rs:360-381`、`update_table_column_count_ddl`、`publish_narrowed_table_row`、`append_secondary_index`）全部提交点刷盘；Act 态 B 夹具首版实测（约束静默丢失）与代码一致。② R4「约束增删在语句边界持久」与 design 背景「走既有 DDL 语句边界持久纪律」、D2「沿 `alter_add_column` 纪律」（该纪律含提交点刷盘）共同界定「语句边界持久」= 崩溃安全的语句边界持久；Iter000 Cycle invariant「持久候选（buffer pool 页变更 + 既有 checkpoint 通道）」措辞弱于该纪律，属 Plan 起草缺口，不构成用户批准的弱化。③ 丢失的是已提交语句的完整效果，超出任何可接受语义。**落位 (a)：Iteration 000 内创建 rework Cycle** `iterations/000-check-constraint-evolution/001-rework.md`（T3-R1：提交点有序刷盘，create_table 先例同型；Gate 2 ready）。(b) 否决理由：与 Iteration 003 的回填/迁移/登记守卫不同故障域，验证边界（崩溃窗口往返 vs 存量校验/回填）不重合；004 Non-goals 排除功能改动且 Map 自身纪律规定缺陷走所属 Iteration 的 repair/rework。Iter000 Cycle 000 已 `accepted`（冻结）故不能当前 Cycle 修复，rework 是唯一承载路径（MS66 Iter005 先例同型）。登记由 experience-recorder 按用户指令后续处理，本 Review 只报告与落位。
+
+**Acceptance Gaps**
+
+- R11/S23 全语义半面：同名重建角落（上节阻塞 finding）——恢复收敛/checkpoint 发布对崩溃持久的重建对象错改写、redo 翻译错表、跨重开守卫缺位。证据：`converge_rename` 的 `find(|r| r.table_name == old || r.table_name == new)` 与五面按名解析（`table_manager.rs` converge 段）；`resolve_name` 全量折叠（`recovery.rs:1299-1310`）；三入口无 pending 守卫（`create_table_with_constraints` 重复名臂、`create_view.rs:55-62`、rename 执行器 TOCTOU）；Step 1.5b 收敛后无重登记（`recovery.rs:1081-1113`）。既有 S23 两态夹具场景本身不受影响（无同名重建序列，用例绿）。
+- 既有 Acceptance 其余全部满足：S18–S22、S24 与 R9/R10 交付面无 gap（五项重点核对通过 + 验证结论沿用）。
+
+**Evidence**
+
+- `git diff 4a9509a..12362e7` 全量阅读：`table_manager.rs`（rename_table 六步 + converge_rename + 登记/发布）、`catalog.rs`（rename_table_row/rename_column_rows/update_table_foreign_keys_parent/update_view_row_sql 四通道）、`rewrite.rs`（全文 + 4 单测）、`record.rs`（0x0F 追加/编解码/抬门/roundtrip）、`recovery.rs`（收集臂/Step 1.5b/resolve_name/三臂翻译）、`reader.rs`（注释）、`alter_table.rs`（rename 臂：no-op/TOCTOU/隐式事务/提交后登记/views 同步）、`ddl_commit_window.rs`（意图窗口）、`database.rs`（两调用点 + views 后载）、`pipeline.rs`（基表名收集 + 附加库标记）、`ddl_dml.rs`（提取臂/M1/M2）、`mod.rs`（加性通道）、`plan.rs`/`plan_format.rs`（变体/EXPLAIN）、`tests/rename_table_test.rs`（8 用例全文：S18–S24 + CLI 2 条）。
+- 关键现场行号：`table_manager.rs:2018`/`:2111`（Iter000 缺口）、`catalog.rs:967`（update_table_checks 无刷盘）、`catalog.rs:360-381`（create_table ordered flush 先例）、`recovery.rs:1081-1113`（Step 1.5b）、`recovery.rs:1299-1310`（resolve_name）、`table_manager.rs:1077`（committed_renames）、`create_view.rs:55-62`（TOCTOU 先例）、`tests/drop_persistence_test.rs:1-10`（DROP 类崩溃语义锚定）。
+- 沿用验证结论（来源 Cycle 000 Act Response，工作区无变化）：rename 8 passed、改写单元 4 passed、批 A–E + FK 7 + lib 617 全 0 failed、`cargo build --features cli` 零 warning。
+
+**Follow-up Decision**
+
+`rework-required`：① 阻塞 finding（同名重建 × 收敛/翻译歧义）违反 R11/S23 全语义，修复需要新守卫面与重登记（新 Task Definition + Gate 2）——超出当前 Cycle 有限修复边界；Act 交付本身与执行依据一致（九项偏差全部非阻塞、五项重点核对通过、验证真实），实现忠实度不构成返工原因，返工对象是计划场景缺口。② Issue 候选定性为 Iter000 既有 Acceptance 未满足项，落位 (a) 并已建 `iterations/000-check-constraint-evolution/001-rework.md`（T3-R1，Gate 2 ready）。两个 rework Cycle 均不改 Iteration Map（repair item 本地编号）；**Iteration 003 本轮不展开**——Map 纪律「当前 Iteration 只有 Review Result 为 accepted 后才能完成并展开下一 Iteration」，002 完成待其 rework Cycle accepted。Minor 四项不修复留档。
+
+**Next Cycle**
+
+`iterations/002-rename-to/001-rework.md`（T10-R1/R2/R3/R4：pending 改名名守卫——`TableManager` 助手 + 建表入口、CREATE VIEW 与 RENAME TO TOCTOU 入口、恢复 Step 1.5b 重登记、角落先行测试；Plan Context ready，Gate 2 PASS）。
+
+**Next Iteration**
+
+None（Iteration 002 未完成——待 `001-rework.md` accepted 后按 Map 展开 `iterations/003-add-column-constraints/000-initial.md`）。

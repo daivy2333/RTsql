@@ -185,6 +185,28 @@ Iteration 000（CHECK 增删）→ 001（FK）→ 002（RENAME）→ 003（ADD C
 
 存量边界与交互后果：修复前创建的库直接打开保持现状（A13，沿 MS66 legacy-open 纪律）；`dump`→`restore` 副本经当前建表路径自然获得强制（MS66 存量兼容先例同型）。FK 引用目标判定（D5 矩阵第 2 条）消费 `unique_indexes`：修复后「父表无显式主键 + 首列 UNIQUE」形态自然可被引用——001 执行期间判定基准为登记面（该形态拒，行为自洽，A5 文本「UNIQUE 声明」以登记承载为准），003 修复后放开；001 声明矩阵测试不覆盖该边角形态，无断言翻转。
 
+### D18 RENAME 已提交意图窗口的同名守卫（2026-12-06 Iter002 Review 并入缺陷）
+
+现象（Iter002 Plan Review 独立读码发现，静态推导 + 结构证据，未实测运行）：已提交改名意图在 checkpoint 截断前存续于 WAL 与 `committed_renames` 登记（`src/storage/data/table_manager.rs:1077`）中。此窗口内以旧名重建对象——`CREATE TABLE` / `CREATE VIEW`（CREATE 是提交点刷盘型 DDL，`catalog.rs:360-381` ordered flush，崩溃也持久）——之后恢复 Step 1.5b（`src/wal/recovery.rs:1081-1113`）与 checkpoint `publish_committed_renames`（`database.rs:1607`/`:1729`，**无崩溃也触发**）两路的 `converge_rename` 按「行名 == old ∨ new」定位目标行（`scan_tables().find`），同名重建后行歧义不可解：收敛把**持久化的**重建表（列行 `rename_column_rows(old,new)`、引用旧名的视图行、表行 `rename_table_row(old,new)`）错改写为改名目标名；redo 名翻译 `resolve_name`（`recovery.rs:1299-1310`）按意图序全量折叠，把重建表提交的数据记录解析到错误表。违反 R11/S23「恰有一个名字且全语义」——恢复通道主动破坏了崩溃持久的已提交状态。
+
+机制根源：catalog 行无谱系身份，`converge_rename` 与 `rename_column_rows`/视图行扫描全部按名解析——收敛侧无法区分「改名谱系的旧名行」与「重建对象的同名行」；翻译侧无 LSN 门控与谱系概念。
+
+决定（守卫方向）：pending 改名意图存续期内**拒绝同名复用**。`committed_renames` 登记（键 = 旧名，`register_committed_rename` 语句提交后同步登记、checkpoint 发布收敛后 `forget` 释放名字）+ 恢复 Step 1.5b 收敛成功后**重登记**（跨重开守卫连续性——WAL 意图截断前重开仍须守卫）。守卫三入口：`create_table_with_constraints` 重复名检查臂、CREATE VIEW 执行器 TOCTOU 臂（`src/executor/create_view.rs:55-62` 区域）、RENAME TO 执行器 TOCTOU 臂（`src/executor/alter_table.rs` rename 臂）——命中 pending 名 → 诚实化拒绝零副作用（错误信息点名名字与「改名收敛未完成」状态；沿 D13「无映射（现状一致）」行，不新增 SQLSTATE；错误变体命名属 Act 裁量）。checkpoint 收敛撤回后名字释放，同名重建放行。
+
+被替代方案：
+
+1. 收敛侧谱系消歧（LSN 门控 / 行身份比对）——否：catalog 行无谱系字段，`rename_column_rows` 按名收集、视图扫描按内容匹配，结构上不可消歧。
+2. RENAME 提交点刷盘（六步页有序刷盘）+「表行已新名 ⇒ 全步跳过」收敛——否：六步是多行改写，无单提交页；刷盘中途失败留下「部分步骤已落盘 + 意图未提交」的不可收敛目录态（建表/窄化先例的提交点刷盘作用于单行提交面，无等价形态）；且 redo 翻译歧义不随之消失。
+3. redo 翻译 LSN 门控（只折叠 LSN 大于记录的意图）——否：只修翻译半面；收敛半面（checkpoint 路径与恢复路径）歧义仍在。守卫关闭同名复用后翻译输入天然单谱系，无需叠加门控（不为同一运行叠加双重机制）。
+
+改名→删新名→崩溃序列**不属本缺陷**：DROP 类语句「checkpoint 前崩溃 ⇒ 语句丢失、语句前状态成立」是既有崩溃模型的文档化语义（`tests/drop_persistence_test.rs` 头注与 `drop_table_crash_before_checkpoint_keeps_rows` 锚定）；意图通道使已提交 RENAME 在该模型下持久（R11 本意），与 DROP 类丢失语义并存一致。
+
+### D19 ADD/DROP CONSTRAINT 的语句提交点刷盘（2026-12-06 Iter002 Review 定性：Iter000 既有 Acceptance 未满足项）
+
+现象（Iter002 Act 报告 Issue 候选 + 本 Review 代码核实成立）：`alter_add_check`/`alter_drop_check`（`src/storage/data/table_manager.rs:2018`/`:2111`）经 `Catalog::update_table_checks`（`catalog.rs:967`，返回 `Option<PageId>` 不刷盘）只留脏页——语句成功返回后、close/checkpoint 前崩溃 ⇒ 已提交约束静默丢失。与先例族不一致：`create_table`（`catalog.rs:360-381` ordered flush）、`update_table_column_count_ddl`（ADD/DROP COLUMN 提交点）、`publish_narrowed_table_row`、`append_secondary_index`（CREATE INDEX 提交点）全部提交点刷盘。`update_table_checks` 的既有消费面（ADD COLUMN 带 CHECK、DROP COLUMN 连带删约束）由同语句的列数提交点刷盘覆盖，唯独 ALTER 期约束增删无任何提交点——崩溃半面与 R4「语句边界持久」及 design 背景「走既有 DDL 语句边界持久纪律」不符（Iter000 Cycle invariant「持久候选（buffer pool 页变更 + 既有 checkpoint 通道）」措辞弱于该纪律，属 Plan 起草缺口；以 design 背景与本条为准）。
+
+决定：`alter_add_check`/`alter_drop_check` 补语句提交点刷盘——catalog 侧新增「更新 + 提交点有序刷盘」一体的公共包装（`update_table_column_count_ddl` 形态同型），提交页集合按 `update_field_in_chain` 两种更新形态（同长就地 / 变长落链尾）与 create_table ordered-flush 先例（含新副本落新页时的前尾页链接字节）组装；补偿回退、outcome 关闭回退、窄化等待纪律逐字节不变；`update_table_checks` 既有签名与其余消费面零改动（ADD COLUMN 带 CHECK / DROP COLUMN 连带删约束继续由列数提交点覆盖）。被替代：WAL 意图通道——否：约束增删是单行目录写，提交点刷盘是既有最小机制（意图通道为六步多行改写专用，D10）。由 Iter000 rework Cycle（`iterations/000-check-constraint-evolution/001-rework.md`，T3-R1）承载。
+
 ## 风险
 
 1. **RENAME 意图记录是新增 WAL 记录类型**——帧嗅探/类型白名单/checkpoint 门控/恢复重放四处接线，遗漏任一处会在旧版本位点或恢复路径上出错。缓解：`ColumnNarrowingV2` 0x0E 追加先例逐步对照；T10 用崩溃夹具见证意图持久前后两态。

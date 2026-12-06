@@ -1,0 +1,100 @@
+# Iteration 000 / Cycle 001: ADD/DROP CONSTRAINT 语句提交点刷盘（rework）
+
+## Plan Context
+
+- Status: ready
+- Cycle Type: rework
+
+**Cycle Scope**
+
+- Change tasks: T1, T2, T3（rework 属本 Iteration 既有范围；repair item 映射 T3 的 R4/持久化域）
+- Acceptance gaps: R4「约束增删在语句边界持久」的崩溃半面——语句成功返回后、close/checkpoint 前崩溃 ⇒ 已提交约束静默丢失（design D19；来源：Iteration 002 Cycle 000 Act Response Issue 候选 + 2026-12-06 Plan Review 代码核实与定性）。
+- Repair items: T3-R1（`alter_add_check`/`alter_drop_check` 补语句提交点有序刷盘 + 崩溃边界先行测试）
+- Inherited scope: Iteration 000 Cycle 000 交付的全部行为面（S1–S7 全部既有断言保持绿）；`alter_add_column` 骨架同型的窄化等待/catalog-first/补偿回退纪律；MS63 `update_table_checks` 通道及其余消费面；写闸门与语句边界纪律；M19 测试纪律。
+- Excluded scope: FK、RENAME、ADD COLUMN 带约束、差分与全量收口；`update_table_checks` 既有签名与其余消费面（ADD COLUMN 带 CHECK / DROP COLUMN 连带删约束——由同语句列数提交点刷盘覆盖，零改动）；WAL 意图通道（D19 备选否决在案）。
+
+**Objective**
+
+`ALTER TABLE ADD/DROP CONSTRAINT … CHECK` 语句成功返回后即崩溃持久：checkpoint 前（close 前崩溃、WAL 落盘脏页丢失）重开，约束增删保持生效——与 create_table / ADD COLUMN / CREATE INDEX 的既有 DDL 提交点刷盘纪律一致（D19）；既有 S1–S7 全部断言与回归集保持绿。
+
+**Background**
+
+来源：Iteration 002 Cycle 000 Act Response Experience Candidates 报告的 Issue 候选（态 B 夹具首版实测：ADD CONSTRAINT 成功 + 崩溃重开后 CHECK 不生效）。2026-12-06 Plan Review 定性：**Iter000 既有 Acceptance（R4/design 背景「走既有 DDL 语句边界持久纪律」）的未满足项**，非超出验收边界的新缺陷——依据：① 先例族四入口（create_table、`update_table_column_count_ddl`、`publish_narrowed_table_row`、`append_secondary_index`）全部提交点刷盘，`alter_add_check`/`alter_drop_check` 是唯一无提交点的目录 DDL；② D2 明载「catalog-first + 失败补偿沿 `alter_add_column` 纪律」，该纪律含提交点刷盘；③ 丢失的是**已提交语句的完整效果**，超出「失败零副作用」「不留半状态」任何可接受语义。落位 (a)（本 rework Cycle）而非并入 Iteration 003：故障域属 Iter000 诊断边界（`update_table_checks` 通道），与 003 的回填/迁移/登记守卫不同域、验证边界（崩溃窗口往返）不重合；004 Non-goals 排除功能改动。Iter000 Cycle 000 Review Result 已 `accepted`（冻结，不可恢复当前 Cycle 修复）→ rework Cycle 是唯一承载路径（MS66 Iter005 先例同型）。
+
+**Investigation Facts**
+
+- Starting point: 本 Iteration Cycle 000 `accepted` 现场（`254a4e6`）+ Iteration 001（`5b02a76`）+ Iteration 002（`12362e7`，HEAD，工作区干净）。Cycle 000 交付的行为面与验证结论沿用（来源：本文件 Cycle 000 Act Response「验证」节 + 2026-12-06 Plan Review 沿用记录——工作区自 Act 运行后无变化）。
+- Current-State Evidence（全部经 2026-12-06 Plan Review 在 `12362e7` 现场读码确认）：
+  - **缺口现场**：`alter_add_check`（`table_manager.rs:2018`）在 `:2049` 调 `Catalog::update_table_checks`，`alter_drop_check`（`:2111`）在 `:2151` 同型——两处返回值丢弃、无任何刷盘；语句提交 = 内存 `TableMeta` 换入 + outcome `Ok`。`Catalog::update_table_checks`（`catalog.rs:967`）返回 `Option<PageId>`（变更页），无刷盘。
+  - **刷盘先例族（全部提交点刷盘）**：`create_table` 路径 `catalog.rs:360-381`——「The table row last: its existence on disk is the commit point」ordered flush：先刷其余脏页、最后刷提交页；新副本落新页时**前尾页链接字节属提交点**（`commit_pages` 含 prev tail）。`update_table_column_count_ddl`（`catalog.rs:553`，ADD/DROP COLUMN 提交点）、`publish_narrowed_table_row`（`:626`）、`append_secondary_index`（`:955`，CREATE INDEX 提交点，doc 明载「a reopen either sees the registration with a durable tree or no registration at all」）。`flush_commit_point` 定义 `catalog.rs:390`（`flush_all_except` → `flush_pages`，私有）。
+  - **`update_field_in_chain` 两种更新形态**（`catalog.rs` 私有，`update_field_in_chain` 定义区）：同长就地更新（返回变更单页）；变长更新 = `append_to_chain` 落链尾新副本 + 删旧槽（旧槽页与新副本页均变更；新副本落新页时前尾页链接亦变更）。
+  - **既有消费面零改动依据**：ADD COLUMN 带 CHECK 与 DROP COLUMN 连带删约束经 `update_table_checks` 的写入由同语句的 `update_table_column_count_ddl` / `publish_narrowed_table_row` 提交点刷盘覆盖（最终行副本含约束节），本修复不触碰。
+  - **测试现场**：`tests/alter_constraint_evolution_test.rs`（6 用例：3 lib + 3 CLI）；崩溃夹具先例：`tests/rename_table_test.rs:426-429` `crash()`（`wal_buffer.shutdown()` + drop 不 close ⇒ 脏页丢失、WAL 落盘）与 `tests/drop_persistence_test.rs:72-77` 同型。
+- Code and Critical Path: `Catalog` 新公共包装（更新 + 提交点有序刷盘一体——`update_table_column_count_ddl` 形态同型）→ `alter_add_check`/`alter_drop_check` 改调包装（骨架、补偿、outcome 回退、换入逐字节不变）→ 崩溃边界先行测试（RED → GREEN）→ 回归。状态所有权不变：目录约束节唯一权威在 `__tables` 行尾段，本修复只让提交点页在语句边界落盘。
+
+**Implementation Guidance**
+
+- 提交页集合按 `update_field_in_chain` 实际变更面组装：就地形态 = 变更页；变长形态 = 新副本页 + 旧槽页 +（新副本落新页时的）前尾页链接页——create_table ordered-flush 先例（`catalog.rs:368-381`）同型，提交页最后刷。
+- 包装属 catalog 层（`flush_commit_point` 私有，TableManager 不可直呼）；`update_table_checks` 既有签名与返回值零改动（其余消费面不迁移）。
+- 刷盘失败 ⇒ 语句失败路径（outcome `Err`）：此时约束节脏页已部分落盘的可能形态沿既有补偿臂处理——补偿恢复旧清单 + 回退不换入（既有纪律，不新增协议）；失败语义在 Response 记录实际观察。
+- 非实质裁量留给 Act：包装命名、提交页集合的内部枚举辅助拆分、测试用例组织。
+
+**Task Definitions**
+
+### T3-R1: ADD/DROP CONSTRAINT 语句提交点刷盘（崩溃边界持久）
+
+- Requirement/Scenario: R4（S7 的崩溃半面——「语句边界持久」按 D19 定义的既有 DDL 纪律语义）
+- Depends on: None（Cycle 000 交付面直接在场）
+- Targets: `src/storage/catalog.rs`（新公共包装：`update_table_checks` 更新 + `flush_commit_point` 有序刷盘一体）；`src/storage/data/table_manager.rs::alter_add_check`（`:2049` 改调包装）、`::alter_drop_check`（`:2151` 改调包装）；`tests/alter_constraint_evolution_test.rs`（崩溃边界用例）。错误面零新增（刷盘失败沿既有 StorageError 通道上抛，无需触碰执行器与 `error.rs`）。
+- Current behavior: ADD/DROP CONSTRAINT 成功返回后仅存脏页；checkpoint 前崩溃 ⇒ 已提交约束静默丢失（违反 INSERT 重开通过——D19 现象）。
+- Required behavior: 语句成功返回时提交点页已有序落盘（其余脏页先、提交页后）；此后 checkpoint 前崩溃（`wal_buffer.shutdown()` + drop 不 close）重开：ADD 后约束仍生效（违反 INSERT 23514）、DROP 后约束仍消失（违反 INSERT 通过）、其余约束与表定义不变；既有补偿回退与窄化等待纪律逐字节不变；`update_table_checks` 签名与其余消费面零改动。
+- Preserve: Cycle 000 全部行为面（S1–S7 断言逐字节保持绿——含干净 close 重开、dump/restore 渲染往返）；`alter_add_column` 骨架同型的锁序/补偿/outcome 纪律；错误面无新增 SQLSTATE（刷盘失败沿既有 StorageError 通道）；无 CHECK 表字节面不变；M19 串行纪律。
+- Forbidden: 不触碰 `update_table_checks` 既有签名与其余消费面；不引入 WAL 记录或意图通道；不改窄化令牌与组提交协议；不改 `flush_commit_point` 既有语义；不动 FK/RENAME 面（含 `rename_table` 步 3 的 `update_table_checks` 调用——其崩溃持久由意图通道承载，D10）。
+- First test: `tests/alter_constraint_evolution_test.rs` 新增 `alter_add_check_persists_across_crash_before_checkpoint`（lib API 真实入口）。RED 观察点：改前运行——ADD CONSTRAINT 成功 → `crash()`（WAL 落盘、脏页丢失）→ 重开 → 违反 INSERT 通过（约束丢失）→「违反写被拒」断言失败，即 RED 成立。命令：`cargo test --test alter_constraint_evolution_test -- --test-threads=1`。
+- GREEN condition: 上述用例 GREEN + DROP CONSTRAINT 同型崩溃用例（约束删除保持消失）GREEN + 既有 6 用例全绿。
+- Verification: 同命令退出码 0；受影响回归集（本 Iteration Cycle 000 批次）：`alter_table_test` + `ddl_layout_publication_test`；`constraint_enforcement_test` + `schema_persistence_test`；`cli_test` + `legacy_compat_test`；`rename_table_test`（态 B 用例前置段消费本通道——绿即可，其 clean-reopen 绕开仍有效）；lib 全量串行，全部 0 failed。
+- Stop when: 提交页集合无法安全枚举（`update_field_in_chain` 变更面超出两形态）；或刷盘失败路径出现不可收敛目录态——任一出现返回 Plan。
+
+**Invariants**
+
+- 语句边界持久纪律（D19 语义）：ADD/DROP CONSTRAINT 成功返回 ⇒ 提交点页已落盘；崩溃重开保持。
+- catalog-first + 失败补偿 + outcome 关闭回退 + 窄化等待四纪律逐字节不变（只增刷盘，不改骨架）。
+- `update_table_checks` 既有消费面零改动；无新增 SQLSTATE 映射；无新 WAL 记录类型。
+- M19 测试纪律：全部串行，单用例自带 TempDir。
+
+**Acceptance**
+
+- R4 崩溃半面：ADD CONSTRAINT 成功 → checkpoint 前崩溃 → 重开违反写 23514（约束保持）；DROP CONSTRAINT 成功 → 同型崩溃 → 重开违反写通过（移除保持）、其余约束照常（T3-R1）。
+- 既有 S1–S7 全部断言保持绿（干净路径零行为变化——只增 IO 时序）。
+- 映射：R4（崩溃半面）→ T3-R1；S7 干净半面由 Cycle 000 既有用例承载不变。
+
+**Verification**
+
+- 逐 scenario 最简直接判定（真实入口——lib API + 真实崩溃语义夹具）：
+  - 崩溃两用例 + 既有 6 用例：`cargo test --test alter_constraint_evolution_test -- --test-threads=1`（退出码 0；断言 SQLSTATE 与错误文案——无判定层）。
+  - 受影响回归集（串行、每批一次独立调用、`--test-threads=1`，全部 0 failed）：
+    - `cargo test --test alter_table_test --test ddl_layout_publication_test -- --test-threads=1`
+    - `cargo test --test constraint_enforcement_test --test schema_persistence_test -- --test-threads=1`
+    - `cargo test --test cli_test --test legacy_compat_test -- --test-threads=1`
+    - `cargo test --test rename_table_test -- --test-threads=1`
+    - `cargo test --lib -- --test-threads=1`
+- 失败含义：任一批 failed → 按 Diagnostic boundary（`update_table_checks` 通道 / 两 alter 方法 / 新包装）定向排查，不扩大。
+
+**Gate 2 Readiness**
+
+PASS——Step 5 十一项审查逐项通过：无 TBD/TODO；无未批准需求裁剪（本 Cycle 只完成 R4 既有 Acceptance 的崩溃半面，不引入新成果——rework 纪律）；tasks/design 一致（D19 ↔ T3-R1；Iteration Map 不变）；Current-State Evidence 全部来自 `12362e7` 现场读码（缺口两处调用点、刷盘先例族四入口、两种更新形态、崩溃夹具先例——行号在手）；任务执行依据完整（Targets/行为边界/First test/Stop when）；调用者、影响范围与测试入口已定位（两 alter 方法 → 新包装 → 提交页集合；既有消费面零改动由签名不变承载）；无无关范围（意图通道、其余消费面、窄化、组提交显式排除）；Iteration Map 不变、本 repair item 属 Iter000 既有 Acceptance（平衡审计依据在 Background）；只读本 Cycle 即可建立先行测试并执行（全部事实在 Investigation Facts 正文，Starting point 引用仅供验证沿用）；非实质未知项已入 Implementation Guidance/Risks（包装命名、提交页集合枚举拆分、刷盘失败路径的实际观察记录），不迫使 Act 决定接口或错误语义（刷盘时机、提交页有序性、零改动边界均为已定接口语义）；验证直接证明目标行为（崩溃语义夹具 = 真实入口），无身份证明机制与判定层。批准来源：autopilot 按用户 goal 指令派发，Gate 2 批准随派发注入（检查标准不降低）。Persisted Evidence：none（默认省略——Act Response 承载）。
+
+**Risks and Notes**
+
+- 刷盘失败路径（存储 IO 错误）：补偿恢复旧清单后**旧清单页本身也可能刷盘失败**——既有补偿「不把补偿失败变成新的失败源」纪律承载；实际行为在 Act Response 记录，若出现不可收敛目录态按 Stop when 返回 Plan。
+- 变长更新的前尾页链接：新副本落新页时前尾页链接字节必须先于（或同批）新副本页落盘（create_table 先例 doc 明载）——漏掉会让链走停在旧尾、新副本不可见（约束再次静默丢失）。Implementation Guidance 已编码。
+- `tests/rename_table_test.rs` 态 B 用例前置段的 clean-reopen 绕开与注释（「ADD CONSTRAINT 的目录写无语句级刷盘」）在本修复后事实过时——T3-R1 GREEN 后允许同文件注释同步修订（一字不改行为断言；属本次改动产生的过时注释，非扩范围）。
+- 已知不阻塞边界：本修复不改变 checkpoint/close 的任何行为；崩溃夹具的「脏页丢失」模型沿 `drop_persistence_test.rs` 既有语义。
+
+## Act Response
+
+- Status: pending
+
+## Plan Review
+
+- Review Result: pending
