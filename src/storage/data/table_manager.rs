@@ -1593,13 +1593,18 @@ impl TableManager {
                 });
             }
         }
-        // MS66（D5）：扩展登记 = 列级非 INT 非 PK UNIQUE 标志（升序列序）
+        // MS66（D5）：扩展登记 = 列级非 INT UNIQUE 标志（升序列序）
         // + 组合约束（声明序）；键列逐项升序。列名解析失败点名
         // ColumnNotFound（零副作用，建树之前的守卫）。
+        // MS65 Iter003（T16/D17）：显式主键列的 UNIQUE 消费 PK 树既有唯一性
+        // （免冗余树，仍跳过）；无显式主键表的隐式首列没有 PK 树承载，声明
+        // UNIQUE 必须登记专属扩展条目——否则旗标进 TableMeta 但无索引，写口
+        // 失明（S29 缺陷）。INT 位置段守卫与本谓词有意不联动（存量库
+        // unique_roots 计数一致性校验，A13 不追溯）。
         let mut extended_registrations: Vec<Vec<usize>> = Vec::new();
         for (idx, (_, col_type, _, unique, _)) in columns.iter().enumerate() {
             if *unique
-                && idx != pk_index
+                && (idx != pk_index || !explicit_primary_key)
                 && !matches!(col_type, ColumnType::Int)
                 && !extended_registrations.iter().any(|cols| cols == &[idx])
             {

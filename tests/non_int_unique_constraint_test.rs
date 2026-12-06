@@ -763,3 +763,197 @@ async fn dump_renders_non_int_unique_and_roundtrips() {
     let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(parsed["rows"], serde_json::json!([[3]]), "u row count after restore");
 }
+
+// ===========================================================================
+// MS65 Iteration 003 / T16（R17/S29/D17）：无显式主键表首列 UNIQUE 全链强制
+// ===========================================================================
+
+/// R17/S29（T16 First test）：无显式主键表非 INT 首列声明的单列 UNIQUE
+///（列级与表级折叠同面）全链强制——重复 INSERT/UPDATE 拒绝零副作用、NULL
+/// 豁免、UPSERT 冲突目标 DO NOTHING affected 0、close 重开保持、
+/// dump→restore 保持。控制面：显式主键首列 UNIQUE 仍免冗余树（双段皆空、
+/// PK 通道强制）、INT 首列隐式主键走 PK 通道不变（positional 段不动）。
+#[tokio::test]
+async fn first_column_unique_without_explicit_pk_enforced() {
+    use std::process::{Command, Stdio};
+
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    // ---- 主面：列级首列 UNIQUE（无显式主键，keyless 行） ----
+    to_response(
+        db.execute_sql("CREATE TABLE tu (name TEXT UNIQUE, v INT)")
+            .await,
+    );
+    expect_affected(&db, "INSERT INTO tu VALUES ('a', 1)", 1).await;
+    // 重复值第二次：点名拒绝、零副作用（RED 缺陷态：插入成功）。
+    expect_error(&db, "INSERT INTO tu VALUES ('a', 2)", "Duplicate key").await;
+    expect_count(&db, "tu", 1).await;
+
+    // NULL 豁免：多个 NULL 共存；另一可定位行（keyless 行 UPDATE 要求
+    // WHERE 主键等值，name 即隐式首列 PK）。
+    expect_affected(&db, "INSERT INTO tu VALUES (NULL, 3)", 1).await;
+    expect_affected(&db, "INSERT INTO tu VALUES (NULL, 4)", 1).await;
+    expect_affected(&db, "INSERT INTO tu VALUES ('b', 5)", 1).await;
+    expect_count(&db, "tu", 4).await;
+
+    // UPSERT 无目标形态（All 臂）：唯一条目仲裁命中 → DO NOTHING affected 0。
+    expect_affected(
+        &db,
+        "INSERT INTO tu VALUES ('a', 9) ON CONFLICT DO NOTHING",
+        0,
+    )
+    .await;
+    expect_count(&db, "tu", 4).await;
+    // UPSERT 冲突目标：命中首列唯一键 → DO NOTHING affected 0。
+    expect_affected(
+        &db,
+        "INSERT INTO tu VALUES ('a', 9) ON CONFLICT (name) DO NOTHING",
+        0,
+    )
+    .await;
+    expect_count(&db, "tu", 4).await;
+    // DO UPDATE：经唯一目标定位行 → affected 1 且命中 name='a' 行。
+    expect_affected(
+        &db,
+        "INSERT INTO tu VALUES ('a', 9) ON CONFLICT (name) DO UPDATE SET v = 30",
+        1,
+    )
+    .await;
+    let scalar = query_scalar(&db, "SELECT v FROM tu WHERE name = 'a'").await;
+    assert_eq!(scalar, serde_json::json!(30), "DO UPDATE must hit the row via the unique target");
+    // REPLACE：经唯一目标定位冲突行 → 删旧插新，行数不变。
+    expect_affected(&db, "REPLACE INTO tu VALUES ('a', 7)", 1).await;
+    expect_count(&db, "tu", 4).await;
+    let scalar = query_scalar(&db, "SELECT v FROM tu WHERE name = 'a'").await;
+    assert_eq!(scalar, serde_json::json!(7), "REPLACE must replace the conflicting row");
+
+    // ---- 同面：表级具名单列 UNIQUE 折叠为列标志后同通路 ----
+    to_response(
+        db.execute_sql("CREATE TABLE tf (a TEXT, v INT, CONSTRAINT k UNIQUE (a))")
+            .await,
+    );
+    expect_affected(&db, "INSERT INTO tf VALUES ('x', 1)", 1).await;
+    expect_error(&db, "INSERT INTO tf VALUES ('x', 2)", "Duplicate key").await;
+    expect_count(&db, "tf", 1).await;
+
+    // ---- 登记面：tu/tf 各一条扩展登记 [0]，无 positional 根 ----
+    let rows = db
+        .table_manager
+        .catalog()
+        .scan_tables()
+        .await
+        .unwrap();
+    let tu = rows.iter().find(|r| r.table_name == "tu").unwrap();
+    assert_eq!(tu.unique_constraints.len(), 1, "tu: one extended entry");
+    assert_eq!(tu.unique_constraints[0].columns, vec![0], "tu: first column ordinal");
+    assert_ne!(tu.unique_constraints[0].root, 0, "tu: tree allocated");
+    assert!(tu.unique_roots.is_empty(), "tu: no positional roots");
+    let tf = rows.iter().find(|r| r.table_name == "tf").unwrap();
+    assert_eq!(tf.unique_constraints.len(), 1, "tf: folded named UNIQUE registers extended");
+    assert_eq!(tf.unique_constraints[0].columns, vec![0], "tf: first column ordinal");
+
+    // ---- 控制面 1：显式主键首列 UNIQUE 仍免冗余树（PK 通道强制） ----
+    to_response(
+        db.execute_sql("CREATE TABLE tx (id INT PRIMARY KEY UNIQUE, v INT)")
+            .await,
+    );
+    expect_affected(&db, "INSERT INTO tx VALUES (1, 10)", 1).await;
+    expect_error(&db, "INSERT INTO tx VALUES (1, 20)", "Duplicate key").await;
+    expect_count(&db, "tx", 1).await;
+    let rows = db
+        .table_manager
+        .catalog()
+        .scan_tables()
+        .await
+        .unwrap();
+    let tx = rows.iter().find(|r| r.table_name == "tx").unwrap();
+    assert!(
+        tx.unique_constraints.is_empty() && tx.unique_roots.is_empty(),
+        "tx: PK-declared first-column UNIQUE consumes the PK index (no second tree)"
+    );
+
+    // ---- 控制面 2：INT 首列隐式主键 UNIQUE 走 PK 通道不变 ----
+    to_response(
+        db.execute_sql("CREATE TABLE ti (id INT UNIQUE, v INT)").await,
+    );
+    expect_affected(&db, "INSERT INTO ti VALUES (1, 10)", 1).await;
+    expect_error(&db, "INSERT INTO ti VALUES (1, 20)", "Duplicate key").await;
+    expect_count(&db, "ti", 1).await;
+    let ti = rows.iter().find(|r| r.table_name == "ti").unwrap();
+    assert!(
+        ti.unique_constraints.is_empty() && ti.unique_roots.is_empty(),
+        "ti: implicit INT first column keeps the legacy PK channel (positional guard untouched)"
+    );
+
+    // ---- close 重开：首列 UNIQUE 强制保持 ----
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    drop(db);
+    let db2 = Database::open(&db_path(&dir)).await.unwrap();
+    expect_error(&db2, "INSERT INTO tu VALUES ('a', 5)", "Duplicate key").await;
+    expect_error(&db2, "INSERT INTO tf VALUES ('x', 3)", "Duplicate key").await;
+    expect_count(&db2, "tu", 4).await;
+    expect_count(&db2, "tf", 1).await;
+
+    // ---- dump → restore：真二进制往返保持强制 ----
+    let stock = dir.path().join("stock");
+    {
+        let db3 = Database::open(&stock).await.unwrap();
+        to_response(
+            db3.execute_sql("CREATE TABLE fs (name TEXT UNIQUE, v INT)")
+                .await,
+        );
+        expect_affected(&db3, "INSERT INTO fs VALUES ('a', 1)", 1).await;
+        db3.wal_buffer.as_ref().unwrap().shutdown().await;
+        drop(db3);
+    }
+    let run_cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rtsql"))
+            .args(args)
+            .current_dir(dir.path())
+            .env("RTSQL_HOME", dir.path())
+            .env_remove("RTSQL_KEY")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn rtsql");
+        (
+            out.status.code().expect("rtsql exit code"),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let stock_str = stock.to_str().unwrap();
+    let dump = run_cli(&["dump", stock_str]);
+    assert_eq!(dump.0, 0, "dump failed: {}", dump.2);
+    assert!(
+        dump.1.contains("\"name\" TEXT UNIQUE"),
+        "dump must render the first-column UNIQUE flag: {:?}",
+        dump.1
+    );
+    let restored = dir.path().join("restored");
+    let dump_file = dir.path().join("dump.sql");
+    std::fs::write(&dump_file, &dump.1).unwrap();
+    let (code, _, stderr) = run_cli(&["new", restored.to_str().unwrap()]);
+    assert_eq!(code, 0, "new failed: {stderr}");
+    let (code, stdout, stderr) = run_cli(&[
+        "restore",
+        restored.to_str().unwrap(),
+        dump_file.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "restore failed: {stdout} {stderr}");
+    let restored_str = restored.to_str().unwrap();
+    let (code, _, stderr) = run_cli(&[
+        restored_str,
+        "INSERT INTO \"fs\" VALUES ('a', 2)",
+    ]);
+    assert_ne!(code, 0, "duplicate first-column UNIQUE must be rejected after restore: {stderr}");
+    let (code, _, stderr) = run_cli(&[
+        restored_str,
+        "INSERT INTO \"fs\" VALUES (NULL, 2)",
+    ]);
+    assert_eq!(code, 0, "NULL must stay exempt after restore: {stderr}");
+    let (code, stdout, stderr) = run_cli(&["check", restored_str]);
+    assert_eq!(code, 0, "check failed: {stdout} {stderr}");
+
+    db2.wal_buffer.as_ref().unwrap().shutdown().await;
+}
