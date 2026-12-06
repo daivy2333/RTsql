@@ -155,3 +155,37 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO（深度计法微调
 **未解决问题**
 
 - none（Iteration 005 收口未展开，不属本 Cycle；守卫 doc 调用位计数、AST 形态微调、第四物化点三项偏差均已记录待 Plan Review 终审）。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+- **F-1（五项重点核对全部成立，独立读码与 grep 核实）**：
+  ① **守卫落点完备性成立**——全项目 `Expr::to_string()` 构造 StoredCheck 恰四处（`ddl_dml.rs:1617/:1642/:2210/:2623`，grep 核实），四处均有同款前置守卫（`:1614/:1639/:2207/:2620`，注释 + 一行调用，各在物化之前）；无第五处 SQL 可达递归先行窗：建表逐列约束通道对 `ColumnOption::Check` 为零递归 skip 臂（`ddl_dml.rs:1255`，仅注释 + `{}`）；`walk_check_expr` 全项目仅 `check.rs:241`（咽喉点，守卫 `:240` 先行）与 `:486`（自身递归）两调用位；咽喉点顺序现场核实（`check.rs:228-241`）＝重解析 → `extract_projection_expr` → 守卫 → walker。其余 StoredCheck 构造位（`wal/record.rs:716/:774`、`catalog.rs:2388`、`table_manager.rs:2788/:3840` 及测试）均消费持久化 String 文本，无 Expr→text 渲染递归；`rewrite.rs:84` 的 `e.to_string()` 为 RENAME 面对存量文本重解析后的重渲染——存量文本深度受声明期阈值上界封死（超限文本在 SQL 可达面不可持久化），属已记录残余家族非新增窗；`ast.rs`/`query.rs` 的 Expr 渲染为视图/DEFAULT/SELECT item 等非 CHECK 通路（Excluded scope）。
+  ② **阈值确定性成立**——`check_expr_depth_limit_is_sixteen`（`check.rs:1088`）以 16/17 子句扁平 OR 链经真实咽喉点钉死边界；深度计法独立推演核实：cap-first 入口 `depth > limit` 即刻短路，N 子句左折叠链最深叶位于深度 N ⇒ 16 层通过（最深访问深度恰 16 不超限）、17 层拒绝；判定自身递归 ≤ limit+2 帧有界，纯 AST 逻辑无环境依赖——钉死且稳定。`match` 无通配臂 ⇒ 本 sqlparser 版本 Expr 变体穷尽覆盖由编译器保证（`cargo check` 0 error 旁证）。Implementation Guidance 两条准绳（30 子句深度 > 16、8 子句 ≤ 16）满足。
+  ③ **RED→GREEN 证据链成立**——RED 一次性观察（SIGABRT signal 6 + stack overflow 签名，过滤单用例）与 Iter004 Review 独立复现链（CLI 真实入口 100 过/150 SIGABRT + gdb 定位 `walk_check_expr`）签名一致；GREEN 同过滤 1 passed + 同文件全量 11 passed（8 既有 + 3 新增）+ 批 A 39（11+28）+ 批 B 162+2i + lib 619+1i（617+1i 基线 + 本 Cycle 2 新单元测试，数目对账成立）+ `cargo check` 0 error。HEAD=`b6745a7` 工作区干净、覆盖未失效，全部按来源沿用未重跑。
+  ④ **Forbidden/Preserve 修订核实全部成立**——diff 440 插入 0 删除（`git diff --stat` 核实）：`walk_check_expr` 本体（`:478-1058` 区无 hunk）、`compile_check` 签名与返回契约（仅 `:237-240` 注释 + 一行守卫插入）、既有 11 单元测试（新增位于 mod tests 末尾 `:1060+`）逐字节不变；`error.rs` 不在 diff——零新增变体与 SQLSTATE 映射，深度拒绝走既有 `UnsupportedExpression`（0A000 单元断言在案）；无配置项/运行时开关（const + 纯函数）；非 CHECK 通路（视图/WHERE/DEFAULT）零触碰；sqlparser 依赖零触碰；无判定层/身份机制（守卫为对已解析 Expr 的纯计划面谓词）；既有 CHECK 拒绝面（D3 四类点名 + `CheckConstraintBroken`）不变——深度拒绝是新点名面，即目标行为。
+  ⑤ **守卫误伤面成立**——浅链控制组（8 子句声明/求值/重开保持）+ 全部既有批零失败见证上限内路径零改动；Plan 预判（既有用例无 >16 层嵌套）成立，未触发翻正条款。
+- **F-2（Act 偏差 3 项复核，全部非实质，均在执行依据范围内处理）**：(1) 第四物化点（ADD COLUMN 列级 CHECK 臂 `:2207`）——**Plan 遗漏定性成立**（Investigation Facts 的 to_string 固定点清单未含该臂；该臂 `:2210` 物化、后经 `compile_check` 编译，守卫只落咽喉点时存在 Display 渲染先行窗），补齐形态 = 同一单守卫函数同款一行前置；Implementation Guidance 落点条款明示「物化点多于一个调用位」时以「SQL 可达面无无界递归先行于守卫」准绳为准并要求 Response 记录落点与覆盖论证，Act 取更强形态（四物化点 + 咽喉点）在授权范围内；覆盖论证经本 Review grep 独立核实（全项目恰四处）。非新设计、非新错误语义，非阻塞。(2) AtTimeZone 计法微调——实质正确（本 sqlparser 版本 `time_zone` 为 String 非 Expr 子节点，只下钻 `timestamp` 与 walker 重建臂唯一 Expr 子节点对应）；Guidance 明示允许 AST 形态微调，两条准绳不受影响。非阻塞；doc 措辞精度 nit 见 F-4。(3) 写路径负向构造落点——GREEN condition 明示两个允许形态，实际采用 lib 单元测试直呼 `compile_check` 咙喉（`compile()` helper `check.rs:894` 直达 `builder.compile_check` 核实，文本形态与声明臂 `to_string()` 输出同源），A14 写路径面由咽喉负向测试 + `compile_table_checks` → `compile_check` 委托 + 控制组重开臂（写路径守卫上限内通行）共同见证；16/17 边界另由单元测试钉死。非阻塞。
+- **F-3（Act Gate 3 自检与遗留 Minor 2 条复核）**：doc 调用位计数自纠（四→五处）核实成立——grep 恰 5 调用位（`ddl_dml.rs` 四物化点 + `check.rs:240` 咽喉点）。遗留 Minor：(a) DROP 生存判定降级路径（`parse_only_check_column_names`/`collect_check_names`，调用位 `ddl_dml.rs:2568`——`compile_check` Err 时触发）递归深度＝存量文本深度——不可达论证在真实数据上成立（修复后超限文本不可持久化；存量文本深度受声明期阈值封死）；**精度注记**：该上界严格说是声明期 walker 阈值（严于 Display 阈值），跨栈语境极端存量文本（大栈环境声明、小栈 worker 走降级路径）理论边际存在但未观测、范围外，且守卫对新增文本严格改进上界（≤16）——留档随 S31 缺陷登记时作为残余家族上下文记述。(b) 子查询四形态计一层不下钻——walker 对四子查询形态 `REJECT_SUBQUERY` 点名拒绝核实（`check.rs:523-524`），编译期拒绝面存在；**机制精度注记**：子查询体内深表达式的崩溃点在物化期 Display 渲染（项目代码调用 sqlparser Display 沿左脊柱递归）而非 D21 残余 (a) 的解析器自身递归——机制不同族但姿态等价（异形输入 + 小栈语境才可达、编译期本会被点名拒绝、记录不修），留档随 S31 登记时记述精确形态。两条均非阻塞。
+- **F-4（本轮 Review 新增非阻塞 Minor 2 条，Response/doc 文本精度，不涉代码）**：(1) Act Response「`check.rs`（+223）」实为 +221（`git diff --stat` 核实；总计 +368 与分量和 221+14+133 一致，唯该分量多计 2 行）。(2) `check.rs` 深度函数 doc「（walker 包 Box 持有）」挂靠不准——重建臂 `time_zone: time_zone.clone()` 直持 String（`check.rs:737-739`），`Box::new` 包装的是 `timestamp` 子表达式；实质结论（`time_zone` 非可下钻 Expr、只下钻 `timestamp`）不受影响。两条均不值得返工，留档。
+
+**Evidence**
+
+- 本 Review 独立检查：`git diff 514a0c0..b6745a7` 全量阅读（4 文件 +440/−0：check.rs +221、ddl_dml.rs +14、alter_constraint_evolution_test.rs +133、本 Cycle 文件 +72 全为 Act Response 区追加）；现场读码——`check.rs` 守卫函数/cap-first 下钻/咽喉点插入/walker 子查询与 AtTimeZone 重建臂/测试 helper（`:894`）/两新单元测试（`:1050+`）、`ddl_dml.rs` 四臂上下文（`:1255` skip 臂、`:1623-1645` 表级臂、`:2201-2212` ADD COLUMN 臂、`:2598-2640` ADD CONSTRAINT 臂）、`:2568` 降级调用位、`wal/record.rs`/`catalog.rs`/`table_manager.rs` StoredCheck 消费位、`rewrite.rs:84`；grep 全项目 `check_expr_depth`（恰 5 调用位）、`walk_check_expr`（恰 2 调用位）、`StoredCheck {`（构造位全数归属核实）、`expr.to_string()`（parser 域恰四处物化位）。
+- 验证按来源沿用（Act Response 2026-12-06 本会话真实运行，HEAD=`b6745a7` 工作区干净、覆盖未失效）：RED SIGABRT（一次性缺陷签名观察）→ GREEN 11 passed + 批 A 39 + 批 B 162+2i + lib 619+1i + `cargo check` 0 error；本 Review 未重跑任何已通过验证，未发现可疑结论或覆盖失效。
+- Issue 候选只报告不登记：无新增实质缺陷候选——F-3 两条精度注记随既有 S31 缺陷登记（experience-recorder 按用户指令处置，现场全程在案于 proposal S31 边界行 + 本文件 Investigation Facts + design D21 + Act Response RED 记录）一并记述。
+
+**Follow-up Decision**
+
+接受：S31/R19/A14 全部 Acceptance 达成——两声明通路超限点名拒绝（0A000、零副作用、进程存活）有 RED→GREEN 见证，写路径编译面经咽喉点统一适用，浅链控制组与全部既有回归批见证上限内行为不变，映射（R19→T18、First test 名与 RTM 一致）核实一致。偏差 3 项、Act 遗留 Minor 2 条、本轮新增 nit 2 条全为非阻塞留档，无 Acceptance Gap，无需当前 Cycle 修复（按纪律不为不阻塞 Acceptance 的 Minor finding 创建修复）。**Review Result: accepted——Iteration 006 完成。** 后继按 Map 执行序进入 Iteration 005 收口（T13/T14/T15；M19 全量回归覆盖 T18 修复面）；005 已展开且 ready，Starting point 自含，本 Review 不触碰其产物。S31 缺陷登记与范围外残余暴露（深括号解析递归、非 CHECK 通路、F-3 两条精度注记）由 experience-recorder 按用户指令处置。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`iterations/005-closing/000-initial.md`（已展开 ready——Map 执行序 006 → 005，Depends on 000–004 及 006 全部 accepted 于本轮达成；非本 Review 产物，不触碰）
