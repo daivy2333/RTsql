@@ -468,6 +468,139 @@ async fn alter_drop_check_persists_across_crash_before_checkpoint() {
 }
 
 // ===========================================================================
+// T18 — CHECK 表达式嵌套深度上限与计划期点名拒绝（R19/S31，D21/A14）
+// ===========================================================================
+
+/// S31（R19/D21/A14）：500 子句扁平 OR 链（S31 现场形态）嵌套深度 > 16 →
+/// `ALTER TABLE … ADD CONSTRAINT … CHECK` 计划期点名拒绝——SQLSTATE 0A000、
+/// 文案点名约束名与表名与上限 16 并指路 IN 改写；语句零副作用（拒绝后表
+/// 照常可写、约束未生效），进程存活不因栈溢出 abort。
+///
+/// 修复前本用例使测试进程在 CHECK 物化/编译递归中栈溢出 abort（SIGABRT，
+/// S31 缺陷签名）——RED 形态为进程崩溃非断言失败，一次性观察在案。
+#[tokio::test]
+async fn deep_check_expression_rejected_by_depth_limit_not_crash() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    exec_ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
+
+    let expr = std::iter::repeat("v <> 0")
+        .take(500)
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let sql = format!("ALTER TABLE t ADD CONSTRAINT deep CHECK ({expr})");
+    match db.execute_sql(&sql).await {
+        Err(e) => {
+            assert_eq!(
+                e.sqlstate.as_deref(),
+                Some("0A000"),
+                "deep CHECK must be rejected via UnsupportedExpression 0A000"
+            );
+            for needle in ["deep", "'t'", "depth limit of 16", "IN"] {
+                assert!(
+                    e.message.contains(needle),
+                    "rejection must contain {needle:?}, got: {}",
+                    e.message
+                );
+            }
+        }
+        other => panic!("expected depth-limit rejection, got {other:?}"),
+    }
+
+    // 零副作用：约束未生效——v = 0 违反 `v <> 0`，若约束已存在此写必被拒。
+    expect_affected(&db, "INSERT INTO t VALUES (1, 0)").await;
+
+    db.close().await.unwrap();
+}
+
+/// S31 建表期通路（R19/D21/A14）：表级 `CONSTRAINT … CHECK` 与列级
+/// `… CHECK` 两提取臂的 500 子句超限表达式同面计划期点名拒绝（0A000、
+/// 点名约束与表与上限）；语句零副作用——两表都未创建（INSERT 42P01）。
+#[tokio::test]
+async fn deep_check_expression_create_table_rejected_by_depth_limit_not_crash() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    // 表级 CHECK 提取臂。
+    let expr = std::iter::repeat("v <> 0")
+        .take(500)
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let sql = format!(
+        "CREATE TABLE deep_t (id INT PRIMARY KEY, v INT, CONSTRAINT deep_ck CHECK ({expr}))"
+    );
+    match db.execute_sql(&sql).await {
+        Err(e) => {
+            assert_eq!(e.sqlstate.as_deref(), Some("0A000"), "SQLSTATE of {sql:?}");
+            for needle in ["deep_ck", "'deep_t'", "depth limit of 16"] {
+                assert!(
+                    e.message.contains(needle),
+                    "rejection must contain {needle:?}, got: {}",
+                    e.message
+                );
+            }
+        }
+        other => panic!("expected depth-limit rejection, got {other:?}"),
+    }
+    // 零副作用：表未创建。
+    expect_error_sqlstate(&db, "INSERT INTO deep_t VALUES (1, 0)", "deep_t", "42P01").await;
+
+    // 列级 CHECK 提取臂（自动名 `deep_col_v_check`）。
+    let sql = format!("CREATE TABLE deep_col (id INT PRIMARY KEY, v INT CHECK ({expr}))");
+    match db.execute_sql(&sql).await {
+        Err(e) => {
+            assert_eq!(e.sqlstate.as_deref(), Some("0A000"), "SQLSTATE of {sql:?}");
+            for needle in ["deep_col_v_check", "'deep_col'", "depth limit of 16"] {
+                assert!(
+                    e.message.contains(needle),
+                    "rejection must contain {needle:?}, got: {}",
+                    e.message
+                );
+            }
+        }
+        other => panic!("expected depth-limit rejection, got {other:?}"),
+    }
+    expect_error_sqlstate(&db, "INSERT INTO deep_col VALUES (1, 0)", "deep_col", "42P01").await;
+
+    db.close().await.unwrap();
+}
+
+/// 浅链控制组（A14 上限内行为逐字节不变）：8 子句扁平 OR 链（深度 8 ≤ 16）
+/// 声明成功；写口求值生效（链外值 23514 点名拒绝、链内值通过）；`close()`
+/// 重开保持——约束持久化且写路径再编译在同一守卫上限内照常执行。
+#[tokio::test]
+async fn shallow_or_chain_check_declares_enforces_and_persists() {
+    let dir = tempdir().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        exec_ok(&db, "CREATE TABLE c (id INT PRIMARY KEY, v INT)").await;
+        // CHECK (v = 1 OR … OR v = 8)：8 层容器构造（原子比较计 1 层）。
+        let expr = (1..=8)
+            .map(|n| format!("v = {n}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        exec_ok(
+            &db,
+            &format!("ALTER TABLE c ADD CONSTRAINT shallow CHECK ({expr})"),
+        )
+        .await;
+        expect_error_sqlstate(&db, "INSERT INTO c VALUES (1, 9)", "shallow", "23514").await;
+        expect_affected(&db, "INSERT INTO c VALUES (2, 3)").await;
+        db.close().await.unwrap();
+    }
+    {
+        let db = Database::open(&path).await.unwrap();
+        // 重开保持：约束照常执行（写路径 compile_table_checks → compile_check
+        // 守卫上限内通行，求值语义不变）。
+        expect_error_sqlstate(&db, "INSERT INTO c VALUES (3, 100)", "shallow", "23514").await;
+        expect_affected(&db, "INSERT INTO c VALUES (4, 8)").await;
+        db.close().await.unwrap();
+    }
+}
+
+// ===========================================================================
 // CLI 真二进制端到端（T1/T2 各一条 + S7 真二进制往返；依赖 `cli` feature）
 // ===========================================================================
 

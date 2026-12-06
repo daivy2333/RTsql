@@ -83,3 +83,75 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO（深度计法微调
 - 守卫误伤面：深度 ≤ 16 的表达式行为不变由浅链控制组与既有回归批共同见证；若既有测试存在 > 16 层嵌套的 CHECK 用例（本 Plan grep 未见——`alter_constraint_evolution_test`/`constraint_enforcement_test` 现有用例均为浅表达式），出现即按 A14 语义翻正该用例并记录。
 - 本 Iteration 执行序在 005 之前（Depends on 000–004）：`non_int_primary_key_test` 的陈旧断言③此时点仍败（T14/005 翻正前）——该文件已从本 Iteration 批次排除（见 Verification 注），不影响 0-failed 判据。
 - Runbook/Issue 候选交接：本缺陷的登记由 experience-recorder 按用户指令处置（S31 现场全程在案：proposal 边界行 + 本文件 Investigation Facts + design D21）。
+
+## Act Response
+
+- Status: reported
+
+### T18：CHECK 表达式嵌套深度上限 16 与计划期点名拒绝（D21）交付
+
+**实际改动（3 修改，+368/−0，零删除行，全部纯新增）**
+
+- `src/parser/planner/check.rs`（+223）
+  - 新增 `CHECK_EXPR_DEPTH_LIMIT: usize = 16`（A14 定值，doc 载明不得上调与安全余量依据）。
+  - 新增 `pub(crate) fn check_expr_depth(expr, table_name, name) -> Result<(), PlanError>`（单守卫）：超限返回既有 `PlanError::UnsupportedExpression`（0A000 映射不变），文案 = `CHECK EXPRESSION DEPTH: constraint '<名>' on table '<表>': expression nesting exceeds the depth limit of 16; rewrite long equality disjunctions as IN`。
+  - 新增私有 `expr_depth_within(expr, limit, depth)`：cap-first 下钻（入口先判 `depth > limit` 即刻短路，判定自身栈深 ≤ 17 帧，无新的无界递归）；计法 = 每层容器构造计 1、叶子不计（原子比较深度 1，N 子句扁平 OR 链深度 N，满足 Implementation Guidance 两条准绳）；容器变体与语法域 walker（`walk_check_expr`）逐一镜像，叶子组与 walker 原样保留组同形；子查询四形态计一层不进 Query 内部（残余暴露同 D21 家族，见 Gate 3 记录）。
+  - `compile_check` 咽喉点：`extract_projection_expr` 取回 Expr 之后、`walk_check_expr` 之前插入 `check_expr_depth(&expr, table_name, name)?` 一行——`compile_check` 签名与返回契约不变，写路径 `compile_table_checks`（pipeline `compile_checks_from_meta` 装配单点）与全部再编译面经同一咽喉点覆盖。
+  - 新增两个单元测试（`#[cfg(test)]`）：`deep_check_text_rejected_at_compile_check_throat`（写路径咽喉负向构造）、`check_expr_depth_limit_is_sixteen`（16 层通过 / 17 层拒绝边界钉死）。
+  - **`walk_check_expr` 本体零 hunk（逐字节不变）**；既有 11 个单元测试零触碰。
+- `src/parser/planner/ddl_dml.rs`（+14，四个物化点前置守卫，各为注释 + 一行调用）
+  - 建表期列级 CHECK 提取臂（守卫位 :1614，`allocate_check_name` 之后、`Expr::to_string()` 物化之前）。
+  - 建表期表级 CHECK 提取臂（守卫位 :1639，`resolved` 名消歧之后、物化之前——错误点名用户约束名/自动名）。
+  - ADD COLUMN 列级 CHECK 臂（守卫位 :2207）——**计划 Targets 之外的第四物化点**，见「与计划的偏差 1」。
+  - ADD CONSTRAINT CHECK 臂（守卫位 :2620，S31 残余窗主封位点，重名门之后、`:2634` 物化之前）。
+  - 四处均对已解析 `sqlparser::ast::Expr` 判定，先于任何 `Expr::to_string()` Display 递归；拒绝发生在计划期零副作用（此前无任何执行器动作——计划期拒绝纪律既有形态）。
+- `tests/alter_constraint_evolution_test.rs`（+133，三个新用例，First test 名与 RTM 一致）
+  - First test `deep_check_expression_rejected_by_depth_limit_not_crash`：ADD CONSTRAINT 通路 500 子句扁平 OR 链 → 0A000 + 点名 `deep` / `'t'` / `depth limit of 16` / `IN`；零副作用见证 = 拒绝后 `INSERT … VALUES (1, 0)`（违反 `v <> 0`）照常通过。
+  - `deep_check_expression_create_table_rejected_by_depth_limit_not_crash`：建表期两提取臂（表级 `CONSTRAINT deep_ck` + 列级自动名 `deep_col_v_check`）同面拒绝；零副作用见证 = 两表 INSERT 42P01（表未创建）。
+  - `shallow_or_chain_check_declares_enforces_and_persists`：浅链控制组（8 子句 OR 链，深度 8 ≤ 16）声明成功、写口求值生效（链外值 23514 点名）、`close()` 重开保持（持久化 + 写路径守卫上限内再编译照常）。
+
+**RED（修复前真实观察，2026-12-06，一次性）**
+
+`cargo test --test alter_constraint_evolution_test deep_check_expression -- --test-threads=1`（过滤单用例）→ 测试二进制整体 abort：`thread 'deep_check_expression_rejected_by_depth_limit_not_crash' has overflowed its stack` + `fatal runtime error: stack overflow, aborting`，cargo 报 `signal: 6, SIGABRT: process abort signal`——S31 缺陷签名真实观察（RED 形态 = 进程崩溃非断言失败，与 Plan RED 形态说明一致；gdb 定位溢出点 `walk_check_expr` 在案于 Investigation Facts）。未为观察 RED 运行其余回归批（Plan Risks 首条）。
+
+**GREEN（修复后）**
+
+同过滤命令 ok（1 passed, exit 0）；补齐两声明通路用例与控制组后同文件全量 11 passed（exit 0）——First test 命令退出码 0 判据满足。
+
+**与计划的偏差（3 项，均非实质，执行依据范围内处理）**
+
+1. **第四物化点前置守卫（ADD COLUMN 列级 CHECK 臂）**：Plan Investigation Facts 的 `Expr::to_string()` 固定点清单（`:2609` ADD CONSTRAINT 臂、建表提取臂列级/表级）遗漏了 `ALTER TABLE … ADD COLUMN … CHECK` 臂——该臂同样以 `expr.to_string()` 物化 StoredCheck（Plan 时点 :2200）后才经 `compile_check`（:2330）编译，守卫只落 compile_check 时该臂存在「深表达式的 Display 渲染递归先行于守卫」残余窗（阈值 ≥ walker 4 倍，实测在案）。按 Implementation Guidance 准绳「SQL 可达面无无界递归先行于守卫」补齐同一单守卫函数的同款一行前置（+4 行），非新设计、非新错误语义。定性：Plan 遗漏（to_string 固定点枚举不全）——覆盖论证：ddl_dml.rs 中 `expr: expr.to_string()` 构造 StoredCheck 的调用位全项目恰四处，现已全部前置守卫（grep 核实）；其余 StoredCheck 构造位（wal/record.rs、catalog.rs、table_manager.rs）均消费持久化文本本身（String 直传），无 Expr→text 渲染递归；dump 渲染输出存量文本原样，无重物化。
+2. **深度计法的 AST 形态微调（AtTimeZone）**：本 sqlparser 版本 `Expr::AtTimeZone.time_zone` 为 `String`（walker 重建臂以 `Box::new` 包装），非 `Expr` 子节点——深度函数只下钻 `timestamp`，与 walker 重建臂的子表达式覆盖逐一对应。Implementation Guidance 明示「Act 可按 AST 形态微调计法」，两条准绳不受影响。
+3. **写路径负向构造落点**：GREEN condition 允许「低上限探针形态或按 Implementation Guidance 落点记录承载」——实际采用 lib 单元测试直呼 `compile_check` 咙喉点（30 子句扁平链文本，形态 = 声明臂 `Expr::to_string()` 输出同源），零配置项零开关（Forbidden 第 3 条不触）；`compile_table_checks` → `compile_check` 委托关系 + 控制组重开臂（写路径守卫上限内通行）共同见证写路径编译面统一适用（A14）。边界精确性另由 16/17 层单元测试钉死。
+
+**Gate 3 自检发现与处置**
+
+- 本 Cycle 自有缺陷一处（已修复）：守卫函数 doc 注释初稿把调用位计为「四处」（实为五处 = 四物化点 + 咽喉点）——修正为五处并重新验证（`cargo check --all-targets` 0 error + 同文件批 11 passed 复跑，验证为最终代码状态真实运行）。
+- 全量 diff 阅读（3 文件 +368/−0）：零删除行——`walk_check_expr` 本体、`compile_check` 签名、全部既有测试、本 Cycle 文件 Plan Context 区逐字节不变（git diff 核实）。
+- Preserve 逐项核实：walker 未迭代化（零触碰）；`compile_check` 仅内部前置一行；上限内路径零改动（守卫判定通过后既有编译/求值/持久化代码零 hunk）；既有错误变体与 SQLSTATE 映射零改动（error.rs 不在 diff）；sqlparser 依赖零触碰；视图/WHERE 等非 CHECK 通路零触碰。
+- Forbidden 逐项核实：无配置项/运行时开关；无新错误变体；无判定层/身份机制（守卫为对已解析 Expr 的纯计划面谓词，无 hash/revision/run-id/时间戳）；无目录格式/WAL 记录类型/协议字段新增。
+- 守卫误伤面核查：全 lib + 批 A + 批 B 零失败——既有测试无 > 16 层嵌套 CHECK 用例（Plan 预判成立，未触发翻正条款）。
+- 遗留 Minor 问题（2 条，范围外记录不修）：(a) `parse_only_check_column_names` / `collect_check_names`（DROP COLUMN 存活判定降级路径，MS63 D12）递归深度 = 存量 CHECK 文本深度；修复后该降级仅在 `compile_check` 失败（含超限 0A000）时触发，而存量文本深度被「声明期 Display 渲染递归阈值」上界封死（超限文本在 SQL 可达面不可持久化），该深度带内递归远低于任何栈语境崩溃阈值——残余窗在真实数据上不可达；若未来出现允许存入更深文本的通路，此降级路径需同款守卫。(b) 深度守卫把子查询四形态计一层、不下钻 Query 内部——子查询体内深表达式的崩溃面属 D21 已记录残余暴露族（深括号解析递归，范围外不修），且该形态在 compile_check 被 walker 点名拒绝。
+- 表面问题（命名、局部结构）留 Plan Review 终审，不在此终审。
+
+**验证命令与实际结果（全部串行 `--test-threads=1`，2026-12-06 本会话真实运行）**
+
+- First test 过滤单用例：RED（修复前，SIGABRT signal 6，见上）→ GREEN（修复后 1 passed, exit 0）。
+- First test + 控制组批：`cargo test --test alter_constraint_evolution_test -- --test-threads=1` → **11 passed, 0 failed**（8 既有 + 3 新增，exit 0）。
+- 批 A：`cargo test --test alter_constraint_evolution_test --test constraint_enforcement_test -- --test-threads=1` → **11 + 28 = 39 passed, 0 failed**。
+- 批 B：`cargo test --test cli_test -- --test-threads=1` → **162 passed, 0 failed, 2 ignored**（基线一致）。
+- lib：`cargo test --lib -- --test-threads=1` → **619 passed, 0 failed, 1 ignored**（基线 617+1i + 本 Cycle 新增 2 单元测试）。
+- `cargo check --all-targets` → 0 error；警告仅既有无关文件（`caller_operation_test` unused import ×2、`wal_pair_integrity_test` open_ok never used——本 Cycle 触面文件零警告）。注：项目 HEAD 非 rustfmt-clean（未触碰区域既有漂移，含 walker 调用行原格式），沿项目现行风格未运行 cargo fmt（Surgical Changes）。
+- M19 纪律：全部串行 `--test-threads=1`；每用例自带 TempDir；`non_int_primary_key_test` 按计划排除出本 Iteration 批次（Verification 注在案），随 Iteration 005 回归。
+
+**Persisted Evidence**
+
+- none（维持计划设定；全部验证单命令可复现，本 Response 承载观察结果）。
+
+**Experience Candidates**
+
+- 无新增（本 Cycle 修复的 S31 缺陷登记由 experience-recorder 按用户指令处置，现场全程在案于 proposal S31 边界行 + 本文件 Investigation Facts + design D21 + 本 Response RED 记录；范围外残余暴露两条已在上「Gate 3 自检」记录，属 D21 已记录残余家族或真实数据不可达带，不构成有证据的实质缺陷候选）。
+
+**未解决问题**
+
+- none（Iteration 005 收口未展开，不属本 Cycle；守卫 doc 调用位计数、AST 形态微调、第四物化点三项偏差均已记录待 Plan Review 终审）。

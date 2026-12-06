@@ -1609,6 +1609,9 @@ impl PlanBuilder {
                     let col_name = col.name.value.to_lowercase();
                     let base = format!("{table_name}_{col_name}_check");
                     let name = allocate_check_name(&base, &mut taken_names);
+                    // A14/D21：深度守卫前置——先于 `Expr::to_string()` 物化
+                    // （Display 渲染递归残余窗在此封死）。
+                    super::check::check_expr_depth(expr, &table_name, &name)?;
                     checks.push(StoredCheck {
                         name,
                         expr: expr.to_string(),
@@ -1631,6 +1634,9 @@ impl PlanBuilder {
                     }
                     None => allocate_check_name(&format!("{table_name}_check"), &mut taken_names),
                 };
+                // A14/D21：深度守卫前置——先于 `Expr::to_string()` 物化
+                //（同列级臂，Display 渲染递归残余窗在此封死）。
+                super::check::check_expr_depth(expr, &table_name, &resolved)?;
                 checks.push(StoredCheck {
                     name: resolved,
                     expr: expr.to_string(),
@@ -2195,6 +2201,10 @@ fn build_table_foreign_keys(
                         sqlparser::ast::ColumnOption::Check(expr) => {
                             let base = format!("{table_name}_{column_name}_check");
                             let name = allocate_check_name(&base, &mut taken_names);
+                            // A14/D21：深度守卫前置——先于 `Expr::to_string()`
+                            // 物化（Display 渲染递归残余窗在此封死；建表提取
+                            // 臂同款单守卫）。
+                            super::check::check_expr_depth(expr, &table_name, &name)?;
                             new_checks.push(StoredCheck {
                                 name,
                                 expr: expr.to_string(),
@@ -2604,6 +2614,10 @@ fn build_table_foreign_keys(
                         }
                         None => allocate_check_name(&format!("{table_name}_check"), &mut taken_names),
                     };
+                    // A14/D21：深度守卫前置——先于 `Expr::to_string()` 物化
+                    //（S31 残余窗主封位点：walker 阈值远低于 Display 渲染
+                    // 递归阈值，守卫必须在此对已解析 Expr 判定）。
+                    super::check::check_expr_depth(expr, &table_name, &resolved)?;
                     let check = StoredCheck {
                         name: resolved,
                         expr: expr.to_string(),
