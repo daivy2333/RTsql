@@ -456,6 +456,43 @@ async fn plan_stage_impl(
                     .map(|(meta, fk)| (meta.name.clone(), fk))
                     .collect();
                 plan_builder.set_table_consumed_by(consumed_by);
+                // MS65 Iter003（T12/R13）：ADD COLUMN 列级 FK 的父表 schema
+                // 语句级注入——CREATE TABLE 纯建表分支的 FK 父表注入先例同型
+                //（从 AST 收集 FK 父表名，`get_table` 成功即
+                // `register_table_schema` 注入；失败保留拒绝判定在计划臂矩阵
+                // 内点名，零副作用）。自引用排除——本表由下方 `register_table`
+                // 注册。
+                if let sqlparser::ast::Statement::AlterTable { operations, .. } = stmt {
+                    let mut fk_parent_names: Vec<String> = Vec::new();
+                    for op in operations {
+                        if let sqlparser::ast::AlterTableOperation::AddColumn {
+                            column_def, ..
+                        } = op
+                        {
+                            for option in &column_def.options {
+                                if let sqlparser::ast::ColumnOption::ForeignKey {
+                                    foreign_table,
+                                    ..
+                                } = &option.option
+                                {
+                                    fk_parent_names.push(
+                                        crate::parser::ast::object_name_to_table_name(
+                                            foreign_table,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for parent in fk_parent_names {
+                        if parent == table_name || plan_builder.tables.contains_key(&parent) {
+                            continue;
+                        }
+                        if let Ok(parent_meta) = database.table_manager.get_table(&parent).await {
+                            register_table_schema(&mut plan_builder, &parent, &parent_meta);
+                        }
+                    }
+                }
                 // MS65 Iter002（T8/R9）：RENAME TO 目标名的附加库引用标记——
                 // 限定段命中注册别名时标记（CREATE TABLE/DROP TABLE 的
                 // mark_attached_ddl_targets 先例同型），计划臂

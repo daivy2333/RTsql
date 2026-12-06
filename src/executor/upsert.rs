@@ -321,6 +321,49 @@ impl UpsertExecutor {
             }
             ConflictArbiter::Column(idx) => {
                 let idx = *idx;
+                // MS65 T16（D17）：单列唯一条目存在时优先经该条目仲裁
+                //（复用 MS66 既有实现）——隐式主键表首列 UNIQUE（本 Cycle
+                // 收窄后新登记面）产生 `[pk_index]` 单列条目，该列唯一性由
+                // 自有树承载而非（空的）legacy PK 树；无条目时维持原路由
+                //（pk 列 → PK 臂；非 pk 列 → Internal error 原样）。收窄前
+                // 任何表不可能有 `[pk_index]` 单列条目，条目优先分支只影响
+                // 本 Cycle 新登记面。
+                if let Some(entry) = self
+                    .table_meta
+                    .unique_indexes
+                    .iter()
+                    .find(|entry| entry.columns.as_slice() == [idx])
+                {
+                    // MS66 Iter002（D4/D7/R8）：单列唯一目标按声明类型派生 +
+                    // search_all 全候选 + 回表核验（PK Column 臂同款仲裁面）。
+                    let Some(key) =
+                        super::insert::gate_unique_values(&self.table_meta, &entry.columns, row)?
+                    else {
+                        return Ok(Vec::new());
+                    };
+                    let probe: Vec<Value> = entry.columns.iter().map(|&i| row[i].clone()).collect();
+                    let mut hits = Vec::new();
+                    for rid in entry.index.search_all(key.as_bytes()).await? {
+                        let Some(values) = super::insert::read_visible_row_values(
+                            &self.buffer_pool,
+                            rid,
+                            &self.schema,
+                            &self.table_meta.defaults,
+                        )
+                        .await?
+                        else {
+                            // 不可读候选按冲突处理（PK 臂同款语义）。
+                            hits.push(rid);
+                            continue;
+                        };
+                        let stored: Vec<Value> =
+                            entry.columns.iter().map(|&i| values[i].clone()).collect();
+                        if crate::executor::key_columns_match(&stored, &probe) {
+                            hits.push(rid);
+                        }
+                    }
+                    return Ok(hits);
+                }
                 if idx == self.pk_index {
                     if let Some(key) =
                         super::insert::derive_pk_key_legacy(&self.table_meta, &row[idx])
@@ -354,46 +397,10 @@ impl UpsertExecutor {
                     }
                     return Ok(Vec::new());
                 }
-                let entry = self
-                    .table_meta
-                    .unique_indexes
-                    .iter()
-                    .find(|entry| entry.columns.as_slice() == [idx])
-                    .ok_or_else(|| {
-                        StorageError::Internal(format!(
-                            "ON CONFLICT target column '{}' carries no UNIQUE index",
-                            self.table_meta.columns[idx].0
-                        ))
-                    })?;
-                // MS66 Iter002（D4/D7/R8）：单列唯一目标按声明类型派生 +
-                // search_all 全候选 + 回表核验（PK Column 臂同款仲裁面）。
-                let Some(key) =
-                    super::insert::gate_unique_values(&self.table_meta, &entry.columns, row)?
-                else {
-                    return Ok(Vec::new());
-                };
-                let probe: Vec<Value> = entry.columns.iter().map(|&i| row[i].clone()).collect();
-                let mut hits = Vec::new();
-                for rid in entry.index.search_all(key.as_bytes()).await? {
-                    let Some(values) = super::insert::read_visible_row_values(
-                        &self.buffer_pool,
-                        rid,
-                        &self.schema,
-                        &self.table_meta.defaults,
-                    )
-                    .await?
-                    else {
-                        // 不可读候选按冲突处理（PK 臂同款语义）。
-                        hits.push(rid);
-                        continue;
-                    };
-                    let stored: Vec<Value> =
-                        entry.columns.iter().map(|&i| values[i].clone()).collect();
-                    if crate::executor::key_columns_match(&stored, &probe) {
-                        hits.push(rid);
-                    }
-                }
-                Ok(hits)
+                Err(StorageError::Internal(format!(
+                    "ON CONFLICT target column '{}' carries no UNIQUE index",
+                    self.table_meta.columns[idx].0
+                )))
             }
         }
     }

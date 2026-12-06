@@ -54,6 +54,9 @@ impl Executor for AlterTableExecutor {
                 column_type,
                 not_null,
                 default_value,
+                unique,
+                primary_key,
+                foreign_keys,
                 checks,
                 compiled_checks,
             } => {
@@ -111,12 +114,151 @@ impl Executor for AlterTableExecutor {
                         )?;
                     }
                 }
+                // MS65 Iter003（T11/R12/S25）：存量行唯一性 / PK 校验——spawn
+                // 之前（此刻未写任何目录页/数据页，违反 = 零副作用点名错误）。
+                // 新列初值 = 声明 DEFAULT 或 NULL；所有存量行初值相同 ⇒ 校验
+                // 判据 = live 行数与初值空性：UNIQUE 非 NULL 初值 × ≥2 行必然
+                // 重复（A11 按校验判定，不特判 DEFAULT 语义）、PRIMARY KEY
+                // NULL 初值违反主键（既有 NullConstraintViolation 族）、非
+                // NULL × ≥2 行必然重复（既有 DuplicateKey 族）。键类型非法由
+                // 计划期 DEFAULT 校验前置排除；回填残余不可容纳值不入树
+                // （CREATE INDEX 回填同款）。空表零行自然通过。键位类型/NaN
+                // 门由写口统一入口持续承载，不在此重复。
+                if *unique || *primary_key {
+                    let old_meta = self.database.table_manager.get_table(&node.table_name).await?;
+                    let new_column_initial = default_value
+                        .clone()
+                        .unwrap_or(crate::executor::Value::Null);
+                    let mut live_rows = 0usize;
+                    let mut scan = DataScanExecutor::new(
+                        old_meta.clone(),
+                        self.database.buffer_pool.clone(),
+                        None,
+                        None,
+                        None,
+                        Some(self.database.transaction_manager.clone()),
+                    );
+                    while let Some(item) = scan.next().await? {
+                        let ExecResult::Row(_) = item else {
+                            continue;
+                        };
+                        live_rows += 1;
+                    }
+                    if *primary_key && new_column_initial.is_null() && live_rows >= 1 {
+                        return Err(crate::storage::StorageError::NullConstraintViolation {
+                            column: column_name.clone(),
+                        });
+                    }
+                    if !new_column_initial.is_null() && live_rows >= 2 {
+                        return Err(crate::storage::StorageError::DuplicateKey);
+                    }
+                }
+                // MS65 Iter003（T12/R13/S26）：FK 存量行引用存在性校验——父表
+                // TOCTOU 复检 + 父列序号解析（create_table 建表臂先例同型：
+                // 此刻未写任何目录页，父表漂移 = 计划期「父表存在」前提失效，
+                // 点名拒绝零副作用）。存量初值 = DEFAULT 或 NULL，全部行同值
+                // ⇒ 判据 = live 行数与初值：NULL 豁免（A3 既有 FK 门语义）；
+                // 非 NULL × ≥1 行 → 初值经父表被引用索引存在性核验（键派生
+                // 入口与写口门同源——键字节只含类型族标签与规范字节，子列
+                // 长度注记不入键）。
+                let mut resolved_foreign_keys: Vec<crate::storage::catalog::CatalogForeignKey> =
+                    Vec::with_capacity(foreign_keys.len());
+                if !foreign_keys.is_empty() {
+                    let old_meta = self
+                        .database
+                        .table_manager
+                        .get_table(&node.table_name)
+                        .await?;
+                    let new_column_initial = default_value
+                        .clone()
+                        .unwrap_or(crate::executor::Value::Null);
+                    let mut live_rows = 0usize;
+                    let mut scan = DataScanExecutor::new(
+                        old_meta.clone(),
+                        self.database.buffer_pool.clone(),
+                        None,
+                        None,
+                        None,
+                        Some(self.database.transaction_manager.clone()),
+                    );
+                    while let Some(item) = scan.next().await? {
+                        let ExecResult::Row(_) = item else {
+                            continue;
+                        };
+                        live_rows += 1;
+                    }
+                    for fk in foreign_keys {
+                        let parent_meta = self
+                            .database
+                            .table_manager
+                            .get_table(&fk.parent_table)
+                            .await
+                            .map_err(|_| {
+                                crate::storage::StorageError::TableNotFound(fk.parent_table.clone())
+                            })?;
+                        let mut parent_columns = Vec::with_capacity(fk.parent_columns.len());
+                        for parent_col in &fk.parent_columns {
+                            let idx = parent_meta
+                                .columns
+                                .iter()
+                                .position(|(col, _)| col == parent_col)
+                                .ok_or_else(|| {
+                                    crate::storage::StorageError::Internal(format!(
+                                        "alter add column: foreign key '{}' parent column '{}' not in table '{}'",
+                                        fk.name, parent_col, fk.parent_table
+                                    ))
+                                })?;
+                            parent_columns.push(idx as u32);
+                        }
+                        let parent_ordinals: Vec<usize> =
+                            parent_columns.iter().map(|&i| i as usize).collect();
+                        let index =
+                            super::foreign_key::fk_parent_index(&parent_meta, &parent_ordinals)?;
+                        if !new_column_initial.is_null() && live_rows >= 1 {
+                            let Some(key) = crate::executor::Value::derive_index_key(
+                                std::slice::from_ref(&storage_type),
+                                std::slice::from_ref(&new_column_initial),
+                            ) else {
+                                return Err(crate::storage::StorageError::InvalidKeyValue {
+                                    column: column_name.clone(),
+                                    reason: "NaN is not a valid key value".to_string(),
+                                });
+                            };
+                            let exists = super::foreign_key::parent_row_exists(
+                                &parent_meta,
+                                &index,
+                                &parent_ordinals,
+                                &self.database.buffer_pool,
+                                &key,
+                                std::slice::from_ref(&new_column_initial),
+                            )
+                            .await?;
+                            if !exists {
+                                return Err(crate::storage::StorageError::ForeignKeyViolation {
+                                    table: node.table_name.clone(),
+                                    constraint: fk.name.clone(),
+                                    detail: format!("{column_name} = {new_column_initial}"),
+                                });
+                            }
+                        }
+                        resolved_foreign_keys.push(crate::storage::catalog::CatalogForeignKey {
+                            name: fk.name.clone(),
+                            columns: vec![old_meta.columns.len() as u32],
+                            parent_table: fk.parent_table.clone(),
+                            parent_columns,
+                            on_delete: fk.on_delete,
+                            on_update: fk.on_update,
+                        });
+                    }
+                }
                 // 加列放进独立任务。语句 future 只等结果通道；丢弃它会关掉接收端，
                 // 任务继续做提交或回退，不随这次丢弃取消。
                 let table_manager = std::sync::Arc::clone(&self.database.table_manager);
                 let table_name = node.table_name.clone();
                 let column_name = column_name.clone();
                 let not_null = *not_null;
+                let unique = *unique;
+                let primary_key = *primary_key;
                 let default_value = default_value.clone();
                 let checks = checks.clone();
                 let path = self.database.path().to_path_buf();
@@ -128,7 +270,10 @@ impl Executor for AlterTableExecutor {
                             &column_name,
                             storage_type,
                             not_null,
+                            unique,
+                            primary_key,
                             default_value,
+                            &resolved_foreign_keys,
                             &checks,
                             &path,
                             tx,

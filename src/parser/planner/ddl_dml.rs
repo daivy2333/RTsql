@@ -33,6 +33,74 @@ const MAX_VIEW_SQL_BYTES: usize = 3000;
 /// MS63（design D1）：CHECK 约束自动命名——底名可用即采纳，已占用则追加
 /// `_2`、`_3` 起递增消歧。`taken` 按分配序累计全部已占用名（自动名 + 用户
 /// 名），同语句内后续分配据此判撞。
+/// MS65 Iter003（T12）：父表 schema 视图（登记通道或语句内声明的归一形态）。
+/// 列类型为存储形态（登记通道 `table_column_types` 同型；语句内经
+/// `to_schema_column` 既有转换——CHECK 编译趟同源）。原建表 FK 提取方法内
+/// 嵌套定义提升为模块级（ADD COLUMN FK 计划臂复用同一实现——行为零变化）。
+pub(crate) struct ParentSchema {
+    pub(crate) columns: Vec<(String, crate::storage::page_format::ColumnType)>,
+    pub(crate) pk_column: Option<String>,
+    pub(crate) unique_sets: Vec<Vec<String>>,
+}
+
+/// STRING 长度是存储容量注记（族内互通）；其余变体精确等值（DECIMAL
+/// 精度/标度精确比较）。
+pub(crate) fn fk_column_types_match(
+    child: &crate::storage::page_format::ColumnType,
+    parent: &crate::storage::page_format::ColumnType,
+) -> bool {
+    use crate::storage::page_format::ColumnType as StorageColumnType;
+    match (child, parent) {
+        (StorageColumnType::String(_), StorageColumnType::String(_)) => true,
+        (a, b) => a == b,
+    }
+}
+
+/// 取 referential action——SET DEFAULT 能力名拒绝（A2），未声明默认
+/// NoAction；characteristics 任一字段 Some 能力名拒绝（A4）。
+pub(crate) fn fk_resolve_action(
+    action: &Option<sqlparser::ast::ReferentialAction>,
+    clause: &str,
+) -> Result<StoredReferentialAction, PlanError> {
+    match action {
+        None => Ok(StoredReferentialAction::NoAction),
+        Some(sqlparser::ast::ReferentialAction::SetDefault) => Err(
+            PlanError::UnsupportedConstraint(match clause {
+                "DELETE" => "ON DELETE SET DEFAULT",
+                _ => "ON UPDATE SET DEFAULT",
+            }),
+        ),
+        Some(sqlparser::ast::ReferentialAction::Restrict) => {
+            Ok(StoredReferentialAction::Restrict)
+        }
+        Some(sqlparser::ast::ReferentialAction::Cascade) => {
+            Ok(StoredReferentialAction::Cascade)
+        }
+        Some(sqlparser::ast::ReferentialAction::SetNull) => {
+            Ok(StoredReferentialAction::SetNull)
+        }
+        Some(sqlparser::ast::ReferentialAction::NoAction) => {
+            Ok(StoredReferentialAction::NoAction)
+        }
+    }
+}
+
+pub(crate) fn fk_reject_characteristics(
+    characteristics: &Option<sqlparser::ast::ConstraintCharacteristics>,
+) -> Result<(), PlanError> {
+    if let Some(chars) = characteristics {
+        if chars.deferrable.is_some()
+            || chars.initially.is_some()
+            || chars.enforced.is_some()
+        {
+            return Err(PlanError::UnsupportedConstraint(
+                "constraint characteristics (DEFERRABLE / INITIALLY / ENFORCED)",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn allocate_check_name(base: &str, taken: &mut Vec<String>) -> String {
     if !taken.iter().any(|name| name == base) {
         taken.push(base.to_string());
@@ -1712,29 +1780,10 @@ fn build_table_foreign_keys(
     local_composite_uniques: &[Vec<String>],
     taken_names: &mut Vec<String>,
 ) -> Result<Vec<StoredForeignKey>, PlanError> {
-    /// 父表 schema 视图（登记通道或语句内声明的归一形态）。列类型为存储
-    /// 形态（登记通道 `table_column_types` 同型；语句内经 `to_schema_column`
-    /// 既有转换——CHECK 编译趟同源）。
-    struct ParentSchema {
-        columns: Vec<(String, crate::storage::page_format::ColumnType)>,
-        pk_column: Option<String>,
-        unique_sets: Vec<Vec<String>>,
-    }
-
-    /// STRING 长度是存储容量注记（族内互通）；其余变体精确等值（DECIMAL
-    /// 精度/标度精确比较）。
-    fn fk_column_types_match(
-        child: &crate::storage::page_format::ColumnType,
-        parent: &crate::storage::page_format::ColumnType,
-    ) -> bool {
-        use crate::storage::page_format::ColumnType as StorageColumnType;
-        match (child, parent) {
-            (StorageColumnType::String(_), StorageColumnType::String(_)) => true,
-            (a, b) => a == b,
-        }
-    }
-
     // 自引用 schema 视图惰性构建（语句内 PK/UNIQUE 声明，不查 catalog）。
+    // MS65 Iter003（T12）：矩阵 helpers（ParentSchema / fk_column_types_match /
+    // resolve_action / reject_characteristics）与登记通道 schema 视图提升为
+    // 模块级 / 方法（ADD COLUMN FK 计划臂复用同一实现——行为零变化）。
     let mut self_schema: Option<ParentSchema> = None;
     let mut self_schema_view = || ParentSchema {
         columns: column_defs
@@ -1751,88 +1800,6 @@ fn build_table_foreign_keys(
             .chain(local_composite_uniques.iter().cloned())
             .collect(),
     };
-
-    // 登记通道 schema 视图（pipeline 语句级注入的父表通道；缺失 = 父表
-    // 不存在，矩阵 (1) 点名拒绝）。
-    let registered_schema = |parent: &str| -> Option<ParentSchema> {
-        let names = self.tables.get(parent)?;
-        let types = self.table_column_types.get(parent)?;
-        let unique_sets: Vec<Vec<String>> = self
-            .table_unique_columns
-            .get(parent)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|positions| {
-                        positions
-                            .iter()
-                            .filter_map(|idx| names.get(*idx).cloned())
-                            .collect::<Vec<String>>()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let pk_column = self
-            .explicit_primary_keys
-            .contains(parent)
-            .then(|| self.primary_keys.get(parent))
-            .flatten()
-            .cloned();
-        Some(ParentSchema {
-            columns: names
-                .iter()
-                .zip(types.iter())
-                .map(|(name, ty)| (name.clone(), ty.clone()))
-                .collect(),
-            pk_column,
-            unique_sets,
-        })
-    };
-
-    /// 取 referential action——SET DEFAULT 能力名拒绝（A2），未声明默认
-    /// NoAction；characteristics 任一字段 Some 能力名拒绝（A4）。
-    fn resolve_action(
-        action: &Option<sqlparser::ast::ReferentialAction>,
-        clause: &str,
-    ) -> Result<StoredReferentialAction, PlanError> {
-        match action {
-            None => Ok(StoredReferentialAction::NoAction),
-            Some(sqlparser::ast::ReferentialAction::SetDefault) => Err(
-                PlanError::UnsupportedConstraint(match clause {
-                    "DELETE" => "ON DELETE SET DEFAULT",
-                    _ => "ON UPDATE SET DEFAULT",
-                }),
-            ),
-            Some(sqlparser::ast::ReferentialAction::Restrict) => {
-                Ok(StoredReferentialAction::Restrict)
-            }
-            Some(sqlparser::ast::ReferentialAction::Cascade) => {
-                Ok(StoredReferentialAction::Cascade)
-            }
-            Some(sqlparser::ast::ReferentialAction::SetNull) => {
-                Ok(StoredReferentialAction::SetNull)
-            }
-            Some(sqlparser::ast::ReferentialAction::NoAction) => {
-                Ok(StoredReferentialAction::NoAction)
-            }
-        }
-    }
-
-    fn reject_characteristics(
-        characteristics: &Option<sqlparser::ast::ConstraintCharacteristics>,
-    ) -> Result<(), PlanError> {
-        if let Some(chars) = characteristics {
-            if chars.deferrable.is_some()
-                || chars.initially.is_some()
-                || chars.enforced.is_some()
-            {
-                return Err(PlanError::UnsupportedConstraint(
-                    "constraint characteristics (DEFERRABLE / INITIALLY / ENFORCED)",
-                ));
-            }
-        }
-        Ok(())
-    }
 
     // 列级 + 表级声明收集为 (名字候选, 子列清单, 父表名, 父列清单, 两个
     // action, characteristics)。列级无名（自动名通道）。
@@ -1932,9 +1899,9 @@ fn build_table_foreign_keys(
                 (resolved, child_columns, foreign_table, referred_columns, on_delete, on_update, characteristics)
             }
         };
-        reject_characteristics(&characteristics)?;
-        let on_delete = resolve_action(&on_delete, "DELETE")?;
-        let on_update = resolve_action(&on_update, "UPDATE")?;
+        fk_reject_characteristics(&characteristics)?;
+        let on_delete = fk_resolve_action(&on_delete, "DELETE")?;
+        let on_update = fk_resolve_action(&on_update, "UPDATE")?;
 
         // 矩阵 (1)：附加库前缀父表点名拒绝（单库 Non-goal；对象名分段 ≥2
         // 即附加引用形态——带引号单段名 "o.p" 不误伤）。
@@ -1963,11 +1930,13 @@ fn build_table_foreign_keys(
         let parent: &ParentSchema = if is_self_reference {
             self_schema.get_or_insert_with(&mut self_schema_view)
         } else {
-            registered_temp = registered_schema(&parent_table).ok_or_else(|| {
-                PlanError::InvalidQuery(format!(
-                    "foreign key '{constraint_name}' references non-existent table '{parent_table}'"
-                ))
-            })?;
+            registered_temp = self
+                .fk_registered_parent_schema(&parent_table)
+                .ok_or_else(|| {
+                    PlanError::InvalidQuery(format!(
+                        "foreign key '{constraint_name}' references non-existent table '{parent_table}'"
+                    ))
+                })?;
             &registered_temp
         };
 
@@ -2044,6 +2013,46 @@ fn build_table_foreign_keys(
     }
     Ok(foreign_keys)
 }
+
+    /// MS65 Iter003（T12）：登记通道父表 schema 视图（pipeline 语句级注入的
+    /// 父表通道；缺失 = 父表不存在，矩阵 (1) 点名拒绝）。建表臂与 ADD COLUMN
+    /// FK 计划臂共用（原 `registered_schema` 闭包提升为方法——行为零变化）。
+    /// MS65 Iter003（T16/D17 交互）：unique_sets 取登记面——无显式主键父表的
+    /// 首列 UNIQUE 形态经 T16 修复后自然可引用。
+    fn fk_registered_parent_schema(&self, parent: &str) -> Option<ParentSchema> {
+        let names = self.tables.get(parent)?;
+        let types = self.table_column_types.get(parent)?;
+        let unique_sets: Vec<Vec<String>> = self
+            .table_unique_columns
+            .get(parent)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|positions| {
+                        positions
+                            .iter()
+                            .filter_map(|idx| names.get(*idx).cloned())
+                            .collect::<Vec<String>>()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pk_column = self
+            .explicit_primary_keys
+            .contains(parent)
+            .then(|| self.primary_keys.get(parent))
+            .flatten()
+            .cloned();
+        Some(ParentSchema {
+            columns: names
+                .iter()
+                .zip(types.iter())
+                .map(|(name, ty)| (name.clone(), ty.clone()))
+                .collect(),
+            pk_column,
+            unique_sets,
+        })
+    }
 
     /// MS20 T4：CTAS 计划构造。
     ///
@@ -2156,22 +2165,32 @@ fn build_table_foreign_keys(
                     .map(|checks| checks.iter().map(|c| c.name.clone()).collect())
                     .unwrap_or_default();
                 let mut new_checks: Vec<StoredCheck> = Vec::new();
-                // 约束声明矩阵：UNIQUE/CHECK/FK/方言项——UNIQUE/FK/方言项点名
-                // 拒绝（MS23 复用），PRIMARY KEY（is_primary Unique）单独点名；
+                // 约束声明矩阵：UNIQUE/CHECK/FK/方言项——MS65 Iter003（T11/R12）：
+                // 列级 UNIQUE 与 PRIMARY KEY 放开（标志提取；存量校验与登记迁移
+                // 在执行臂 / alter_add_column）；FK 与方言项仍点名拒绝（MS23 复用）；
                 // CHECK 改收集（MS63 Iter002，R8）
+                let mut new_unique = false;
+                let mut new_primary_key = false;
+                // MS65 Iter003（T12/R13）：列级 FOREIGN KEY 收集（矩阵应用在
+                // 新列存储类型就绪之后——类型族比较与建表臂同源）。
+                let mut new_fk_decls: Vec<(
+                    sqlparser::ast::ObjectName,
+                    Vec<sqlparser::ast::Ident>,
+                    Option<sqlparser::ast::ReferentialAction>,
+                    Option<sqlparser::ast::ReferentialAction>,
+                    Option<sqlparser::ast::ConstraintCharacteristics>,
+                )> = Vec::new();
                 for option in &column_def.options {
                     match &option.option {
                         sqlparser::ast::ColumnOption::Unique {
                             is_primary: true, ..
                         } => {
-                            return Err(PlanError::UnsupportedConstraint(
-                                "PRIMARY KEY in ADD COLUMN",
-                            ));
+                            new_primary_key = true;
                         }
                         sqlparser::ast::ColumnOption::Unique {
                             is_primary: false, ..
                         } => {
-                            return Err(PlanError::UnsupportedConstraint("UNIQUE in ADD COLUMN"));
+                            new_unique = true;
                         }
                         sqlparser::ast::ColumnOption::Check(expr) => {
                             let base = format!("{table_name}_{column_name}_check");
@@ -2181,9 +2200,19 @@ fn build_table_foreign_keys(
                                 expr: expr.to_string(),
                             });
                         }
-                        sqlparser::ast::ColumnOption::ForeignKey { .. } => {
-                            return Err(PlanError::UnsupportedConstraint(
-                                "FOREIGN KEY in ADD COLUMN",
+                        sqlparser::ast::ColumnOption::ForeignKey {
+                            foreign_table,
+                            referred_columns,
+                            on_delete,
+                            on_update,
+                            characteristics,
+                        } => {
+                            new_fk_decls.push((
+                                foreign_table.clone(),
+                                referred_columns.clone(),
+                                on_delete.clone(),
+                                on_update.clone(),
+                                characteristics.clone(),
                             ));
                         }
                         sqlparser::ast::ColumnOption::DialectSpecific(_) => {
@@ -2222,6 +2251,12 @@ fn build_table_foreign_keys(
                 let mut probe_constraints = Vec::new();
                 if not_null {
                     probe_constraints.push(ColumnConstraint::NotNull);
+                }
+                // MS65 Iter003（T11）：UNIQUE 旗标进列行字节面（PRIMARY KEY 不
+                // 经列行旗标——create_table 先例，pk 独立持久化于 catalog
+                // pk_column），容量预检按同面探测。
+                if new_unique {
+                    probe_constraints.push(ColumnConstraint::Unique);
                 }
                 if let Some(v) = &default_value {
                     probe_constraints.push(ColumnConstraint::DefaultValue(v.clone()));
@@ -2288,7 +2323,7 @@ fn build_table_foreign_keys(
                                 )
                             })
                             .collect();
-                    compile_columns.push((column_name.clone(), schema_col.data_type));
+                    compile_columns.push((column_name.clone(), schema_col.data_type.clone()));
                     column_list.push(column_name.clone());
                     self.tables.insert(table_name.clone(), column_list);
                     for check in &new_checks {
@@ -2300,11 +2335,121 @@ fn build_table_foreign_keys(
                         )?);
                     }
                 }
+                // MS65 Iter003（T12/R13/S26）：列级 FOREIGN KEY——D5 矩阵复用
+                //（fk_registered_parent_schema 登记通道视图 + 模块级 helpers，
+                // 建表臂同一实现）：附加库前缀 / 父表存在（自引用 = 本表——
+                // ALTER 目标已在 builder 登记）/ 被引用组合 = 父显式单列 PK
+                // 或登记 UNIQUE（缺省 = 父显式单列 PK）/ 列数与类型族一致 /
+                // actions 与 characteristics 能力面。命名：列级自动名
+                // `<table>_<col>_fkey`（约束名空间与 CHECK 共享——种子追加
+                // 既有 FK 名，table_foreign_keys 通道）。全部计划期点名拒绝
+                // 零副作用；通过后 StoredForeignKey（列名形态）随计划节点
+                // 下发，列序号解析在执行器 TOCTOU 复检点完成（建表臂同型）。
+                let mut new_foreign_keys: Vec<StoredForeignKey> = Vec::new();
+                if !new_fk_decls.is_empty() {
+                    let mut fk_taken_names: Vec<String> = self
+                        .table_foreign_keys
+                        .get(&table_name)
+                        .map(|fks| fks.iter().map(|fk| fk.name.clone()).collect())
+                        .unwrap_or_default();
+                    fk_taken_names.extend(taken_names.iter().cloned());
+                    let child_storage_type = schema_col.data_type.clone();
+                    for (foreign_table, referred_columns, on_delete, on_update, characteristics) in
+                        new_fk_decls
+                    {
+                        let base = format!("{table_name}_{column_name}_fkey");
+                        let name = allocate_check_name(&base, &mut fk_taken_names);
+                        fk_reject_characteristics(&characteristics)?;
+                        let on_delete = fk_resolve_action(&on_delete, "DELETE")?;
+                        let on_update = fk_resolve_action(&on_update, "UPDATE")?;
+                        let parent_parts = crate::parser::ast::object_name_parts(&foreign_table);
+                        if parent_parts.len() >= 2 {
+                            return Err(PlanError::UnsupportedConstraint(
+                                "FOREIGN KEY across attached databases",
+                            ));
+                        }
+                        let parent_table = parent_parts.join(".");
+                        let parent = self
+                            .fk_registered_parent_schema(&parent_table)
+                            .ok_or_else(|| {
+                                PlanError::InvalidQuery(format!(
+                                    "foreign key '{name}' references non-existent table '{parent_table}'"
+                                ))
+                            })?;
+                        let referred: Vec<String> = if referred_columns.is_empty() {
+                            match &parent.pk_column {
+                                Some(pk) => vec![pk.clone()],
+                                None => {
+                                    return Err(PlanError::InvalidConstraint(format!(
+                                        "foreign key '{name}' omits the referenced column list, but table '{parent_table}' has no PRIMARY KEY declaration"
+                                    )))
+                                }
+                            }
+                        } else {
+                            referred_columns
+                                .iter()
+                                .map(|ident| ident.value.to_lowercase())
+                                .collect()
+                        };
+                        let mut parent_types: Vec<crate::storage::page_format::ColumnType> =
+                            Vec::with_capacity(referred.len());
+                        for parent_col in &referred {
+                            let Some((_, parent_ty)) =
+                                parent.columns.iter().find(|(col, _)| col == parent_col)
+                            else {
+                                return Err(PlanError::InvalidConstraint(format!(
+                                    "foreign key '{name}' references unknown column '{parent_col}' of table '{parent_table}'"
+                                )));
+                            };
+                            parent_types.push(parent_ty.clone());
+                        }
+                        let child_types = vec![child_storage_type.clone()];
+                        if child_types.len() != parent_types.len() {
+                            return Err(PlanError::InvalidConstraint(format!(
+                                "foreign key '{name}' column count ({}) does not match referenced column count ({})",
+                                child_types.len(),
+                                parent_types.len()
+                            )));
+                        }
+                        for (child_ty, parent_ty) in child_types.iter().zip(parent_types.iter()) {
+                            if !fk_column_types_match(child_ty, parent_ty) {
+                                return Err(PlanError::InvalidConstraint(format!(
+                                    "foreign key '{name}' column '{column_name}' type does not match referenced column type ({} vs {})",
+                                    child_ty.sql_name(),
+                                    parent_ty.sql_name()
+                                )));
+                            }
+                        }
+                        let target_is_pk = parent
+                            .pk_column
+                            .as_deref()
+                            .is_some_and(|pk| referred.len() == 1 && &referred[0] == pk);
+                        let target_is_unique =
+                            parent.unique_sets.iter().any(|set| set == &referred);
+                        if !target_is_pk && !target_is_unique {
+                            return Err(PlanError::InvalidConstraint(format!(
+                                "foreign key '{name}' references column(s) ({}) of table '{parent_table}' which has no PRIMARY KEY or UNIQUE declaration",
+                                referred.join(", ")
+                            )));
+                        }
+                        new_foreign_keys.push(StoredForeignKey {
+                            name,
+                            columns: vec![column_name.clone()],
+                            parent_table,
+                            parent_columns: referred,
+                            on_delete,
+                            on_update,
+                        });
+                    }
+                }
                 AlterTableOp::AddColumn {
                     column_name,
                     column_type,
                     not_null,
                     default_value,
+                    unique: new_unique,
+                    primary_key: new_primary_key,
+                    foreign_keys: new_foreign_keys,
                     checks: new_checks,
                     compiled_checks,
                 }

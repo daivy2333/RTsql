@@ -880,6 +880,7 @@ async fn first_column_unique_without_explicit_pk_enforced() {
     expect_affected(&db, "INSERT INTO ti VALUES (1, 10)", 1).await;
     expect_error(&db, "INSERT INTO ti VALUES (1, 20)", "Duplicate key").await;
     expect_count(&db, "ti", 1).await;
+    let rows = db.table_manager.catalog().scan_tables().await.unwrap();
     let ti = rows.iter().find(|r| r.table_name == "ti").unwrap();
     assert!(
         ti.unique_constraints.is_empty() && ti.unique_roots.is_empty(),

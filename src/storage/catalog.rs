@@ -573,6 +573,181 @@ impl Catalog {
         Ok(())
     }
 
+    /// MS65 Iter003（T11）：ADD COLUMN 带约束的提交点——列数与新增目录面
+    ///（扩展唯一约束条目 / positional 唯一根 / pk 身份）在**同一次行改写**
+    /// 里原子承载。单行版本化消除中间行副本：独立先写唯一节或 pk 身份会在
+    /// 「新面 + 旧列数」行副本经常规刷盘路径（eviction/checkpoint）提前落盘
+    /// 时，重开命中新砖化面（扩展节越界 Internal、unique_roots 计数失配
+    /// Internal、pk_index 越界）——折叠进提交闭包后面与列数同生同灭。
+    ///
+    /// 刷盘序沿 `update_table_checks_ddl` 的 T3-R1 判据：本通道可能变长
+    /// （节追加）落链尾新副本，新副本落新分配页时前尾页链接字节属提交点；
+    /// 其余脏页（列行、树页）经 `flush_commit_point` 先于提交页发布。无
+    /// 任何附加面的调用不得走本通道（走 `update_table_column_count_ddl`，
+    /// 既有路径字节面不变）。表不存在时 no-op（先例族同款）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_column_commit_ddl(
+        &self,
+        name: &str,
+        new_count: u32,
+        append_unique_constraint: Option<CatalogUniqueConstraint>,
+        append_unique_root: Option<u32>,
+        set_pk_identity: Option<(String, u32, u32, bool)>,
+        append_foreign_keys: Vec<CatalogForeignKey>,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        let prev_tail = chain_head(&self.buffer_pool, PageId(TABLES_PAGE_ID)).await?;
+        let page = update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.column_count = new_count;
+                if let Some(entry) = &append_unique_constraint {
+                    row.unique_constraints.push(entry.clone());
+                }
+                if let Some(root) = append_unique_root {
+                    row.unique_roots.push(root);
+                }
+                if let Some((pk_column, pk_index, root, explicit)) = &set_pk_identity {
+                    row.pk_column = pk_column.clone();
+                    row.pk_index = *pk_index;
+                    row.index_root_page_id = *root;
+                    row.explicit_primary_key = *explicit;
+                }
+                row.foreign_keys.extend(append_foreign_keys.iter().cloned());
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await?;
+        if let Some(page) = page {
+            let mut commit_pages = vec![page];
+            if page != prev_tail {
+                commit_pages.push(prev_tail);
+            }
+            self.flush_commit_point(&commit_pages).await?;
+        }
+        Ok(())
+    }
+
+    /// MS65 Iter003（T12）：**非刷盘**恢复 FK 尾段为语句前清单——带 FK 的
+    /// ADD COLUMN 提交点失败补偿 / 放弃回退用（补偿纪律同族）。表不存在时
+    /// no-op（先例族同款）。
+    pub async fn restore_table_foreign_keys_no_flush(
+        &self,
+        name: &str,
+        foreign_keys: Vec<CatalogForeignKey>,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.foreign_keys = foreign_keys.clone();
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// MS65 Iter003（T11）：**非刷盘**恢复扩展唯一约束节为语句前清单——
+    /// 带约束 ADD COLUMN 提交点失败补偿 / 放弃回退用（补偿纪律：只改缓冲
+    /// 池页、幂等、不成为新失败源）。表不存在时 no-op（先例族同款）。
+    pub async fn restore_table_unique_constraints_no_flush(
+        &self,
+        name: &str,
+        constraints: Vec<CatalogUniqueConstraint>,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.unique_constraints = constraints.clone();
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// MS65 Iter003（T11）：**非刷盘**恢复 positional 唯一根节为语句前清单
+    /// ——语义与消费面同 `restore_table_unique_constraints_no_flush`。
+    pub async fn restore_table_unique_roots_no_flush(
+        &self,
+        name: &str,
+        roots: Vec<u32>,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.unique_roots = roots.clone();
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// MS65 Iter003（T11）：**非刷盘**恢复表行 pk 身份四字段为语句前值
+    /// ——PK 身份迁移提交点失败补偿 / 放弃回退用。表不存在时 no-op。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restore_table_pk_identity_no_flush(
+        &self,
+        name: &str,
+        pk_column: &str,
+        pk_index: u32,
+        index_root_page_id: u32,
+        explicit_primary_key: bool,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.pk_column = pk_column.to_string();
+                row.pk_index = pk_index;
+                row.index_root_page_id = index_root_page_id;
+                row.explicit_primary_key = explicit_primary_key;
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// 在同一次表行序列化里下调列数，并把大于被删位置的二级列号减一。
     ///
     /// 第一列和额外列使用同一规则。列数已经是目标值时调用方不得再进入这里，
@@ -688,6 +863,10 @@ impl Catalog {
         column_index: u32,
         count_before: u32,
         restore_checks: Option<Vec<StoredCheck>>,
+        restore_unique_constraints: Option<Vec<CatalogUniqueConstraint>>,
+        restore_unique_roots: Option<Vec<u32>>,
+        restore_pk_identity: Option<(String, u32, u32, bool)>,
+        restore_foreign_keys: Option<Vec<CatalogForeignKey>>,
     ) -> Result<()> {
         let _guard = self.lock.lock().await;
         // MS63 Iter002（D9/T7 序）：约束节**先**恢复——提交点已把新约束随列数
@@ -695,6 +874,12 @@ impl Catalog {
         // 引用不存在列的陈旧约束使该表写入计划期 42703 点名失败——砖化面），
         // 再降列数、移除列行，并把恢复写随回退一并刷盘。`None` 时跳过（无
         // CHECK 路径回退面与现状逐字节一致）。
+        //
+        // MS65 Iter003（T11/T12）：unique 双轨节、pk 身份与 FK 尾段恢复同序
+        // 前置——提交点已把新面随列数一并发布 ⇒ 回退同样先恢复（越界节/
+        // 失配计数/越界 pk_index/越界 FK 子列的重开砖化面同理），再降列数、
+        // 移除列行。`None` 时跳过（无约束路径回退面与现状逐字节一致）。
+        let mut sections_pages: Vec<PageId> = Vec::new();
         let checks_pages: Vec<PageId> = match restore_checks {
             Some(checks) => update_field_in_chain(
                 &self.buffer_pool,
@@ -715,6 +900,82 @@ impl Catalog {
             .collect(),
             None => Vec::new(),
         };
+        sections_pages.extend(checks_pages);
+        if let Some(constraints) = restore_unique_constraints {
+            let page = update_field_in_chain(
+                &self.buffer_pool,
+                &self.storage,
+                PageId(TABLES_PAGE_ID),
+                name,
+                |data| {
+                    let mut row = deserialize_catalog_row(data)?;
+                    if row.table_name != name {
+                        return Ok(None);
+                    }
+                    row.unique_constraints = constraints.clone();
+                    Ok(Some(serialize_catalog_row(&row)))
+                },
+            )
+            .await?;
+            sections_pages.extend(page);
+        }
+        if let Some(roots) = restore_unique_roots {
+            let page = update_field_in_chain(
+                &self.buffer_pool,
+                &self.storage,
+                PageId(TABLES_PAGE_ID),
+                name,
+                |data| {
+                    let mut row = deserialize_catalog_row(data)?;
+                    if row.table_name != name {
+                        return Ok(None);
+                    }
+                    row.unique_roots = roots.clone();
+                    Ok(Some(serialize_catalog_row(&row)))
+                },
+            )
+            .await?;
+            sections_pages.extend(page);
+        }
+        if let Some((pk_column, pk_index, root, explicit)) = restore_pk_identity {
+            let page = update_field_in_chain(
+                &self.buffer_pool,
+                &self.storage,
+                PageId(TABLES_PAGE_ID),
+                name,
+                |data| {
+                    let mut row = deserialize_catalog_row(data)?;
+                    if row.table_name != name {
+                        return Ok(None);
+                    }
+                    row.pk_column = pk_column.clone();
+                    row.pk_index = pk_index;
+                    row.index_root_page_id = root;
+                    row.explicit_primary_key = explicit;
+                    Ok(Some(serialize_catalog_row(&row)))
+                },
+            )
+            .await?;
+            sections_pages.extend(page);
+        }
+        if let Some(foreign_keys) = restore_foreign_keys {
+            let page = update_field_in_chain(
+                &self.buffer_pool,
+                &self.storage,
+                PageId(TABLES_PAGE_ID),
+                name,
+                |data| {
+                    let mut row = deserialize_catalog_row(data)?;
+                    if row.table_name != name {
+                        return Ok(None);
+                    }
+                    row.foreign_keys = foreign_keys.clone();
+                    Ok(Some(serialize_catalog_row(&row)))
+                },
+            )
+            .await?;
+            sections_pages.extend(page);
+        }
         let count_page = update_field_in_chain(
             &self.buffer_pool,
             &self.storage,
@@ -741,7 +1002,7 @@ impl Catalog {
         )
         .await?;
         let count_pages: Vec<PageId> = count_page.into_iter().collect();
-        self.buffer_pool.flush_pages(&checks_pages).await?;
+        self.buffer_pool.flush_pages(&sections_pages).await?;
         self.buffer_pool.flush_pages(&count_pages).await?;
         self.buffer_pool.flush_pages(&column_pages).await?;
         Ok(())

@@ -114,7 +114,7 @@ impl ForeignKeyGate {
 /// 父表被引用索引解析：显式单列 PK → PK 树；其余按登记 UNIQUE 条目键列
 /// 清单匹配（建表/open 两侧已按列清单守卫，失配属内部一致性破坏 →
 /// Internal 点名）。
-fn fk_parent_index(
+pub(crate) fn fk_parent_index(
     parent: &TableMeta,
     parent_columns: &[usize],
 ) -> Result<Arc<IndexManager>> {
@@ -142,7 +142,7 @@ fn fk_parent_index(
 /// 命中即存在；不可读/墓碑候选保持键命中即存在语义（唯一性预检同款宽容
 /// 方向：悬空条目是取消/回收窗口态，不据它拒绝写入）；全部不匹配 → 不
 /// 存在。
-async fn parent_row_exists(
+pub(crate) async fn parent_row_exists(
     parent: &TableMeta,
     index: &Arc<IndexManager>,
     parent_columns: &[usize],

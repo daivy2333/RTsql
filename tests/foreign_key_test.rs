@@ -926,13 +926,10 @@ async fn create_table_foreign_key_declaration_matrix() {
     )
     .await;
 
-    // `ADD COLUMN` 带 FK 维持拒绝（Iteration 003）。
-    expect_error(
-        &db,
-        "ALTER TABLE c ADD COLUMN ref INT REFERENCES p (id)",
-        "FOREIGN KEY",
-    )
-    .await;
+    // `ADD COLUMN` 带 FK 已随 Iteration 003（T12/R13）放开——空表 NULL 初值
+    // 豁免直接成功（存量校验拒绝面与写口 23503 生效面见
+    // add_column_constraint_test::add_column_fk_existing_rows_checked_and_enforced）。
+    expect_affected(&db, "ALTER TABLE c ADD COLUMN ref INT REFERENCES p (id)").await;
 }
 
 #[cfg(feature = "cli")]

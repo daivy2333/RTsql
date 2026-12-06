@@ -637,6 +637,22 @@ pub struct ForeignKeyMeta {
     pub on_update: crate::storage::catalog::StoredReferentialAction,
 }
 
+/// MS65 Iter003（T11/T12）：带约束 ADD COLUMN 的语句前目录面快照——unique
+/// 双轨节、FK 尾段与 pk 身份的 catalog 行原文。提交点失败补偿与放弃回退按
+/// 原文整体回写（`restore_pk`/`restore_fk` 标记本语句写入了对应面；未写入
+/// 时不做同值重写，补偿序列保持最小触碰）。
+struct AddColumnSectionSnapshot {
+    unique_constraints: Vec<CatalogUniqueConstraint>,
+    unique_roots: Vec<u32>,
+    foreign_keys: Vec<CatalogForeignKey>,
+    pk_column: String,
+    pk_index: u32,
+    index_root_page_id: u32,
+    explicit_primary_key: bool,
+    restore_pk: bool,
+    restore_fk: bool,
+}
+
 /// Table metadata: schema, primary key, per-table index, data page chain.
 pub struct TableMeta {
     pub name: String,
@@ -1850,7 +1866,10 @@ impl TableManager {
         column_name: &str,
         column_type: ColumnType,
         not_null: bool,
+        unique: bool,
+        primary_key: bool,
         default_value: Option<Value>,
+        new_foreign_keys: &[CatalogForeignKey],
         new_checks: &[StoredCheck],
         db_path: &Path,
         outcome: oneshot::Sender<Result<()>>,
@@ -1885,21 +1904,160 @@ impl TableManager {
             let checks_changed = !new_checks.is_empty();
             let mut target_checks = old.checks.clone();
             target_checks.extend(new_checks.iter().cloned());
+            // MS65 Iter003（T11）：UNIQUE 旗标随列行持久（PRIMARY KEY 不经列行
+            // 旗标——create_table 先例，pk 独立持久化于 catalog pk_column）。
             let col_row = CatalogColumnRow {
                 table_name: old.name.clone(),
                 column_index: count_before,
                 column_name: column_name.to_string(),
                 column_type: column_type.clone(),
                 not_null,
-                unique: false,
+                unique,
                 default_value: default_value.clone(),
             };
+            // MS65 Iter003（T11）：语句前目录面快照——带约束语句的提交点失败
+            // 补偿与放弃回退按原文整体恢复 unique 双轨节与 pk 身份（catalog
+            // 行读与表锁无交互；无约束语句为 `None`，补偿面与现状逐字节一致）。
+            let section_snapshot = if unique || primary_key || !new_foreign_keys.is_empty() {
+                let row = self
+                    .catalog
+                    .scan_tables()
+                    .await?
+                    .into_iter()
+                    .find(|r| r.table_name == table)
+                    .ok_or_else(|| StorageError::TableNotFound(table.to_string()))?;
+                Some(AddColumnSectionSnapshot {
+                    unique_constraints: row.unique_constraints,
+                    unique_roots: row.unique_roots,
+                    foreign_keys: row.foreign_keys,
+                    pk_column: row.pk_column,
+                    pk_index: row.pk_index,
+                    index_root_page_id: row.index_root_page_id,
+                    explicit_primary_key: row.explicit_primary_key,
+                    restore_pk: primary_key,
+                    restore_fk: !new_foreign_keys.is_empty(),
+                })
+            } else {
+                None
+            };
+            // MS65 Iter003（T11）：树分配 + 全量回填（CREATE INDEX 契约：先建
+            // 后登记；此刻未触任何目录面，失败零副作用可重试）。回填在写锁内
+            // 执行——登记与回填之间无并发写窗口（较 CREATE INDEX 无锁回填的
+            // 登记间隙更紧）；positional（INT 新列）与扩展（非 INT 新列）双轨
+            // 段落按 open 一致性谓词落段（ Investigations Facts 接口语义）。
+            let mut built_trees: Vec<Arc<IndexManager>> = Vec::new();
+            let mut unique_registration: Option<(Arc<IndexManager>, CatalogRootSlot)> = None;
+            let mut unique_entry: Option<CatalogUniqueConstraint> = None;
+            let mut unique_root_entry: Option<u32> = None;
+            if unique {
+                let bp = self.buffer_pool.clone();
+                let tree = match tokio::task::spawn_blocking(move || IndexManager::new(bp)).await {
+                    Ok(Ok(manager)) => Arc::new(manager),
+                    Ok(Err(e)) => {
+                        return self.abort_add_column_trees(&built_trees, outcome, e).await;
+                    }
+                    Err(e) => {
+                        return self
+                            .abort_add_column_trees(
+                                &built_trees,
+                                outcome,
+                                StorageError::Internal(format!("unique tree spawn failed: {e}")),
+                            )
+                            .await;
+                    }
+                };
+                built_trees.push(tree.clone());
+                if let Err(e) = Self::backfill_added_column_tree(
+                    &self.buffer_pool,
+                    &old,
+                    &tree,
+                    count_before as usize,
+                    column_type.clone(),
+                    default_value.as_ref(),
+                )
+                .await
+                {
+                    return self.abort_add_column_trees(&built_trees, outcome, e).await;
+                }
+                let root = tree.root_page_id().0 as u32;
+                if matches!(column_type, ColumnType::Int) {
+                    // INT 新列（idx = count_before ≠ pk_index）：positional 段
+                    // 追加根，open 一致性计数同步 +1。
+                    let ordinal = old
+                        .unique_indexes
+                        .iter()
+                        .filter(|entry| matches!(entry.slot, CatalogRootSlot::Unique { .. }))
+                        .count();
+                    unique_root_entry = Some(root);
+                    unique_registration = Some((
+                        tree.clone(),
+                        CatalogRootSlot::Unique {
+                            table: table.to_string(),
+                            ordinal,
+                        },
+                    ));
+                } else {
+                    // 非 INT 新列：扩展节追加条目（单列键清单升序）。
+                    let ordinal = old
+                        .unique_indexes
+                        .iter()
+                        .filter(|entry| {
+                            matches!(entry.slot, CatalogRootSlot::UniqueConstraint { .. })
+                        })
+                        .count();
+                    unique_entry = Some(CatalogUniqueConstraint {
+                        root,
+                        generation: 0,
+                        columns: vec![count_before],
+                    });
+                    unique_registration = Some((
+                        tree.clone(),
+                        CatalogRootSlot::UniqueConstraint {
+                            table: table.to_string(),
+                            ordinal,
+                        },
+                    ));
+                }
+            }
+            let mut new_pk_tree: Option<Arc<IndexManager>> = None;
+            if primary_key {
+                let bp = self.buffer_pool.clone();
+                let tree = match tokio::task::spawn_blocking(move || IndexManager::new(bp)).await {
+                    Ok(Ok(manager)) => Arc::new(manager),
+                    Ok(Err(e)) => {
+                        return self.abort_add_column_trees(&built_trees, outcome, e).await;
+                    }
+                    Err(e) => {
+                        return self
+                            .abort_add_column_trees(
+                                &built_trees,
+                                outcome,
+                                StorageError::Internal(format!("pk tree spawn failed: {e}")),
+                            )
+                            .await;
+                    }
+                };
+                built_trees.push(tree.clone());
+                if let Err(e) = Self::backfill_added_column_tree(
+                    &self.buffer_pool,
+                    &old,
+                    &tree,
+                    count_before as usize,
+                    column_type.clone(),
+                    default_value.as_ref(),
+                )
+                .await
+                {
+                    return self.abort_add_column_trees(&built_trees, outcome, e).await;
+                }
+                new_pk_tree = Some(tree);
+            }
             // change 2026-10-25-ms37-defect-ledger-closure
             // Iteration 006 / Cycle 000（T7 / ISS28）：列行写入失败 ⇒ 同样补偿
             // （行可能已部分写入；补偿是幂等的——找不到该行即无操作）。此刻
             // 约束节尚未被本语句触及，无需恢复（MS63 Iter002）。
             if let Err(e) = self.catalog.insert_column_row(&col_row).await {
-                self.compensate_column_add(table, col_row.column_index, count_before, None)
+                self.compensate_column_add(table, col_row.column_index, count_before, None, None)
                     .await;
                 if !outcome.is_closed() {
                     let _ = outcome.send(Err(e));
@@ -1922,6 +2080,7 @@ impl TableManager {
                         col_row.column_index,
                         count_before,
                         Some(&old.checks),
+                        None,
                     )
                     .await;
                     if !outcome.is_closed() {
@@ -1940,16 +2099,43 @@ impl TableManager {
             // Iteration 006 / Cycle 000（T7 / ISS28）：提交前失败 ⇒ **补偿**已发出的
             // 目录面变更（列定义 + 列数同时回退）——否则失败语句留下的抬高端列数
             // 与新增列行会在**下一次成功刷盘**时落盘 ⇒ 重开库可见该列（ISS28）。
-            if let Err(e) = self
-                .catalog
-                .update_table_column_count_ddl(table, count_before + 1)
-                .await
-            {
+            //
+            // MS65 Iter003（T11）：带 UNIQUE/PK 语句的提交点走
+            // `add_column_commit_ddl`——新目录面（unique 双轨节 / pk 身份）与
+            // 列数在同一次行改写里原子承载（无「新面 + 旧列数」中间行副本：
+            // 经 eviction/checkpoint 提前落盘时重开命中越界节 / 失配计数 /
+            // 越界 pk_index 砖化面），其余脏页由提交点一并发布（单发布点纪律
+            // 不变）。无约束语句走既有通道，路径与现状逐字节一致。
+            let commit_result = if unique || primary_key || !new_foreign_keys.is_empty() {
+                self.catalog
+                    .add_column_commit_ddl(
+                        table,
+                        count_before + 1,
+                        unique_entry,
+                        unique_root_entry,
+                        new_pk_tree.as_ref().map(|tree| {
+                            (
+                                column_name.to_string(),
+                                count_before,
+                                tree.root_page_id().0 as u32,
+                                true,
+                            )
+                        }),
+                        new_foreign_keys.to_vec(),
+                    )
+                    .await
+            } else {
+                self.catalog
+                    .update_table_column_count_ddl(table, count_before + 1)
+                    .await
+            };
+            if let Err(e) = commit_result {
                 self.compensate_column_add(
                     table,
                     col_row.column_index,
                     count_before,
                     checks_changed.then_some(&old.checks),
+                    section_snapshot.as_ref(),
                 )
                 .await;
                 if !outcome.is_closed() {
@@ -1968,6 +2154,7 @@ impl TableManager {
                 // 接收端已关闭：不换入活布局，不交回成功。回退刷盘失败时也不再补偿。
                 // MS63 Iter002：提交点已把新约束随列数一并发布到盘 ⇒ 回退同样
                 // 先恢复约束节旧清单（None 时回退面与现状逐字节一致）。
+                // MS65 Iter003（T11）：unique 双轨节与 pk 身份恢复同序前置。
                 let _ = self
                     .catalog
                     .rollback_abandoned_add_column(
@@ -1975,9 +2162,52 @@ impl TableManager {
                         col_row.column_index,
                         count_before,
                         checks_changed.then(|| old.checks.clone()),
+                        section_snapshot
+                            .as_ref()
+                            .map(|s| s.unique_constraints.clone()),
+                        section_snapshot.as_ref().map(|s| s.unique_roots.clone()),
+                        section_snapshot.as_ref().filter(|s| s.restore_pk).map(|s| {
+                            (
+                                s.pk_column.clone(),
+                                s.pk_index,
+                                s.index_root_page_id,
+                                s.explicit_primary_key,
+                            )
+                        }),
+                        section_snapshot
+                            .as_ref()
+                            .filter(|s| s.restore_fk)
+                            .map(|s| s.foreign_keys.clone()),
                     )
                     .await;
                 return Ok(());
+            }
+
+            // MS65 Iter003（T11）：登记树挂接 catalog 根上下文（根分裂随
+            // checkpoint 持久——register_secondary_index 先例同位；新 PK 树
+            // 挂 PrimaryKey 槽，create_table 先例同款）。
+            if let Some((tree, slot)) = &unique_registration {
+                tree.set_catalog_context(self.catalog.clone(), slot.clone());
+            }
+            if let Some(tree) = &new_pk_tree {
+                tree.set_catalog_context(
+                    self.catalog.clone(),
+                    CatalogRootSlot::PrimaryKey {
+                        table: table.to_string(),
+                    },
+                );
+            }
+            // MS65 Iter003（T11）：旧 PK 树页释放（PK 身份迁移；提交点已发布
+            // 新身份，旧树无目录引用——释放 best-effort，失败仅泄漏；放弃路径
+            // 不释放：回退仍引用旧树）。drop_table 释放先例同型。
+            if let Some(old_index) = primary_key.then(|| old.index_manager.clone()) {
+                let mut released: Vec<PageId> = Vec::new();
+                for page in old_index.collect_all_pages_tolerant().await {
+                    if self.buffer_pool.free_page(page).await.is_ok() {
+                        released.push(page);
+                    }
+                }
+                self.buffer_pool.complete_free_release(&released, &[]);
             }
 
             let mut columns = old.columns.clone();
@@ -1987,16 +2217,57 @@ impl TableManager {
             let mut defaults = old.defaults.clone();
             defaults.push(default_value);
 
+            // MS65 Iter003（T11）：PK 身份迁移换入（新列即显式主键，新树为
+            // PK 树）；UNIQUE 条目换入（写口唯一预检与 UPSERT 冲突目标自动
+            // 拾取——消费面零改动）。
+            let mut unique_indexes = old.unique_indexes.clone();
+            if let Some((tree, slot)) = &unique_registration {
+                unique_indexes.push(UniqueIndexMeta {
+                    columns: vec![count_before as usize],
+                    index: tree.clone(),
+                    slot: slot.clone(),
+                });
+            }
+            // MS65 Iter003（T12）：FK 声明随布局换入（列序号形态已由执行器
+            // TOCTOU 复检点解析；写口 FK 门与父侧处置自动拾取——消费面零改动）。
+            let mut foreign_keys = old.foreign_keys.clone();
+            for fk in new_foreign_keys {
+                foreign_keys.push(ForeignKeyMeta {
+                    name: fk.name.clone(),
+                    columns: fk.columns.iter().map(|&i| i as usize).collect(),
+                    parent_table: fk.parent_table.clone(),
+                    parent_columns: fk.parent_columns.iter().map(|&i| i as usize).collect(),
+                    on_delete: fk.on_delete,
+                    on_update: fk.on_update,
+                });
+            }
+            let (pk_column, pk_index, explicit_primary_key, index_manager) =
+                if let Some(tree) = &new_pk_tree {
+                    (
+                        column_name.to_string(),
+                        count_before as usize,
+                        true,
+                        tree.clone(),
+                    )
+                } else {
+                    (
+                        old.pk_column.clone(),
+                        old.pk_index,
+                        old.explicit_primary_key,
+                        old.index_manager.clone(),
+                    )
+                };
+
             let meta = Arc::new(TableMeta {
                 name: old.name.clone(),
                 columns,
                 not_null: not_nulls,
                 defaults,
-                pk_column: old.pk_column.clone(),
-                pk_index: old.pk_index,
-                explicit_primary_key: old.explicit_primary_key,
-                index_manager: old.index_manager.clone(),
-                unique_indexes: old.unique_indexes.clone(),
+                pk_column,
+                pk_index,
+                explicit_primary_key,
+                index_manager,
+                unique_indexes,
                 secondary_indexes: old.secondary_indexes.clone(),
                 data_page_head: old.data_page_head,
                 data_page_tail: Mutex::new(*old.data_page_tail.lock().unwrap()),
@@ -2009,15 +2280,131 @@ impl TableManager {
                 // 无 CHECK 时 `target_checks` 即既有清单克隆（行为与现状一致）。
                 checks: target_checks,
                 // MS65 Iter001（D4）：FK 声明随布局换入逐字段保持（机械字段
-                // 补行，行为零变化）。
-                foreign_keys: old.foreign_keys.clone(),
-
+                // 补行，行为零变化）；MS65 Iter003（T12）：新 FK 声明并入。
+                foreign_keys,
             });
             tables.insert(table.to_string(), meta);
             // 发送失败说明接收端刚关闭。活布局已经换入，不再回退。
             let _ = outcome.send(Ok(()));
             return Ok(());
         }
+    }
+
+    /// MS65 Iter003（T11）：树阶段失败零副作用出口——此刻未触任何目录面
+    ///（先建后登记，CREATE INDEX 契约）；未登记树页 best-effort 释放
+    ///（CREATE INDEX 失败臂先例同型），错误经结果通道传播。
+    async fn abort_add_column_trees(
+        &self,
+        trees: &[Arc<IndexManager>],
+        outcome: oneshot::Sender<Result<()>>,
+        error: StorageError,
+    ) -> Result<()> {
+        let mut released: Vec<PageId> = Vec::new();
+        for tree in trees {
+            for page in tree.collect_all_pages_tolerant().await {
+                if self.buffer_pool.free_page(page).await.is_ok() {
+                    released.push(page);
+                }
+            }
+        }
+        self.buffer_pool.complete_free_release(&released, &[]);
+        if !outcome.is_closed() {
+            let _ = outcome.send(Err(error));
+        }
+        Ok(())
+    }
+
+    /// MS65 Iter003（T11）：加列唯一树 / PK 树全量回填——链尾 live 行扫描
+    /// （窄化改写扫描同型：指向者抑制 + 墓碑排除），宽 schema DEFAULT
+    /// overlay 读回（CREATE INDEX T3-a 契约同源：窄行按声明 DEFAULT 入树），
+    /// MS66 统一派生入口按键列清单派生（单列 INT 与 `to_key` 逐字节一致）。
+    /// NULL 与不可容纳值不入树（CREATE INDEX 回填同款；NULL 豁免与键位门
+    /// 由写口持续承载）。存量行校验已在执行臂 spawn 之前完成——本回填只做
+    /// 树装载。
+    async fn backfill_added_column_tree(
+        buffer_pool: &Arc<BufferPool>,
+        old: &TableMeta,
+        tree: &Arc<IndexManager>,
+        column_index: usize,
+        column_type: ColumnType,
+        default_value: Option<&Value>,
+    ) -> Result<()> {
+        let mut live_rows: Vec<RowId> = Vec::new();
+        let mut pointed: HashSet<RowId> = HashSet::new();
+        let mut page_id = Some(old.data_page_head);
+        while let Some(pid) = page_id {
+            let (next_page, rids) = buffer_pool
+                .with_page_data(pid, |data| -> Result<(u32, Vec<RowId>)> {
+                    let slotted = SlottedPageRef::new(data);
+                    // MS37 T17: 页头槽数越界 ⇒ 明确错误（取槽**之前**判；否则
+                    // 槽目录定位下溢 ⇒ 越界切片 panic ⇒ 进程 abort）。
+                    if slotted.slot_count_exceeds_capacity() {
+                        return Err(corrupted_data_page_slot_count_error(
+                            pid.0,
+                            slotted.slot_count(),
+                        ));
+                    }
+                    let mut rids = Vec::new();
+                    for index in 0..slotted.slot_count() {
+                        let Some(slot) = slotted.get_slot(index) else {
+                            continue;
+                        };
+                        // MS37 T3: 越界槽 ⇒ 明确错误（不得跳过——跳过 = 静默错读）。
+                        let slot_data = slotted
+                            .get_slot_data_checked(&slot)
+                            .ok_or_else(|| corrupted_data_page_slot_error(pid.0, index, &slot))?;
+                        if slot_data.len() < VersionHeader::SIZE {
+                            continue;
+                        }
+                        let Some(vh) = VersionHeader::from_bytes(&slot_data[..VersionHeader::SIZE])
+                        else {
+                            continue;
+                        };
+                        // Iteration 003（MTV R1 / ISS24 的 M2）：抑制集合只承认
+                        // 「指向者未被回滚」的链接——已回滚（`create_tx_id == 0`）
+                        // 的指向者不抑制其前驱版本（窄化改写扫描同源）。
+                        if vh.create_tx_id() != 0 {
+                            if let Some(target) = vh.next_version() {
+                                pointed.insert(target);
+                            }
+                        }
+                        if !vh.is_deleted() {
+                            rids.push(RowId::new(pid.0 as u32, slot.logical_id));
+                        }
+                    }
+                    Ok((slotted.header().next_page_id, rids))
+                })
+                .await?;
+            live_rows.extend(rids);
+            page_id = if next_page == 0 {
+                None
+            } else {
+                Some(PageId(next_page as u64))
+            };
+        }
+        live_rows.retain(|rid| !pointed.contains(rid));
+        if live_rows.is_empty() {
+            return Ok(());
+        }
+
+        let mut wide_schema: Vec<ColumnType> =
+            old.columns.iter().map(|(_, ct)| ct.clone()).collect();
+        wide_schema.push(column_type);
+        let mut wide_defaults = old.defaults.clone();
+        wide_defaults.push(default_value.cloned());
+
+        for rid in &live_rows {
+            let bytes = read_tuple_from_data_page(buffer_pool, *rid, |_, b| Ok(b.to_vec())).await?;
+            let values =
+                crate::storage::page_format::deserialize_row(&bytes, &wide_schema, &wide_defaults)?;
+            if let Some(key) = Value::derive_index_key(
+                std::slice::from_ref(&wide_schema[column_index]),
+                std::slice::from_ref(&values[column_index]),
+            ) {
+                tree.insert(key.as_bytes(), *rid).await?;
+            }
+        }
+        Ok(())
     }
 
     /// MS65 Iter000（T1）：ALTER TABLE ADD CONSTRAINT … CHECK 的目录与内存
@@ -2604,6 +2991,7 @@ impl TableManager {
         column_index: u32,
         count_before: u32,
         restore_checks: Option<&[StoredCheck]>,
+        restore_sections: Option<&AddColumnSectionSnapshot>,
     ) {
         // MS63 Iter002（D9/T7 序）：补偿序扩展——**先**恢复约束节旧清单、
         // **再**降列数、**再**移除列行。陈旧约束驻留表行与列数无关、重开即
@@ -2612,11 +3000,46 @@ impl TableManager {
         // 先恢复约束节 ⇒ 恢复完成后只剩既有 ISS28 已处置的列可见性窗口。
         // 恢复仍只改缓冲池页、无存储 IO、幂等、不成为新失败源（纪律不变）。
         // `None` 时跳过（无 CHECK 路径补偿序列与现状逐字节一致）。
+        //
+        // MS65 Iter003（T11）：unique 双轨节与 pk 身份恢复同序前置（越界节 /
+        // 失配计数 / 越界 pk_index 的重开砖化面同理）——提交点失败时提交
+        // 闭包可能已部分生效（变长副本 + 旧副本删除的脏页）。
         if let Some(old_checks) = restore_checks {
             let _ = self
                 .catalog
                 .update_table_checks(table, old_checks.to_vec())
                 .await;
+        }
+        if let Some(snapshot) = restore_sections {
+            let _ = self
+                .catalog
+                .restore_table_unique_constraints_no_flush(
+                    table,
+                    snapshot.unique_constraints.clone(),
+                )
+                .await;
+            let _ = self
+                .catalog
+                .restore_table_unique_roots_no_flush(table, snapshot.unique_roots.clone())
+                .await;
+            if snapshot.restore_pk {
+                let _ = self
+                    .catalog
+                    .restore_table_pk_identity_no_flush(
+                        table,
+                        &snapshot.pk_column,
+                        snapshot.pk_index,
+                        snapshot.index_root_page_id,
+                        snapshot.explicit_primary_key,
+                    )
+                    .await;
+            }
+            if snapshot.restore_fk {
+                let _ = self
+                    .catalog
+                    .restore_table_foreign_keys_no_flush(table, snapshot.foreign_keys.clone())
+                    .await;
+            }
         }
         if self
             .catalog

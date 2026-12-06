@@ -129,89 +129,80 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO；无未批准需求
 
 ## Act Response
 
-- Status: blocked
+- Status: reported
 
-**阻塞交接**（2026-12-06，Gate 5——T16 Gate 4 验证步发现 Task Definition 内部冲突；T11/T12 未开始）
+**Act Response 覆盖说明**：本 Response 为当前 Cycle 的最新完整快照——含上轮 Gate 5 阻塞交接（保留）、用户指令下的阻塞恢复记录与本轮续做结果（T16 剩余 + T11 + T12 全部交付）。
 
-### Blocker：T16 UPSERT 显式冲突目标面（Required behavior 与 Forbidden 在实际代码上不可同时满足）
+### 阻塞恢复记录（2026-12-06）
 
-- 现象（真实运行）：守卫收窄后，First test 断言 `INSERT INTO tu VALUES ('a', 9) ON CONFLICT (name) DO NOTHING` 返回 `Error { message: "Execution error: Duplicate key" }` 而非 affected 0；同表无目标形态 `ON CONFLICT DO NOTHING`（All 臂）affected 0 通过——缺陷精确定界到显式目标路由。
-- 根因（代码定位）：`src/executor/upsert.rs` `arbitrate` 的 `ConflictArbiter::Column(idx)` 臂（:322 起）在 `idx == self.pk_index` 时路由 PK 臂，经 `derive_pk_key_legacy`（`src/executor/insert.rs:60-66`）——隐式 PK 走 `to_key()`（仅 Int，MS66 A1 keyless 语义）→ TEXT 值得 None → 空命中返回 → 语句落普通插入 → 唯一预检（`unique_indexes` 循环 :429/:535）拒绝。T16 登记首次产生 `unique_indexes` 含 `[pk_index]` 单列条目的形态（INT 位置段 `:1569` 与收窄前扩展段守卫均跳 `idx == pk_index`）：该列唯一性由自有树承载而非（空的）PK 树，Column 臂的 PK 路由对本面失准。
-- 与执行依据的冲突：T16 Required behavior 明列「UPSERT 冲突目标生效（DO NOTHING affected 0）」（GREEN condition 同）；Forbidden 明令「不触碰五写口唯一预检与 UPSERT 仲裁消费面」，Targets 仅守卫与测试文件。Investigation Facts 前提「登记即强制，消费面零改动自动拾取」对唯一预检循环与 All 臂成立、对显式目标仲裁路径不成立（该路径不经 `unique_indexes` 循环而按 `idx == pk_index` 二分路由）。达成 Acceptance 所需工作超出 Task Definition 可执行边界——命中 Gate 5「Task Definition 无法覆盖达到既有 Acceptance 所需的工作」。按派发指令 Act 未实施修复、不自行改设计。
-- 供 Plan 决策的最小修复形态（未实施）：Column 臂在存在单列条目 `entry.columns == [idx]` 时改经该条目仲裁——`:357-376` 对 `idx != pk_index` 已实现同型逻辑（`gate_unique_values` + `search_all` + 回表核验，MS66 D4/D7），复用即可，否则维持 PK 臂。面保持论证：收窄前任何表不可能有 `[pk_index]` 条目（两段守卫皆跳），该分支只影响本 Cycle 新登记面；计划期 `resolve_conflict_target`（ddl_dml.rs:606-631，`is_pk || is_unique` 判定）零改动。被否决替代：计划期把 pk+unique 列改投 All 臂会改变其他约束的 DO NOTHING/DO UPDATE 仲裁语义（Preserve 破口）。
-- 影响：T16 GREEN condition 的 UPSERT 冲突目标子句未达成；T11、T12 未开始（执行序 T16 → T11 → T12）；批 A/B/FK/cli/lib 其余全部绿（见验证记录），Blocker 解除前本 Cycle Gate 4 不可达成。
+- 恢复指令来源：autopilot 按用户 goal「处理遗留事项，然后继续做 ms65 吧，要求不变」派发的 Iter003 Cycle000 续做；执行依据 = Plan Review 区 Follow-up Decision（提交 `542a5eb`，`Review Result: pending`，要求 Act 继续当前 Cycle）。恢复前置核实：无后继 Cycle、Review Result 仍为 `pending` ✓。
+- 恢复点：T16 仲裁面修复从阻塞断言继续——先行测试沿用提交在案的 First test 失败断言（修订执行依据第 2 点），现场复跑确认仍 RED（`cargo test --test non_int_unique_constraint_test first_column -- --test-threads=1` → FAILED 于 `:811` 观察点 `Expected AffectedRows(0) … got Duplicate key`）；工作区自阻塞前结论产生后未变化（HEAD `542a5eb` 干净），其余沿用结论按来源注明。
+- 原阻塞交接（保留，已解除）：T16 UPSERT 显式冲突目标 `ON CONFLICT (name)` 得 `Duplicate key` 而非 affected 0——根因 `upsert.rs::arbitrate` Column 臂 `idx == pk_index` 二分路由经 `derive_pk_key_legacy` 对 keyless TEXT 行得 None 空命中落普通插入被唯一预检拒；Act 未越权修复、按最小形态记录交回 Plan；T11/T12 当时未开始；Issue 候选（`non_int_primary_key_test.rs:148-153` ADD CONSTRAINT CHECK 拒绝断言陈旧）已由 Plan 并入收口 T14（批 A 判绿口径随之确立）。
 
-### Issue 候选（范围外，只报告不登记）
+### T16 剩余：UPSERT Column 臂「单列条目优先」修复（修订执行依据）
 
-`tests/non_int_primary_key_test.rs:148-153`（`create_table_all_keyable_types_accepted` 尾段）断言 `ALTER TABLE k_int ADD CONSTRAINT ck CHECK (v > 0)` 被点名拒绝——本 change Iteration 000 已放开 ADD CONSTRAINT CHECK（001-rework 交付 `alter_add_check`/`alter_drop_check` 刷盘面），该断言自 Iter000 起陈旧；经 stash 实测在干净 HEAD `b545e30` 同样 FAILED（`Expected Error containing "ALTER TABLE ADD CONSTRAINT", got AffectedRows { count: 0 }`），非本 Cycle 改动所致。此前未发现的原因：Iter000 与 Iter002 的验证批次清单均不含 non_int_primary_key_test。影响：本 Cycle 验证批 A 含此文件——Blocker 解除后批 A 仍无法全绿。Plan Context「同用例其余控制断言（……ADD CONSTRAINT CHECK 拒绝）不动」的前提在分支 HEAD 失实。建议并入：与 T11 断言翻正同文件同性质（Iteration 000 放开面的翻正遗留），Plan 可经 rework 将其并入 T11 翻正边界（按 Iter000 交付面翻正为成功 + 约束生效断言），或另行 fix-batch 承载。
+- RED（现场复跑，2026-12-06）：上列观察点真实失败，与 Plan Review 锁定观察点一致。
+- 实现：`src/executor/upsert.rs::arbitrate` 的 `ConflictArbiter::Column(idx)` 臂改为「单列唯一条目 `entry.columns == [idx]` 存在时优先经该条目仲裁（MS66 :357-396 既有实现原样复用——`gate_unique_values` + `search_all` + 回表核验）；无条目维持原路由（`idx == pk_index` → PK 臂原样；`idx != pk_index` 无条目 → Internal error 原文案）」。修订 Forbidden 核实：唯一预检循环（insert.rs:535/:648）、All 臂、PK 臂本体（`derive_pk_key_legacy` 在 ± 行出现 0 次——纯上下文行）、`derive_pk_key_legacy`、`resolve_conflict_target` 逐字节不动；Column 臂仅此一处路由顺序改动（diff 双 hunk 均在 :321-406 区间，`gate_unique_values` 行的 -/+ 为条目仲裁块原样搬移）。
+- GREEN：First test 全绿（`ON CONFLICT (name) DO NOTHING` affected 0 翻绿），其后上轮未观察断言本轮全部真实观察通过——DO UPDATE 经唯一目标命中（v=30）、REPLACE 删旧插新、表级折叠同面 `tf`、登记面（tu/tf 扩展条目 [0]、positional 段空）、两控制面（显式 PK 首列双段空走 PK 通道拒绝、INT 隐式首列双段空走 PK 通道拒绝）、close 重开保持、dump→restore 保持（真二进制，dump 渲染 `"name" TEXT UNIQUE`）。T16 全批 14 passed。
+- Gate 3 自检修复（测试观察面缺陷，非产品缺陷）：First test 控制面 2 创建 `ti` 后误用控制面 1 扫描的旧 `rows`（不含 `ti`）——补一次 `scan_tables()`（镜像控制面 1 形态）。该段位于原阻塞断言之后、此前从未被观察，属首轮补观察暴露的本 Cycle 自有测试缺陷。
 
-### 已完成 / 部分完成 / 未开始
+### T11：ADD COLUMN 带 PRIMARY KEY / UNIQUE（R12/S25）
 
-- T16 部分完成：扩展段守卫收窄已实施（`create_table_with_constraints` 扩展段条件改 `idx != pk_index ∨ !explicit_primary_key` + 注释；INT 位置段与 open 谓词逐字节未动）；First test 已建立；除 UPSERT 显式目标子句外全部目标面 GREEN。Gate 3 部分执行（自检发现 Blocker 即停）；Gate 4 未通过。
-- T11 未开始；T12 未开始。
+- RED（实现前真实观察）：`cargo test --test add_column_constraint_test -- --test-threads=1` 两用例分别 FAILED 于计划预测观察点——`UNIQUE in ADD COLUMN` / `PRIMARY KEY in ADD COLUMN`（0A000）。
+- 实现：
+  - 计划臂（`src/parser/planner/ddl_dml.rs` ADD COLUMN 约束矩阵）：`Unique { is_primary: true }` → `primary_key` 标志、`Unique { is_primary: false }` → `unique` 标志提取（拒绝臂放开）；UNIQUE 旗标进容量预检探针（PK 不经列行旗标——create_table 先例）；`AlterTableOp::AddColumn` 增 `unique`/`primary_key` 字段（`src/executor/plan.rs`；plan_format 渲染臂 `..` 解构零改动）。
+  - 执行臂（`src/executor/alter_table.rs` AddColumn 臂，MS63 先例同位 spawn 之前）：存量行校验——全部存量行初值相同（DEFAULT 或 NULL）⇒ 判据 = live 行数与初值空性：UNIQUE 非 NULL × ≥2 行 → `DuplicateKey`；PK NULL × ≥1 行 → `NullConstraintViolation`（既有错误族，D13）；键类型非法由计划期 DEFAULT 校验前置排除；空表零行自然通过；窄化在途沿 `DataScanExecutor` 扫描语义拒绝。
+  - 存储臂（`src/storage/data/table_manager.rs::alter_add_column`）：树分配（`spawn_blocking IndexManager::new`）+ 全量回填（写锁内，先建后登记 CREATE INDEX 契约；失败走 `abort_add_column_trees` 零副作用出口——未触目录面、树页 best-effort 释放、错误经结果通道传播）；UNIQUE 双轨落段（INT 新列 → positional `unique_roots` 追加 + `CatalogRootSlot::Unique` 槽；非 INT 新列 → 扩展节条目 + `CatalogRootSlot::UniqueConstraint` 槽——open 一致性谓词同形）；列行 `unique` 旗标；PK 身份迁移（新 PK 树回填 + catalog 表行 `pk_column/pk_index/index_root_page_id/explicit_primary_key` 同闭包更新 + 旧 PK 树页提交后 best-effort 释放——放弃路径不释放）；活布局换入（unique_indexes 追加、pk 四字段条件换入）。
+  - 提交点：带约束语句走新目录通道 `catalog::add_column_commit_ddl`——列数与新增目录面（扩展唯一条目 / positional 根 / pk 身份 / FK 条目）在**同一次 `update_field_in_chain` 行改写**里原子承载，刷盘沿 `update_table_checks_ddl` 的 T3-R1 prev_tail 判据；无约束语句仍走 `update_table_column_count_ddl`（路径与现状逐字节一致）。
+  - 补偿链：`compensate_column_add` 与 `rollback_abandoned_add_column` 扩展——语句前目录面快照（`AddColumnSectionSnapshot`，catalog 行原文）+ 四个非刷盘恢复通道（unique 双轨节 / pk 身份 / FK 尾段），恢复序前置（先面后数后列行，MS63 D9/T7 序同型）；`None` 全空时补偿序列与现状逐字节一致。
+- 断言翻正两处（计划列出的翻正面）：`tests/alter_table_test.rs` 删除 `add_column_constraint_declarations_rejected`（两断言随臂失效，验收面移入新文件——翻正方式裁量内的「移入新验收文件」形态，注释留痕）；`tests/non_int_primary_key_test.rs:136-147` 翻正为存量校验面（TEXT PK 无 DEFAULT × 非空 → `NOT NULL` 拒绝；TEXT UNIQUE NULL 初值豁免成功）；`:148-153` 陈旧断言按批 A 判绿口径不动。
+- GREEN：`add_column_pk_unique_existing_rows_checked_and_backfilled` + `add_column_pk_migrates_identity_and_enforced` 全绿——空表加列成功、写口唯一性生效（重复拒绝零副作用 / NULL 豁免 / UPSERT `ON CONFLICT (b)` 冲突目标拾取——T16 修复面在 ADD COLUMN 登记上的见证）、同表 INT positional + TEXT 扩展双轨登记面、非空 DEFAULT 重复拒绝表不变零副作用（拒绝后可继续加列的零副作用证明）、单行 DEFAULT 通过、NULL PK 拒绝、PK 身份迁移（catalog `pk_column == "id"`、旧隐式首列身份让位、写口 PK 门在新列、重开保持）、dump 渲染 `UNIQUE`/`PRIMARY KEY` + restore 重建生效（真二进制）。
 
-### 修改文件与工作区状态
+### T12：ADD COLUMN 带 FOREIGN KEY（R13/S26）
 
-- `src/storage/data/table_manager.rs`（扩展段守卫收窄 + 注释，唯一代码改动）
-- `tests/non_int_unique_constraint_test.rs`（新增 First test `first_column_unique_without_explicit_pk_enforced`——含阻塞断言，提交后即为复现现场与恢复时的先行测试）
-- 分支 `changes/2026-12-05-ms65-table-definition-evolution`，本 Cycle 全部改动已提交（hash 见提交记录）。
-
-### 验证记录（真实运行，全部 `--test-threads=1` 串行）
-
-- RED（实现前）：`cargo test --test non_int_unique_constraint_test first_column` → FAILED 于重复 INSERT 断言 `Expected Error containing "Duplicate key", got AffectedRows { count: 1 }`——缺陷态真实观察，与 Task Definition 预测观察点及 2026-12-05 探针一致。
-- 守卫收窄后同命令：FAILED 于 UPSERT 显式目标断言（即 Blocker）；其前各断言通过——重复 INSERT 拒绝零副作用、NULL 豁免、UPSERT All 臂 DO NOTHING affected 0、目录登记面（tu/tf 各扩展条目 [0]、positional 段空）、显式 PK 首列控制（双段空、PK 通道拒绝）、INT 隐式首列控制（双段空、PK 通道拒绝）。
-- 回归（含本 Cycle 改动）：non_int_unique_constraint_test 13 passed/1 failed（失败即 Blocker 断言）；批 A——alter_table 22 / ddl_layout 6 / schema_persistence 18 / ddl_crash_recovery 6 全绿，non_int_primary_key_test 16/17（1 failed = 上列 Issue 候选，干净 HEAD 实测同败）；批 B——constraint_enforcement 28 / secondary_index 7 / non_int_secondary_index 5 / composite_index_lifecycle 27 / update_index_maintenance 11 全绿；FK 7 全绿；cli 162（2 ignored）全绿；lib 617（1 ignored）全绿。
+- RED（实现前真实观察）：`add_column_fk_existing_rows_checked_and_enforced` FAILED 于 `FOREIGN KEY in ADD COLUMN`（0A000）。
+- 实现：
+  - 计划臂：列级 `ColumnOption::ForeignKey` 收集 + D5 矩阵复用——helpers 提升（`ParentSchema` / `fk_column_types_match` / `fk_resolve_action` / `fk_reject_characteristics` → 模块级；`registered_schema` 闭包 → 方法 `fk_registered_parent_schema`；建表臂同一实现，行为零变化）：附加库前缀拒绝 / 父表存在（自引用 = 本表，ALTER 目标已在 builder）/ 被引用组合 = 父显式单列 PK 或登记 UNIQUE（缺省 = 父显式单列 PK）/ 列数与类型族一致 / actions 与 characteristics 能力面；自动名 `<table>_<col>_fkey`（命名种子 = 既有 FK 名 + CHECK 名——约束名空间共享）。
+  - pipeline（`src/pipeline.rs` ALTER plan-stage 臂）：ADD COLUMN FK 父表 schema 语句级注入（CREATE TABLE 纯建表分支 `:291` 先例同型——AST 收集父表名、`get_table` 成功即 `register_table_schema`；失败保留计划臂矩阵点名；自引用排除）。
+  - 执行臂：父表 TOCTOU 复检 + 父列序号解析（create_table 建表臂先例同型）+ 存量行引用存在性校验（NULL 豁免 A3；非 NULL × ≥1 行 → 初值经父表被引用索引 `fk_parent_index` + `parent_row_exists` 核验——两助手 `pub(crate)` 化复用，键派生入口与写口门同源）；`CatalogForeignKey` 列序号形态下发。
+  - 存储臂：FK 尾段随提交点闭包追加（`add_column_commit_ddl` 增 `append_foreign_keys`）；换入 `TableMeta.foreign_keys`（`ForeignKeyMeta` 列序号形态）——写口 FK 门与父侧处置自动拾取；补偿/回退覆盖 FK 尾段恢复（越界子列重开砖化面同防）。
+- 断言翻正第三处（偏差，见下）：`tests/foreign_key_test.rs:929-935` Iter001 时代的「`ADD COLUMN` 带 FK 维持拒绝」断言随臂翻正为空表 NULL 豁免成功断言（`expect_affected`）。
+- GREEN：S26 断言全绿——空子表加列成功、写口 23503 点名零副作用、NULL 豁免、存量 DEFAULT 引用缺失拒绝表不变零副作用、矩阵拒绝面（父表缺失 / 被引用列无 PK·UNIQUE / 类型族失配）计划期点名、拒绝后同表可继续加列、close 重开 FK 门保持、dump 渲染 `REFERENCES "p"` + restore 重建生效。
 
 ### 与计划的偏差（非实质，已记录）
 
-- First test 未含 UPDATE 唯一拒绝直接断言：keyless 行表（隐式非 INT 首列）UPDATE 带 WHERE 计划期点名拒绝（PK 探测提取不可得，ddl_dml.rs:3078-3090 既有语义）、无 WHERE 全表形态在 keyless 行上为 no-op（实测 `AffectedRows(0)`）——UPDATE 写口对本面不可达；该拒绝面由既有 `six_write_ports_enforce_non_int_and_composite_unique`（显式 PK 表，本 Cycle 未触碰）继续承载，本 test 以同样经由登记树定位行的 UPSERT DO UPDATE / REPLACE 面补强写口证据（该两断言位于阻塞断言之后，待恢复后观察）。
-- First test 补 UPSERT 无目标（All 臂）探针：把 Blocker 精确定界到显式目标路由（All 臂零改动拾取成立）。
-- 测试组织裁量（执行依据预留）：控制面/登记面/dump→restore 断言并入单个 First test。
+1. **新目录面折叠进提交点闭包**（T11/T12 共同形态）：计划 Investigation Facts 的写序为「列行旗标 / unique 段 / FK 尾段 / pk 字段脏页 → 列数提交点单发布」——独立先写面会在「新面 + 旧列数」中间行副本经常规刷盘路径（eviction/checkpoint）提前落盘时命中重开砖化面（扩展节越界 Internal、`unique_roots` 计数失配 Internal、`pk_index` 越界——open 侧无守卫）。落位为新通道 `add_column_commit_ddl`（面与列数同一次行改写，无中间行副本），单发布点纪律的更严格形态；无约束路径走原通道逐字节不变。等价局部实现（执行依据内），不改验收边界。
+2. **回填落位 `alter_add_column` 私有助手**：CREATE INDEX 的 `backfill_tree` 不可直接复用（键派生形态不同：secondary generation 键 vs MS66 声明类型键；且 executor→storage 反向依赖不可取）——新私有助手沿窄化改写扫描同型（链尾 live 行、指向者抑制）+ DEFAULT overlay 宽 schema 读回（CREATE INDEX T3-a 契约同源）+ `Value::derive_index_key` 统一派生（单列 INT 与 `to_key` 逐字节一致）；回填在写锁内执行（较 CREATE INDEX 无锁回填的登记间隙更紧，Plan Investigation Facts 即定位于 alter_add_column 内）。
+3. **断言翻正第三处**：Investigation Facts「『FOREIGN KEY in ADD COLUMN』拒绝无既有测试断言」失准——`foreign_key_test.rs:929-935` 存有 Iter001 断言。同性质翻正（ADD COLUMN 矩阵放开的必要后果，与计划内两处同类、翻正方式裁量同源），S26 达成的必要工作；Acceptance「恰两处」的前提（只有两处）失准，实际翻正三处。
+4. **D5 helpers 提升**：嵌套定义提升为模块级/方法（等价重构；行为零变化由 FK 批全绿见证）。
+5. **First test 首轮夹具修正**（测试自身缺陷，非产品缺陷）：`add_column_constraint_test` 首轮三处——UPSERT 探针行 `(1, 9)` 撞隐式首列主键通道（改 `(11, 1)` 使 b 冲突而 a 新鲜）；dump 在 db2 持锁时运行（改为先 shutdown；T16 先例是对独立 stock 库 dump）；dump 类型名断言 `INT` → `INTEGER`（渲染面既有行为）。
+6. **fmt**：全部新增区域 fmt-clean（逐文件与 HEAD 基线差异数核对）；既有非 fmt-clean 区域 Preserve 未整理；提升/新增引起的既有差异位置平移（含原样搬移的 `resolve_action` 等非 fmt 形态随迁）；一处既有非 fmt 块内一行加 `.clone()` 使块内换行点形态变化（`compile_columns.push` 行——Preserve 不重排既有块）。
 
-### 恢复条件
+### 自检发现与遗留 Minor
 
-1. 用户或 Plan 对 Blocker 处置：将 upsert.rs Column 臂「单列条目优先」修复并入本 Cycle（修订 Targets/Forbidden 后继续当前 Cycle）或创建 rework Cycle 承载；Act 按修订后执行依据从阻塞点恢复，先行测试沿用提交在案的 First test（覆盖未变化部分注明来源），阻塞断言翻绿后补跑 T16 Verification 与受影响批。
-2. Issue 候选（陈旧断言）处置决定批 A 可否全绿：并入 T11 翻正边界或另行承载，由 Plan 决定。
-3. Persisted Evidence：none（维持计划设定；阻塞现场由提交的失败 First test 承载，单命令可低成本复现，不建 Evidence 目录）。
+- Critical / Important：无。
+- Minor 留档（不阻塞）：① `AUTOINCREMENT` 表 ADD COLUMN PK 迁移语义未定义（Task Definition 未涉及；实现继承共享计数器单元，分配落新 pk 位——不特判）；② 带多类约束语句对存量行做两次语句快照扫描（CHECK 与 unique/pk/FK 各一次——DDL 冷路径，清晰性优先）；③ `alter_add_column` 参数达 11 个（既有 `too_many_arguments` allow 内）；④ executor 校验快照与 spawn 之间的并发写窗口为 MS63 CHECK 校验同位先例的既有 accepted 形态（本 Cycle 不关闭）；⑤ `add_column_commit_ddl` 文档与 `restore_table_foreign_keys_no_flush` 命名在 `None` 全空路径下的语义注释已写明（无行为歧义）。
+- Issue 候选（范围外）：None——上轮两项候选已由 Plan 处置（陈旧断言 → 收口 T14；torn-flush → Iter004）；本轮新发现的第三处陈旧断言已随 T12 翻正（偏差 3），无新增范围外缺陷。
 
-## Plan Review
+### 验证记录（真实运行，全部 `--test-threads=1` 串行）
 
-- Review Result: pending
+- RED×3：T16 仲裁面（First test `:811` Duplicate key，现场复跑）；T11（`UNIQUE/PRIMARY KEY in ADD COLUMN` 0A000）；T12（`FOREIGN KEY in ADD COLUMN` 0A000）——均在实现前真实观察。
+- 新增用例 + T16 批：`cargo test --test add_column_constraint_test --test non_int_unique_constraint_test -- --test-threads=1` → 3 passed + 14 passed，0 failed。
+- 批 A：`cargo test --test alter_table_test --test ddl_layout_publication_test --test schema_persistence_test --test non_int_primary_key_test --test ddl_crash_recovery_test -- --test-threads=1` → alter_table 21 / ddl_layout 18 / schema_persistence 10 / ddl_crash_recovery 6 全绿；non_int_primary_key 16 passed / 1 failed——唯一败 = `create_table_all_keyable_types_accepted` 的 `:148-153` 既有陈旧断言，败因 `Expected Error containing "ALTER TABLE ADD CONSTRAINT", got AffectedRows { count: 0 }` 与批 A 判绿口径定性逐字一致（判定 = 该断言外全部通过）✓。
+- 批 B：`cargo test --test constraint_enforcement_test --test secondary_index_test --test non_int_secondary_index_test --test composite_index_lifecycle_test --test update_index_maintenance_test -- --test-threads=1` → 28 / 7 / 5 / 27 / 11 全绿 0 failed。
+- FK 面：`cargo test --test foreign_key_test -- --test-threads=1` → 7 passed（第三处翻正后）。
+- 批 C：`cargo test --test cli_test -- --test-threads=1` → 162 passed / 2 ignored。
+- lib：`cargo test --lib -- --test-threads=1` → 617 passed / 1 ignored。
+- `cargo check`：0 error、0 新警告；触碰文件新增区域 rustfmt --check 干净（既有区域差异与 HEAD 基线一致）。
 
-**Findings**
+### Persisted Evidence
 
-独立检查范围：阻塞现场增量（提交 `e128cad`，两文件——`table_manager.rs` 扩展段守卫收窄 + First test）逐行阅读；根因独立复核（读码 + Act 报告逐条比对）；torn-flush 候选与陈旧断言候选独立复核（见 Evidence 与 Follow-up Decision）。
+- none（维持计划设定；全部验证单命令可复现，Act Response 承载观察结果）。
 
-根因复核成立：`src/executor/upsert.rs::arbitrate` 的 `ConflictArbiter::Column(idx)` 臂（:322-356）在 `idx == self.pk_index` 时路由 PK 通道，经 `derive_pk_key_legacy`（`src/executor/insert.rs:62-71`——显式臂统一派生、隐式臂 `to_key()` 仅 Int）对 keyless TEXT 行得 `None` → 返回空命中 → 语句落普通插入 → `unique_indexes` 预检循环（insert.rs:535/:648）拒绝。MS66 单列条目仲裁臂（upsert.rs:357-396：`entry.columns == [idx]` 查找 + `gate_unique_values` + `search_all` + 回表核验）已实现，是可复用的同型逻辑。`resolve_conflict_target`（ddl_dml.rs:606-631）对「pk + 单列 UNIQUE」形态经 `is_pk` 接受，零改动成立；All 臂（upsert.rs:259-321）遍历 `unique_indexes` 含 `[pk_index]` 条目——与 Act 的无目标 DO NOTHING affected 0 观察吻合。面保持论证独立核实成立：收窄前任何表不可能有单列 `[pk_index]` 条目——INT 位置段守卫（table_manager.rs:1569）与收窄前扩展段守卫均跳 `idx == pk_index`，组合路径只收 ≥2 列（单列表级 UNIQUE 在 ddl_dml.rs:1618-1641 折叠为列标志，`unique_cols.len() > 1` 才进组合清单）；open 侧（table_manager.rs:1274/:1297）只回读持久节；restore 重放建表路径同守卫；T11 未来面亦安全（ADD COLUMN 新列 idx = count_before ≠ pk_index；PK 迁移列不登记 unique 条目——Plan Context 既有裁定）。
+### Experience Candidates
 
-偏差分类：**Plan 遗漏 1（阻塞 Acceptance）**——T16 Task Definition 自相矛盾：计划期调查只追到「登记即强制，消费面零改动自动拾取」，该前提对唯一预检循环与 UPSERT All 臂成立，未追到 UPSERT 显式冲突目标 `Column(idx)` 臂按 `idx == pk_index` 二分路由、不经 `unique_indexes` 循环消费 `[pk_index]` 条目形态的路径。Required behavior「UPSERT 冲突目标生效」与 Forbidden「不触碰 UPSERT 仲裁消费面」在实际代码上不可同时满足。Act 的 Gate 5 阻塞交接成立；Act 未实施越权修复、按最小形态记录后交回 Plan，处置正确。Act Response 其余自报偏差（UPDATE 面不可达、All 臂探针、测试组织）均非实质且记录属实。
+- None（无可登记的已验证可重复高风险操作；范围外缺陷无新增——三项既有候选均已由 Plan/收口处置落位）。
 
-Issue 候选复核（范围外，维持只报告不登记）：
+### 未解决问题
 
-1. `tests/non_int_primary_key_test.rs:148-153` ADD CONSTRAINT CHECK 拒绝断言陈旧——Act 的 stash 实测（干净 HEAD `b545e30` 同败）核实成立；本 Review 核对 tasks.md 确认 Iter000/002 验证批次清单均不含该文件（陈旧未暴露原因成立），属 Iter000 放开面的翻正遗留。处置：并入收口 Iteration 翻正清单（tasks.md T14 行已同步，见 Follow-up Decision）。
-2. torn-flush 家族候选（b545e30 Review 定性）——本 Review 独立读码复核成立（见 Evidence）；经 TDD 可行性裁定**可行**（受控暂停点先例齐备、诚实 RED 可构造），按用户指令「把发现的那个iss纳入规划解决」并入本 change 新增 Iteration 004（T17）——proposal R18/S30、design D20、tasks.md Iteration 004 已增补，收口顺延 Iteration 005；本轮不展开 004 的 Cycle（等 003 accepted 后按 Map 展开）。
-
-**Acceptance Gaps**
-
-- S29（R17）UPSERT 冲突目标子句未达成：`ON CONFLICT (name) DO NOTHING` 得 `Duplicate key` 而非 affected 0（阻塞断言在案，单命令复现：`cargo test --test non_int_unique_constraint_test first_column -- --test-threads=1`）；其后重开与 dump→restore 断言未观察。
-- T11、T12 未开始——S25（R12）、S26（R13）未交付（执行序 T16 → T11 → T12 的后继任务）。
-
-**Evidence**
-
-- 代码：upsert.rs :257-399（arbitrate 两臂全文）、insert.rs :62-71（`derive_pk_key_legacy`）、table_manager.rs :1566-1656（双轨登记守卫现场——扩展段已收窄）与 :1274/:1297（open 回读）、ddl_dml.rs :1618-1641（单列折叠）与 :606-631（`resolve_conflict_target`）。
-- torn-flush 复核：catalog.rs :347-395（`insert_table` 与 `flush_commit_point` 两相序）、:933-958（`append_secondary_index`）/ :580（`publish_narrowed_table_row`）/ :1002（`update_table_checks_ddl`）家族入口同型、:1541-1629（`update_field_in_chain` 变长形态——`append_to_chain` :1620 新副本落链尾[页满时落新分配页、缓存脏页]、`delete_named_copies_except` :1627 旧副本删除脏页）、buffer_pool.rs :297-337（`flush_pages`/`flush_all_except` 写穿 storage——两相之间崩溃 ⇒ 删除已持久、新副本与前尾链接未落盘，暴露窗成立）；就地形态（catalog.rs:1595-1618 等长）与崩溃于成功返回后无暴露；`update_table_column_count_ddl`（:553）列数定长值更新走就地形态无暴露。受控暂停点先例：`src/executor/ddl_commit_window.rs`、`src/storage/add_column_count_flush_window.rs`、`src/storage/data_page_write_failpoint.rs`（路径限定 + 一次消费 + 默认不生效 + 不携带运行身份）与消费夹具（tests/ddl_layout_publication_test.rs:98 `crash()`、:166 park、:741 用例全形）。
-- 沿用 Act Response 未失效结论：RED 观察、收窄后局部 GREEN 断言清单、回归批次（批 A/B/FK/cli/lib）——HEAD = Act 提交 `e128cad`、工作区干净、覆盖未变化；本 Review 未重跑任何已通过验证。
-
-**Follow-up Decision**
-
-留在当前 Cycle 修复（沿 MS66 Cycle 002 F1/F2 先例——有限修复受当前执行依据约束的修订形态）：Acceptance 未满足的根因是 T16 执行依据的 Plan 遗漏，非 Act 偏离或现状变化；修复目标单一且已定位（Column 臂路由优先级），Act 的最小修复形态经独立复核可行，Act 可裁量等价形态；不需要新调查或新 Cycle 执行上下文。**修订执行依据**（Plan Context 不可改写，本节为最新完整执行依据，与 T16 Task Definition 冲突处以本节为准）：
-
-- T16 Targets 扩入 `src/executor/upsert.rs::arbitrate` 的 `ConflictArbiter::Column(idx)` 臂：**存在单列条目 `entry.columns == [idx]` 时优先经该条目仲裁**（复用 :357-396 既有实现）；无单列条目时维持现有路由（`idx == pk_index` → PK 臂；`idx != pk_index` 且无条目 → Internal error 原样）。原 Forbidden 行「不触碰五写口唯一预检与 UPSERT 仲裁消费面」就此修订为：唯一预检循环（insert.rs:535/:648）、All 臂（upsert.rs:259-321）、PK 臂本体、`derive_pk_key_legacy`、`resolve_conflict_target` 逐字节不动——Column 臂只允许「单列条目优先 + 原路由兜底」这一处路由顺序改动。面保持论证（记录在案，见 Findings）：收窄前 `[pk_index]` 单列条目不存在，条目优先分支只影响本 Cycle 新登记面；既有面（显式 PK 首列、隐式 INT 首列、非首列、组合）行为逐字节不变。
-- 先行测试：沿用提交在案的 First test 失败断言（`ON CONFLICT (name) DO NOTHING` 得 Duplicate key）——即该仲裁面修复的 RED，观察点已锁定，无需新用例；恢复后该断言翻绿，其后的重开与 dump→restore 断言补跑观察。
-- 恢复条件：Act 从阻塞点恢复当前 Cycle——完成 T16 剩余 GREEN 条件（仲裁面翻绿、重开/restore 补观察、T16 Verification 全批）→ T11 → T12；验证分级不变（默认档）。
-- 批 A 判绿口径：`non_int_primary_key_test.rs:148-153` 恢复后预期仍败（已知陈旧断言，翻正归收口 T14）；批 A 判定 = 该断言外全部用例通过，且 :148-153 败因与 Issue 候选定性一致（Expected ADD CONSTRAINT 拒绝，got AffectedRows(0)）。
-- 同步处置（授权来源：用户指令「把发现的那个iss纳入规划解决」+「要求不变」，按前置规则 10 执行）：陈旧断言并入收口（Iteration 005）T14 翻正清单；torn-flush 并入新增 Iteration 004（T17，R18/S30/D20），收口顺延 Iteration 005（Depends on 000–004 全部）；Iteration 004 本轮不展开。
-
-**Next Cycle**: None（当前 Cycle 修复，不创建后继 Cycle）
-
-**Next Iteration**: None（Iteration 003 未 accepted）
+- 无阻塞。Iteration 004（torn-flush T17）/ 005（收口，含 `:148-153` 翻正）已入 Map 未展开，不归本 Cycle。

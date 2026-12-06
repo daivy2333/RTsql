@@ -659,6 +659,17 @@ pub enum AlterTableOp {
         column_type: ColumnType,
         not_null: bool,
         default_value: Option<Value>,
+        /// MS65 Iter003（T11/R12）：列级 UNIQUE 声明——执行臂存量行校验 +
+        /// `alter_add_column` 唯一树回填登记（INT 新列 positional 段、非 INT
+        /// 新列扩展节，open 一致性双轨）。
+        unique: bool,
+        /// MS65 Iter003（T11/R12）：列级 PRIMARY KEY 声明——PK 身份迁移
+        /// （新树回填 + catalog 表行身份面 + 旧 PK 树页释放）。
+        primary_key: bool,
+        /// MS65 Iter003（T12/R13）：列级 FOREIGN KEY 声明（列名形态，
+        /// `StoredForeignKey` 纪律）——D5 矩阵计划期校验后随计划节点下发，
+        /// 父表 TOCTOU 复检与列序号解析在执行器完成（建表臂同型）。
+        foreign_keys: Vec<crate::storage::catalog::StoredForeignKey>,
         /// MS63 Iter002（R8/D9）：ADD COLUMN 声明的 CHECK 约束——文本清单
         /// 随列持久化（存储只持文本），编译产物清单供执行器对存量行求值；
         /// 与文本清单同源同序，无 CHECK 时两清单为空（既有路径行为不变）。
