@@ -146,7 +146,7 @@ fn pause_at(slot: &WritePauseSlot, position: WritePausePosition) {
 }
 
 /// IndexManager: Async API wrapper for BTree
-/// Uses AtomicPageId for lock-free root page access (read operations)
+/// Uses Arc<AtomicU64> root page id for lock-free root page access (read operations)
 /// Write operations use spawn_blocking + temporary BTree instance
 pub struct IndexManager {
     root_page_id: Arc<AtomicU64>,     // 无锁访问根页
