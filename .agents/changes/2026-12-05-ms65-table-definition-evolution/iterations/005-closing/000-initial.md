@@ -218,3 +218,41 @@ RENAME 场景首跑 GREEN，**零分歧、白名单零新增**（`KNOWN_DIVERGEN
 
 - none（本 change 最后一个 Iteration 的收口三面全部达成；S27/S28 各半面与全量档 Acceptance 全部满足，等待 Plan Review 终审）。
 
+## Plan Review
+
+- Review Result: accepted
+
+**独立检查范围与来源**
+
+- 增量 `085fa22..727ccc5` 全量阅读（4 文件 +381/−8：`prepared_statement_test.rs` +109、`sql_differential_test.rs` +137、`non_int_primary_key_test.rs` +21/−8、本 Cycle 文件 +114）；上下文产物与代码——runbook `m19-batched-full-regression.md`（等分批次规则/覆盖与总数对账/基线失效纪律/一步管道计数）、`sql_differential_test.rs` 头注与白名单结构、`Cargo.toml`（default features）、src 侧 FK 强制面、proposal R14/R16/S27/S28、tasks/design、全部 Cycle 状态行、主仓库 MS66 milestone Status（只读核对基线出处）。工作区 HEAD=`727ccc5` 干净——被覆盖代码自 Act 运行后未变化，重跑情形不命中，全部验证按来源沿用，本 Review 未重跑任何已通过验证。
+
+**Findings**
+
+- **F-1（五项重点核对全部成立，独立读码/复算核实）**：
+  ① **T14 翻正③成立**——diff 独立阅读：陈旧 `expect_error(…, "ALTER TABLE ADD CONSTRAINT")` 断言替换为 `expect_affected(…, 0)` 成功零数据面 + 违反写 `INSERT INTO k_int VALUES (2, -1, NULL)` 双断言（`sqlstate == 23514` 点名 + 消息含 `'ck'`）+ 满足写 `INSERT INTO k_int VALUES (3, 2, NULL)` `expect_affected(…, 1)`；两处行内注释同步更新（原「翻正归收口 T14」待办语义消除，属翻正必要后果）。断言面与 Plan Required behavior（`expect_affected` + 23514 点名 `ck` + 满足写通过）逐项一致。翻正前实跑 16/1（唯一失败 = ③ 陈旧 `expect_error`）为 Act 本会话真实观察，与 Iter003/004 在案结论（干净 HEAD `b545e30` stash 实测同败、Iter004 回归批仍红同因）一致；翻正后 17/0 与 B10 批内计数一致；②号（137-146 ADD COLUMN PK/UNIQUE 断言）在 diff 上下文在场未触碰，①④号文件批绿（21/0、7/0）见证保持——四处清单核清。
+  ② **T13 见证语义成立**——新用例全文独立阅读：臂前 `prepare`（INSERT + SELECT）→ 四臂逐一重执行同一预编译语句：ADD CONSTRAINT 臂（满足写通过 + 臂前计划违反写 23514 点名 `ck` + `after_gate` 行数断言零副作用）、DROP CONSTRAINT 臂（先前被拒值 −7 经同一计划通过 = 移除语义经旧计划生效）、RENAME TO 臂（旧名计划 42P01 且 `error_message` 与直接执行逐字相等 = 旧计划不复活且错误面同源；新名 `prepare` 语义生效）、ADD COLUMN UNIQUE 臂（臂前 SELECT 计划重执行反映三列 = 透明重规划本体 + 新列唯一性拒绝重复值）。「臂前预编译计划跨新臂重执行被 23514 拦截/透明反映新 schema」直接见证 R14/S27 的失效对账本体，形态强于 Plan 场景清单的直接执行断言（Guidance 授权更强形态）；缓存计划半面由既有 plan_cache/pipeline 面在全量批次覆盖（Plan Context 载明）。First test GREEN-first 与 Task Definition 预期（见证非缺陷复现，RED 即真实缺陷的分支未触发）一致；整文件 15 = 14 既有 + 1 新增（属性计数独立复核：14 `#[tokio::test]` + 1 flavor 变体）。
+  ③ **差分场景配置诚实性成立**——场景头注载明 `PRAGMA foreign_keys = ON` 为 SQLite 侧场景配置（每连接默认 OFF，RTsql 默认强制——非归一化放宽）；独立核实 RTsql 侧无 PRAGMA 语句通道、FK 门为无条件强制（`ForeignKeyGate` 无开关），GREEN 运行本身（orphan insert 双侧拒绝断言）即 RTsql 强制的行为见证。`KNOWN_DIVERGENCES` 保持唯一既有条目 `ORD-NULL-ORDERING`（diff 零新增白名单条目）；既有场景/归一化内核/feature 门零触碰（diff 纯新增一节）；`#![cfg(feature = "network")]` 且 network 在 default features（`default = ["cli", "network", "crypto"]`），既有执行方式成立。场景面与 proposal S28 定义逐项对应（旧名失败/新名数据与索引/PK 重复拒绝/视图跟随/rename 后写入过滤面/子表 FK 照常/目标冲突拒绝/冲突零副作用），行集对照全部走共享 `diff_one` 通道。
+  ④ **全量批次与对账复算全部成立**——(a) 等分规则独立复算：runbook 等分规则（MS36 D10 形态）B = ceil(197/12) = 17，前 (B×12−N)=7 批各 11 + 其余 10 批各 12 = 197 ✓，与批次表 B01–B07/B08–B17 分组一致；+ B00 lib/bins = 18 批 ✓。(b) 批边界独立抽查：字典序位置 11 = `btree_merge`（B01 末）、22 = `check_command`（B02 末）、67 = `file_storage_io`（B07 首）、77 = `hash_join_build_side`（B07 末）、78 = `import_input_surface`（B08 首）、89 = `join_output_resolution`（B08 末）、90/101 = `join_reorder`/`mvcc_abort`（B09）、102/113 = `mvcc_commit`/`non_int_unique_constraint`（B10）、126/137 = `planner`/`recovery_error_surface`（B12）、150/161 = `secondary_index_equality`/`statement_cancellation`（B14）——与批次表逐批吻合。(c) 算术复算：文件批 passed 合计 2433 + lib 619 = 3052 ✓；ignored = lib 1 + cli_test 2 = 3 ✓；目标/摘要行两口径 198/199 ✓（runbook 载明两数各自成立的同型）。(d) **+41 归因独立复算恰好成立**：属性计数（`#[test]`/`#[tokio::test]` 同法同基）`8de9e69` → HEAD 增量恰 41，逐文件分解与 Act 清单逐项一致——新文件 4 个 31 例（add_column_constraint 3 + alter_constraint_evolution 11 + foreign_key 7 + rename_table 10）、既有净增 3（alter_table −1、ddl_layout_publication +1、non_int_unique +1、prepared_statement +1、sql_differential +1、non_int_primary_key 0——翻正在既有用例内改写）、src +7（check.rs +2、rewrite.rs +4、wal/record.rs +1）。**基点之后交付全部计入本 change 的核实成立**：worktree 自 `8de9e69` 分叉，其后全部提交属本 change ⇒ 基点态总量 = 3052 − 41 = 3011；`+840`（3011 − 2171）全部落在基线时点 → 基点区间的 master 侧，属其他 change 交付（git 历史承载）——归因结构正确。旁证：base 197 文件 = MS66 收尾 193 文件 + 本 change 恰好 4 个新测试文件。
+  ⑤ **三件对账与 runbook 纪律成立**——批次表 18 批逐批退出码 0 + failed 0（Act 2026-12-06 本会话真实运行，按来源沿用）；覆盖对账 diff 空 = missing 0 / extra 0 / duplicate 0（197 文件各恰一次）；总数对账按 runbook 基线失效纪律以实际计数逐项归因（不为对上基线调整判据），ignored 3 项归因在案（lib 长期测量 + cli_test 长期 `#[ignore]` ×2，与改动无关）；批内 `--test-threads=1`、批间顺序、等分批次、一步通用管道计数（`grep -E "^test result: "`）、无复核无重跑（首跑全绿无失败复核场景）、无判定层、无身份机制——runbook 配方零偏离。T13/T14 目标批已含于全量的声明经批内文件归属抽查成立（alter_table∈B01、foreign_key∈B07、legacy_compat∈B09、non_int_primary_key∈B10、prepared_statement∈B12、sql_differential∈B14，同 HEAD 同工作区）。
+- **F-2（Act 偏差 3 项复核，全部非实质）**：(1) 翻正③现场行号 146–151 vs Plan 记载 148–153——**现状变化**（Iter004 时点后行号漂移），内容锚点唯一可直接定位，非阻塞。(2) 可选重开保持半断言未取——Plan「如该文件夹具允许」条款内的合理裁量：该文件无重开夹具先例，引入重开属夹具扩展非断言翻正必要内容，重开持久性由 `alter_constraint_evolution_test` 既有重开臂承载（B01 批内 11 passed 见证），不重复建设；非阻塞。(3) T13 见证形态取强——Guidance 落点准绳授权更强形态，落点/命令/名与 RTM 一致；非阻塞。偏差分类：现状变化 1、执行依据条款内裁量 2；无 Plan 错误、无 Act 偏离需要返工。
+- **F-3（本轮 Review 新增非阻塞 Minor 1 条，Plan 文档精度，不涉代码）**：Plan Context T15 与 Act Response 将基线 2171/0/2 标注为「MS66 收尾基线」——与在案记录不符：runbook 载明 2171/0/2 是 MS34 收尾实例（2026-10-24，134 目标）的数字；主仓库 MS66 milestone Status 只记「18 批（B00–B17）0 failed，193 文件对账 0/0/0」，未记 passed 总数，属 Plan 起草时的数字引用错位（**Plan 错误**——文字标注精度）。不影响归因结论：Plan 自身已声明该基线对本工作区失效、Act 按 runbook 失效纪律走实际计数逐项归因，+41/+840 链条与基线数值无关（任何基线数字下「其余差额属基点之前其他 change」的归因都成立，见 F-1④ 的分支点论证）。不值得为文档精度返工，留档；收尾后如需精确基线可由 git 历史与 runbook 实例表复原。
+- **F-4（change 结构自检，逐项成立）**：(1) **文件齐全**——Map 全部 7 个 Iteration（000–006）目录与 Cycle 文件在案（000 含 001-rework、002 含 001-rework，共 12 文件），无缺失。(2) **Review Result 与流程状态一致**——000-initial accepted、000-rework accepted、001 accepted、002-initial rework-required（其后 002-rework accepted 完成 Iteration 002，链路一致）、003 accepted、004 accepted、006 accepted、005 Act `reported` + 本 Review 前 `pending`；无悬空 pending、无冻结后改写痕迹。(3) **tasks 状态与实际完成一致**——T1–T12、T16–T18 由 accepted Iteration 承载；T13/T14/T15 本 Cycle 全部交付；RTM R1–R19 全部有 Task 与 First test 映射且 First test 实际存在（R14 → `prepared_statement_replans_after_alter_evolution`、R16 → `rename_sqlite_differential_consistent_subset` + M19 批次表，均在本 Cycle diff/Response 在案）；无 Missing、无 Simplified。(4) **design 与已实现行为一致**——本 Cycle 零产品改动（diff 无 src 文件，收口不混功能改动不变式成立），design D14（结构承载 + T13 见证验证）与 D 风险 5（差分语义一致子集、分歧按白名单纪律不静默）与本 Cycle 交付面逐条对应；此前 Iteration 的 design 一致性由各自 accepted Review 在案。(5) tasks.md 的 Iteration Plan、平衡审计、RTM 与全部 Cycle 产物交叉一致。
+
+**Evidence**
+
+- 本 Review 独立检查：`git diff 085fa22..727ccc5` 全量阅读；`ls tests/*.rs | sort` 197 文件与批边界位置抽查（11 个边界位置）；测试属性计数复算（base `8de9e69` 与 HEAD 同法对比，逐文件 delta 与 Act 归因逐项核对）；目标文件批内归属抽查（6 文件位置号）；白名单条目 grep（`KNOWN_DIVERGENCES` 唯一条目）；`Cargo.toml` default features；src 侧 `PRAGMA`（零命中）与 FK 门（`ForeignKeyGate` 无条件）读码；全部 Cycle 文件 Status/Review Result 行 grep；runbook 全文；主仓库 `.agents/docs/milestones/MS66-non-int-key-encoding.md` Status 只读核对（基线出处）。
+- 验证按来源沿用（Act Response 2026-12-06 本会话真实运行，HEAD=`727ccc5` 即 Act 提交且工作区干净、覆盖未失效）：T13 首跑 GREEN + 整文件 15/0；T14 翻正前 16/1 → 翻正后 17/0；差分首跑 GREEN 零分歧零新增白名单 + 整文件 15/0；legacy 16/0 + fixture diff 空；M19 全量 18 批合计 3052/0/3 + 覆盖对账空。本 Review 未重跑任何已通过验证，未发现可疑结论或覆盖失效，无定向审计触发情形。
+- Issue 候选只报告不登记：无新增实质缺陷候选（全量 18 批零失败、差分零白名单外分歧）。Runbook 候选：无新增（M19 沿既有配方零新形态）。
+
+**Follow-up Decision**
+
+接受：S27/S28 全部 Acceptance 达成——预编译语句跨四新臂透明重规划见证 GREEN（旧计划不复活：42P01 同面 + 23514 拦截 + 移除/加列语义经旧计划生效）；RENAME 差分语义一致子集零白名单外分歧、白名单零新增；legacy fixture 批绿 + 字节 diff 空；四处旧拒绝面清单核清（③ 翻正绿、①②④ 保持）；M19 全量档 18 批 0 failed + 批次表 + 覆盖对账（0/0/0）+ 总数对账（+41 本 change 逐项归因精确成立、+840 基点前其他 change 归因结构成立）。偏差 3 项非实质，F-3 一条文档精度 Minor 留档，无 Acceptance Gap，无需当前 Cycle 修复。**Review Result: accepted——Iteration 005 完成。** Next Iteration: None——Map 全部 7 个 Iteration（执行序 000→001→002→003→004→006→005）accepted 在案，**本 change 具备收尾条件**。收尾交接（用户审计本 Review 后按指令执行，本 Review 不实施）：(a) **docs-maintainer**——主分支上 MS65 milestone Status → completed（交付四能力 + 并入缺陷修复 T16/T17/T18 + 全量档 18 批 3052/0/3 收尾）、tasks.md 依赖图与 milestone Status 同步、SNAPSHOT 按收尾流程同步，change 目录 `git rm` + `--no-ff` merge 回 master + 删分支（收尾授权覆盖 merge）；(b) **experience-recorder**（按用户指令处置）——缺陷登记/关闭清单终态：首列 UNIQUE 登记缺陷（Iter003 T16 修复，含 UPSERT 仲裁面修订）、陈旧断言 ×4（Iter003/005 翻正）、CHECK 刷盘（Iter000 rework T3-R1）、同名守卫缺口（Iter002 rework T10-R1..R4）、torn-flush 家族（Iter004 T17，用户指令）、深层 CHECK 栈溢出（S31，Iter006 T18，含 F-3 两条精度注记与残余暴露记录〔深括号解析递归、非 CHECK 通路、降级路径与子查询计法精度注记〕）；Runbook 候选：「目录提交点两相刷盘中途崩溃」夹具配方（Iter004）+ IoFailPoint 崩溃夹具用法。本 Review 未新增候选。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None（Map 全部 Iteration 完成，change 具备收尾条件）
+
