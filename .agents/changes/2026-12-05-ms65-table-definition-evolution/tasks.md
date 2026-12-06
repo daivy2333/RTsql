@@ -1,7 +1,7 @@
 # MS65 表定义演进 — Tasks
 
 - Change: `2026-12-05-ms65-table-definition-evolution`
-- 需求与场景见 `proposal.md`（R1–R17、S1–S29、A1–A13），决定见 `design.md`（D1–D17）
+- 需求与场景见 `proposal.md`（R1–R18、S1–S30、A1–A13），决定见 `design.md`（D1–D20）
 
 ## Task 清单
 
@@ -20,9 +20,10 @@
 | T11 | `ADD COLUMN` 带 PRIMARY KEY / UNIQUE：存量行校验、唯一索引回填、PK 身份迁移（空表主路径）、错误面点名、持久化往返 | R12 | S25 |
 | T12 | `ADD COLUMN` 带 FOREIGN KEY：声明校验矩阵复用、存量行引用存在性校验、目录登记、写口生效（复用 T5 门）、持久化往返 | R13 | S26 |
 | T13 | 计划缓存与 schema 版本失效对账：预编译语句与缓存计划在各 DDL 臂后透明重规划、旧计划不复活（收口专项验证，各臂随 Iteration 先行覆盖） | R14 | S27 |
-| T14 | 差分白名单、legacy fixture 与既有测试更新：RENAME TO 与 SQLite 差分对照场景、legacy fixture 期望验证（旧行字节面不变）、旧拒绝面断言翻正（planner_test FK/ADD CONSTRAINT、alter_table_test） | R16 | S28 |
+| T14 | 差分白名单、legacy fixture 与既有测试更新：RENAME TO 与 SQLite 差分对照场景、legacy fixture 期望验证（旧行字节面不变）、旧拒绝面断言翻正（planner_test FK/ADD CONSTRAINT、alter_table_test；non_int_primary_key_test.rs:148-153 ADD CONSTRAINT CHECK 拒绝断言——2026-12-06 Iter003 Review 并入：Iter000 放开面陈旧，干净 HEAD b545e30 stash 实测同败，翻正为成功 + 约束生效断言） | R16 | S28 |
 | T15 | 全量档收口：M19 分批串行全量回归（catalog 格式触面——FK 尾段 + RENAME 意图记录）逐批 0 failed、批次表与三项对账 | R16 | S28 |
-| T16 | 建表期首列 UNIQUE 登记守卫修正（2026-12-05 并入缺陷）：无显式主键表非 INT 首列声明的 UNIQUE（列级与表级单列折叠）经扩展唯一约束节登记、五写口强制、UPSERT 冲突目标生效、重开与 restore 保持；INT 位置段与 open qualifying 谓词不动（D17）；存量库不追溯（A13） | R17 | S29 |
+| T16 | 建表期首列 UNIQUE 登记守卫修正（2026-12-05 并入缺陷）：无显式主键表非 INT 首列声明的 UNIQUE（列级与表级单列折叠）经扩展唯一约束节登记、五写口强制、UPSERT 冲突目标生效、重开与 restore 保持；INT 位置段与 open qualifying 谓词不动（D17）；存量库不追溯（A13）；UPSERT 显式冲突目标仲裁面单列条目优先路由（2026-12-06 Review 修订执行依据扩入——upsert.rs Column 臂，见 Iter003 Cycle 000 Plan Review） | R17 | S29 |
+| T17 | 目录变长更新提交点刷盘 torn-flush 修复（2026-12-06 并入缺陷）：`update_field_in_chain` 变长形态家族提交点两相序修订——删除页后置提交序（D20），任意中途崩溃后重开表行要么语句前状态要么语句后状态；就地形态、`insert_table` 纯追加路径与 `flush_commit_point` 本体语义不变 | R18 | S30 |
 
 ## Iteration Plan
 
@@ -63,10 +64,19 @@
 - Diagnostic boundary: ADD COLUMN 约束矩阵放开点、存量行校验装配、唯一索引回填通道、PK 身份迁移（catalog 根槽位 + `pk_column`/`pk_index`）、FK 登记通道、`create_table_with_constraints` UNIQUE 登记守卫（`:1422-1426` 扩展段条件——INT 位置段 `:1391` 与 open qualifying 谓词 `:1163` 有意不动，见 D17）。失败在声明矩阵 / 校验 / 回填迁移 / 登记守卫四个故障域定位。
 - Non-goals: 已有表增删 UNIQUE/PK/FK（`ADD CONSTRAINT` 限 CHECK 的 Non-goal 不变——本 Iteration 只放开 ADD COLUMN 伴随声明）、列类型变更、存量库追溯强制（A13）。
 
-### Iteration 004: 收口
+### Iteration 004: 目录变长更新 torn-flush 修复（2026-12-06 并入）
+
+- Tasks: T17
+- Depends on: Iteration 000–003 中受影响面——Iteration 000 rework 交付的 `update_table_checks_ddl`（暴露家族成员，其崩溃夹具用例是本修复的回归集）；受控暂停点门禁机制先例（`ddl_commit_window.rs` / `add_column_count_flush_window.rs` / `data_page_write_failpoint.rs`）；000–003 的目录面验证结论（折叠语义、提交点纪律）
+- Stable result: `update_field_in_chain` 变长形态家族（`append_secondary_index` / `publish_narrowed_table_row` / `update_table_checks_ddl`）的提交点刷盘在任意中途崩溃后重开，表行要么保持语句前状态、要么保持语句后状态（D20 删除页后置序）——表定义不再因两相刷盘中途崩溃而丢失；就地形态、`insert_table` 纯追加路径、`flush_commit_point` 本体语义逐字节不变。
+- Verification boundary: 新增崩溃窗口用例（跨页形态——删除页 ≠ 新副本页——受控暂停于提交点两相之间 → 崩溃 → 重开表行存续：修复前 RED、修复后 GREEN；双副本中途态由折叠语义承载的静态语义注记与既有折叠测试沿用；就地形态与 `insert_table` 控制面不变断言）；受影响回归集（`alter_constraint_evolution_test`、`ddl_layout_publication_test`、`ddl_crash_recovery_test`、`schema_persistence_test`、create_index/二级索引相关、`alter_table_test`、`cli_test`）串行全绿。收尾验证按默认档——本修复不新增目录格式或 WAL 记录类型（提交点刷盘通道既有，触面为 storage 内部写序）。
+- Diagnostic boundary: `update_field_in_chain` 返回形态、家族入口提交页集合组装、提交点两相序、新增受控暂停点模块。失败按「写序组装 / 暂停点 / 折叠收敛」三个故障域定位。
+- Non-goals: WAL 意图通道、延迟删除协议、表行格式演进（D20 被替代方案）；数据页（非目录页）写序；`scan_tables` 折叠语义改动。
+
+### Iteration 005: 收口
 
 - Tasks: T13, T14, T15
-- Depends on: Iteration 000–003 全部 accepted
+- Depends on: Iteration 000–004 全部 accepted
 - Stable result: 差分白名单与 legacy fixture 期望与新行为一致（RENAME TO 与 SQLite 语义一致子集对照无白名单外分歧）；旧拒绝面断言全部翻正；全量回归分批串行通过。
 - Verification boundary: 与 SQLite 差分测试（RENAME 场景对照）；legacy fixture 恢复期望验证；按 `.agents/runbooks/m19-batched-full-regression.md` 的分批串行全量回归（193 个 `tests/*.rs` + `--lib --bins`，等分批次规则，批内 `--test-threads=1`），每批 0 failed，批次表 + 覆盖对账（missing 0 / extra 0 / duplicate 0）+ 总数对账。收尾验证按**全量档**：本 change 新增 FK 目录尾段与 `TableRename` WAL 记录类型，触及 catalog 格式与 WAL 帧面这类跨模块公共面（公共规则 › 验证 全量档情形一；沿 MS66 全量档先例）。
 - Diagnostic boundary: 差分白名单条目、legacy fixture README 与期望、旧拒绝面测试断言、全量回归批次归因。
@@ -79,7 +89,8 @@
 - **Iteration 002（RENAME）独立**：目录改写 + WAL 意图记录 + 恢复收敛是恢复面独有的故障域，与 FK 的执行面无耦合；放在 FK 之后使其一次覆盖全部文本改写面（含 FK 父名）。
 - **Iteration 003（ADD COLUMN 带约束）独立**：依赖 001 的 FK 门与目录面，但故障域（存量行校验 + 回填迁移）独立可验证；带 PK / UNIQUE / FK 三形态共用存量校验骨架，一个 Iteration 交付。
 - **Iteration 003 并入 T16（2026-12-05）**：用户文档同步执行者实跑发现的实质缺陷（无显式主键表首列单列 UNIQUE 声明不被强制）按用户指令并入——goal「要求不变」沿用用户对 MS66 的指令原话「中途发现的 iss 直接在当前 change 规划 iter 承载」。落 003 依据：同一故障域（约束声明 → 唯一索引登记 → 写口强制），验证边界与 003 既有回归集重合（`constraint_enforcement_test`、unique 相关本就在列）；001 已最重（FK）不再加重且域不合，002（RENAME）域不合，000 Cycle 已 ready 冻结不可扩（CHECK 增删域，rework/replan 均不得引入新成果），004 收口不混功能改动；003 并入前仅两任务偏轻，T16 补齐工作量且不破坏内聚结果。Iter000 Cycle 000 的已 ready Plan Context 不含本任务（不可改写纪律），修复随 003 展开进入执行依据。
-- **Iteration 004 只承载对账与回归**，不混功能改动（MS66 Map 纪律同型）。
+- **Iteration 004（torn-flush 修复）独立成 Iteration（2026-12-06 并入）**：用户指令「把发现的那个iss纳入规划解决」——b545e30 Review 定性的家族性缺陷（`update_field_in_chain` 变长形态 + `flush_commit_point` 两相序的中途崩溃暴露，本 change 交付面 `update_table_checks_ddl` 跨页形态在暴露窗内）经 Iter003 Review 独立读码复核成立、TDD 可行性裁定可行（受控暂停点先例齐备、诚实 RED 可构造）。不并入 003 的原因：003 当前 Cycle 已有 T16 仲裁面修订修复在途，再扩入跨故障域（storage 写序）修复会使单 Cycle 双目标违背聚合审计——一次一件事；不并入收口的原因：收口不混功能改动（Map 纪律）。新建 004（任务编号顺延 T17，既有 Iteration 不重编号），收口顺延 005 并依赖全部。
+- **Iteration 005 只承载对账与回归**，不混功能改动（MS66 Map 纪律同型）；陈旧断言（non_int_primary_key_test.rs:148-153，2026-12-06 Iter003 Review 并入）随 T14 翻正清单承载——不另建 fix-batch（同清单同性质，一处承载）。
 - 没有把「FK 声明面」单独成 Iteration：声明面单独完成不形成可观察的稳定结果（声明了没有执行面 = 不可验收），并入 001。
 - 每个 Iteration 有独立稳定结果、独立验证判据与明确诊断范围；依赖只指向更早 Iteration；全部任务各归属恰一个 Iteration。
 
@@ -100,9 +111,10 @@
 | R11 RENAME 崩溃边界 | T10 | `rename_crash_boundary_leaves_exactly_one_name`（Iteration 002） |
 | R12 ADD COLUMN 带 PK/UNIQUE | T11 | `add_column_pk_unique_existing_rows_checked_and_backfilled`（Iteration 003） |
 | R13 ADD COLUMN 带 FK | T12 | `add_column_fk_existing_rows_checked_and_enforced`（Iteration 003） |
-| R14 计划缓存失效 | T8、T9、T10、T13 | `prepared_statement_replans_after_alter_evolution`（Iteration 004 对账；各臂随 Iteration 先行覆盖） |
+| R14 计划缓存失效 | T8、T9、T10、T13 | `prepared_statement_replans_after_alter_evolution`（Iteration 005 对账；各臂随 Iteration 先行覆盖） |
 | R15 错误面 | T1、T4、T5、T6、T7 | `fk_violation_23503_and_constraint_error_faces`（Iteration 001；000/003 各自面随 T1/T11 验证） |
-| R16 差分与全量收口 | T14、T15 | `rename_sqlite_differential_consistent_subset`（Iteration 004）+ M19 批次表 |
+| R16 差分与全量收口 | T14、T15 | `rename_sqlite_differential_consistent_subset`（Iteration 005）+ M19 批次表 |
 | R17 首列 UNIQUE 强制（无显式主键，2026-12-05 并入） | T16 | `first_column_unique_without_explicit_pk_enforced`（`tests/non_int_unique_constraint_test.rs`，Iteration 003；RED = 缺陷态重复插入成功使拒绝断言失败——2026-12-05 实测探针 exit 0，见 S29/D17） |
+| R18 变长目录更新崩溃安全（2026-12-06 并入） | T17 | `variably_sized_catalog_update_crash_midpoint_keeps_table_row`（Iteration 004；RED = 跨页形态暂停于提交点两相之间崩溃重开后表定义丢失使存续断言失败；用例名与落点在 Iteration 004 展开期 Cycle 定稿，见 S30/D20） |
 
-无 `Missing` 映射；无需求简化（R1–R17 全覆盖）。
+无 `Missing` 映射；无需求简化（R1–R18 全覆盖）。

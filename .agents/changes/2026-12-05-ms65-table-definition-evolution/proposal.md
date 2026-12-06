@@ -40,6 +40,7 @@ MS63 交付的声明式 CHECK 基座（`StoredCheck` 目录尾段、`CompiledChe
 | R15 | 错误面：FK 违反 SQLSTATE 23503 点名约束与值；CHECK 违反沿用 23514；删除不存在约束、加重名约束走既有 `InvalidConstraint` 通道点名（与建表期重名同面）；越界声明（SET DEFAULT / MATCH / DEFERRABLE / 引用目标不满足 / ADD CONSTRAINT 带 UNIQUE/PK/FK）能力名点名拒绝零副作用 |
 | R16 | `RENAME TO` 与 SQLite 差分对照（语义一致子集场景行为一致）；legacy fixture 期望同步；收尾验证按全量档（M19 分批串行——本 change 新增 FK 目录尾段属 catalog 格式触面） |
 | R17 | 无显式主键表首列声明的单列 `UNIQUE`（列级与表级单列折叠同面）被强制：任意可键控类型首列的重复写被各写口拒绝（Duplicate key）、NULL 豁免、关闭重开保持、`restore` 重建生效、UPSERT 冲突目标生效；INT 首列既有隐式主键强制面、非首列与组合 UNIQUE 既有强制面逐字节不变；存量库（修复前创建）直接打开不追溯强制（A13） |
+| R18 | 目录变长更新的提交点刷盘不留 torn-flush 暴露窗（2026-12-06 并入缺陷）：`update_field_in_chain` 变长形态家族（`append_secondary_index` / `publish_narrowed_table_row` / `update_table_checks_ddl`）在提交点两相刷盘的任意中途崩溃后重开，表行要么保持语句前状态、要么保持语句后状态（D20 删除页后置序），不出现表定义丢失；就地形态、崩溃于成功返回后的既有行为与 `insert_table` 纯追加路径逐字节不变 |
 
 ## 场景草图
 
@@ -208,6 +209,12 @@ MS63 交付的声明式 CHECK 基座（`StoredCheck` 目录尾段、`CompiledChe
 - 结果：各写口 `Duplicate key` 拒绝零副作用；UPSERT 冲突目标生效（DO NOTHING affected_rows 0）；重开与 restore 后强制保持；INT 首列、非首列、组合三个控制面行为逐字节不变；`schema` 渲染不变（旗标既有）。
 - 边界：存量库直接打开保持现状（A13）；首列 INT 隐式主键的既有拒绝面（含 `KeyTypeMismatch`）不变。
 
+### S30 变长目录更新崩溃中途两相窗（2026-12-06 并入缺陷，R18）
+- 前置：目标表行处于目录链中间页（或增量使新副本落新页）——删除页 ≠ 新副本页的跨页形态；提交点两相之间布防受控暂停点（路径限定 + 一次消费 + 默认不生效 + 不携带运行身份，三先例同型）。
+- 动作：执行变长形态目录更新（如长表达式 `ALTER TABLE … ADD CONSTRAINT CHECK` 使表行载荷跨页重定位）；语句停在提交点两相之间时崩溃（不 close）；重开。
+- 结果：表行存续——语句前状态完整（删除页未落盘、旧副本在），表可查询、约束面一致；修复前同测试 RED（重开后表定义丢失）。另一中途态（提交页已落、删除页未落 = 磁盘双副本）由 `scan_tables` 同名折叠取最新收敛为新态，静态语义 + 既有折叠测试承载。
+- 边界：就地形态（等长更新）与崩溃于语句成功返回后的行为不变；`insert_table` 纯追加路径零改动；`update_table_column_count_ddl` 列数就地形态不在暴露面。
+
 ## 明确不做
 
 - 显式事务内的 `ALTER TABLE`（保持点名拒绝 0A000——含新增三操作形态）。
@@ -246,3 +253,4 @@ MS63 交付的声明式 CHECK 基座（`StoredCheck` 目录尾段、`CompiledChe
 - 消耗的缺陷记录：ISS67（RENAME 不支持）、ISS68（ADD/DROP CONSTRAINT 不支持）——本 change 交付后由用户指令处置关闭（规划期只消费不登记不关闭）。
 - 收尾验证分级：本 change 新增 FK 目录尾段与 RENAME 意图记录，触及 catalog 格式与 WAL 记录这类跨模块公共面——收口 Iteration 按全量档（沿 MS66 的 M19 分批串行先例）；各 Iteration 默认档受影响回归集。
 - 并入授权（2026-12-05）：用户文档同步执行者实跑发现的建表期首列 UNIQUE 缺陷按用户并入指令并入本 change——goal「要求不变」沿用用户对 MS66 的指令「中途发现的 iss 直接在当前 change 规划 iter 承载」；经本 plan 独立复核（读码 + CLI 探针 RED 复现，S29/D17）后落 R17/S29/A13/T16/Iteration 003；不升全量档（登记路径修复，唯一强制机制已被 MS66 全量覆盖）。
+- 并入授权（2026-12-06）：用户补充指令「把发现的那个iss纳入规划解决」——torn-flush 家族候选（b545e30 Review 定性：`update_field_in_chain` 变长形态 + `flush_commit_point` 两相刷盘的中途崩溃暴露，本 change 交付面 `update_table_checks_ddl` 跨页形态在暴露窗内）经 Iter003 Review 独立读码复核成立、TDD 可行性裁定可行（受控暂停点三先例齐备、诚实 RED 可构造）后并入 R18/S30/T17/D20/Iteration 004，收口顺延 Iteration 005；本轮不展开 004 的 Cycle（等 003 accepted 后按 Map 展开）。同批陈旧断言候选（`non_int_primary_key_test.rs:148-153`，Iter000 放开面翻正遗留）并入收口 T14 翻正清单，不登记 Issue、不另建 fix-batch。

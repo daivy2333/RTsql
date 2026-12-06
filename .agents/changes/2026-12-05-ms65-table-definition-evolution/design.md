@@ -1,7 +1,7 @@
 # MS65 表定义演进 — Design
 
 - Change: `2026-12-05-ms65-table-definition-evolution`
-- 需求与场景见 `proposal.md`（R1–R17、S1–S29、A1–A13）。本文件记录关键技术选择、替代方案与理由；选择理由随 change 归档，是长期决策的权威记录。
+- 需求与场景见 `proposal.md`（R1–R18、S1–S30、A1–A13）。本文件记录关键技术选择、替代方案与理由；选择理由随 change 归档，是长期决策的权威记录。
 
 ## 背景（当前行为 → 目标行为）
 
@@ -206,6 +206,21 @@ Iteration 000（CHECK 增删）→ 001（FK）→ 002（RENAME）→ 003（ADD C
 现象（Iter002 Act 报告 Issue 候选 + 本 Review 代码核实成立）：`alter_add_check`/`alter_drop_check`（`src/storage/data/table_manager.rs:2018`/`:2111`）经 `Catalog::update_table_checks`（`catalog.rs:967`，返回 `Option<PageId>` 不刷盘）只留脏页——语句成功返回后、close/checkpoint 前崩溃 ⇒ 已提交约束静默丢失。与先例族不一致：`create_table`（`catalog.rs:360-381` ordered flush）、`update_table_column_count_ddl`（ADD/DROP COLUMN 提交点）、`publish_narrowed_table_row`、`append_secondary_index`（CREATE INDEX 提交点）全部提交点刷盘。`update_table_checks` 的既有消费面（ADD COLUMN 带 CHECK、DROP COLUMN 连带删约束）由同语句的列数提交点刷盘覆盖，唯独 ALTER 期约束增删无任何提交点——崩溃半面与 R4「语句边界持久」及 design 背景「走既有 DDL 语句边界持久纪律」不符（Iter000 Cycle invariant「持久候选（buffer pool 页变更 + 既有 checkpoint 通道）」措辞弱于该纪律，属 Plan 起草缺口；以 design 背景与本条为准）。
 
 决定：`alter_add_check`/`alter_drop_check` 补语句提交点刷盘——catalog 侧新增「更新 + 提交点有序刷盘」一体的公共包装（`update_table_column_count_ddl` 形态同型），提交页集合按 `update_field_in_chain` 两种更新形态（同长就地 / 变长落链尾）与 create_table ordered-flush 先例（含新副本落新页时的前尾页链接字节）组装；补偿回退、outcome 关闭回退、窄化等待纪律逐字节不变；`update_table_checks` 既有签名与其余消费面零改动（ADD COLUMN 带 CHECK / DROP COLUMN 连带删约束继续由列数提交点覆盖）。被替代：WAL 意图通道——否：约束增删是单行目录写，提交点刷盘是既有最小机制（意图通道为六步多行改写专用，D10）。由 Iter000 rework Cycle（`iterations/000-check-constraint-evolution/001-rework.md`，T3-R1）承载。
+
+### D20 目录变长更新提交点刷盘的 torn-flush 修复（2026-12-06 Iter003 Review 并入缺陷）
+
+现象（b545e30 Review 定性 + Iter003 Review 独立读码复核成立）：`update_field_in_chain` 变长形态（`src/storage/catalog.rs:1541`——`append_to_chain` :1620 新副本落链尾，页满时落新分配页且**缓存脏页不写穿**；`delete_named_copies_except` :1627 旧副本删除产生脏页）+ `flush_commit_point`（:390-395，两相：`flush_all_except` 其余脏页先写穿 storage、`flush_pages` 提交页殿后）组合存在暴露窗：进程恰在两相之间崩溃 ⇒ 旧副本删除页已持久、新副本页与前尾链接字节未落盘 ⇒ 重开链扫描零副本（`scan_tables` 同名折叠无折叠对象）⇒ 表定义整体丢失，违反 `flush_commit_point` doc「the commit row is either absent (statement视同未发生) or fully consistent」在 update 形态下的语义（absent ≠ 未发生——旧态已被破坏）。影响家族（全部 `update_field_in_chain` 变长 + 提交点刷盘入口）：`append_secondary_index`（MS21 既有，:933）、`publish_narrowed_table_row`（既有，:580）、`update_table_checks_ddl`（本 change Iter000 rework 交付面，:1002——其跨页形态使本 change 交付面落入暴露窗，这是并入本 change 的关联依据）。无暴露面：就地形态（:1595-1618 等长更新，单页提交点两相原子）；崩溃发生于语句成功返回后（提交相已完成即全量落盘）；`update_table_column_count_ddl`（:553，列数为定长字段值更新走就地形态）。旧无刷盘行为经 eviction/checkpoint 任意序落盘暴露更差，本修复严格改进该路径排序，非回归。
+
+决定（Scope Control 方案优先序，全局最优）：**提交点段内序修订——旧副本删除页后置**。`update_field_in_chain` 返回值扩载删除变更页清单（`delete_named_copies_except` 已知其修改页），家族提交点调用把提交页集合修订为「提交页在前、删除页殿后」的单次有序序列：`flush_all_except` 排除集 = 提交集 ∪ 删除页（两相之间崩溃 ⇒ 删除与新副本均未落盘 ⇒ 旧态完整 = 语句视同未发生）；`flush_pages` 按序写 [新副本页, prev_tail(新页时), 删除页…]（提交页已落、删除页未落的中途态 = 磁盘双副本存续 ⇒ `scan_tables` 同名折叠取最新 = 新态可见）。两个中途态均安全，doc 语义在 update 形态恢复。就地形态返回单页无删除页，序列退化为现状逐字节同形；`insert_table` 纯追加无删除页，零改动；`flush_commit_point` 本体签名与两相语义零改动（调用方组装序列）。家族四入口同步（`update_table_checks_ddl` / `append_secondary_index` / `publish_narrowed_table_row` / `update_table_column_count_ddl`——末者就地形态实际行为不变，仅随载体签名）。
+
+被替代方案：
+
+1. WAL 意图通道——否：单行目录写，提交点刷盘是既有最小机制（D19 同裁定）；意图通道为多行改写专用（D10）。
+2. 删除滞后协议（内存保留旧副本、提交后异步删除）——否：引入新的延迟工作机制，超越最小修复；双副本内存窗已由折叠语义承载，缺的只是持久写序修订。
+3. 表行 copy-on-write 单页化——否：新行格式，波及兼容读纪律与 A13 存量库面，爆炸半径远超缺口。
+4. 「提交前两相合一」（删除页与提交页混入同一无序刷盘）——否：丢失段内序保证（删除页先于新副本落盘的形态正是缺陷本体）；本决定的殿后序即其可行形态，故并入决定本体而非独立备选。
+
+TDD 可行性裁定（Iter003 Review，可行）：受控暂停点先例齐备——`ddl_commit_window.rs` / `add_column_count_flush_window.rs` / `data_page_write_failpoint.rs` 均为「路径限定 + 一次消费 + 默认不生效 + 不携带运行身份」测试支撑，消费夹具（`crash()` + park + 重开断言）在 `tests/ddl_layout_publication_test.rs` 全形成型。诚实 RED 构造：布防提交点两相之间的暂停点 → 构造跨页形态变长更新（目标表行处于链中间页或增量超尾页剩余空间 ⇒ 删除页 ≠ 新副本页）→ 停住后崩溃（不 close）→ 重开断言表行存续 ⇒ 修复前 RED（行丢失）、修复后同测试 GREEN（删除页未落盘、旧副本存续）。跨页形态的确定性触发构造（填充链使目标行离尾、增量尺寸相对页容量标定）与用例落点由 Iteration 004 展开期 Cycle 载明。
 
 ## 风险
 
