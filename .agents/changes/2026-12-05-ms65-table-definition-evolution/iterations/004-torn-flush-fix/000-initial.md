@@ -1,0 +1,93 @@
+# Iteration 004 / Cycle 000: 目录变长更新提交点刷盘 torn-flush 修复（T17，D20 删除页后置序）
+
+## Plan Context
+
+- Status: ready
+- Cycle Type: initial
+
+**Cycle Scope**
+
+- Change tasks: T17
+- Inherited scope: Iteration 000–003 全部 accepted 交付面——`update_table_checks_ddl` 提交点有序刷盘与崩溃夹具先例（000-rework T3-R1，`alter_constraint_evolution_test`）、`append_secondary_index`（MS21）/`publish_narrowed_table_row` 既有提交点先例、`add_column_commit_ddl`（003 交付，本 Cycle 纳入家族同步面）、受控暂停点三先例与消费夹具（`ddl_layout_publication_test.rs` 的 `crash()`/park 形态）、`scan_tables` 同名折叠语义、M19 串行测试纪律、catalog 尾段兼容读纪律。
+- Excluded scope: WAL 意图通道、延迟删除协议、表行 copy-on-write 单页化（D20 被替代方案 1–3）；数据页（非目录页）写序；`scan_tables`/`collapse_newest_same_name` 折叠语义改动；就地形态、`insert_table` 纯追加路径、`flush_commit_point` 本体语义改动（Preserve 边界逐字节零改动）；`update_table_checks_ddl`/`add_column_commit_ddl` 的调用方分流与补偿通道改动。
+
+**Objective**
+
+`update_field_in_chain` 变长形态家族的提交点刷盘序按 D20 修订为「提交页前置、删除页殿后」：任意中途崩溃后重开，目标表行要么保持语句前状态、要么保持语句后状态——表定义不再因提交点两相刷盘中途崩溃而丢失（S30 RED→GREEN 见证）；就地形态、`insert_table` 纯追加路径与折叠语义逐字节不变（控制面断言 + 既有回归零触碰）。
+
+**Investigation Facts**
+
+- Starting point: Iteration 003 最终 Act Response `reported`（`iterations/003-add-column-constraints/000-initial.md`，提交 `94c2813`，14 文件 +1725/−273）+ 其 accepted Review（2026-12-06，同文件「Plan Review（最终）」块）——核对结论沿用：T16 仲裁臂/T11 回填与 PK 迁移/T12 FK 尾段全部核实成立；验证结论（批 A/B/FK/cli/lib 全绿，唯一败 `non_int_primary_key_test.rs:148-153` 已知陈旧断言归收口 T14）按来源沿用。HEAD `94c2813` 工作区干净。
+- Current-State Evidence（全部经 2026-12-06 本 Plan 在 `94c2813` 现场读码确认；**行号为分支现场值**——design D20 引用的行号为其写入时现场，已按现值重定位，不回改 design）：
+  - **机制本体**：`update_field_in_chain`（`src/storage/catalog.rs:1802-1898`）——等长就地形态（:1856-1888，单页写回、返回 `Some(page)`、无删除页）；变长形态（:1890-1898）= `append_to_chain`（:1560-1625：链尾 `add_slot`；页满时 `allocate_page` 新页并回写前尾页 header `next_page_id` 链接字节 `[5..9]`；**新页停留缓存为脏页不写穿**）+ `delete_named_copies_except`（:1895 起：逐页删除同名旧副本，`to_delete` 非空的页即其修改页——当前返回 `Result<()>`，**修改页清单已知但被丢弃**）。当前返回类型 `Result<Option<PageId>>` 只载新副本页。
+  - **两相提交点**：`flush_commit_point`（catalog.rs:390-395）= 相 1 `flush_all_except(commit_pages)`（buffer_pool.rs:321-337，排除集外全部脏页写穿 storage）→ 相 2 `flush_pages(commit_pages)`（:297-318，按序写穿）。doc（:384-389）「the commit row is either absent (statement视同未发生) or fully consistent」。**暴露窗**：变长更新的删除页属相 1「其余脏页」——进程恰在两相之间崩溃 ⇒ 旧副本删除已持久、新副本页与前尾链接字节未落盘 ⇒ 重开 `scan_tables`（:427-433）同名零副本（`collapse_newest_same_name` :1961 无折叠对象）⇒ 表定义整体丢失，doc 语义在 update 形态不符（absent ≠ 未发生——旧态已破坏）。
+  - **折叠收敛（中途态安全性，静态语义注记用）**：`collapse_newest_same_name` 取同名最高 logical_id。同页追加（旧副本同在尾页）新槽 id 更大 ⇒ 取新态；跨页落**新分配页**时新副本槽 id 从低重排 ⇒ 双副本中途态取**旧态**（= 语句前状态，安全方向）。两态均自洽完整；折叠语义零改动，本修复只保证「中途崩溃必落在其中一态」。
+  - **家族提交点调用位（六位，`94c2813` 现场）**：`insert_table`（:347，提交 :380——纯追加无删除页，零改动确认位）；`update_table_column_count_ddl`（:553，提交 :571——列数定长值更新走就地形态无删除页，实际行为不变，仅随载体签名）；**`add_column_commit_ddl`（:589，提交 :628-633——003 新交付，节追加/pk 字段变化使行变长，变长形态可能位）**；`publish_narrowed_table_row`（:755，提交 :801）；`append_secondary_index`（:1194，提交 :1216）；`update_table_checks_ddl`（:1263，提交 :1290——000-rework 交付面）。design D20 的家族枚举写于 `add_column_commit_ddl` 存在之前（三面 + 列数载体）；R18「变长形态家族」的 requirement 语义覆盖全部变长提交点位，本 Cycle 同步面 = 全部六位（四变长可能位行为修订 + 列数载体签名随动 + insert_table 零改动确认）。
+  - **受影响面各自的暴露论证**：`update_table_checks_ddl`——CHECK 文本追加/移除使表行变长；表行副本页（尤其链中间页/离尾页）≠ 链尾页时新副本落链尾或新页 ⇒ 删除页 ≠ 提交页（S30 现象面：长表达式 `ADD CONSTRAINT CHECK`；000-rework 崩溃夹具用例是本修复的回归集）。`append_secondary_index`——目录节追加同理（MS21 既有；大表行上 CREATE INDEX）。`publish_narrowed_table_row`——窄化发布改写表行，类型变化使序列化长度变化时走变长形态（既有）。`add_column_commit_ddl`——带约束加列的节追加使行变长，跨页形态同窗且丢失面 = 整个表行（003 Review F-3 记录在案）。
+  - **受控暂停点先例（三处，纪律同型「路径限定 + 一次消费 + 默认不生效 + 不携带运行身份」）**：`src/executor/ddl_commit_window.rs`（DROP COLUMN 提交→目录应用窗，`CommitWindowGate` reached/release/park）；`src/storage/add_column_count_flush_window.rs`（列数刷盘后暂停，`table_manager.rs:2148` 消费——db_path 在手）；`src/storage/data_page_write_failpoint.rs`（第 N 次数据页写失败，`FileStorage::write_page` :1206/:1276 消费——`self.path` 在手）。**关键现场事实：`Catalog` 结构（catalog.rs:254-262）不持库路径**（仅 buffer_pool + storage + roots + lock），`flush_commit_point` 无路径可达——暂停点布防键形态见 Implementation Guidance（不为该门扩 Catalog 结构字段为默认裁定，退化形态允许并记录理由）。
+  - **消费夹具先例**：`tests/ddl_layout_publication_test.rs:98` `crash()`（wal shutdown + drop 不 close）、:166 park 形态、:741 用例全形；catalog.rs 单元测试 `suffocate_page`（满页构造）+ `reopen_tables` 先例（:3747 全页重定位持久测试、:3787 折叠测试）——SQL 侧构造不可达时的承载形态。
+  - **既有接受窗口边界**：暂停于两相之间时相 1 已把辅助脏页（列行页、树页）写穿——「辅助面已落、表行旧态」与无约束 ADD COLUMN 列数提交点的既有 ISS28 族窗口同语义（MS37 已接受，无约束路径今亦同窗），不属本修复对象；RED/GREEN 断言对象 = 表行存续与表可查询。
+- Code and Critical Path: `delete_named_copies_except` 返回修改页清单 → `update_field_in_chain` 返回值扩载（提交页 + 删除页清单）→ 六个提交点调用位把提交页集合组装为「提交页前置、删除页殿后」的单次有序序列传入 `flush_commit_point`（本体签名与两相语义零改动——调用方组装）→ 相 1 排除集 = 全序列（两相之间崩溃 ⇒ 删除与新副本均未落盘 ⇒ 旧态完整 = 语句视同未发生）→ 相 2 序内删除页殿后（提交页已落、删除页未落中途态 = 磁盘双副本 ⇒ 折叠取一 ⇒ 语句前/后状态皆自洽）→ 新增受控暂停点模块（测试支撑）→ RED 夹具（布防两相间 + SQL 侧跨页构造 + 停住崩溃 + 重开断言表行存续）→ GREEN → 就地/纯追加控制断言 → 回归。状态所有权：目录权威 = catalog 表行链；本修复只改 storage 内部**写序组装**，不改任何更新语义、格式或协议。
+
+**Implementation Guidance**
+
+- `delete_named_copies_except` 已知其修改页（`to_delete` 非空的页）——返回值扩载该清单（`Result<Vec<PageId>>` 同型）。**删除页与提交页求交时交集页归提交段**（同页新副本与删除同一次落盘原子）；最终序列 = 提交页… + 删除页（去交集后）… 单次传入 `flush_commit_point`。
+- `update_field_in_chain` 返回类型扩载（struct/tuple 携带提交页 + 删除页清单）；非提交点调用位（恢复通道、RENAME 改写、窄化等 catalog 内部其余调用）机械适配只取提交页；或新增 tracked 变体仅供提交点位、原签名保留——两形态等价，Act 裁量。
+- 暂停点模块命名与布防键形态属 Act 裁量（建议 `src/storage/catalog_commit_flush_window.rs`，建议停住点 = `flush_commit_point` 两相之间——全部家族成员共享的唯一边界点）。布防纪律沿三先例：默认不生效 + 一次消费 + 不携带运行身份（无 hash/指纹/revision/run-id/时间戳）；路径限定因 Catalog 不持路径而不可达时，**全局一次门可接受**（理由记录入 Act Response：M19 串行纪律下一次消费已消除抢占，不为测试支撑扩 Catalog 结构字段）。
+- RED 夹具（真实 SQL 入口优先）：`Database::open`（TempDir）→ `CREATE TABLE t` → SQL 侧填充 `__tables` 链（若干带长 CHECK 文本的填充表，使目标行离尾）→ 布防暂停点 → `ALTER TABLE t ADD CONSTRAINT … CHECK`（长表达式，S30 现象面 = `update_table_checks_ddl`）→ `reached` 锚点观察停住 → `crash()`（不 close）→ 重开断言 t 存续（可查询 + 列形状）。**跨页形态的确定性由 RED 本身自证**：构造若落同页（删除页 = 提交页），修复前中途崩溃不产生行丢失 ⇒ RED 不触发 ⇒ 调整填充规模/表达式长度重标定；SQL 侧构造不可达时沿 catalog.rs 单元测试先例（`suffocate_page` + 直接调用 family entry + drop 不 flush 模拟崩溃 + `reopen_tables` 断言）承载同一判定——两形态都不建判定层。
+- GREEN 断言强度：**存续断言（表可查询 + 列形状 + 约束面为语句前或语句后自洽态）是唯一判据**；不得把「折叠取新态」设为判据（跨页新页槽 id 重排使双副本中途态折叠方向为旧态——旧态即安全态；判据写「语句前或语句后完整态」）。
+- 文档同步：`flush_commit_point` doc（:384-389）语义注记随修复事实更新（update 形态恢复「absent = 视同未发生」语义，删除页殿后序一句说明）；家族入口 doc 是否加刷盘序说明属 Act 裁量。
+
+**Task Definitions**
+
+### T17: 变长目录更新提交点刷盘删除页后置序（D20）
+
+- Requirement/Scenario: R18/S30（D20 决议与被替代方案否决理由在 design D20，本 Cycle 不复制正文——执行事实已全部载于上方 Investigation Facts）
+- Depends on: None（受影响面 000–003 已全部 accepted；`add_column_commit_ddl` 为 003 交付面，本 Cycle 纳入家族同步）
+- Targets: `src/storage/catalog.rs::delete_named_copies_except`（返回修改页清单）、`::update_field_in_chain`（返回值扩载）、六个提交点调用位的提交页集合组装（`insert_table` :380 零改动确认 / `update_table_column_count_ddl` :571 载体随动 / `add_column_commit_ddl` :628-633 / `publish_narrowed_table_row` :801 / `append_secondary_index` :1216 / `update_table_checks_ddl` :1290——修订为提交页前置、删除页殿后）、新增受控暂停点模块、`tests/ddl_layout_publication_test.rs`（新增崩溃窗口用例 + 就地/纯追加控制断言）
+- Current behavior: 变长形态更新（`append_to_chain` 新副本 + `delete_named_copies_except` 旧副本删除脏页）的提交点刷盘把删除页置于相 1「其余脏页」——进程恰在 `flush_commit_point` 两相之间崩溃 ⇒ 旧副本删除持久、新副本页与前尾链接未落盘 ⇒ 重开同名零副本、表定义丢失（S30 现象）；doc「absent = 视同未发生」在 update 形态不符。
+- Required behavior: 提交集组装修订为「提交页前置、删除页殿后」的单次有序序列——相 1 `flush_all_except` 排除集 = 提交集 ∪ 删除页（两相之间崩溃 ⇒ 删除与新副本均未落盘 ⇒ 旧态完整 = 语句视同未发生）；相 2 `flush_pages` 序内删除页殿后（提交页已落、删除页未落中途态 = 磁盘双副本 ⇒ 折叠取一 ⇒ 语句前/后状态皆自洽）。六个提交点位同步：四个变长可能位行为修订；`update_table_column_count_ddl` 就地形态实际行为不变仅随签名；`insert_table` 纯追加零改动确认。任意中途崩溃后重开目标表行存续（S30 用例 RED→GREEN）；就地形态与纯追加路径行为逐字节不变。
+- Preserve: `flush_commit_point` 本体签名与两相语义零改动（调用方组装序列）；`insert_table` 逐字节零改动；`update_table_column_count_ddl` 就地形态行为不变；**`update_table_checks_ddl` 的调用方 `alter_add_check`/`alter_drop_check` 主路径/补偿臂/outcome-closed 回退分流零改动**（000-rework 刚交付面——本 Cycle 只动 catalog 侧刷盘序组装，补偿通道非刷盘 `update_table_checks` 族零触碰）；**`add_column_commit_ddl` 的原子闭包（列数与新面同次行改写）与其调用方（`alter_add_column` 分流谓词、补偿链、放弃回退）零改动**（003 刚交付面）；`collapse_newest_same_name`/`scan_tables` 折叠语义零改动；就地形态返回序列退化为现状逐字节同形；数据页写序、WAL 协议、checkpoint 门控、`data_page_write_failpoint` 等既有注入点零改动。
+- Forbidden: 不建 WAL 意图通道、延迟删除协议、表行 copy-on-write 单页化（D20 被替代方案 1–3）；不改 `scan_tables`/折叠语义；不改 `update_field_in_chain` 更新语义本身（定位、no-op 契约、页损坏错误面）；不为暂停点门引入运行身份（hash/指纹/revision/run-id/时间戳）；不新增目录格式、WAL 记录类型或判定层。
+- First test: `tests/ddl_layout_publication_test.rs` 新增 `variably_sized_catalog_update_crash_midpoint_keeps_table_row`（RTM 名定稿于此，落点定稿于本文件）——RED 在修复前运行：布防暂停点 → SQL 侧跨页构造（填充链使目标表行离尾）→ `ALTER TABLE t ADD CONSTRAINT … CHECK`（长表达式）停住于提交点两相之间 → `crash()` 不 close → 重开断言 t 存续 → 失败于表定义丢失（S30 RED）。命令：`cargo test --test ddl_layout_publication_test variably_sized -- --test-threads=1`。
+- GREEN condition: 同用例修复后 GREEN（重开 t 存续、可查询、约束面为语句前或语句后自洽态）+ 就地形态与 `insert_table` 控制断言不变 + 折叠既有测试沿用全绿。
+- Verification: First test 命令退出码 0 + 回归批（见 Cycle Verification）。
+- Stop when: 删除页清单无法从 `delete_named_copies_except` 可靠取得（修改页集在收集后丢失），或暂停点无法在两相之间确定性停住（窗口不可观测），或 SQL 侧与单元测试两侧都构造不出跨页形态——返回 Plan。
+
+**Invariants**
+
+- 两相序修订只影响 storage 内部写序组装：不新增目录格式、WAL 记录类型、协议字段或判定层（提交点刷盘通道既有）。
+- D20 语义：任意中途崩溃 ⇒ 重开为语句前完整态（删除与新副本均未落盘或双副本折叠取一）或语句后完整态（提交相完成）——表定义不再因两相刷盘中途崩溃丢失。
+- 既有接受窗口不扩大不缩小：相 1 辅助面（列行/树页）先行的 ISS28 族窗口语义保持（无约束 ADD COLUMN 路径同窗既有）；本修复不触碰该窗口。
+- M19 纪律：全部串行 `--test-threads=1`、单用例自带 TempDir。
+
+**Acceptance**
+
+- S30（R18）：跨页形态崩溃窗口用例 RED→GREEN——布防两相间暂停 + 跨页形态更新 + 停住崩溃 + 重开表行存续（可查询、约束面自洽）；修复前 RED（表定义丢失）真实观察在案。
+- 家族同步面：六个提交点位按 D20 序组装（四个变长位修订、列数载体签名随动、`insert_table` 零改动确认）；`add_column_commit_ddl`（003 交付面）在同步面内（R18 家族语义覆盖，003 Review F-3 关联记录）。
+- 控制面：就地形态（等长更新）、崩溃于语句成功返回后、`insert_table` 纯追加路径行为逐字节不变（控制断言 + 既有回归零触碰）。
+- 映射：R18→T17；Iteration Map 与 RTM 不变（RTM 载明「用例名与落点在 Iteration 004 展开期 Cycle 定稿」——本轮定稿：`tests/ddl_layout_publication_test.rs::variably_sized_catalog_update_crash_midpoint_keeps_table_row`）。
+
+**Verification**
+
+- 逐 scenario 最简直接判定（真实入口优先——lib API `Database::open` + `execute_sql` + `crash()` 夹具；全部串行 `--test-threads=1`）：
+  - First test + 控制断言：`cargo test --test ddl_layout_publication_test -- --test-threads=1`（退出码 0）。
+  - 批 A（目录/崩溃/持久化/ALTER 面，含 000-rework 崩溃两向与 003 新通道回归）：`cargo test --test alter_constraint_evolution_test --test ddl_crash_recovery_test --test schema_persistence_test --test alter_table_test --test add_column_constraint_test -- --test-threads=1`
+  - 批 B（索引/折叠面，CREATE INDEX 回填与二级索引注册先例）：`cargo test --test secondary_index_test --test non_int_secondary_index_test --test composite_index_lifecycle_test --test update_index_maintenance_test -- --test-threads=1`
+  - 批 C：`cargo test --test cli_test -- --test-threads=1`
+  - lib：`cargo test --lib -- --test-threads=1`（catalog 单元测试含折叠/重定位先例与暂停点模块同编）。
+  - 注：批 A 较 Map Verification boundary 增补 `add_column_constraint_test` 一项——Map 三面枚举写于 `add_column_commit_ddl` 交付之前，该通道纳入家族同步面后其 GREEN 回归属本 Iteration 验证边界的完成（非扩界：R18 家族语义覆盖）。
+- 收尾验证分级：默认档（受影响回归集）——本修复不新增目录格式或 WAL 记录类型（Map 载明：触面为 storage 内部写序）。
+- 失败含义：任一批 failed → 按 Iteration 004 Diagnostic boundary（写序组装 / 暂停点 / 折叠收敛三故障域）定向排查，不扩大。
+
+**Gate 2 Readiness**
+
+PASS——Step 5 十一项审查逐项通过：无 TBD/TODO（跨页构造标定与暂停点键形态均有明确裁定路径与 Stop when 兜底，非接口未定）；无未批准需求裁剪（R18 全覆盖，家族同步面按 requirement 语义完成枚举——Map 三面枚举为写入时现场，已在正文注明不回改）；tasks/design 一致（T17 ↔ D20 与 Iteration 004 Map；RTM First test 名一致且本轮定稿落点）；Current-State Evidence 全部来自 `94c2813` 现场读码（机制本体、两相序、六调用位、折叠方向、暂停点先例与 Catalog 无路径事实、夹具先例、既有窗口边界——行号在手指明，D20 旧行号已重定位并注明）；任务执行依据完整（Targets/Current-Required 行为/Preserve/Forbidden/First test RED/GREEN/Stop when 齐备）；调用者、影响范围与测试入口已定位（六位调用点、非提交点内部调用位、批 A/B/C/lib 清单）；无无关范围（WAL 意图/延迟删除/行格式/数据页写序/折叠语义显式排除，两处刚交付面的 Preserve 边界逐项列明）；Iteration Map 不变、平衡审计依据在 tasks.md（2026-12-06 并入审计节）；只读本 Cycle 即可建立先行测试并执行（全部事实在 Investigation Facts 正文，无回读要求）；非实质未知项已入 Implementation Guidance（暂停点模块命名与布防键形态、返回类型扩载两形态、doc 同步幅度、填充标定），接口语义（序列组装规则、交集归提交段、存续判据强度、既有窗口边界）均为已定语义不迫使 Act 决定；验证直接证明目标行为（真实 SQL 入口 + 真实崩溃 + 真实重开；RED 自证跨页构造），无身份证明机制与判定层（暂停点沿三先例纪律，不携带运行身份）。批准来源：autopilot 按用户 goal 指令派发（「处理遗留事项，然后继续做 ms65 吧，要求不变」——IterMap 内展开后继 Iteration 属正常推进），Gate 2 批准随派发注入（检查标准不降低）。Persisted Evidence：none（默认省略——Act Response 承载）。
+
+**Risks and Notes**
+
+- 折叠方向注记（静态语义，随 Cycle 交付）：跨页落新分配页的双副本中途态，`collapse_newest_same_name` 取旧态（新页槽 id 从低重排，最高 logical_id 落在旧副本）——语句前状态，安全方向；判据不依赖方向。
+- 相 1 辅助面窗口（列行/树页先行落盘）为既有 ISS28 族接受语义，本修复不动、不扩大不缩小；RED/GREEN 断言对象限于表行存续。
+- 暂停点布防键形态（路径不可达时的全局一次门）为测试支撑形态选择，非实质；Act 记录所选形态与理由。
+- SQL 侧跨页构造的填充规模标定：RED 本身自证构造成功；不触发即按 Implementation Guidance 重标定，两次标定不成按 Stop when 返回 Plan。
+- 触碰两处刚交付面（`update_table_checks_ddl` 000-rework、`add_column_commit_ddl` 003）：Preserve 边界已逐项列明；调用方与补偿面零改动由批 A（`alter_constraint_evolution_test` 崩溃两向 + `add_column_constraint_test` 全用例）与 diff Review 共同见证。
