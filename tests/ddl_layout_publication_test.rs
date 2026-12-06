@@ -38,6 +38,9 @@ use rtsql::result::{SqlError, SqlOutcome};
 use rtsql::storage::add_column_count_flush_window::{
     arm_add_column_count_flush_window, AddColumnCountFlushGate,
 };
+use rtsql::storage::catalog_commit_flush_window::{
+    arm_catalog_commit_flush_window, CatalogCommitFlushGate,
+};
 use rtsql::storage::add_column_narrowing_wait::{
     arm_add_column_narrowing_wait, disarm_add_column_narrowing_wait, AddColumnNarrowingWaitGate,
 };
@@ -1461,5 +1464,170 @@ async fn v1_intent_replay_publishes_on_clean_catalog() {
         .await
         .expect("the v1 intent replay must handle the legacy frame");
     assert_w3b_converged(&db, "v1 replay (clean state)").await;
+    db.close().await.unwrap();
+}
+
+// ===========================================================================
+// MS65 Iter004 / T17（D20）：变长目录更新提交点两相刷盘中途崩溃——表行存续
+// ===========================================================================
+
+/// 中点崩溃夹具的填充表数（实测钉住，W2 常量纪律同款）：本夹具的 t 无
+/// UNIQUE 节（比 W2 的 t 小），页算术随行长平移——张数把 `__tables` 链撑过
+/// 页 0：t 的旧副本留在页 0（**非尾页**——旧副本页必须不是 prev_tail，否则
+/// 删除页被既有提交集排除、窗口不暴露），尾页剩 <64 字节使变长副本必走
+/// 「分配新页」。
+const MIDPOINT_FILLER_TABLES: usize = 177;
+
+/// 把一条语句停在目录提交点两相刷盘之间。锚点是暂停点的 `reached`；语句
+/// 先结束则夹具失败。语句停住后不推进——调用方布防写失败后放行。
+async fn park_at_catalog_commit_flush<F>(
+    statement: &mut Pin<Box<F>>,
+    gate: &CatalogCommitFlushGate,
+) where
+    F: Future<Output = Result<SqlOutcome, SqlError>>,
+{
+    let mut anchor = Box::pin(async {
+        tokio::time::timeout(ANCHOR_TIMEOUT, async {
+            loop {
+                if gate.reached() {
+                    return true;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(
+            "the catalog commit-flush anchor must be reachable: the fixture statement did not reach it in time",
+        )
+    });
+    tokio::select! {
+        biased;
+        _ = &mut anchor => {}
+        outcome = &mut *statement => panic!(
+            "statement finished before the catalog commit-flush midpoint was reached: {outcome:?}"
+        ),
+    }
+}
+
+/// 变长目录更新（`ALTER TABLE ADD CONSTRAINT … CHECK` 使表行变长、新副本落
+/// 新分配页）的提交点两相刷盘中途崩溃：修复前，删除旧副本的修改页属相 1
+/// 「其余脏页」已写穿、新副本页与前尾链接字节未落盘 ⇒ 重开同名零副本、表
+/// 定义丢失（S30 现象）。要求（D20）：重开后 t 存续——可查询、列形状不变、
+/// 约束面为语句前或语句后自洽态（判据不依赖折叠方向）。
+///
+/// 崩溃机制：语句的目录写任务停在两相之间的暂停点上持有库文件 Arc——直接
+/// drop 不 close 无法释放 advisory 锁（重开被拒），而放行走既有放弃路径会让
+/// 相 2 写穿（磁盘变全提交态，不再是中点）。故停住后布防一次性
+/// `IoFailPoint::DataWrite` 再放行：相 2 的首次页写**真实失败**（真实 I/O
+/// 失败，不是替身断言），语句经既有错误补偿路径收尾并释放锁——磁盘现场恰
+/// 为「相 1 已落盘、相 2 零落盘」= 中点崩溃。
+#[tokio::test]
+async fn variably_sized_catalog_update_crash_midpoint_keeps_table_row() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+
+    // 会话 1：t（长 PK 名抬高变长副本所需，W2 同款）+ 短名填充表灌
+    // `__tables` 链（实测钉住张数）——t 的旧副本留在页 0（非尾页），链尾页
+    // 放不下任何新副本 ⇒ ADD CONSTRAINT 的变长 append 必走「分配新页」：
+    // 删除页（t 旧副本所在页）≠ 提交页（新副本页 + prev_tail），两相窗成立。
+    // t 保持空表（ADD CONSTRAINT 的存量行校验零行通过）。
+    let db = Database::open(&path).await.unwrap();
+    db.execute_sql(&format!("CREATE TABLE t ({W2_PK} INT PRIMARY KEY, v INT)"))
+        .await
+        .unwrap();
+    for i in 0..MIDPOINT_FILLER_TABLES {
+        db.execute_sql(&format!("CREATE TABLE f{i} (id INT PRIMARY KEY)"))
+            .await
+            .unwrap();
+    }
+    // 夹具锚：t 的旧副本页（页 0）不是链尾页，且链尾页剩余放不下 t 的变长
+    // 副本（变长 append 必走「分配新页」）——两相窗成立的前提（删除页 ∉
+    // 既有提交集 {新副本页, prev_tail}）。页号不连续：每张填充表各带一个
+    // 数据页、`__columns` 链页交错分配，尾页页号随夹具算术实测，不作常量
+    // 断言（W2 常量纪律：只钉判据，不钉页号）。
+    let (tail_page, free) = tables_chain_tail_free(&db).await;
+    assert!(
+        tail_page > TABLES_PAGE_ID,
+        "the fixture must push the __tables chain tail off page 0 (t's old-copy page): \
+         tail page = {tail_page}"
+    );
+    assert!(
+        free < 64,
+        "the fixture must leave the __tables tail page {tail_page} unable to take \
+         another catalog row copy (free = {free} bytes)"
+    );
+
+    // 布防两相之间 ⇒ ADD CONSTRAINT 的提交点刷盘停住。
+    let gate = arm_catalog_commit_flush_window();
+    let alter_sql =
+        "ALTER TABLE t ADD CONSTRAINT big CHECK (v <> 0 OR v <> 1 OR v <> 2)".to_string();
+    let mut statement = Box::pin(db.execute_sql(&alter_sql));
+    park_at_catalog_commit_flush(&mut statement, &gate).await;
+
+    // 停在两相之间（相 1 已写穿、相 2 未执行）：布防一次性 DataWrite 后放行
+    // 并丢弃语句 future——相 2 首次页写真实失败（中点崩溃现场），语句经既有
+    // 错误补偿路径收尾（缓冲池回退、零存储 IO）并释放 advisory 锁。
+    db.arm_io_failure(IoFailPoint::DataWrite);
+    drop(statement);
+    crash(db).await;
+    gate.release();
+
+    // 重开（内层目录写任务收尾 + Arc/锁释放后首次打开成功 = 恢复同步信号，
+    // rename_crash_before_commit_point 先例同型）：t 必须存续——可查询、列
+    // 形状不变、约束面为语句前（无 big）或语句后（恰 big 一条）自洽态。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let db = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reopen never succeeded (inner catalog task did not release the lock)"
+        );
+        match Database::open(&path).await {
+            Ok(db) => break db,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    };
+    let row = db
+        .table_manager
+        .catalog()
+        .scan_tables()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.table_name == "t")
+        .expect(
+            "reopen after a crash at the catalog commit-flush midpoint must keep the target \
+             table row: table 't' vanished from the catalog (the stale-copy deletion reached \
+             disk while the new copy did not)",
+        );
+    assert_eq!(
+        row.column_count, 2,
+        "the surviving table row must keep its column count, got {row:?}"
+    );
+    let check_names: Vec<&str> = row.checks.iter().map(|c| c.name.as_str()).collect();
+    assert!(
+        check_names.is_empty() || check_names == vec!["big"],
+        "the surviving table row must carry a self-consistent check surface (pre- or \
+         post-statement), got {check_names:?}"
+    );
+    let mut columns: Vec<String> = db
+        .table_manager
+        .catalog()
+        .scan_columns("t")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.column_name)
+        .collect();
+    columns.sort();
+    assert_eq!(
+        columns,
+        vec![W2_PK.to_string(), "v".to_string()],
+        "the surviving table must keep its column definitions, got {columns:?}"
+    );
+    assert_eq!(
+        read_rows(&db, "t").await,
+        Vec::<Vec<serde_json::Value>>::new(),
+        "the surviving table must stay queryable"
+    );
     db.close().await.unwrap();
 }

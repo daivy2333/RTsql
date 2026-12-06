@@ -4,6 +4,7 @@ mod async_storage;
 pub mod btree;
 mod buffer_pool;
 pub mod catalog;
+pub mod catalog_commit_flush_window;
 #[cfg(feature = "crypto")]
 pub(crate) mod crypto;
 pub mod data;

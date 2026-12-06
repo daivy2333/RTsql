@@ -387,11 +387,38 @@ impl Catalog {
     /// page(s) in order. A crash mid-sequence then never leaves a durable
     /// catalog row pointing at pages that never reached disk: the commit row
     /// is either absent (statement视同未发生) or fully consistent.
+    ///
+    /// MS65 Iter004（T17/D20）：变长目录更新的提交点调用位把删除旧副本的
+    /// 修改页殿后追加进同一序列（`assemble_commit_flush_sequence` 组装，
+    /// 本体签名与两相语义零改动）——两相之间崩溃 ⇒ 删除与新副本均未落盘
+    /// （旧态完整 = 语句视同未发生）；相 2 内提交页已落、删除页未落 ⇒ 磁盘
+    /// 双副本由 `collapse_newest_same_name` 收敛为语句前/后某一完整态。表
+    /// 定义不再因变长更新的两相刷盘中途崩溃丢失。
     async fn flush_commit_point(&self, commit_pages: &[PageId]) -> Result<()> {
         let exclude: std::collections::HashSet<PageId> = commit_pages.iter().copied().collect();
         self.buffer_pool.flush_all_except(&exclude).await?;
+        // MS65 Iter004（T17/D20）测试支撑：两相之间的受控暂停点（一次消费、
+        // 默认不生效——未布防时立即返回，产品行为零变化）。
+        crate::storage::catalog_commit_flush_window::pause_at_catalog_commit_flush_window().await;
         self.buffer_pool.flush_pages(commit_pages).await?;
         Ok(())
+    }
+
+    /// MS65 Iter004（T17/D20）：提交点有序刷盘序列组装——提交页前置（既有
+    /// prev_tail 判据与顺序原样保持），删除页殿后；删除页与提交页求交时交集
+    /// 页归提交段（同页新副本与旧副本删除在同一次落盘里原子生效）。就地形态
+    /// `delete_pages` 为空 ⇒ 序列与既有形态逐字节同形。
+    fn assemble_commit_flush_sequence(
+        commit_pages: Vec<PageId>,
+        delete_pages: &[PageId],
+    ) -> Vec<PageId> {
+        let mut sequence = commit_pages;
+        for page in delete_pages {
+            if !sequence.contains(page) {
+                sequence.push(*page);
+            }
+        }
+        sequence
     }
 
     /// Delete all rows for `table_name` from both chains. Returns the pages
@@ -552,7 +579,10 @@ impl Catalog {
     /// readable.
     pub async fn update_table_column_count_ddl(&self, name: &str, new_count: u32) -> Result<()> {
         let _guard = self.lock.lock().await;
-        let page = update_field_in_chain(
+        // MS65 Iter004（T17/D20）：载体随 tracked 签名——列数为定长字段，
+        // 更新走就地形态、删除页恒空，组装序列与既有 `[page]` 逐字节同形
+        // （实际刷盘行为零变化）。
+        let update = update_field_in_chain_tracked(
             &self.buffer_pool,
             &self.storage,
             PageId(TABLES_PAGE_ID),
@@ -567,8 +597,10 @@ impl Catalog {
             },
         )
         .await?;
-        if let Some(page) = page {
-            self.flush_commit_point(&[page]).await?;
+        if let Some(page) = update.commit_page {
+            let sequence =
+                Self::assemble_commit_flush_sequence(vec![page], &update.delete_pages);
+            self.flush_commit_point(&sequence).await?;
         }
         Ok(())
     }
@@ -597,7 +629,10 @@ impl Catalog {
     ) -> Result<()> {
         let _guard = self.lock.lock().await;
         let prev_tail = chain_head(&self.buffer_pool, PageId(TABLES_PAGE_ID)).await?;
-        let page = update_field_in_chain(
+        // MS65 Iter004（T17/D20）：tracked 取完整页集——变长形态删除旧副本的
+        // 修改页殿后追加进提交序列（交集页归提交段）；就地形态删除页空、
+        // 序列与既有逐字节同形。
+        let update = update_field_in_chain_tracked(
             &self.buffer_pool,
             &self.storage,
             PageId(TABLES_PAGE_ID),
@@ -625,12 +660,14 @@ impl Catalog {
             },
         )
         .await?;
-        if let Some(page) = page {
+        if let Some(page) = update.commit_page {
             let mut commit_pages = vec![page];
             if page != prev_tail {
                 commit_pages.push(prev_tail);
             }
-            self.flush_commit_point(&commit_pages).await?;
+            let sequence =
+                Self::assemble_commit_flush_sequence(commit_pages, &update.delete_pages);
+            self.flush_commit_point(&sequence).await?;
         }
         Ok(())
     }
@@ -759,7 +796,10 @@ impl Catalog {
         new_count: u32,
     ) -> Result<()> {
         let _guard = self.lock.lock().await;
-        let page = update_field_in_chain(
+        // MS65 Iter004（T17/D20）：tracked 取完整页集——类型变化使行变长时
+        // 走变长形态，删除旧副本的修改页殿后追加进提交序列（交集页归提交
+        // 段）；就地形态删除页空、序列与既有逐字节同形。
+        let update = update_field_in_chain_tracked(
             &self.buffer_pool,
             &self.storage,
             PageId(TABLES_PAGE_ID),
@@ -797,8 +837,10 @@ impl Catalog {
             },
         )
         .await?;
-        if let Some(page) = page {
-            self.flush_commit_point(&[page]).await?;
+        if let Some(page) = update.commit_page {
+            let sequence =
+                Self::assemble_commit_flush_sequence(vec![page], &update.delete_pages);
+            self.flush_commit_point(&sequence).await?;
         }
         Ok(())
     }
@@ -1197,7 +1239,10 @@ impl Catalog {
         entry: &CatalogSecondaryIndex,
     ) -> Result<()> {
         let _guard = self.lock.lock().await;
-        let page = update_field_in_chain(
+        // MS65 Iter004（T17/D20）：tracked 取完整页集——目录节追加使行变长
+        // 时走变长形态，删除旧副本的修改页殿后追加进提交序列（交集页归提交
+        // 段）；就地形态删除页空、序列与既有逐字节同形。
+        let update = update_field_in_chain_tracked(
             &self.buffer_pool,
             &self.storage,
             PageId(TABLES_PAGE_ID),
@@ -1212,8 +1257,10 @@ impl Catalog {
             },
         )
         .await?;
-        if let Some(page) = page {
-            self.flush_commit_point(&[page]).await?;
+        if let Some(page) = update.commit_page {
+            let sequence =
+                Self::assemble_commit_flush_sequence(vec![page], &update.delete_pages);
+            self.flush_commit_point(&sequence).await?;
         }
         Ok(())
     }
@@ -1267,7 +1314,11 @@ impl Catalog {
     ) -> Result<()> {
         let _guard = self.lock.lock().await;
         let prev_tail = chain_head(&self.buffer_pool, PageId(TABLES_PAGE_ID)).await?;
-        let page = update_field_in_chain(
+        // MS65 Iter004（T17/D20）：tracked 取完整页集——CHECK 文本增删使行
+        // 变长时走变长形态，删除旧副本的修改页殿后追加进提交序列（交集页归
+        // 提交段）；就地形态删除页空、序列与既有逐字节同形。两相之间崩溃 ⇒
+        // 删除与新副本均未落盘（旧态完整）；表定义不再因中途崩溃丢失（S30）。
+        let update = update_field_in_chain_tracked(
             &self.buffer_pool,
             &self.storage,
             PageId(TABLES_PAGE_ID),
@@ -1282,12 +1333,14 @@ impl Catalog {
             },
         )
         .await?;
-        if let Some(page) = page {
+        if let Some(page) = update.commit_page {
             let mut commit_pages = vec![page];
             if page != prev_tail {
                 commit_pages.push(prev_tail);
             }
-            self.flush_commit_point(&commit_pages).await?;
+            let sequence =
+                Self::assemble_commit_flush_sequence(commit_pages, &update.delete_pages);
+            self.flush_commit_point(&sequence).await?;
         }
         Ok(())
     }
@@ -1779,6 +1832,17 @@ where
     Ok(changed)
 }
 
+/// MS65 Iter004（T17/D20）：`update_field_in_chain` 的扩载返回——提交点调用
+/// 位组装「提交页前置、删除页殿后」有序刷盘序列所需的全部页集。
+///
+/// - `commit_page`：更新落点页（就地形态 = 改写页；变长形态 = 新副本页；
+///   行不存在的 no-op = `None`，既有 no-op 契约不变）。
+/// - `delete_pages`：变长形态删除同名旧副本时实际改写的页（就地形态恒空）。
+struct CatalogFieldUpdate {
+    commit_page: Option<PageId>,
+    delete_pages: Vec<PageId>,
+}
+
 /// Update the bytes of a row whose name matches `target_name`, using
 /// `updater` to produce the new payload from the current bytes.
 ///
@@ -1799,6 +1863,10 @@ where
 /// page the updated bytes landed on (`Some`) — the in-place page for an
 /// equal-length rewrite, the freshly-appended copy page otherwise. An
 /// update that cannot be persisted never reports success.
+///
+/// MS65 Iter004（T17/D20）：提交点调用位走 [`update_field_in_chain_tracked`]
+/// 取完整页集组装 D20 有序刷盘序列；本 wrapper 保留原签名，非提交点消费面
+/// （恢复通道、RENAME 改写、窄化等）只取落点页、零适配改动。
 async fn update_field_in_chain<F>(
     bp: &BufferPool,
     storage: &Arc<dyn AsyncStorage>,
@@ -1806,6 +1874,24 @@ async fn update_field_in_chain<F>(
     target_name: &str,
     updater: F,
 ) -> Result<Option<PageId>>
+where
+    F: Fn(&[u8]) -> Result<Option<Vec<u8>>>,
+{
+    Ok(update_field_in_chain_tracked(bp, storage, root, target_name, updater)
+        .await?
+        .commit_page)
+}
+
+/// [`update_field_in_chain`] 的扩载形态（T17/D20）：同时返回变长形态删除
+/// 旧副本所改写的页，供提交点调用位把删除页殿后追加进有序刷盘序列。其余
+/// 行为与 wrapper 逐字节一致（同一实现体）。
+async fn update_field_in_chain_tracked<F>(
+    bp: &BufferPool,
+    storage: &Arc<dyn AsyncStorage>,
+    root: PageId,
+    target_name: &str,
+    updater: F,
+) -> Result<CatalogFieldUpdate>
 where
     F: Fn(&[u8]) -> Result<Option<Vec<u8>>>,
 {
@@ -1850,7 +1936,10 @@ where
 
     // Row absent: existing no-op contract.
     let Some((page_id, lid, old_len, new_bytes)) = target else {
-        return Ok(None);
+        return Ok(CatalogFieldUpdate {
+            commit_page: None,
+            delete_pages: Vec::new(),
+        });
     };
 
     if new_bytes.len() == old_len {
@@ -1875,7 +1964,10 @@ where
                 )));
             }
         }
-        return Ok(Some(page_id));
+        return Ok(CatalogFieldUpdate {
+            commit_page: Some(page_id),
+            delete_pages: Vec::new(),
+        });
     }
 
     let (new_page, new_lid) = append_to_chain(bp, storage, root, &new_bytes)
@@ -1885,19 +1977,28 @@ where
                 "catalog update of table '{target_name}' failed: {e}"
             ))
         })?;
-    delete_named_copies_except(bp, root, target_name, (new_page.0, new_lid)).await?;
-    Ok(Some(new_page))
+    let delete_pages = delete_named_copies_except(bp, root, target_name, (new_page.0, new_lid))
+        .await?;
+    Ok(CatalogFieldUpdate {
+        commit_page: Some(new_page),
+        delete_pages,
+    })
 }
 
 /// Delete every same-name row in the chain except the copy identified by
 /// `keep (page_id, logical_id)`. Collect-then-delete per page keeps the delete
 /// targets valid while the page is being mutated.
+///
+/// MS65 Iter004（T17/D20）：返回本次实际删除过同名副本的页（`to_delete` 非空
+/// 的修改页，链序）——提交点调用位把这些页殿后追加进「提交页前置、删除页
+/// 殿后」的有序刷盘序列；其余消费面忽略返回值即可。
 async fn delete_named_copies_except(
     bp: &BufferPool,
     root: PageId,
     target_name: &str,
     keep: (u64, u16),
-) -> Result<()> {
+) -> Result<Vec<PageId>> {
+    let mut modified: Vec<PageId> = Vec::new();
     let mut current = Some(root);
     let mut visited = std::collections::HashSet::new();
     while let Some(page_id) = current {
@@ -1944,6 +2045,7 @@ async fn delete_named_copies_except(
                     "catalog update of table '{target_name}' failed to remove stale copy ({e})"
                 )));
             }
+            modified.push(page_id);
         }
 
         current = if next == 0 {
@@ -1952,7 +2054,7 @@ async fn delete_named_copies_except(
             Some(PageId(next as u64))
         };
     }
-    Ok(())
+    Ok(modified)
 }
 
 /// Collapse same-name `__tables` rows, keeping the copy with the greatest

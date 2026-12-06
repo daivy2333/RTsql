@@ -91,3 +91,70 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO（跨页构造标定
 - 暂停点布防键形态（路径不可达时的全局一次门）为测试支撑形态选择，非实质；Act 记录所选形态与理由。
 - SQL 侧跨页构造的填充规模标定：RED 本身自证构造成功；不触发即按 Implementation Guidance 重标定，两次标定不成按 Stop when 返回 Plan。
 - 触碰两处刚交付面（`update_table_checks_ddl` 000-rework、`add_column_commit_ddl` 003）：Preserve 边界已逐项列明；调用方与补偿面零改动由批 A（`alter_constraint_evolution_test` 崩溃两向 + `add_column_constraint_test` 全用例）与 diff Review 共同见证。
+
+## Act Response
+
+- Status: reported
+
+### T17：变长目录更新提交点刷盘删除页后置序（D20）交付
+
+**实际改动（3 修改 + 1 新增，+292/−21）**
+
+- `src/storage/catalog.rs`
+  - `delete_named_copies_except`：返回类型 `Result<()>` → `Result<Vec<PageId>>`——`to_delete` 非空的修改页在逐页改写成功后收集（链序），其余逻辑逐字节不变。
+  - 新增私有结构 `CatalogFieldUpdate { commit_page: Option<PageId>, delete_pages: Vec<PageId> }`；`update_field_in_chain` 改为薄 wrapper（**原签名保留**，只取 `commit_page`——全部非提交点消费面〔恢复通道 ×4、`rollback_abandoned_add_column` ×6、`update_table_tail`/`update_table_root`/`update_unique_index_root`/`update_unique_constraint_root`/`update_secondary_index_root`/`update_table_checks`/`remove_secondary_index`/`rename_table_row`/`update_table_foreign_keys_parent`/`update_view_row_sql`〕零适配改动）；实现体移入新 `update_field_in_chain_tracked`（同一实现体，三个出口分别承载 no-op `None`/就地 `Some(page)`+空清单/变长 `Some(new_page)`+删除页清单——定位、no-op 契约、页损坏错误面逐字节不变）。
+  - 新增关联函数 `assemble_commit_flush_sequence(commit_pages, delete_pages)`：提交页前置（既有 prev_tail 判据与顺序原样保持）、删除页殿后（`!sequence.contains` 去交集——交集页归提交段）；`delete_pages` 为空时序列与既有形态逐字节同形。
+  - 五个提交点调用位改走 tracked + 组装：`update_table_column_count_ddl`（就地形态，序列 = `[page]` 与既有逐字节同形）、`add_column_commit_ddl` 与 `update_table_checks_ddl`（prev_tail 判据原样，序列追加删除页）、`publish_narrowed_table_row` 与 `append_secondary_index`（序列 = `[page]` + 删除页）。各站 updater 闭包体零字节改动。
+  - `flush_commit_point`：本体签名与两相语义零改动，仅两相之间插入受控暂停点调用（默认不生效）+ doc 补 D20 序说明；新增 doc 级 D20 注记。
+  - `insert_table`：**零改动**（diff 无 hunk——纯追加路径零改动确认位成立）。
+- `src/storage/catalog_commit_flush_window.rs`（新增）：两相之间受控暂停点（测试支撑）——`CatalogCommitFlushGate { reached, release }` + `arm_catalog_commit_flush_window()` + `pause_at_catalog_commit_flush_window()`。**布防键形态 = 全局单槽门**（Plan 允许的退化形态，理由记录：`Catalog` 结构不持库路径〔catalog.rs :254-262，仅 buffer_pool + storage + roots + lock〕，`flush_commit_point` 无路径可达；M19 串行纪律下一次消费消除抢占，不为测试支撑扩 Catalog 结构字段）。纪律沿三先例：默认不生效 + 一次消费 + 不携带运行身份（无 hash/指纹/revision/run-id/时间戳）。
+- `src/storage/mod.rs`：`pub mod catalog_commit_flush_window;` 一行（字母序位）。
+- `tests/ddl_layout_publication_test.rs`（纯新增 168 行，零删除行）：First test `variably_sized_catalog_update_crash_midpoint_keeps_table_row`（定稿落点与 RTM 名一致）+ `park_at_catalog_commit_flush` 辅助 + `MIDPOINT_FILLER_TABLES`（177，实测钉住）。
+
+**RED（修复前真实观察，2026-12-06）**
+
+`cargo test --test ddl_layout_publication_test variably_sized -- --test-threads=1` → FAILED 于重开存续断言：`table 't' vanished from the catalog (the stale-copy deletion reached disk while the new copy did not)`——S30 现象（删除旧副本已落盘、新副本未落盘 ⇒ 表定义丢失）真实复现。RED 本身自证跨页构造成立（夹具锚：`tables_chain_tail_free` → 尾页 ≠ 页 0 且 free < 64 ⇒ 变长 append 必分配新页，删除页 = 页 0 ∉ 既有提交集 {新副本页, prev_tail}）。
+
+**实现（D20 两相序）**
+
+提交点调用位组装「提交页前置、删除页殿后」单次有序序列传入 `flush_commit_point`：相 1 `flush_all_except` 排除集 = 提交集 ∪ 删除页（两相之间崩溃 ⇒ 删除与新副本均未落盘 ⇒ 旧态完整 = 语句视同未发生）；相 2 `flush_pages` 序内删除页殿后（提交页已落、删除页未落中途态 = 磁盘双副本 ⇒ `collapse_newest_same_name` 折叠取一 ⇒ 语句前/后自洽态）。折叠语义零改动；状态所有权不变（本修复只改 storage 内部写序组装，无目录格式/WAL 记录类型/协议字段/判定层新增）。
+
+**GREEN**
+
+同命令修复后 ok（1 passed）；重开 t 存续（可查询 + 列形状 `[W2_PK, v]` + column_count 2 + 约束面语句前空/语句后 `big` 皆判通过——判据不依赖折叠方向）、填充表存续、close 干净。
+
+**与计划的偏差（非实质，执行依据范围内处理）**
+
+1. **RED 夹具崩溃机制**：Plan Context 设计为「布防暂停点 → reached 停住 → crash()（不 close）→ 重开」。实际采用「停住 → 布防一次性 `IoFailPoint::DataWrite` → 放行 + 丢弃语句 future → crash(db) → 重试重开」。原因（现场发现，两步都是真实观察）：(a) 直接 drop 不 close 不可达——语句的目录写任务（`alter_add_check` 经 pipeline 持 oneshot sender 的 spawn 任务）停在门上持有库文件 Arc，advisory 锁不释放，重开被 `DatabaseLocked` 拒（完整 5000ms 锁预算耗尽实测）；(b) 仅放行走既有放弃路径会让相 2 经仍存活的缓冲池写穿——磁盘变全提交态，不再是中点。一次性 DataWrite 使相 2 首次页写**真实失败**（本文件 W2/W3b 既有真实 I/O 失败注入点，非替身断言），语句经既有错误补偿路径收尾（缓冲池回退、零存储 IO）并释放锁——磁盘现场恰为「相 1 已落盘、相 2 零落盘」= 中点崩溃；重试重开沿 `rename_crash_before_commit_point` 先例（内层任务收尾 + 锁释放后首次打开成功 = 恢复同步信号）。两相之间停住的暂停点本体按计划交付并消费（`reached` 锚点真实停住）。
+2. **跨页构造配方**：Plan Context 建议「长 CHECK 文本填充表」——实际沿 W2 夹具配方（长 PK 名抬高 t 副本所需 + 短名填充表 + 尾页锚断言），177 张实测钉住。首轮构造（t 与全部填充表同在页 0、尾页 = 页 0）RED 不触发——**旧副本页 = prev_tail 时删除页本就在既有提交集内、窗口不暴露**（RED 自证机制按 Implementation Guidance 生效，实测暴露了这一前提）；重标定为链撑过页 0（t 旧副本留页 0 非尾页）。页号不连续（每张填充表各带一个数据页、`__columns` 链页交错分配），锚只钉判据（尾页 ≠ 页 0、free < 64）不钉页号字面值。
+3. **暂停点布防键**：全局单槽门（Plan 允许的退化形态）——理由见上「实际改动」。任务其余要素（模块命名建议 `catalog_commit_flush_window.rs`、停住点 = 两相之间、三先例纪律）按建议采纳。
+
+**Gate 3 自检发现与处置**
+
+- 本 Cycle 自有夹具缺陷一处（已修复）：诊断探针曾误入既有 `w2_constraint_section_alloc_failure_converges_via_checkpoint_rerun` 夹具（全量 replace 命中同名锚点行）——即刻原样恢复，最终 diff 零删除行逐字节见证（W2 区域与 HEAD 逐字节一致），无残留（PROBE/TEMP grep 零命中）。
+- Preserve 边界逐项核实（diff 全文阅读 + hunk 定位）：`flush_commit_point` 本体签名与两相语义零改动（仅暂停钩子 + doc）；`insert_table` 零 hunk；`alter_add_check`/`alter_drop_check` 调用方与补偿通道零 hunk（`table_manager.rs` 不在 diff）；`add_column_commit_ddl` 原子闭包（updater 体）零字节改动；`collapse_newest_same_name`/`scan_tables` 零 hunk；`data_page_write_failpoint` 等既有注入点零触碰；就地形态序列退化与现状逐字节同形（列数站序列 = `[page]`）。
+- Forbidden 逐项核实：无 WAL 意图通道/延迟删除协议/copy-on-write；无折叠语义改动；无运行身份机制；无目录格式/WAL 记录类型/判定层新增；既有接受窗口（相 1 辅助面先行）不扩大不缩小——删除页从相 1「其余脏页」移入有序序列，辅助面窗口语义不变。
+- 遗留 Minor 问题：无。
+
+**验证命令与实际结果（全部串行 `--test-threads=1`，2026-12-06 本会话真实运行）**
+
+- First test 单用例：RED（修复前）→ FAILED 于表定义丢失（S30，见上）；GREEN（修复后）→ ok。
+- `cargo test --test ddl_layout_publication_test -- --test-threads=1` → **19 passed, 0 failed**（含就地/纯追加/崩溃既有控制面与 W2/W3b 既有夹具）。
+- 批 A：`cargo test --test alter_constraint_evolution_test --test ddl_crash_recovery_test --test schema_persistence_test --test alter_table_test --test add_column_constraint_test -- --test-threads=1` → **8+6+10+21+3 = 48 passed, 0 failed**（000-rework 崩溃两向 + 003 新通道回归在内）。
+- 批 B：`cargo test --test secondary_index_test --test non_int_secondary_index_test --test composite_index_lifecycle_test --test update_index_maintenance_test -- --test-threads=1` → **27+5+7+11 = 50 passed, 0 failed**。
+- 批 C：`cargo test --test cli_test -- --test-threads=1` → **162 passed, 0 failed, 2 ignored**（基线一致）。
+- lib：`cargo test --lib -- --test-threads=1` → **617 passed, 0 failed, 1 ignored**（基线一致；catalog 单元折叠/重定位先例与暂停点模块同编全绿）。
+- `cargo check` → 0 警告（仅环境级 cargo config deprecation 提示，非代码）。
+
+**Persisted Evidence**
+
+- none（维持计划设定；全部验证单命令可复现，本 Response 承载观察结果）。
+
+**Experience Candidates**
+
+- Runbook 候选 1 条：**「目录提交点两相刷盘中途崩溃」夹具配方**——两相窗口注入点的正确到达方式（暂停点布防 + 停住 + 一次性 `IoFailPoint::DataWrite` + 放行 + 丢弃语句 future + 重试重开），及两条已验证的不可达路径（直接 drop 不 close ⇒ 内层任务持 Arc 不释放 advisory 锁；仅放行 ⇒ 相 2 写穿成全提交态）。已端到端验证成功（RED→GREEN 全程），可重复（本文件 First test 即可复现全流程），本项目崩溃窗口夹具族可复用。证据：本 Response「与计划的偏差 1」与 First test 用例 doc。建议由 experience-recorder 收录为 Runbook。
+- Issue 候选 1 条（当前 change 范围外，只报告不登记）：**深层 OR 链 CHECK 表达式栈溢出**——`CHECK (v <> 0 OR v <> 1 OR … )` 30 子句（约 300 字节）在本会话 RED 夹具标定中真实触发 `has overflowed its stack / fatal runtime error: stack overflow, aborting`（#[tokio::test] 运行时；3 子句同形态正常）。位置在表达式计划/校验面（catalog 写路径之外），非本 Cycle 触面；用户输入长表达式可复现。证据：本 Response「跨页构造配方」偏差记录；复现 = 把 First test 的 `CHECK_CLAUSES` 形态调回 30 子句。建议并入建议：交 experience-recorder 登记 Issue，由 Plan 评估是否并入收口 Iteration 005 或另开 fix-batch（修法方向：表达式 AST 构建或校验的递归深度，与本次 torn-flush 修复无耦合）。
+
+**未解决问题**
+
+- none（Iteration 005 收口未展开，不属本 Cycle；上列 Issue 候选按只报告纪律留 Recorder/Plan 处置）。
