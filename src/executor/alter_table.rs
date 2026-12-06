@@ -212,6 +212,21 @@ impl Executor for AlterTableExecutor {
                 if new_name == old {
                     return Ok(Some(ExecResult::AffectedRows(0)));
                 }
+                // MS65 Iter002 rework（T10-R2/D18）：pending 改名名守卫（加性
+                // 前置，既有同名 no-op 与 DuplicateTable 面零改动）。目标名
+                // 命中「已提交未收敛」改名登记的旧名集合 ⇒ 拒绝——同名复用
+                // 会让恢复收敛 / checkpoint 发布按名解析歧义（D18；多意图链
+                // 窗口内新名回用旧名同面）。
+                if self
+                    .database
+                    .table_manager
+                    .name_is_pending_rename(&new_name)
+                {
+                    return Err(crate::storage::StorageError::PendingRenameName(
+                        new_name.clone(),
+                    ));
+                }
+
                 // TOCTOU 复检（create_view.rs:61 先例同型）：plan 后、执行前
                 // 注册表/视图集合可能变化。跨基表与视图的名称唯一性在此双向
                 // 闭合（名称空间共享 A8）——目标名被占用即零副作用点名拒绝。

@@ -1505,6 +1505,16 @@ impl TableManager {
             }
         }
 
+        // --- MS65 Iter002 rework（T10-R1/D18）：pending 改名名守卫（重复名
+        // --- 检查臂同位）---
+        // 已提交改名意图存续期内（checkpoint 收敛撤回前），登记键（旧名）
+        // 的归属未定：同名重建会让恢复收敛 / checkpoint 发布按名解析错改写
+        // 重建对象（D18）。只读守卫在任何目录写之前拒绝，零副作用；登记为
+        // 空或不含目标名时行为逐字节不变。
+        if self.name_is_pending_rename(name) {
+            return Err(StorageError::PendingRenameName(name.to_string()));
+        }
+
         // --- validate PK column ---
         let pk_index = columns
             .iter()
@@ -3311,6 +3321,16 @@ impl TableManager {
     /// 撤回「已提交未收敛」的改名登记（收敛成功后）。
     fn forget_committed_rename(&self, old: &str) {
         self.committed_renames.lock().unwrap().remove(old);
+    }
+
+    /// MS65 Iter002 rework（T10-R1/D18）：pending 改名名守卫——只读查询登记
+    /// 键集合（旧名）。命中即该名「已提交未收敛」：同名复用会让恢复收敛 /
+    /// checkpoint 发布按名解析错改写重建对象（D18），消费入口（建表重复名
+    /// 检查臂同位、CREATE VIEW 与 RENAME TO 的 TOCTOU 同位）拒绝。守卫是纯
+    /// 消费面：不改意图写入、收敛、发布、截断任何行为；checkpoint 发布收敛
+    /// 后撤回登记（`forget_committed_rename`），名字释放。
+    pub fn name_is_pending_rename(&self, name: &str) -> bool {
+        self.committed_renames.lock().unwrap().contains_key(name)
     }
 
     /// MS65 Iteration 002（T10/R11）：发布所有**已提交但尚未收敛确认**的改名

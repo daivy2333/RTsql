@@ -1110,6 +1110,13 @@ impl RecoveryManager {
                         old_name, new_name
                     ))
                 })?;
+            // MS65 Iter002 rework（T10-R3/D18）：收敛成功的已提交意图进入新
+            // 会话登记——重开后的守卫（pending 改名名守卫）经登记继续拒绝
+            // 旧名同名复用（跨重开守卫连续性），至 checkpoint 发布收敛撤回
+            // （`publish_committed_renames` 既有 forget）释放名字。登记是纯
+            // 内存操作，不引入新的持久化面；未提交意图不进入本循环（既有
+            // `committed_tx_ids` 过滤不变）。
+            table_manager.register_committed_rename(old_name, new_name);
             committed_renames.push((old_name.clone(), new_name.clone()));
         }
 

@@ -143,7 +143,44 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO；无未批准需求
 
 ## Act Response
 
-- Status: pending
+- Status: reported
+
+**实际改动**（6 文件，+181/−0，全加性；worktree `2026-12-05-ms65-table-definition-evolution`，分支 `changes/2026-12-05-ms65-table-definition-evolution`）
+
+- T10-R1（pending 改名名守卫——助手与建表入口）：
+  - `src/storage/error.rs`：新增 `StorageError::PendingRenameName(String)`，Display = `name '{0}' is awaiting rename convergence; run checkpoint to release it`（点名名字 + pending 状态 + 指路 checkpoint，措辞族按 Plan 示例）。无 SQLSTATE 映射——`pipeline.rs storage_error_sqlstate` 的 catch-all `_ => None` 零改动，D13「无映射」行成立。
+  - `src/storage/data/table_manager.rs`：新增只读守卫助手 `pub fn name_is_pending_rename(&self, name: &str) -> bool`（`committed_renames` 键集合 `contains_key`，Mutex 同步读，纯消费面）；`create_table_with_constraints` 在保留名守卫与重复名检查臂之后、PK 校验与任何目录写之前接入守卫（重复名检查臂同位），命中即 `PendingRenameName` 拒绝。
+  - `src/executor/create_table.rs`：零改动（Plan 的条件项——错误变体经 `Result` 通道原样上抛，无需最小挂接）。
+- T10-R2（CREATE VIEW 与 RENAME TO 的 TOCTOU 同位接入）：
+  - `src/executor/create_view.rs`：既有 TOCTOU `DuplicateTable` 复检之前加性前置守卫（既有检查序与错误面逐字节不变）；`node.view_name` 命中 pending 键集合即拒绝（A8 名称空间共享——视图名与表名同面闭合）。
+  - `src/executor/alter_table.rs` rename 臂：同名 no-op 判定之后、既有 TOCTOU 复检之前加性前置守卫（no-op 面与 `DuplicateTable` 面零改动）；守卫位于 `reclaim_abandoned_implicit_transactions` 与事务开始之前——拒绝零副作用（零事务、零目录写）。
+- T10-R3（恢复 Step 1.5b 收敛后重登记）：
+  - `src/wal/recovery.rs` Step 1.5b：`converge_rename` 成功返回（含陈旧意图零触碰 Ok）后逐条 `register_committed_rename(old_name, new_name)`——跨重开守卫连续性；登记在既有 `committed_tx_ids` 过滤之后（未提交意图不登记，过滤臂零改动），纯内存操作；收敛失败路径经 `?` 以 `RedoFailed` 上抛、不登记（Stop when 条件不命中）。登记解释：收敛成功 = Ok 返回（含零触碰陈旧意图）——陈旧意图的旧名在 checkpoint 截断前同样不可复用（其 WAL 意图仍在，复用会重现同型按名歧义），与 Required behavior「收敛成功的每条意图进入新会话登记」一致。
+- T10-R4（角落先行测试）：
+  - `tests/rename_table_test.rs`：新增 2 用例 + 文件头场景映射 3 行（同文件加性文档，既有 8 用例断言零触碰——diff 0 删除见证）。
+  - `rename_pending_name_guard_blocks_reuse_until_checkpoint`（GREEN ①②）：pending 期内三入口（CREATE TABLE / CREATE VIEW / RENAME TO 目标）拒绝且断言错误文案点名 pending 状态、逐入口零副作用（t 缺席 42P01、t2 行数与行内容不变）；显式 checkpoint 后同名重建放行、t2 数据完好、重建 t 为空表。
+  - `rename_guard_survives_crash_reopen_until_checkpoint`（GREEN ③）：rename → 崩溃 → 重开（恢复收敛 + T10-R3 重登记）→ 同名重建拒绝、t2 全语义（INSERT 照常）→ 再崩溃 → 再重开仍全语义（两行数据、旧名缺席）；checkpoint 后名字释放、重建放行、关闭重开保持。
+
+**与计划的偏差**
+
+- 无实质偏差。非实质裁量记录（Plan Implementation Guidance 预留）：① 守卫助手命名 `name_is_pending_rename`；② 错误变体 `PendingRenameName(String)` 与文案（Plan 示例措辞族内）；③ 守卫助手未走 async（Mutex 同步读，与 `register_committed_rename` 同型）；④ alter_table.rs 守卫臂 `new_name.clone()`（冷路径，与 Cycle 000 已留档的 `new_name_copy` 克隆 Minor 同族）。
+
+**自检发现与遗留**
+
+- 自检修复：T10-R2 首版 alter_table.rs 守卫拒绝行超宽——rustfmt check 定位后立即折行（纯格式，token 不变），修复后对本受影响范围定向复跑 `rename_table_test` 仍 10 passed（终态复跑在案）。
+- 遗留 Minor（不修复，留档）：① 上述 `new_name.clone()` 冷路径克隆；② 触碰的五源文件存在大量既有非 fmt-clean 区域（历史现场，Preserve 纪律未整理；rustfmt diff 确认本次新增片段 fmt-clean）。
+- Gate 3 逐项：需求符合（三入口守卫 + 重登记 + 测试断言面与 Task Definition 一致；Preserve 面零触碰——既有拒绝面、错误文案、意图写入/收敛/发布/截断、窄化通道 0x0A/0x0E、WAL 协议、checkpoint 截断条件均零改动）；code quality（+181/−0 全加性，无计划外修改，无新增警告，无身份证明机制与判定层，测试经真实 SQL 入口断言守卫行为）。
+
+**验证**（全部串行 `--test-threads=1`，真实运行）
+
+- RED（实现前）：`cargo test --test rename_table_test guard -- --test-threads=1` → 2 FAILED——两用例均失败于计划的 RED 观察点：「CREATE TABLE t 必须被拒绝」断言失败于建表成功（`expected Error naming "awaiting rename convergence", got AffectedRows { count: 0 }`），D18 现象（pending 旧名可同名重建）真实见证。
+- GREEN：`cargo test --test rename_table_test -- --test-threads=1` → **10 passed; 0 failed**（既有 8 用例 = S18–S24 断言全绿 + 新增 2 用例）；格式折行后终态复跑同结果。
+- 受影响回归集（0 failed）：批 A 6+22+18+11+10；批 B 6+6+3+3+5；批 C 16+14+19；批 D 6+9+6+2+11+21；批 E 162 passed + 2 ignored；FK 7；lib 617 passed + 1 ignored。
+- 附加：`cargo check`（触碰文件重编）零新增警告；rustfmt --check 确认新增片段 fmt-clean（既有偏差未触碰）。
+
+**Experience Candidates**：None（本 Cycle 未发现范围外实质缺陷，无新的可重复高风险操作路径）。
+
+**未解决问题**：None（守卫拒绝窗口的用户可见性 = checkpoint 截断周期，Plan Risks 已载权衡；`src/executor/create_table.rs` 零改动为条件项成立的核实记录）。
 
 ## Plan Review
 

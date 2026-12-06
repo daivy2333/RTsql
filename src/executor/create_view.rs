@@ -43,6 +43,18 @@ impl Executor for CreateViewExecutor {
             _ => panic!("CreateViewExecutor requires CreateViewNode"),
         };
 
+        // MS65 Iter002 rework（T10-R2/D18）：pending 改名名守卫（加性前置，
+        // 既有 DuplicateTable 检查序零改动）。视图与表共享名称空间（A8）：
+        // 目标名命中「已提交未收敛」改名登记的旧名集合 ⇒ 诚实化拒绝零副作用
+        // ——同名视图重建会让恢复收敛按内容匹配错改写视图行（D18）。
+        if self
+            .database
+            .table_manager
+            .name_is_pending_rename(&node.view_name)
+        {
+            return Err(StorageError::PendingRenameName(node.view_name.clone()));
+        }
+
         // TOCTOU 复检（create_table 先例）：plan 后、执行前注册表/表集合
         // 可能变化。跨基表与视图的名称唯一性在此双向闭合。
         if self

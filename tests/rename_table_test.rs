@@ -11,6 +11,9 @@
 //!   R10-S22 子表 FK 父名同步                rename_updates_views_checks_and_child_fk
 //!   R11-S23 崩溃两态恰有一个名字            rename_crash_boundary_leaves_exactly_one_name
 //!   R11-S24 关闭重开/渲染/restore            （S18/S20 用例内承载）
+//!   R11-S23-补充 pending 名守卫三入口+checkpoint 释放
+//!                                          rename_pending_name_guard_blocks_reuse_until_checkpoint
+//!   R11-S23-补充 跨重开守卫连续性+崩溃角落  rename_guard_survives_crash_reopen_until_checkpoint
 
 #![cfg(feature = "network")]
 use rtsql::database::Database;
@@ -538,6 +541,122 @@ async fn rename_crash_after_commit_point_converges_to_new_name() {
         "view definition must reference the converged name after recovery"
     );
     db2.close().await.unwrap();
+}
+
+// ===========================================================================
+// D18 rework（T10-R1/R2/R3/R4）：pending 改名名守卫——同名重建角落
+// ===========================================================================
+
+/// 已提交改名意图存续期内（checkpoint 截断前），旧名不可被 CREATE TABLE /
+/// CREATE VIEW / RENAME TO 复用——三入口诚实化拒绝（错误点名 pending 状态）
+/// 零副作用（t2 照常可用）；显式 checkpoint 收敛撤回登记后名字释放、同名
+/// 重建放行且数据完好（GREEN ①②）。
+#[tokio::test]
+async fn rename_pending_name_guard_blocks_reuse_until_checkpoint() {
+    let (db, _dir) = open_db().await;
+    exec_ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", "create t").await;
+    exec_ok(&db, "INSERT INTO t VALUES (1, 10)", "insert").await;
+    exec_ok(&db, "ALTER TABLE t RENAME TO t2", "rename").await;
+
+    // ① 建表入口拒绝：错误点名 pending 状态；零副作用——t 未被建出（仍
+    // 42P01 缺席），t2 照常可用。
+    expect_error(
+        to_response(db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)").await),
+        "create table pending name",
+        "awaiting rename convergence",
+    );
+    expect_table_not_found(&db, "SELECT * FROM t", "t absent after guard", "t").await;
+    let rows = query_rows(&db, "SELECT COUNT(*) FROM t2", "t2 intact after table guard").await;
+    assert_eq!(rows, vec![vec![serde_json::json!(1)]]);
+
+    // ① 视图入口拒绝（A8 名称空间共享）：零副作用。
+    expect_error(
+        to_response(db.execute_sql("CREATE VIEW t AS SELECT id FROM t2").await),
+        "create view pending name",
+        "awaiting rename convergence",
+    );
+    let rows = query_rows(&db, "SELECT COUNT(*) FROM t2", "t2 intact after view guard").await;
+    assert_eq!(rows, vec![vec![serde_json::json!(1)]]);
+
+    // ① RENAME 目标入口拒绝：目标名命中 pending 旧名集合；零副作用。
+    expect_error(
+        to_response(db.execute_sql("ALTER TABLE t2 RENAME TO t").await),
+        "rename target pending name",
+        "awaiting rename convergence",
+    );
+    let rows = query_rows(&db, "SELECT id, v FROM t2", "t2 rows after rename guard").await;
+    assert_eq!(rows, vec![vec![serde_json::json!(1), serde_json::json!(10)]]);
+
+    // ② 显式 checkpoint：收敛撤回登记，名字释放、同名重建放行且数据完好。
+    db.checkpoint().await.expect("checkpoint failed");
+    exec_ok(&db, "CREATE TABLE t (id INT PRIMARY KEY)", "rebuild after checkpoint").await;
+    let rows = query_rows(&db, "SELECT id, v FROM t2", "t2 rows after rebuild").await;
+    assert_eq!(rows, vec![vec![serde_json::json!(1), serde_json::json!(10)]]);
+    let rows = query_rows(&db, "SELECT COUNT(*) FROM t", "rebuilt t empty").await;
+    assert_eq!(rows, vec![vec![serde_json::json!(0)]]);
+    db.close().await.unwrap();
+}
+
+/// 跨重开守卫连续性（T10-R3）+ 崩溃角落（GREEN ③）：rename → 崩溃 → 重开
+/// （恢复 Step 1.5b 收敛后重登记，守卫经新会话登记继续生效）→ 同名重建
+/// 拒绝、t2 全语义（写入照常）→ 再崩溃 → 再重开仍全语义；checkpoint 后
+/// 名字释放、重建放行且重开保持。
+#[tokio::test]
+async fn rename_guard_survives_crash_reopen_until_checkpoint() {
+    let (db, dir) = open_db().await;
+    let path = db_path(&dir);
+    exec_ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", "create t").await;
+    exec_ok(&db, "INSERT INTO t VALUES (1, 10)", "insert").await;
+    exec_ok(&db, "ALTER TABLE t RENAME TO t2", "rename").await;
+    crash(db).await;
+
+    // 重开：恢复收敛 → t2 全语义、t 缺席（S23 态 B 语义）。
+    let db2 = Database::open(&path).await.unwrap();
+    let rows = query_rows(&db2, "SELECT id, v FROM t2", "converged rows").await;
+    assert_eq!(rows, vec![vec![serde_json::json!(1), serde_json::json!(10)]]);
+    expect_table_not_found(&db2, "SELECT * FROM t", "old name absent", "t").await;
+
+    // T10-R3：重登记让守卫跨重开继续生效——同名重建拒绝、零副作用。
+    expect_error(
+        to_response(db2.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)").await),
+        "create pending name after reopen",
+        "awaiting rename convergence",
+    );
+    let rows = query_rows(&db2, "SELECT COUNT(*) FROM t2", "t2 intact after reopen guard").await;
+    assert_eq!(rows, vec![vec![serde_json::json!(1)]]);
+    // t2 全语义：写入照常。
+    exec_ok(&db2, "INSERT INTO t2 VALUES (2, 20)", "insert via t2").await;
+
+    // 再崩溃 → 再重开仍全语义（收敛幂等：目录已新名零写确认）。
+    crash(db2).await;
+    let db3 = Database::open(&path).await.unwrap();
+    let rows = query_rows(&db3, "SELECT id, v FROM t2 ORDER BY id", "second reopen rows").await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![serde_json::json!(1), serde_json::json!(10)],
+            vec![serde_json::json!(2), serde_json::json!(20)],
+        ]
+    );
+    expect_table_not_found(&db3, "SELECT * FROM t", "second reopen old absent", "t").await;
+
+    // checkpoint 后名字释放、同名重建放行且重开保持。
+    db3.checkpoint().await.expect("checkpoint failed");
+    exec_ok(&db3, "CREATE TABLE t (id INT PRIMARY KEY)", "rebuild after checkpoint").await;
+    db3.close().await.unwrap();
+    drop(db3);
+    let db4 = Database::open(&path).await.unwrap();
+    let rows = query_rows(&db4, "SELECT id, v FROM t2 ORDER BY id", "final t2 rows").await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![serde_json::json!(1), serde_json::json!(10)],
+            vec![serde_json::json!(2), serde_json::json!(20)],
+        ]
+    );
+    let rows = query_rows(&db4, "SELECT COUNT(*) FROM t", "final rebuilt t").await;
+    assert_eq!(rows, vec![vec![serde_json::json!(0)]]);
+    db4.close().await.unwrap();
 }
 
 /// S24：checkpoint 门控——rename 后显式 checkpoint 在截断 WAL 前收敛（登记

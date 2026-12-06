@@ -165,6 +165,14 @@ pub enum StorageError {
     #[error("reserved table name: {0} (cannot be used by user tables)")]
     ReservedTableName(String),
 
+    /// MS65 Iter002 rework（T10-R1/D18）：pending 改名名守卫——名字命中「已
+    /// 提交未收敛」改名登记的旧名集合时点名拒绝（checkpoint 截断前该名归属
+    /// 未定，同名重建会让恢复收敛 / checkpoint 发布按名解析错改写重建对象）。
+    /// 拒绝零副作用；无 SQLSTATE 映射（D13「无映射」行，与 DuplicateTable
+    /// 同面）。
+    #[error("name '{0}' is awaiting rename convergence; run checkpoint to release it")]
+    PendingRenameName(String),
+
     #[error("constraint violation: {0}")]
     ConstraintViolation(String),
 
