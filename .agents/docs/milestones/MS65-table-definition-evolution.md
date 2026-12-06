@@ -7,6 +7,6 @@
 - Scope: `ALTER TABLE ADD CONSTRAINT … CHECK` 与 `DROP CONSTRAINT`，增加时按 PostgreSQL 语义先校验存量行，不满足则报错且表不变；单库外键的声明，父行被删除或更新时的引用检查与处置策略（支持 `RESTRICT`、`NO ACTION`、`CASCADE` 与 `SET NULL`），MVCC 可见性下的引用检查；`ALTER TABLE … RENAME TO …`，目标名已存在时拒绝且零副作用，成功后旧名不存在、新名指向原来的数据与索引，引用该表的视图定义同步更新，失败或崩溃后旧名与新名恰有一个存在；`ALTER TABLE ADD COLUMN` 带 `PRIMARY KEY`、`UNIQUE`、`FOREIGN KEY`，先检查存量行；错误面——删除不存在的约束、增加重名约束、违反时点名约束与值；约束增删、外键与重命名在语句边界持久，关闭重开后保持；计划缓存与 schema 版本失效，与其余 DDL 臂一致；`rtsql schema`、`rtsql dump` 的渲染与 `rtsql restore` 重建后生效；经 `ADD CONSTRAINT` 加入的约束与建表期约束在后续行为上没有差别。外键与 `ADD COLUMN` 带约束的键类型以 MS66 交付的键类型清单为限，含 TEXT；引用被改名表的视图随改名更新定义（用户 2026-12-04 裁定）。在需求阶段裁定：多条语句组成的迁移是否要求在一个显式事务内原子完成，默认不要求。
 - Non-goals: 显式事务内的 `ALTER TABLE`，保持点名拒绝；附加库上的 DDL；列重命名与列类型变更；跨库外键；已有表上增删外键、`UNIQUE` 与 `PRIMARY KEY`，约束增删限 `CHECK`；MS66 交付的键类型清单之外的键类型（DECIMAL、BLOB 等）上的主键、唯一键与外键；触发器（I110）。
 - Stable result: 表定义在建表后可以演进，外键可用。键相关的部分以 MS66 交付的键编码为基础，含 TEXT；触发器与其他约束种类的增删以此为落点。
-- Related changes: `2026-12-05-ms65-table-definition-evolution`（已完成收尾并归档，全文在 git 历史中）
+- Related changes: `2026-12-05-ms65-table-definition-evolution`（已完成收尾并归档，全文在 git 历史中，收尾合并 b20371e）
 - Consumes: ISS67、ISS68、I109、I112（余项：ADD COLUMN 带 PRIMARY KEY / UNIQUE / FOREIGN KEY）
 - Split signals: 外键的级联策略与 MVCC 可见性需要独立设计时，把外键拆为独立里程碑，重命名与 CHECK 增删先成立；存量行校验或索引回填需要大表设计时拆出；需求裁定多条语句的迁移必须在一个显式事务内原子完成时，把显式事务内 DDL 拆为独立里程碑；MS66 交付的键编码路线不支持外键引用检查所需的等值查找时，停止并回报。
