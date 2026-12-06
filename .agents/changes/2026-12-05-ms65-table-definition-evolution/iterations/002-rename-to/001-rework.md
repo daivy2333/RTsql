@@ -184,4 +184,39 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO；无未批准需求
 
 ## Plan Review
 
-- Review Result: pending
+**Findings**
+
+独立阅读增量 `b401208..7881b71`（7 文件 +219/−1；src/tests 侧 6 文件 +181/−0 全加性，与 Act Response 自述一致；第 7 文件为本 Cycle 产物自身，−1 为 Act Response Status 占位行替换——Act 只写自己的区域，Plan Context 未触碰）与相关上下文代码，四个重点全部核对成立，无实质偏差、无 Plan 遗漏/错误、无 Act 偏离、无现状变化或新证据冲突：
+
+1. **守卫接入点语义（T10-R1）——确认**。`create_table_with_constraints`（`table_manager.rs:1479`）内守卫位于保留名守卫（`:1495-1498`）与重复名检查臂（`:1500-1506`）之后、PK 校验（`:1518`）与首个副作用页分配（`:1525`）之前——与 Task Definition 相对序一致，拒绝零副作用成立（守卫前仅读锁与 Mutex 读）。错误面：`PendingRenameName` Display 点名名字 + pending 状态 + 指路 checkpoint（`error.rs` 新变体）；`storage_error_sqlstate`（`pipeline.rs:2270-2281`）catch-all `_ => None` 零改动（pipeline.rs 不在 diff），D13「无映射」行成立。附带核实（非偏差、方向正确）：CTAS 入口（`pipeline.rs:1348`）与 legacy `create_table` 委托（`:1433`）同经 `create_table_with_constraints`——守卫对全部建表通道一致生效，覆盖略宽于 Plan 点名的三入口且无行为冲突（回归全绿见证），不构成 Acceptance 偏离。
+2. **守卫覆盖闭合（T10-R2/R3）——确认**。三入口：CREATE TABLE（执行器 + CTAS 同经守卫臂）；CREATE VIEW 守卫在 TOCTOU 复检与 `insert_view_row`（首个写 `:95-99`）之前（`create_view.rs:46-74`）；RENAME TO 守卫在同名 no-op 判定（`:212-214`）后、TOCTOU 复检、`reclaim_abandoned_implicit_transactions` 与事务开始（`:247-256`）之前（`alter_table.rs:215-228`）——拒绝零事务零目录写。登记生命周期闭合：执行器提交后登记（既有 `:284`）→ Step 1.5b `converge_rename` 成功返回后逐条重登记（`recovery.rs:1113-1119`；`committed_tx_ids` 过滤臂 `:1101-1103` 零改动；失败路径 `?` → `RedoFailed` 不登记）→ checkpoint `publish_committed_renames` 收敛后 `forget` 释放（`table_manager.rs:3341-3355`，既有）。跨重开连续性成立：重开时 WAL 意图未截断 → Step 1.5b 幂等收敛 + 重登记；Act 对「零触碰陈旧意图同样登记」的解释成立——陈旧意图的旧名复用会重现同型按名歧义（其 WAL 意图仍在），与 Required behavior「收敛成功的每条意图进入新会话登记」一致。守卫纯消费面：WAL 协议、窄化通道 0x0A/0x0E（`recovery.rs:1030-1078` 上下文零触碰）、checkpoint 截断条件零改动；`resolve_name` 翻译 vec 与登记同循环同源填充（`:1091-1121`），守卫关闭同名复用后翻译输入单谱系。
+3. **T10-R4 断言面——诚实，确认**。RED 两用例真实失败于计划的观察点（「CREATE TABLE t 必须被拒绝」断言之建表成功 `AffectedRows { count: 0 }`），D18 现象直接见证。GREEN 断言经真实 SQL 入口（`execute_sql` → `Response`）：错误文案 needle `awaiting rename convergence` 逐入口断言；零副作用逐入口验证（`t` 缺席 42P01 经 `expect_table_not_found`、`t2` 行数行内容经 `query_rows`）；checkpoint 释放后放行且数据完好；跨重开序列（rename → crash → reopen 守卫生效 → 拒绝 → `t2` INSERT 照常 → 再 crash → 再 reopen 仍全语义 → checkpoint → 重建 → 重开保持）与 Acceptance ①–④ 一致。夹具诚实、无判定层、无注入点（M19 串行 + TempDir 在场）。
+4. **Preserve 纪律——确认**。src/tests 增量 +181/−0 全加性零删除；既有 8 用例断言零触碰（diff 仅文件头场景映射 3 行 + 新增 2 用例）；意图通道/WAL 协议/窄化通道 0x0A/0x0E/checkpoint 截断条件零改动；`create_table.rs` 零改动为 Plan 条件项成立的核实记录（错误变体经 `Result` 通道原样上抛）。
+
+验证沿用（公共规则 › 验证，来源：Act Response「验证」节；工作区自 Act 运行后干净、HEAD = `7881b71`，被覆盖代码未变化）：RED 2 FAILED 于计划观察点、`rename_table_test` 10 passed（含格式折行后终态复跑）、回归五批（A 67/B 23/C 49/D 55/E 162+2i）+ FK 7 + lib 617 全 0 failed、`cargo check` 零新增警告——结论与代码、diff 一致，无重跑情形（异常定向审计清单不命中）。
+
+Minor finding（非阻塞，留档不修复）：① alter_table.rs 守卫臂 `new_name.clone()` 冷路径克隆（Act 自检已记录）；② 触碰五源文件的既有非 fmt-clean 区域（历史现场，Preserve 纪律未整理，本次新增片段 fmt-clean）。非实质裁量 4 项（助手命名/错误变体与文案/守卫助手同步 Mutex/冷路径 clone）均在 Plan Implementation Guidance 预留范围内。
+
+**Evidence**
+
+- diff：`git diff b401208..7881b71`（全文独立阅读；src/tests +181/−0，产物文件 −1 为 Status 占位）。
+- 代码现场：`table_manager.rs:1479-1525`（建表守卫序）、`:3311-3355`（登记/forget/publish 生命周期）、`:3332-3334`（守卫助手）、`alter_table.rs:205-256`（rename 臂守卫序）、`create_view.rs:46-99`（视图守卫序）、`recovery.rs:1091-1121`（Step 1.5b 重登记与过滤臂）、`pipeline.rs:2270-2281`（SQLSTATE catch-all）、`:1348`（CTAS 同经守卫臂）、`tests/rename_table_test.rs:20-72`（夹具）+ `:543-660`（新增 2 用例）。
+- 验证结论沿用 Act Response（来源与覆盖见上文）。
+
+**Acceptance Gaps**
+
+（无——本节按模板删除。S23-补充与既有 S18–S24 全部满足：三入口拒绝/释放放行/跨重开守卫/角落序列语义经断言与回归双重见证。）
+
+**Follow-up Decision**
+
+接受（`accepted`）：既有 Acceptance 全部满足且无阻塞项；仅存 Minor finding，按公共规则不为风格/局部裁量创建修复。偏差分类：Plan 遗漏 0、Plan 错误 0、Act 偏离 0、现状变化 0、新证据 0。Issue 候选：None（无范围外实质缺陷）。Iteration 002 完成；按 Map 展开 Iteration 003（T11/T12/T16）——首个 Cycle 已创建并通过 Gate 2（`iterations/003-add-column-constraints/000-initial.md`，Status: ready；Starting point 引用本 Cycle 最终 Act Response 与本 Review，新涉及代码已现场补查：ADD COLUMN 计划矩阵/执行臂/`alter_add_column` 骨架、UNIQUE 双轨登记与 open 一致性、CREATE INDEX 回填契约、FK 尾段与 D5 复用挂点、断言翻正两处、`name_is_pending_rename` 交互核实无交叉）。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+.agents/changes/2026-12-05-ms65-table-definition-evolution/iterations/003-add-column-constraints/000-initial.md
+
+- Review Result: accepted
