@@ -126,8 +126,9 @@ async fn create_table_all_keyable_types_accepted() {
 
     // 拒绝面保持（S15）→ MS65 Iter001（D5）翻转后的拒绝形态：FK 声明矩阵
     // 越界面仍计划期点名拒绝（父表缺失——合法声明 `REFERENCES k_int(k)` 已
-    // 随 D5 放开）；ALTER TABLE ADD CONSTRAINT 面不变（陈旧断言翻正归收口
-    // T14）。MS65 Iter003（T11/R12）翻转后的 ADD COLUMN 形态：存量 NULL PK
+    // 随 D5 放开）；ALTER TABLE ADD CONSTRAINT CHECK 已随 MS65 Iter000（T1）
+    // 放开，成功与门面断言见下方 T14 翻正块。MS65 Iter003（T11/R12）翻转后
+    // 的 ADD COLUMN 形态：存量 NULL PK
     // 校验拒绝（非空表无 DEFAULT → 初值 NULL 违反主键，零副作用）、UNIQUE
     // NULL 初值豁免放行。
     expect_error(
@@ -143,12 +144,24 @@ async fn create_table_all_keyable_types_accepted() {
     )
     .await;
     expect_affected(&db, "ALTER TABLE k_int ADD COLUMN c TEXT UNIQUE", 0).await;
-    expect_error(
-        &db,
-        "ALTER TABLE k_int ADD CONSTRAINT ck CHECK (v > 0)",
-        "ALTER TABLE ADD CONSTRAINT",
-    )
-    .await;
+    // MS65 Iter000（T1）放开的 ADD CONSTRAINT CHECK 门面（收口 T14 翻正，
+    // 替换陈旧拒绝断言）：语句成功零数据面；违反写 23514 点名 ck；满足写通过。
+    expect_affected(&db, "ALTER TABLE k_int ADD CONSTRAINT ck CHECK (v > 0)", 0).await;
+    match to_response(db.execute_sql("INSERT INTO k_int VALUES (2, -1, NULL)").await) {
+        Response::Error { message, sqlstate } => {
+            assert!(
+                message.contains("'ck'"),
+                "violating insert must name constraint 'ck', got: {message}"
+            );
+            assert_eq!(
+                sqlstate.as_deref(),
+                Some("23514"),
+                "violating insert must classify 23514, got: {message}"
+            );
+        }
+        other => panic!("Expected 23514 error for violating insert, got {other:?}"),
+    }
+    expect_affected(&db, "INSERT INTO k_int VALUES (3, 2, NULL)", 1).await;
 
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }

@@ -741,6 +741,143 @@ async fn q11_non_int_keys() {
 }
 
 // ---------------------------------------------------------------------------
+// RENAME 差分（MS65 Iteration 005 T14 / R16-S28）
+// ---------------------------------------------------------------------------
+
+/// REN 种子：父表（带二级索引）/子表（inline FK）/视图。同一份语句灌入两
+/// 引擎（语法双方通用），随后在两侧各自执行 RENAME TO 与行为对照。
+const REN_SEED: &[&str] = &[
+    "CREATE TABLE parent (id INTEGER PRIMARY KEY, v INT)",
+    "CREATE INDEX parent_v_idx ON parent (v)",
+    "CREATE TABLE child (id INTEGER PRIMARY KEY, pid INT REFERENCES parent(id))",
+    "CREATE VIEW pv AS SELECT id, v FROM parent WHERE v > 0",
+    "INSERT INTO parent VALUES (1, 10)",
+    "INSERT INTO parent VALUES (2, 20)",
+    "INSERT INTO child VALUES (1, 1)",
+    "INSERT INTO child VALUES (2, 2)",
+];
+
+/// RENAME 语义一致子集（S28）：RENAME TO 双侧成功 → 旧名查询双侧失败
+/// （RTsql 42P01；错误文案两引擎不同源，只对照成败与行为结果，42P01 形态
+/// 由 rename_table_test 定向锁定）→ 新名数据/PK 约束/索引全语义、视图跟随
+/// 可查询且结果一致、子表 FK 父名改写后引用检查照常（缺父拒绝/满足写通过）、
+/// 目标冲突（基表名/视图名）双侧拒绝、冲突拒绝零副作用。
+/// 场景纪律：SQLite 侧显式 `PRAGMA foreign_keys = ON`（每连接默认 OFF，
+/// RTsql 默认强制——为对齐引用检查面所做的场景配置，非归一化放宽）；现代
+/// SQLite（legacy_alter_table=off 默认）同样改写视图定义与子表 FK 父名，
+/// 行为对照成立；不比 DDL 文本（dump/定义文本非差分面）。行集对照走共享
+/// diff_one 通道，白名单外分歧即失败。
+#[tokio::test]
+async fn rename_sqlite_differential_consistent_subset() {
+    let rt = Database::open_in_memory().await.expect("open RTsql :memory:");
+    let sq = Connection::open_in_memory().expect("open SQLite :memory:");
+    sq.execute_batch("PRAGMA foreign_keys = ON;")
+        .expect("enable SQLite FK enforcement");
+    let eng = Engines { rt, sq };
+
+    for (i, stmt) in REN_SEED.iter().enumerate() {
+        match to_response(eng.rt.execute_sql(stmt).await) {
+            Response::QueryResult { .. } | Response::AffectedRows { .. } => {}
+            Response::Error { message, .. } => {
+                panic!("REN seed stmt #{i} failed on RTsql: {message}\n{stmt}")
+            }
+            other => panic!("REN seed stmt #{i}: unexpected response {other:?}"),
+        }
+        if let Err(e) = eng.sq.execute(stmt, []) {
+            panic!("REN seed stmt #{i} failed on SQLite: {e}\n{stmt}");
+        }
+    }
+
+    // RENAME TO 双侧成功。
+    match to_response(eng.rt.execute_sql("ALTER TABLE parent RENAME TO parent2").await) {
+        Response::QueryResult { .. } | Response::AffectedRows { .. } => {}
+        other => panic!("RENAME failed on RTsql: {other:?}"),
+    }
+    if let Err(e) = eng.sq.execute("ALTER TABLE parent RENAME TO parent2", []) {
+        panic!("RENAME failed on SQLite: {e}");
+    }
+
+    // 旧名查询双侧失败。
+    match to_response(eng.rt.execute_sql("SELECT * FROM parent").await) {
+        Response::Error { message, sqlstate } => {
+            assert_eq!(
+                sqlstate.as_deref(),
+                Some("42P01"),
+                "old-name select must classify 42P01: {message}"
+            );
+        }
+        other => panic!("old-name select must fail on RTsql, got {other:?}"),
+    }
+    assert!(
+        eng.sq.execute("SELECT * FROM parent", []).is_err(),
+        "old-name select must fail on SQLite"
+    );
+
+    // 新名数据 + 二级索引语义（行集对照）。
+    diff_one(&eng, "REN-DATA", "SELECT id, v FROM parent2 ORDER BY id").await;
+    diff_one(&eng, "REN-INDEX", "SELECT id FROM parent2 WHERE v = 10").await;
+
+    // 新名 PK 约束语义：重复键双侧拒绝。
+    match to_response(eng.rt.execute_sql("INSERT INTO parent2 VALUES (1, 99)").await) {
+        Response::Error { .. } => {}
+        other => panic!("pk duplicate via new name must fail on RTsql, got {other:?}"),
+    }
+    assert!(
+        eng.sq.execute("INSERT INTO parent2 VALUES (1, 99)", []).is_err(),
+        "pk duplicate via new name must fail on SQLite"
+    );
+
+    // 视图跟随：定义已改写，经视图查询新名数据，行集一致。
+    diff_one(&eng, "REN-VIEW", "SELECT id, v FROM pv ORDER BY id").await;
+
+    // rename 后经新名写入，视图过滤面保持（v = -5 不入视图）。
+    match to_response(eng.rt.execute_sql("INSERT INTO parent2 VALUES (3, -5)").await) {
+        Response::AffectedRows { .. } => {}
+        other => panic!("insert via new name failed on RTsql: {other:?}"),
+    }
+    if let Err(e) = eng.sq.execute("INSERT INTO parent2 VALUES (3, -5)", []) {
+        panic!("insert via new name failed on SQLite: {e}");
+    }
+    diff_one(&eng, "REN-VIEW-FILTER", "SELECT id FROM pv ORDER BY id").await;
+
+    // 子表 FK 引用检查照常：缺父写双侧拒绝、满足写双侧通过，行集对照。
+    match to_response(eng.rt.execute_sql("INSERT INTO child VALUES (3, 999)").await) {
+        Response::Error { .. } => {}
+        other => panic!("orphan insert must fail on RTsql, got {other:?}"),
+    }
+    assert!(
+        eng.sq.execute("INSERT INTO child VALUES (3, 999)", []).is_err(),
+        "orphan insert must fail on SQLite (foreign_keys=ON)"
+    );
+    match to_response(eng.rt.execute_sql("INSERT INTO child VALUES (3, 3)").await) {
+        Response::AffectedRows { .. } => {}
+        other => panic!("satisfying child insert failed on RTsql: {other:?}"),
+    }
+    if let Err(e) = eng.sq.execute("INSERT INTO child VALUES (3, 3)", []) {
+        panic!("satisfying child insert failed on SQLite: {e}");
+    }
+    diff_one(&eng, "REN-CHILD", "SELECT id, pid FROM child ORDER BY id").await;
+
+    // 目标冲突双侧拒绝：与基表名冲突、与视图名冲突（名称空间共享）。
+    for sql in [
+        "ALTER TABLE parent2 RENAME TO child",
+        "ALTER TABLE parent2 RENAME TO pv",
+    ] {
+        match to_response(eng.rt.execute_sql(sql).await) {
+            Response::Error { .. } => {}
+            other => panic!("conflict rename must fail on RTsql: {sql} -> {other:?}"),
+        }
+        assert!(
+            eng.sq.execute(sql, []).is_err(),
+            "conflict rename must fail on SQLite: {sql}"
+        );
+    }
+
+    // 冲突拒绝零副作用：数据面保持（行集对照）。
+    diff_one(&eng, "REN-AFTER-CONFLICT", "SELECT COUNT(*) FROM parent2").await;
+}
+
+// ---------------------------------------------------------------------------
 // 等价变换（D-3：普通函数生成变体，RTsql 内部互比 + 逐变体跨引擎差分）
 // ---------------------------------------------------------------------------
 

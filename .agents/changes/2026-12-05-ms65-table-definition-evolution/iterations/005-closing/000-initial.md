@@ -104,3 +104,117 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO（批次划分按 ru
 - T18（006）若在执行中返回 Plan 或阻塞，本 Iteration 的执行顺延（Depends on 未满足），已展开的 Cycle 文件不失效。
 - `sql_differential_test` 的 `#![cfg(feature = "network")]` 门：执行命令需在 feature 门开启的既有命令形态下运行（沿该文件既有执行方式，Act 按文件头注确认命令）。
 - Runbook 候选交接（来自 Iter004 Act Response Experience Candidates）：「目录提交点两相刷盘中途崩溃」夹具配方——已由 Act 在 Act Response 交接，本 Iteration 不处置（experience-recorder 按用户指令收录）。
+
+## Act Response
+
+- Status: reported
+
+### T13：计划缓存与 schema 版本失效对账（R14/S27/D14）——见证交付
+
+**实际改动**
+
+- `tests/prepared_statement_test.rs`（+109，纯新增一个用例，既有 14 用例零触碰）：新增 First test `prepared_statement_replans_after_alter_evolution`（名与 RTM 一致）——臂前 prepare（`INSERT INTO t VALUES (?, ?)` 与 `SELECT * FROM t`），逐臂 DDL 后重执行同一预编译语句：
+  - ADD CONSTRAINT 臂：满足写通过；违反写经臂前计划 23514 点名 `ck`（旧语义不复活）；违反写零副作用。
+  - DROP CONSTRAINT 臂：先前被拒值经同一预编译语句通过（移除语义生效）。
+  - RENAME TO 臂：旧名计划重执行 42P01 且与直接执行错误面一致（旧计划不复活）；新名 prepare 可用且语义生效。
+  - ADD COLUMN 带 UNIQUE 臂：臂前 SELECT 计划重执行反映新列（三列）；新列唯一性拒绝重复值。
+- 产品代码零改动（计划 Preserve：失效结构由既有 `bump_schema_version` 单点承载，用例为对账见证非缺陷复现）。
+
+**First test 结果**
+
+变更前首跑 GREEN（1 passed, exit 0）——见证形态如 Plan 预期（若 RED 即真实缺陷的分支未触发）；整文件批 15 passed / 0 failed（14 既有 + 1 新增）。
+
+### T14：差分白名单、legacy fixture 与断言翻正清单（R16/S28）
+
+**实际改动（本 Cycle 工作区 3 文件 +267/−8）**
+
+- 翻正③（唯一现存陈旧项）：`tests/non_int_primary_key_test.rs`——`expect_error(… "ALTER TABLE ADD CONSTRAINT")` 陈旧拒绝断言替换为 `expect_affected(…, 0)` 成功零数据面 + 违反写 `INSERT INTO k_int VALUES (2, -1, NULL)` 断言 `23514` 与消息点名 `'ck'` + 满足写 `INSERT INTO k_int VALUES (3, 2, NULL)` 通过（`expect_affected(…, 1)`）；同步更新两处行内注释（翻正的必要后果，原「翻正归收口 T14」待办语义消除）。
+- 差分场景：`tests/sql_differential_test.rs`（+137，纯新增一节）——`rename_sqlite_differential_consistent_subset`（名与 RTM 一致）：REN_SEED（父表 + 二级索引 + 子表 inline FK + 视图）双引擎同文灌入 → RENAME TO 双侧成功 → 旧名查询双侧失败（RTsql 侧断言 42P01）→ 新名数据/索引行集对照（`REN-DATA`/`REN-INDEX`）→ 新名 PK 重复双侧拒绝 → 视图跟随行集对照（`REN-VIEW`）→ rename 后写入视图过滤面保持（`REN-VIEW-FILTER`）→ 子表 FK 缺父双侧拒绝/满足写双侧通过（`REN-CHILD`）→ 目标冲突（基表名/视图名）双侧拒绝 → 冲突拒绝零副作用（`REN-AFTER-CONFLICT`）。行集对照全部走共享 `diff_one` 通道，白名单外分歧即失败。
+- 核实保持①②④（零改写，跑绿见证）：① `alter_table_test` 21 passed、② `non_int_primary_key_test:137-146`（同文件翻正后批内全绿）、④ `foreign_key_test` 7 passed。
+- legacy fixture：`legacy_compat_test` 16 passed + `git diff --stat tests/fixtures/legacy/` 空输出（样本字节零改动）。
+
+**变更前真实观察（翻正③，2026-12-06 本会话实跑）**
+
+`cargo test --test non_int_primary_key_test -- --test-threads=1` → **16 passed / 1 failed**，唯一失败 = ③ 所在 `create_table_all_keyable_types_accepted`（ADD CONSTRAINT CHECK 语句现已成功，陈旧 `expect_error` 断言失败）——与 Iter003/004 沿用结论一致，实际行为与新行为相符确认后才翻正。翻正后同命令 **17 passed / 0 failed**（即翻正即 GREEN，一次通过，无重试）。
+
+**差分结果**
+
+RENAME 场景首跑 GREEN，**零分歧、白名单零新增**（`KNOWN_DIVERGENCES` 保持唯一既有条目 `ORD-NULL-ORDERING`）；整文件批 15 passed / 0 failed（14 既有场景 + 1 新增）——S28 半面「语义一致子集内无白名单外分歧」达成。SQLite 侧 `PRAGMA foreign_keys = ON` 为场景配置（每连接默认 OFF，RTsql 默认强制——对齐引用检查面，头注载明，非归一化放宽）；既有 feature 门、归一化内核、白名单结构零触碰。
+
+### T15：M19 分批串行全量回归（R16/S28 收尾全量档）
+
+**执行配方（runbook `m19-batched-full-regression.md` 零偏离）**
+
+- 执行时点实测 `ls tests/*.rs | wc -l` = **197**（与 Plan Investigation Facts 一致）；等分批次规则：B = ceil(197/12) = 17，前 7 批各 11 + 后 10 批各 12（7×11 + 10×12 = 197），`--lib --bins` 单独成首批——**18 批**。批内 `--test-threads=1`，批间严格串行，逐批一次独立调用，计数一步管道（`grep -E "^test result: "`，冒号后带空格模式）。
+
+**批次表（逐批 cargo 退出码 + passed/failed/ignored 实数，2026-12-06 本会话真实运行）**
+
+| 批 | 目标 | 退出码 | passed | failed | ignored |
+|---|---|---|---|---|---|
+| B00 | `--lib --bins`（lib + bins 两行） | 0 | 619 + 0 | 0 | 1（lib 长期测量用例） |
+| B01 | add_column_constraint … btree_merge（11） | 0 | 144 | 0 | 0 |
+| B02 | btree_scale … check_command（11） | 0 | 97 | 0 | 0 |
+| B03 | checkpoint_command … connection_limit（11） | 0 | 268 | 0 | 2（cli_test 长期 #[ignore]） |
+| B04 | constraint_enforcement … ddl_catalog_transactional（11） | 0 | 153 | 0 | 0 |
+| B05 | ddl_crash_recovery … diagnostics_wait（11） | 0 | 125 | 0 | 0 |
+| B06 | dml_tombstone … file_header（11） | 0 | 176 | 0 | 0 |
+| B07 | file_storage_io … hash_join_build_side（11） | 0 | 93 | 0 | 0 |
+| B08 | import_input_surface … join_output_resolution（12） | 0 | 95 | 0 | 0 |
+| B09 | join_reorder … mvcc_abort（12） | 0 | 91 | 0 | 0 |
+| B10 | mvcc_commit … non_int_unique_constraint（12） | 0 | 84 | 0 | 0 |
+| B11 | order_by_alias_sort … plan_exec（12） | 0 | 153 | 0 | 0 |
+| B12 | planner … recovery_error_surface（12） | 0 | 244 | 0 | 0 |
+| B13 | recovery_replay_convergence … schema_persistence（12） | 0 | 113 | 0 | 0 |
+| B14 | secondary_index_equality … statement_cancellation（12） | 0 | 158 | 0 | 0 |
+| B15 | storage … table_manager（12） | 0 | 163 | 0 | 0 |
+| B16 | table_statistics … visibility（12） | 0 | 168 | 0 | 0 |
+| B17 | wal_auto_checkpoint … write_type_conformance（12） | 0 | 108 | 0 | 0 |
+
+无任何一批失败，无复核、无重跑、无筛选重试；每批退出码 0、摘要行 failed 0。
+
+**三件对账**
+
+1. **批次表**：如上，18 批齐全（B00 产出 2 条摘要行 = lib + bins；文件批各产出与目标数相等的 1 条）。
+2. **覆盖对账**：执行前后 `ls tests/*.rs | sort` 的 `diff` 为空——**missing 0 / extra 0 / duplicate 0**（197 文件各恰好一次：11×7 + 12×10 = 197 算术自洽）。
+3. **总数对账**：两口径——**198 个测试目标**（197 文件 + lib/bins 一批）/ **199 条 `test result:` 行**（197 文件各一条 + lib + bins）；合计 **3052 passed / 0 failed / 3 ignored**。基线 2171/0/2 对本工作区已失效（Plan Risks 在案），按 runbook 基线失效纪律以实际计数逐项归因：
+   - **本 change 贡献 +41**（基点 master `8de9e69` → 本 Cycle 工作区，按 `#[test]`/`#[tokio::test]` 逐文件计数）：新增测试文件 4 个共 31 例（add_column_constraint 3 + alter_constraint_evolution 11 + foreign_key 7 + rename_table 10）+ 既有测试文件净增 3（alter_table_test −1〔两陈旧 ADD COLUMN 拒绝断言移出〕、ddl_layout_publication_test +1〔T17〕、non_int_unique_constraint_test +1、prepared_statement_test +1〔T13 本 Cycle〕、sql_differential_test +1〔T14b 本 Cycle〕；non_int_primary_key_test 0——翻正在既有用例内改写，用例数不变）+ src 单元测试 +7（check.rs +2〔T18〕、rewrite.rs +4〔新增文件〕、wal/record.rs +1〔TableRename 记录类型〕）。
+   - 其余差额 +840（3052 − 2171 − 41）属基线时点之后、本 change 基点之前并入 master 的其他 change 交付，不在本 change 归因范围（git 历史承载）。
+   - ignored 3 = lib `contiguous_dirty_page_write_measure`（长期测量用例，Iter000 执行记录在案）+ cli_test `calibration_recovery_time`/`diagnostic_wal_parse`（runbook 记载长期 #[ignore]）——均与本次改动无关。
+
+**Gate 3 自检发现与处置**
+
+- 全量 diff 阅读（3 文件 +267/−8，本 Cycle 全部改动）：三处改动均落在 Task Definition Targets 内——prepared_statement_test +109 纯新增一节（既有 14 用例零触碰，批内 15/15 见证）、sql_differential_test +137 纯新增一节（既有场景/白名单/归一化零触碰，批内 15/15 见证）、non_int_primary_key_test +21/−8 仅③断言块与两处行内注释；产品代码、pipeline 臂结构、`bump_schema_version` 时序零触碰（src/ 不在 diff）。
+- 不变量逐项核实：收口 Iteration 零功能改动 ✓（diff 无 src 文件）；M19 纪律全程（串行、等分、无判定层——计数只用一步通用管道）✓；差分白名单纪律（零静默白名单化，零新增条目）✓；既有验证结论沿用（000–004/006 各批按来源沿用，本 Iteration 只补差分场景、翻正③、全量三面）✓。
+- Forbidden 逐项核实：无为对账新增失效点/判定层/身份机制；无为对照一致性修改产品行为；未改差分 feature 门与归一化内核；未迁移 legacy 样本。
+- 静态检查：`cargo check --all-targets` 0 error；警告仅既有无关文件（caller_operation_test unused import ×2、wal_pair_integrity_test `open_ok` never used——与 Iter006 Response 记载的既有集合一致），本 Cycle 三个触面文件零警告。
+- 遗留 Minor 问题：none。
+- 表面问题（命名、局部结构）留 Plan Review 终审。
+
+**与计划的偏差（3 项，均非实质，执行依据范围内处理）**
+
+1. **翻正③现场行号漂移**：Plan Investigation Facts 记 `non_int_primary_key_test.rs:148-153`，现场（HEAD `085fa22`）为 146–151——内容锚点唯一（`ALTER TABLE k_int ADD CONSTRAINT ck CHECK (v > 0)` + needle `"ALTER TABLE ADD CONSTRAINT"`），可直接定位，属 Iter004 时点后的行号漂移。
+2. **翻正③可选重开保持半断言未取**：Plan 允许「如该文件夹具允许」——该文件全部用例为单次 `Database::open`、无重开先例，引入重开形态属夹具扩展而非断言翻正的必要内容；约束重开持久性由 `alter_constraint_evolution_test` 既有重开臂（S2 close 重开保持，Batch B01 本批 11 passed 见证）承载，本处不重复。
+3. **T13 新用例落点形态**：Plan 场景清单要求四臂逐断言，实际用例把「ADD CONSTRAINT 后新约束门面」见证为臂前预编译 INSERT 计划重执行被 23514 拦截（比直接执行断言更强——直接见证「臂前旧计划重执行透明反映新 schema」本体），RENAME/ADD COLUMN/DROP CONSTRAINT 臂形态与计划清单逐一对应；落点、命令、名与 RTM 一致。
+
+**验证命令与实际结果（全部串行 `--test-threads=1`，2026-12-06 本会话真实运行）**
+
+- T13：`cargo test --test prepared_statement_test prepared_statement_replans -- --test-threads=1` → 1 passed（首跑 GREEN）；整文件 → **15 passed / 0 failed**。
+- T14 翻正：`cargo test --test non_int_primary_key_test -- --test-threads=1` → 变更前 **16/1**（③ 陈旧败）→ 翻正后 **17/0**。
+- T14 差分：`cargo test --test sql_differential_test rename_sqlite -- --test-threads=1` → 1 passed（首跑 GREEN，零分歧零新增白名单）；整文件 → **15 passed / 0 failed**。
+- T14 核实保持：alter_table_test **21/0**、foreign_key_test **7/0**、non_int_primary_key_test **17/0**（②随翻正批）。
+- T14 legacy：`cargo test --test legacy_compat_test -- --test-threads=1` → **16/0**；`git diff --stat tests/fixtures/legacy/` → 空输出。
+- T15：18 批批次表如上，合计 **3052 / 0 / 3**；覆盖对账 diff 空；总数对账与归因如上。
+- T13/T14 目标批已含于全量（T15 全量档覆盖）：B12 含 prepared_statement_test 15、B10 含 non_int_primary_key_test 17、B14 含 sql_differential_test 15、B09 含 legacy_compat_test 16、B01 含 alter_table_test 21、B07 含 foreign_key_test 7——批量与定向批完全一致（同 HEAD、同工作区，无中途改动）。
+
+**Persisted Evidence**
+
+- none（维持计划设定；批次表与三件对账已在本 Response 正文，全部命令单步可复现）。
+
+**Experience Candidates**
+
+- None（M19 执行沿既有 runbook 零新形态；无范围外实质缺陷观察——全量 18 批零失败，无新增 Runbook/Issue 候选）。
+
+**未解决问题**
+
+- none（本 change 最后一个 Iteration 的收口三面全部达成；S27/S28 各半面与全量档 Acceptance 全部满足，等待 Plan Review 终审）。
+
