@@ -42,7 +42,7 @@
 
 - **类型**：source-index
 - **路径或 URL**：`src/`（符号与文件对照见速查表）
-- **版本或日期**：2026-12-05（补 `Database::dump_sql`/`restore_sql` 两行；2026-12-04 自 project-model M11 迁入，planner 模块数同步为九模块，行号锚点按当时源码校准）
+- **版本或日期**：2026-12-06（`dump_sql`/`restore_sql` 两行的路径改为公开方法所在文件，`data_page_head` 与 `scan_all` 两处行号锚点按当前源码重新校准；2026-12-05 补这两行；2026-12-04 自 project-model M11 迁入，planner 模块数同步为九模块）
 - **用途**：公共 API 与关键符号的文件定位速查；符号语义以源码为准
 - **状态**：active
 
@@ -50,8 +50,8 @@
 |---|---|---|
 | Database::open | src/database.rs | 打开/创建数据库 |
 | Database::execute_sql | src/database.rs | 执行 SQL 语句 |
-| Database::dump_sql | src/dump_restore.rs | 库模式导出（导出文本与 `rtsql dump` 逐字节一致，含断链告警） |
-| Database::restore_sql | src/dump_restore.rs | 库模式导入（按 CLI 语义恢复进空库，目标非空点名拒绝） |
+| Database::dump_sql | src/database.rs | 库模式导出（导出文本与 `rtsql dump` 逐字节一致，含断链告警） |
+| Database::restore_sql | src/database.rs | 库模式导入（按 CLI 语义恢复进空库，目标非空点名拒绝） |
 | BufferPool::get_page | src/storage/buffer_pool.rs | 获取页（DashMap + miss Sem + per-page loading lock） |
 | BufferPool::with_page_data | src/storage/buffer_pool.rs | 零拷贝页访问闭包 |
 | PageGuard::page_data | src/storage/page_frame.rs | 零拷贝读取页数据 |
@@ -69,9 +69,9 @@
 | FileStorage.free_pages | src/storage/file_storage.rs | Mutex<Vec<u64>> free-list |
 | Server::new | src/network/server.rs | 创建服务器（addr, db, max_connections） |
 | Server::shutdown_token | src/network/server.rs | 获取 CancellationToken 用于优雅关闭 |
-| TableMeta.data_page_head | src/storage/data/table_manager.rs:534 | 数据页链表头 |
+| TableMeta.data_page_head | src/storage/data/table_manager.rs:687 | 数据页链表头 |
 | SlottedPageHeader.next_page_id | src/storage/page_format/slotted_page.rs:112 | 数据页链表指针 |
-| IndexManager.scan_all | src/storage/btree/index_manager.rs:580 | BTree 全遍历 |
+| IndexManager.scan_all | src/storage/btree/index_manager.rs:648 | BTree 全遍历 |
 | PageVisibilityInfo | src/storage/page_visibility.rs | 页面级可见性摘要 |
 | BufferPool::get_visibility | src/storage/buffer_pool.rs | 查询 visibility map |
 | BufferPool::update_visibility_on_insert | src/storage/buffer_pool.rs | INSERT 后更新可见性 |
@@ -93,7 +93,7 @@
 | pipeline.rs | src/pipeline.rs | SQL 执行管道 |
 | buffer_pool.rs | src/storage/buffer_pool.rs | BufferPool（DashMap + miss Sem） |
 | slotted_page.rs | src/storage/page_format/slotted_page.rs | SlottedPage + compacting |
-| index_manager.rs | src/storage/btree/index_manager.rs | IndexManager（AtomicPageId） |
+| index_manager.rs | src/storage/btree/index_manager.rs | IndexManager（根页 id 为 `Arc<AtomicU64>`，无锁读） |
 | aggregate.rs | src/executor/aggregate.rs | AggregateFunc + AggregateState |
 | join.rs | src/executor/join.rs | JoinExecutor（哈希连接） |
 | semi_join.rs | src/executor/semi_join.rs | SemiJoinExecutorV2 |
@@ -130,7 +130,7 @@
 
 - **类型**：source-index
 - **路径或 URL**：`src/`（依赖链见速查图）
-- **版本或日期**：2026-11-18（自 project-model M06 迁入）
+- **版本或日期**：2026-11-18（自 project-model M06 迁入；2026-12-06 按源码更正 `AtomicPageId`、`WALFile` 两个代码中不存在的名称）
 - **用途**：模块依赖链的定位速查
 - **状态**：active
 
@@ -141,9 +141,9 @@ Database → Pipeline → Executor Tree
               ↓
          BTree → LeafNode/InternalNode
               ↓
-      IndexManager → AtomicPageId (async)
+      IndexManager → Arc<AtomicU64>（根页 id，无锁读）
               ↓
-       WalWriter → WALBuffer → WALFile
+       WalWriter → Arc<Mutex<File>>（WALBuffer 经它写盘）
               ↓
   RecoveryManager → TransactionManager
 ```

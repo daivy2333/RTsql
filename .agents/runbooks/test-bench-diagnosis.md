@@ -3,13 +3,13 @@
 - Status: active
 - Last validated: 2026-09-24
 - Environment: Linux x86_64、Rust/Cargo、criterion.rs；RTsql 测试套件（`tests/` 集成 + `#[cfg(test)]` 单元）与 `benches/`（criterion）
-- Source: 2026-09-24 knowledge spec 退役迁移（原 K20 测试诊断框架 / K21 baseline 纪律 / K34 tempdir leak / K35 bench 技巧集，按原编号保留小节）；完整原文与退役映射见清理 carrier（ARC-202609241843b，经 `openspec/specs/knowledge/spec.md` 底部 arc 指引定位）；基准对比方法另见 R17 `ms08-bench-comparison.md`
+- Source: 2026-09-24 knowledge spec 退役迁移（原 K20 测试诊断框架 / K21 baseline 纪律 / K34 tempdir leak / K35 bench 技巧集，按原编号保留小节）；完整原文与退役映射见清理 carrier（ARC-202609241843b，经 `openspec/specs/knowledge/spec.md` 底部 arc 指引定位）；基准对比方法另见 `ms08-bench-comparison.md`
 
 ## 适用范围
 
 - `cargo test` 单个测试或全量运行远超秒级、疑似死锁/空转/setup 过重的诊断。
 - criterion bench 报 sample 超时、target time 警告、或性能优化前后无 baseline 可比的补救与预防。
-- 不适用：产品运行期故障（走 issues/analysis）；benchmark 数值的跨引擎对比（见 R26）。
+- 不适用：产品运行期故障（走 issues/analysis）；benchmark 数值的跨引擎对比（见 `sqlite-compare-benchmark.md`）。
 
 ## 诊断路径（原 K20）
 

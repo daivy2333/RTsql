@@ -9,7 +9,7 @@
 
 适用于集成测试中以子进程方式端到端见证 one-shot CLI 行为：退出码、stdout/stderr 文案、文件系统副作用（`.db`/`.wal`/`.checkpoint` 产生与回落），以及**子进程存活期间**的时变状态采样（如 `.wal` 长度上限——终态收敛的通道下唯一可判别形态）。
 
-不适用于：lib API 层行为（直接用 `Database` 构造，见 R24 进程内 close→reopen 配方）；需要交互 stdin 的形态（one-shot 无此面）；基准测量（见 R26）。
+不适用于：lib API 层行为（直接用 `Database` 构造，见 `in-process-reopen-testing.md` 进程内 close→reopen 配方）；需要交互 stdin 的形态（one-shot 无此面）；基准测量（见 `sqlite-compare-benchmark.md`）。
 
 ## 前置条件
 

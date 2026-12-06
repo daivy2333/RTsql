@@ -1,6 +1,6 @@
 # I067 REPL 交互模式与元命令
 
-- **方向**：新建 `src/cli/` REPL 模块（readline、多行输入、历史），执行后端复用 lib；元命令逐个独立验收（`.tables`/`.schema`/`.mode`/`.import`/`.dump`/`.quit` 等，`.open`/`.databases` 见 [CLI 形态差距分析](../analysis/usability-gap-cli-form.md) 主题 6 设计空间表）。MS58 已把会话入口与首批既有元命令纳入路线，本条其余元命令仍为未承诺候选。
+- **方向**：新建 `src/cli/` REPL 模块（readline、多行输入、历史），执行后端复用 lib；元命令逐个独立验收（`.tables`/`.schema`/`.mode`/`.import`/`.dump`/`.quit` 等，`.open`/`.databases` 见 [CLI 形态差距分析](../../analysis/usability-gap-cli-form.md) 主题 6 设计空间表）。MS58 已把会话入口与首批既有元命令纳入路线，本条其余元命令仍为未承诺候选。
 - **依据**：该分析主题 3 差距清单两行（REPL「中：新 cli/ 模块；执行后端复用 lib（不经网络）」、元命令「小-中：REPL 层实现；.dump 需语句反序列化」）与主题 7 用户决策记录（2026-09-05：非交互优先，REPL 不是核心可作后续可选）；import/restore 已有非交互 stdin 通道，不能再按「无 stdin 读取」描述；2026-11-24 用户取消暂缓。
 - **影响**：交互式使用/教学场景的可用性；agent/脚本场景不受影响（非交互面已完整）。
 - **状态**：proposed（2026-11-24 取消暂缓后纳入候选；会话入口与首批元命令见 MS58，本条其余部分未排期；2026-10-19 用户裁定优先级第 27 位）

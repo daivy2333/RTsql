@@ -1,6 +1,6 @@
 # ALTER TABLE ADD CONSTRAINT / DROP CONSTRAINT 被计划期点名拒绝——依赖方 ewf 无法在已有表上增删 CHECK 约束，规则版本变更只能重建表（依赖方能力需求，非本仓行为缺陷）
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-04
 - Source: 依赖方项目 ewf（`/home/daivy/projects/ewf-cli`）的能力需求登记。登记依据：用户指令 2026-12-04（原话：「那就向rtsql提交iss吧，我会在那个仓库处理的」）+ ewf 项目规范 `M03-rtsql-capability-requests.md`。需求分析正文：`/home/daivy/projects/ewf-cli/.agents/analysis/2026-12-04-rtsql-interface-and-ewf-data-model.md`。本条是能力缺失登记，不是本仓已有行为的缺陷指控。
 - Environment: Linux x86_64（WSL2）。证据代码 revision：master `d42a1a9`（登记时 HEAD）；sqlparser 0.44.0。本条未实跑任何命令，结论来自源码与文档阅读。
@@ -30,6 +30,8 @@ None。需求在 ewf 设计阶段调查中发现，未引发故障。
 ## 处置
 
 待用户处置（用户 2026-12-04 表示会在本仓处理）。与 ISS67 同一迁移路径的两项能力，建议同批评估。
+- 2026-12-06 closed，fixed → change `2026-12-05-ms65-table-definition-evolution`（收尾合并 `b20371e`；目录全文在提交 `7e8563e`，取回法 `git show 7e8563e:.agents/changes/2026-12-05-ms65-table-definition-evolution/<path>`）：交付 = Iteration 000 `000-check-constraint-evolution`——`ALTER TABLE ADD CONSTRAINT … CHECK` 与 `DROP CONSTRAINT` 计划臂（`src/parser/planner/ddl_dml.rs:2597`、`:2676`、`:2701`）；具名/自动命名、存量行校验（23514）、提交点刷盘持久（rework Cycle 修复增删约束的提交点刷盘缺口，即 ISS78）、`schema`/dump 渲染与 restore 重建。关闭依据：用户 2026-12-06 经 archivist 清理确认串联——MS65 条目 Status 写明已交付本条能力，`open` 与事实不符。
+- 核验（2026-12-06，master `d59ff14`）：grep 确认计划臂符号在场（`ddl_dml.rs:2597`、`:2676`、`:2701`）；`tests/alter_constraint_evolution_test.rs` 在场（grep 计 19 个测试函数，含 `alter_add_check_validates_existing_rows_and_enforces_writes`、`alter_add_check_persists_across_crash_before_checkpoint`、`alter_drop_check_persists_across_crash_before_checkpoint`）。验证结论沿用 MS65 change 产物（收尾验证全量档分批串行 18 批 0 failed，master `b20371e`；此后没有改动 `src/`、`tests/` 的提交，覆盖未变化，不重跑）。
 
 相邻条目（不是重复）：`I112-add-column-with-constraints.md` 是 ADD COLUMN 带约束（CHECK 部分已随 MS63 交付，其余受 I107 与 I109 约束）；`I109-single-database-foreign-key.md` 是单库外键方向。本条是已有表上的约束增删，与两者范围不同。
 
