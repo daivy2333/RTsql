@@ -1,6 +1,7 @@
 # RTsql 文件对备份边界实测（.db + .wal 配对行为矩阵）
 
 - Status: active
+- ⚠️ STALE [2026-12-06] — 状态无法确认，建议确认、更新或归档（验证矩阵采集于 2026-09-26，“孤立 `.wal` 被静默忽略”与“打开无报错”两行早于库文件族配对身份检测；README“备份边界与数据库文件族”小节已重写，矩阵没有按现行版本重测）
 - Last validated: 2026-09-26
 - Environment: Linux x86_64 (WSL2)、Rust debug 构建、RTsql master @ bc1d18d + MS19 Iteration 000 交付（2026-09-26 工作区）；one-shot CLI + `RTSQL_HOME` 隔离
 - Source: change `2026-09-26-ms19-cli-admin-hardening` Iteration 000 Act Response › Verification ⑥ 与 Deviations 4/5/7

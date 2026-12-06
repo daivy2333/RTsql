@@ -1,6 +1,7 @@
 # MS08 bench 基线采集与前后对比判读
 
 - Status: active
+- ⚠️ STALE [2026-12-06] — 状态无法确认，建议确认、更新或归档（步骤 1.1 与 2.1 的 `cargo test --all` 与 M19 的分批串行约束冲突，全量回归须按 `m19-batched-full-regression.md` 执行；其余步骤自 2026-09-05 起没有重新验证）
 - Last validated: 2026-09-05
 - Environment: WSL2（Linux x86_64, microsoft-standard-WSL2）、Rust 2021 / Cargo、criterion 0.5、strace 5.16（/usr/bin/strace）
 - Source: change `2026-09-05-2026-09-05-ms08-t01-t02-pread-prefetch`（`iterations/000-pread-pwrite/000-initial.md` Act Response、`iterations/001-prefetch/000-initial.md` Act Response、`iterations/001-prefetch/001-replan.md` Plan Review）；commits `dac6783` / `709c85d`

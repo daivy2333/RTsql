@@ -11,3 +11,4 @@
   - 错误继续走 `Result` 返回值（错误不是诊断事件）；SQLSTATE 三源分类不变
 - **证据**：归档 change `2026-10-28-ms42-module-boundaries` 的 `design.md` §6（诊断报告接口约定与现状出口清单）；全文经 git 历史取回
 - **状态**：active
+- ⚠️ STALE [2026-12-06] — 状态无法确认，建议确认、更新或归档（条目写明的 `DiagnosticRecord`、`diagnostics::report`、`diagnostics::scope`、`ScopeGuard`、`with_profiling_scope` 在全部源码中 0 处命中，现行实现为 `Record`、`with_statement_stages`、`with_statement_summary`；统一门面与“诊断只观察”两条原则是否仍然有效待用户确认）
