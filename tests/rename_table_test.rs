@@ -495,9 +495,9 @@ async fn rename_crash_after_commit_point_converges_to_new_name() {
     let (db, dir) = open_db().await;
     let path = db_path(&dir);
     exec_ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", "create t").await;
-    // 引用面：CHECK（限定引用）。ADD CONSTRAINT 的目录写无语句级刷盘（
-    // Iter000 交付面：约束节持久依赖 close/checkpoint）——先干净重开落盘，
-    // 再让崩溃窗口只覆盖 rename 自身的目录改写。
+    // 引用面：CHECK（限定引用）。自 T3-R1 起 ADD CONSTRAINT 目录写带语句
+    // 提交点刷盘——干净重开保留（行为断言零改动），使崩溃窗口只覆盖 rename
+    // 自身的目录改写。
     exec_ok(&db, "ALTER TABLE t ADD CONSTRAINT pos CHECK (t.v > 0)", "add check").await;
     db.close().await.unwrap();
     drop(db);

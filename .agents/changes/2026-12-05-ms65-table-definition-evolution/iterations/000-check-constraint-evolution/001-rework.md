@@ -93,7 +93,30 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO；无未批准需求
 
 ## Act Response
 
-- Status: pending
+- Status: reported
+
+**实际改动**（4 文件 +148/−11，全加性 src 面，两处调用点各换一行方法名）
+
+- `src/storage/catalog.rs`：新增公共方法 `Catalog::update_table_checks_ddl`（紧跟 `update_table_checks`）——`update_field_in_chain` 通道同型更新 + 语句提交点有序刷盘一体：先取 `prev_tail`（`chain_head` 自 `PageId(TABLES_PAGE_ID)`），提交页集合 = 更新返回页（就地形态=变更页；变长形态=新副本页），当 `page != prev_tail`（新副本落新分配页）时把前尾页链接字节追加进提交集（`insert_table` :376-379 同判据），`flush_commit_point`（其余脏页先、提交页最后）。`update_table_checks` 本体（签名、返回值、闭包体）零改动，其余消费面零迁移。
+- `src/storage/data/table_manager.rs`：`alter_add_check` 主路径目录写改调 `update_table_checks_ddl`（:2061）、`alter_drop_check` 同型（:2165）；失败补偿臂、outcome-closed 回退臂、窄化等待与换入面逐字节不变（补偿/回退仍走非刷盘 `update_table_checks`，ISS28「补偿不成为新失败源」纪律原样承载）。两方法 doc 注释同步新持久语义（旧文「成功后页为脏页，随既有 checkpoint/close 通道持久」被本修复事实过时，属本次改动产生的注释修订）。
+- `tests/alter_constraint_evolution_test.rs`：新增崩溃夹具 `crash()`（`wal_buffer.shutdown()` + drop 不 close，`drop_persistence_test`/`rename_table_test` 先例同型）与两崩溃边界用例：ADD 向 `alter_add_check_persists_across_crash_before_checkpoint`（基线探针 close 落盘 → ADD 成功 → 崩溃 → 重开违反 INSERT 23514 点名 `adult` + survivor `emp_check` 照常拒绝 + 满足写通过 + 行数零副作用）；DROP 向 `alter_drop_check_persists_across_crash_before_checkpoint`（双约束基线 close 落盘 → DROP 成功 → 崩溃 → 重开违反写通过 + survivor `pos` 照常 23514）；文件头 scenario 映射补 2 行。
+- `tests/rename_table_test.rs`：态 B 用例前置段注释同步（自 T3-R1 起 ADD CONSTRAINT 目录写带语句提交点刷盘；clean-reopen 代码与行为断言一字未改——保留它使崩溃窗口只覆盖 rename 自身目录改写）。
+
+**与计划的偏差**：0 实质偏差。裁量 2 项（Implementation Guidance 预留）：① 包装命名 `update_table_checks_ddl`（`update_table_column_count_ddl` 同型后缀）；② 提交页集合采用 create_table 的 `page != prev_tail` 判据——就地更新命中非尾页时 `prev_tail` 也进提交集，此刻其无链接字节变化、落提交相仅是无害刷盘，不改变任何页的最终落盘事实。旧槽页（变长形态 `delete_named_copies_except` 变更面）归 ordered flush「其余脏页先」相（先于新副本页落盘；同名副本折叠语义使任意中断形态收敛，Plan Investigation Facts 既有结论）。
+
+**自检发现与修复**：修复 2 项纯格式（新增包装签名行 101 字符超宽折行；新增两行 `exec_ok` 超宽折行）——折行后重跑目标命令 EXIT=0 / 8 passed（断言零改动）。Gate 3 核对：diff 无计划外修改（补偿臂/回退臂/换入面/`update_table_checks` 本体零触碰经 diff 逐行核对）；fmt 独立复核——本 Cycle 全部新增/触碰行 0 差异（catalog :988-1035、table_manager :2018-2170、alter test :381-470 三范围 grep 均空），四文件既有非 fmt-clean 区域与 HEAD 基线一致（catalog 22=22、alter 16=16、rename 29=29，table_manager 触碰范围 0）按 Preserve 不整理；崩溃夹具诚实（RED 在改前真实失败于断言点，无注入点、无判定层）；无新增警告（各批编译输出零 rustc warning，仅环境级 `~/.cargo/config` deprecated 既有提示）。
+
+**验证命令与实际结果**（全部串行 `--test-threads=1`）
+
+- 先行测试 RED（实现前）：`cargo test --test alter_constraint_evolution_test -- --test-threads=1` → `6 passed; 2 failed`——ADD 用例 FAILED 于 `expected error containing "adult", got Ok(AffectedRows(1))`（崩溃重开后违反 INSERT 通过=约束丢失）；DROP 用例 FAILED 于 `INSERT INTO p VALUES (2, 500)` got `Err 23514 'tight' violated`（移除丢失约束回魂）。两失败点与 Plan Context 预测的 RED 观察点逐字一致。
+- GREEN（fmt 终态）：同命令 → EXIT=0，`8 passed; 0 failed`（既有 3 lib + 2 新增 + 3 CLI 真二进制）。
+- 回归五批（Plan Verification 原命令）：`alter_table_test+ddl_layout_publication_test` → EXIT=0（22+18 passed）；`constraint_enforcement_test+schema_persistence_test` → EXIT=0（28+10）；`cli_test+legacy_compat_test` → EXIT=0（162 passed 2 ignored + 16）；`rename_table_test` → EXIT=0（10 passed，态 B 用例前置段消费本通道绿）；`--lib` 全量 → EXIT=0（617 passed 1 ignored）。
+
+**刷盘失败路径说明**（Plan Risks 预留的记录项）：代码路径沿既有失败臂语义（`update_table_checks_ddl` 刷盘 IO 失败 → `Err` 上抛 → 补偿恢复旧清单（非刷盘）→ outcome `Err` + 回退不换入），与 catalog 写失败臂完全同构；实际 IO 失败形态未注入观察（计划未设注入夹具，Forbidden 不引入新协议/工具），无不可收敛目录态证据缺口——收敛性由「补偿不把补偿失败变成新失败源」既有纪律与同名副本折叠语义承载。
+
+**Experience Candidates**：None。
+
+**遗留问题**：None。Stop when 未触发（提交页集合两形态枚举成立；刷盘路径无不可收敛目录态）。Issue 候选 None（本 Cycle 即在闭合 Iter000 既有 Acceptance 缺口，范围外无新缺陷发现）。
 
 ## Plan Review
 

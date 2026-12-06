@@ -11,6 +11,9 @@
 //!     → alter_add_check_validates_existing_rows_and_enforces_writes
 //!   R2（S5、S6）→ alter_drop_constraint_removes_and_names_missing
 //!   R3/R4（S7）→ added_check_matches_table_level_check_across_writes_dump_restore
+//!   R4 崩溃半面（T3-R1 / D19 语句边界持久）
+//!     → alter_add_check_persists_across_crash_before_checkpoint
+//!     + alter_drop_check_persists_across_crash_before_checkpoint
 
 use rtsql::database::Database;
 use rtsql::result::{value_to_json, SqlOutcome};
@@ -376,6 +379,92 @@ async fn added_check_matches_table_level_check_across_writes_dump_restore() {
         target.close().await.unwrap();
         db.close().await.unwrap();
     }
+}
+
+// ===========================================================================
+// T3-R1 / D19 — 崩溃边界：语句成功返回后、checkpoint 前崩溃，约束增删保持
+// ===========================================================================
+
+/// 崩溃模拟（drop_persistence_test.rs / rename_table_test.rs 先例同型）：WAL
+/// shutdown（缓冲记录落盘）后 drop（不 close，脏页丢失）。
+async fn crash(db: Database) {
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    drop(db);
+}
+
+/// R4 崩溃半面（ADD 向）：ADD CONSTRAINT 成功返回后、checkpoint 前崩溃
+/// （WAL 落盘、脏页丢失）→ 重开：新加约束仍生效（违反 INSERT 23514 点名）、
+/// 既有约束与表定义不变（survivor 照常拒绝）、满足写通过——语句边界持久，
+/// 与 create_table 的提交点刷盘纪律一致（D19）。
+#[tokio::test]
+async fn alter_add_check_persists_across_crash_before_checkpoint() {
+    let dir = tempdir().unwrap();
+    let path = db_path(&dir);
+
+    // 探针：先让基线（表 + 行 + 既有约束）落盘，再让崩溃窗口只覆盖 ADD
+    // CONSTRAINT 自身的目录写。
+    {
+        let db = Database::open(&path).await.unwrap();
+        exec_ok(
+            &db,
+            "CREATE TABLE emp (id INT PRIMARY KEY, age INT, CHECK (age < 200))",
+        )
+        .await;
+        expect_affected(&db, "INSERT INTO emp VALUES (1, 30)").await;
+        db.close().await.unwrap();
+    }
+
+    let db = Database::open(&path).await.unwrap();
+    exec_ok(
+        &db,
+        "ALTER TABLE emp ADD CONSTRAINT adult CHECK (age >= 18)",
+    )
+    .await;
+    crash(db).await;
+
+    let db = Database::open(&path).await.unwrap();
+    // 新加约束跨崩溃保持：违反写 23514 点名 adult。
+    expect_error_sqlstate(&db, "INSERT INTO emp VALUES (2, 5)", "adult", "23514").await;
+    // 既有约束照常（表定义不变）：违反它的写同样 23514 点名 emp_check。
+    expect_error_sqlstate(&db, "INSERT INTO emp VALUES (3, 500)", "emp_check", "23514").await;
+    // 满足写通过；被拒写零副作用（行数只含两条满足行）。
+    expect_affected(&db, "INSERT INTO emp VALUES (4, 30)").await;
+    assert_eq!(
+        query_json(&db, "SELECT COUNT(*) FROM emp").await,
+        vec![vec![serde_json::json!(2)]],
+        "rejected inserts must leave row count unchanged across crash-reopen"
+    );
+    db.close().await.unwrap();
+}
+
+/// R4 崩溃半面（DROP 向）：DROP CONSTRAINT 成功返回后、checkpoint 前崩溃
+/// → 重开：移除保持（此前被 tight 拒绝的违反写通过）、其余约束照常（pos
+/// 23514 点名）——约束删除不因崩溃回魂。
+#[tokio::test]
+async fn alter_drop_check_persists_across_crash_before_checkpoint() {
+    let dir = tempdir().unwrap();
+    let path = db_path(&dir);
+
+    {
+        let db = Database::open(&path).await.unwrap();
+        exec_ok(&db, "CREATE TABLE p (id INT PRIMARY KEY, v INT)").await;
+        expect_affected(&db, "INSERT INTO p VALUES (1, 50)").await;
+        exec_ok(&db, "ALTER TABLE p ADD CONSTRAINT tight CHECK (v < 100)").await;
+        exec_ok(&db, "ALTER TABLE p ADD CONSTRAINT pos CHECK (v > 0)").await;
+        db.close().await.unwrap();
+    }
+
+    let db = Database::open(&path).await.unwrap();
+    exec_ok(&db, "ALTER TABLE p DROP CONSTRAINT tight").await;
+    crash(db).await;
+
+    let db = Database::open(&path).await.unwrap();
+    // 移除保持：崩溃前被 tight 拒绝的违反写（v=500）重开通过。
+    expect_affected(&db, "INSERT INTO p VALUES (2, 500)").await;
+    // 其余约束照常：违反 pos 的写 23514 点名。
+    expect_error_sqlstate(&db, "INSERT INTO p VALUES (3, -1)", "pos", "23514").await;
+    expect_affected(&db, "INSERT INTO p VALUES (4, 60)").await;
+    db.close().await.unwrap();
 }
 
 // ===========================================================================

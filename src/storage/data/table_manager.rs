@@ -2020,11 +2020,13 @@ impl TableManager {
     ///
     /// `alter_add_column` 骨架同型（窄化等待 → 写锁 → `add_column_must_wait`
     /// 重查 → 换入），差别只有变更面：无列行、无列数面，目录写只有一次
-    /// `update_table_checks`（变长跨页更新，MS63 既有通道）。失败补偿 = 恢复
-    /// 旧约束清单（缓冲池页变更，无存储 IO，幂等——`compensate_column_add`
-    /// 约束恢复段同款纪律）；接收端已关闭（语句 future 被丢弃）时同样回退
-    /// 目录页变更，不换入活布局。纯约束节变更：树、根与页指针不动；成功后
-    /// 页为脏页，随既有 checkpoint/close 通道持久（语句边界持久纪律）。
+    /// `update_table_checks_ddl`（变长跨页更新 + 语句提交点有序刷盘，T3-R1 /
+    /// D19——先例族：create_table / update_table_column_count_ddl）。失败补偿
+    /// = 恢复旧约束清单（缓冲池页变更，无存储 IO，幂等——
+    /// `compensate_column_add` 约束恢复段同款纪律）；接收端已关闭（语句
+    /// future 被丢弃）时同样回退目录页变更，不换入活布局。纯约束节变更：
+    /// 树、根与页指针不动；成功返回即提交点页已落盘（语句边界持久纪律，
+    /// checkpoint 前崩溃保持）。
     pub async fn alter_add_check(
         &self,
         table: &str,
@@ -2056,7 +2058,7 @@ impl TableManager {
             target_checks.extend(new_checks.iter().cloned());
             if let Err(e) = self
                 .catalog
-                .update_table_checks(table, target_checks.clone())
+                .update_table_checks_ddl(table, target_checks.clone())
                 .await
             {
                 // 约束节写入可能部分生效 ⇒ 补偿恢复旧清单（不把补偿失败变成
@@ -2117,7 +2119,9 @@ impl TableManager {
     /// `alter_add_check` 骨架同型（窄化等待 → 写锁 → `add_column_must_wait`
     /// 重查 → 换入），差别只有变更方向：目标清单 = 既有清单剔除目标名（其余
     /// 约束保留、声明序不变）。计划臂已按 builder 通道拒绝未知名，此处为直
-    /// 呼构造的防御臂。零数据面改动：树、根、页指针与行数据全部不动。
+    /// 呼构造的防御臂。零数据面改动：树、根、页指针与行数据全部不动；目录
+    /// 写经 `update_table_checks_ddl` 语句提交点刷盘（T3-R1 / D19），成功
+    /// 返回即移除持久（checkpoint 前崩溃保持）。
     pub async fn alter_drop_check(
         &self,
         table: &str,
@@ -2158,7 +2162,7 @@ impl TableManager {
             }
             if let Err(e) = self
                 .catalog
-                .update_table_checks(table, target_checks.clone())
+                .update_table_checks_ddl(table, target_checks.clone())
                 .await
             {
                 // 约束节写入可能部分生效 ⇒ 补偿恢复旧清单（不把补偿失败变成

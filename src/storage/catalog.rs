@@ -987,6 +987,50 @@ impl Catalog {
         .await
     }
 
+    /// MS65 Iter000 rework（T3-R1 / D19）：整体替换既有表行的 CHECK 约束清单，
+    /// 并在语句提交点有序刷盘——`ALTER TABLE ADD/DROP CONSTRAINT … CHECK` 的
+    /// 语句边界持久（create_table / `update_table_column_count_ddl` /
+    /// `append_secondary_index` 先例族同型：其余脏页先、提交页最后，成功返回
+    /// 即约束增删已落盘，checkpoint 前崩溃保持）。
+    ///
+    /// 更新通道与 `update_table_checks` 同型（`update_field_in_chain`）：就地
+    /// 更新返回变更页；变长更新落链尾新副本——新副本落在新分配页时，前尾页
+    /// 的链接字节属提交点（`insert_table` 同判据），漏刷会让重开的链走停在
+    /// 旧尾、新副本不可见。`update_table_checks` 的既有签名与其余消费面零
+    /// 改动（ADD COLUMN 带 CHECK / DROP COLUMN 连带删约束由同语句列数提交点
+    /// 覆盖；rename 由意图通道承载）。表不存在时 no-op（先例族同款）。
+    pub async fn update_table_checks_ddl(
+        &self,
+        name: &str,
+        checks: Vec<StoredCheck>,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        let prev_tail = chain_head(&self.buffer_pool, PageId(TABLES_PAGE_ID)).await?;
+        let page = update_field_in_chain(
+            &self.buffer_pool,
+            &self.storage,
+            PageId(TABLES_PAGE_ID),
+            name,
+            |data| {
+                let mut row = deserialize_catalog_row(data)?;
+                if row.table_name != name {
+                    return Ok(None);
+                }
+                row.checks = checks.clone();
+                Ok(Some(serialize_catalog_row(&row)))
+            },
+        )
+        .await?;
+        if let Some(page) = page {
+            let mut commit_pages = vec![page];
+            if page != prev_tail {
+                commit_pages.push(prev_tail);
+            }
+            self.flush_commit_point(&commit_pages).await?;
+        }
+        Ok(())
+    }
+
     /// MS21 Iteration 002 (D4): remove the named secondary-index registration
     /// from an existing row in `__tables` (DROP INDEX). The remaining entries
     /// keep their relative order; positions after the removed one shift down
