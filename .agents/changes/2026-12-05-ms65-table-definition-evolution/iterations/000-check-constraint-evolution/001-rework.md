@@ -120,4 +120,34 @@ PASS——Step 5 十一项审查逐项通过：无 TBD/TODO；无未批准需求
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**独立检查范围与来源**：增量 `aa90572..7b605ee`（4 代码文件 +148/−11 + 本 Cycle 文件 Status 占位替换）全文逐行阅读；上下文代码——catalog.rs `insert_table` :347-383、`flush_commit_point` :390-395、`update_table_column_count_ddl` :553-574、`publish_narrowed_table_row` :580、`append_secondary_index` :933-958、`update_table_checks` :967-988（本体零改动核实）、新包装 `update_table_checks_ddl` :1002-1032、`chain_head` :1268、`append_to_chain` :1299-1354、`update_field_in_chain` :1541-1629、`delete_named_copies_except` :1634；table_manager.rs `alter_add_check` :2030-2114、`alter_drop_check` :2125-2216 及其余 7 处 `update_table_checks` 调用点归属逐一解析（:1910 alter_add_column、:2360/:2418 rename_table、:2613 compensate_column_add、:3111 apply_column_drop、:3208 publish_column_narrowing、:3429 converge_rename）；两测试文件全文与崩溃夹具先例（drop_persistence_test.rs:73、rename_table_test.rs:429）。工作区 HEAD=7b605ee（即 Act 提交）且干净——被覆盖代码自 Act 运行后未变化，重跑情形不命中。
+
+**五项重点核对结论（全部成立）**
+
+① 提交集构成与刷盘序：`update_table_checks_ddl` 在 catalog 锁内先取 `prev_tail`（:1008），提交集 = 更新返回页 +（`page != prev_tail` 时的前尾页）（:1024-1028），判据与 `insert_table` :376-379 逐字同型；`flush_commit_point`（:390-395）其余脏页先、提交页按序最后。提交页序 [新副本页, prev_tail] 使崩溃中途形态收敛于「新副本已落盘但链不可达 = 语句视同未发生」的安全方向；就地命中非尾页时 prev_tail 入提交相为无害刷盘（无链接字节变化）——Act 裁量 ② 定性成立。包装与 `update_table_column_count_ddl`/`append_secondary_index` 同壳（update_field_in_chain + flush_commit_point），并按 insert_table 先例补 prev_tail 精化；闭包体与 `update_table_checks` 逐字一致。
+
+② 主路径/补偿臂分流：主路径 :2061/:2165 改调 `_ddl`；失败补偿臂 :2068/:2172 与 outcome-closed 回退臂 :2080/:2184 仍走非刷盘 `update_table_checks`（`let _ =` 保留语句原始失败——「补偿不成为新失败源」纪律原样）；骨架（窄化等待/重查/防御臂/换入/outcome 语义）经 diff 逐行核实零触碰。补偿走非刷盘通道语义成立：补偿是缓冲页恢复（无存储 IO），若经刷盘通道反而在补偿路径引入新 IO 失败源；与 Implementation Guidance 逐字一致。
+
+③ 崩溃夹具与 RED/GREEN 证据链：`crash()`（`wal_buffer.shutdown()` + drop 不 close）与两先例逐字同型；两用例经 lib API 真实入口——ADD 向断言 23514 点名 adult + survivor `emp_check` 照常 23514 + 满足写通过 + COUNT 零副作用；DROP 向断言移除保持（v=500 通过）+ survivor `pos` 照常 23514。`expect_error_sqlstate` 同时断言文案 needle 与 SQLSTATE（无判定层）。RED 两失败点与助手 panic 格式逐字吻合、与 Plan Context 预测观察点一致（ADD：`expected error containing "adult", got Ok(AffectedRows(1))` = 约束丢失；DROP：v=500 got Err 23514 tight = 移除回魂）。GREEN 8 passed + 回归五批 0 failed + lib 617 按来源沿用（覆盖未失效）。
+
+④ 既有消费面零改动：`update_table_checks` 本体（签名/返回值/闭包体）零改动；其余 7 调用点零触碰且各有承载——ADD COLUMN 带 CHECK（:1910）由同语句 `update_table_column_count_ddl` 列数提交点覆盖；rename_table/converge_rename（:2360/:2418/:3429）由意图通道承载（D10，Forbidden 明文不动）；compensate_column_add（:2613）/apply_column_drop（:3111）/publish_column_narrowing（:3208）属补偿与窄化发布面（publish 自带提交点）。Forbidden 清单逐项核实：无 WAL 记录新增、无 error.rs 触碰、无窄化/组提交改动、`flush_commit_point` 语义零改动。
+
+⑤ 刷盘失败路径处置：结构语义读码核实——`update_table_checks_ddl` 任一 IO 失败经 `?` 上抛 → Err → 补偿恢复旧清单（非刷盘）→ outcome Err + 回退不换入，与 catalog 写失败臂同构。Task Definition 对该面只要求「错误面零新增、沿既有 StorageError 通道」，Acceptance/Verification 未设注入观察项——未注入不构成覆盖缺口。Act 如实记录而非虚报注入，符合验证纪律（Forbidden 不引入新协议/工具）。非 gap。
+
+**偏差分类**：Plan 遗漏 0；Plan 错误 0；Act 偏离（实质）0；现状变化 0；新证据 1（见 Issue 候选，范围外、非阻塞）。裁量 2 项均在 Implementation Guidance 预留范围（包装命名 `_ddl` 后缀与 `update_table_column_count_ddl` 同型；`page != prev_tail` 判据含就地非尾页无害形态）。自检修复 2 项纯格式核实成立（超宽折行，断言零改动）。
+
+**Acceptance Gaps**：无。R4 崩溃半面两向 GREEN 在案（ADD 保持 23514 / DROP 移除保持）；S1–S7 既有断言零触碰保持绿（目标命令 8 passed 含既有 6）；无新增 SQLSTATE 映射、无新 WAL 记录类型；update_table_checks 消费面零改动。Iteration 000 rework 完成。
+
+**Minor findings（非阻塞，留档）**
+
+- M-a：Act Response「同名副本折叠语义使任意中断形态收敛」措辞过强——折叠语义闭合的是内存两步窗（append 之后、delete 之前崩溃，重开扫双副本取最新，`scan_tables` doc 语义），不覆盖下述 Issue 候选的 torn-flush 形态（删除页已落盘、提交页未落盘时零副本存续，无折叠对象）。属 Response 措辞精度问题，不涉代码与验证结论有效性（该结论承载的「崩溃在成功返回后」场景不受影响）。
+
+**Issue 候选（只报告不登记——当前 change 范围外实质缺陷，本轮 Plan Review 新发现）**：`update_field_in_chain` 变长形态 + `flush_commit_point` 组合存在家族性 torn-flush 暴露——变长更新时旧槽删除页（`delete_named_copies_except` 变更面）归 ordered flush「其余脏页先」相，进程恰在 `flush_all_except` 完成后、`flush_pages`（提交页）完成前崩溃 ⇒ 旧副本已持久删除、新副本页与前尾链接字节均未落盘，重开扫描该表行消失（表定义整体丢失），与 `flush_commit_point` doc「the commit row is either absent (statement视同未发生) or fully consistent」在 update 形态下不符（absent ≠ 未发生）。影响家族全部变长更新入口（`append_secondary_index` MS21 既有、`publish_narrowed_table_row` 既有、本 Cycle `update_table_checks_ddl` 跨页形态）；就地形态与「崩溃发生于语句成功返回后」（本 Cycle Acceptance 面）无暴露；旧无刷盘行为经 eviction/checkpoint 任意序落盘暴露更差，本修复严格改进该路径排序，非回归。属 MS63/MS21 既有交付面，非 T3-R1 引入；修复方向需独立调查（如删除页并入提交相之后、或删除滞后序），建议由 experience-recorder 登记，fix-batch 或后续 Iteration 承载。
+
+**收敛判断**：Iteration Plan 不变；本 Cycle 在既有执行依据内完成 R4 崩溃半面，无后继 Cycle。
+
+- Next Cycle: None
+- Next Iteration: 003-add-column-constraints（已展开且 ready，待执行——非本 Review 产物，本 Review 不触碰）
+- 验证沿用声明：Act 的 RED/GREEN 与回归五批、lib 617 结论按来源沿用（HEAD=Act 提交 7b605ee、工作区干净、覆盖未变化）；本 Review 未重跑任何已通过验证。
