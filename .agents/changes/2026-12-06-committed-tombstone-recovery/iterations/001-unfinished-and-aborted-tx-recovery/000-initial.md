@@ -203,49 +203,65 @@ Gate 2 通过（2026-12-07 用户批准计划、design D4 的修订，以及计�
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
-<实际完成内容；含修改的文件、符号和作用>
+**测试侧（T3）**
+
+- 新建 `tests/recovery_unfinished_transaction_test.rs`（7 个用例，无文件级 feature 门，不 import `rtsql::network::`、不取 `CARGO_BIN_EXE_rtsql`）：`aborted_delete_with_flushed_tombstone_keeps_row_visible_without_redo`（S4.1）、`aborted_delete_with_flushed_tombstone_consistent_with_redo`（S4.2）、`aborted_delete_after_midtx_checkpoint_keeps_row_visible`（S4.3）、`inflight_insert_then_close_is_invisible_after_reopen`（S6.1）、`inflight_delete_then_close_is_undone_after_reopen`（S6.2）、`inflight_transaction_at_midtx_checkpoint_has_no_effect_after_crash`（S6.3）、`inflight_transaction_with_flushed_pages_has_no_effect_and_index_matches`（S6.4）。断言写在用例内，无判定层。
+- `tests/session_lifecycle_test.rs::uncommitted_row_absent_after_reopen`：按 D5 翻转断言（重开后的查询返回空行集），用例名、步骤与 `close()` 的 2 秒超时不变。
+
+**产品侧（T4）— `src/wal/recovery.rs`**
+
+- `RecoveryManager::full_recover_inner`：Step 1.25 之后构造一次「已知未提交」集合 `(uncommitted ∪ aborted) − committed`，Step 3 的 `mark_uncommitted_aborted` 改用该集合（此前只中和「有 Begin 无 Commit」，有 Abort 记录的事务不在内）。
+- Step 4 的索引重建门控由 `redo_count > 0` 放宽为 `redo_count > 0 || !known_uncommitted_tx_ids.is_empty()`。
+- `mark_uncommitted_aborted` 的说明注释补写输入集合含 Abort 记录事务的原因（回滚标记只在内存里，崩溃前可能没有落盘）；Step 4 注释补写无重放时仍需重建的原因（未结束事务对索引的改动可能已随驱逐落盘）。
+
+**产品侧（T5）**
+
+- `src/wal/writer.rs::WalWriter`：新增 `unfinished_tx_ids: Mutex<HashSet<u64>>` 与 `&self` 读取入口 `unfinished_tx_ids()`。`write_record` 在帧交给写盘路径时记入 Begin 帧的事务号、写入成功后才移出终结帧的事务号；`write_batch` 在写盘前记入批内 Begin 帧、整批成功后才移出批内终结帧。写失败时集合只许多算。
+- `src/wal/checkpoint.rs::CheckpointManager::checkpoint`：新增第 2.5 步——第 2 步刷页之后、第 3 步 fsync 之前，为集合中的每个事务号追加一条 `WalRecord::BeginTxn`（写失败按 `?` 返回，与第 6 步同类）。零工作早退路径不写标记。方法说明补写标记的用途、写入位置与早退不写标记。
 
 ### 与计划的偏差
 
-<偏差、原因和影响；没有则整节省略>
-
-### 阻塞交接
-
-<正常完成整节省略；blocked 时填写：>
-
-- Discovered at: <task / repair item / step / Gate>
-- Expected vs Actual: <Plan 预期与实际情况>
-- Impact: <为何不能按当前 Cycle 继续>
-- Remaining work: <已完成与未开始任务、工作区状态一行>
-- Resume condition: <当前 Cycle 可恢复的条件；需 Review 时说明>
-
-### 阻塞恢复
-
-<常规出路是 Plan Review（rework/replan）。仅当用户直接给出事实、办法或接受风险并明确要求继续当前 Cycle 时追加：记录用户指令、恢复点和需重跑的验证；保留原阻塞交接>
+1. `mark_uncommitted_aborted` 的形参由 `uncommitted_tx_ids` 改名为 `known_uncommitted_tx_ids`。输入集合的语义已变（纳入有 Abort 记录的事务），旧名会与说明注释矛盾。行为不变。
+2. `write_batch` 的收尾处不能遍历 `records` 取终结事务号——该向量已被移动进 `spawn_blocking` 闭包（E0382 借用冲突）。改为在写盘前先收集 `batch_finish_tx_ids`，整批成功后据此移除。语义与计划一致（整批失败不移出）。
+3. rustfmt：本次改动最初在 `src/wal/recovery.rs` 引入 1 处新漂移（`mark_uncommitted_aborted` 调用行超长），已改为 rustfmt 认可的折行。该文件漂移回到 HEAD 基线的 9 处，既有漂移未清理。
+4. T6 的批次编排脚本是一次性执行编排，落在 `/tmp`（不入库）：它只负责按计划分批、逐批调用 `cargo test`、从 cargo 原生输出取计数。判定依据仍是 cargo 自身的退出码与原生 `test result:` 摘要行——没有新增判定层、封装命令或判定脚本。
+5. `m19-batched-full-regression` 的操作步骤 1 把 `--lib --bins` 排在最前（B00），本 Cycle 的 Task Definition 把它编为第 18 批。实际按第 18 批执行（末批），一次独立调用、批间串行；顺序不影响结论。
 
 ### 自检
 
-<自检发现、已修复内容和遗留 Minor 问题；没有发现则整节省略>
+- 已修复：`write_batch` 的借用冲突（偏差 2）；新引入的 rustfmt 漂移（偏差 3）。
+- diff 逐条对照 Task Definition：产品代码只改 `src/wal/recovery.rs`（`full_recover_inner` 与 `mark_uncommitted_aborted` 的说明注释）、`src/wal/writer.rs`（`WalWriter`）、`src/wal/checkpoint.rs`（`checkpoint`）；测试侧只新增一个测试文件与翻转一处断言。`src/database.rs`、`src/transaction/`、`src/wal/buffer.rs`、`src/wal/reader.rs`、`src/wal/record.rs` 零改动。
+- `cargo clippy --all-targets` 在本次改动的 5 个文件里零告警（仓库存量告警都在未改动的文件里，含 `src/storage/buffer_pool.rs` 的既有 MutexGuard-across-await 告警）。
+- 保留面核对：`RecoveryResult` 的三个事务集合与 `redo_count`、`wal_had_tx_records`、`checkpoint_tx_watermark` 的取值不变；`rebuild_pk_indexes` 的函数体不变；`mark_uncommitted_aborted` 的函数体只换集合来源；`checkpoint` 九步的次序、零工作判定的三个条件、`write_record`/`write_batch` 的落盘字节与计数口径、`rewrite_truncate` 全部不变。
+- 遗留 Minor：无。
 
 ### 验证
 
-<命令或操作、实际结果、支持的 Acceptance 和结论；沿用既有结论时注明来源>
+按 Task Definition 的 Verification 逐项实跑（2026-12-07，覆盖的代码此后未变）：
 
-### Persisted Evidence
+- T3 RED 基准：`cargo test --test recovery_unfinished_transaction_test -- --test-threads=1` → **7 failed / 0 passed**；`cargo test --test session_lifecycle_test -- --test-threads=1` → **1 failed（`uncommitted_row_absent_after_reopen`）/ 6 passed**。失败形态与 Task Definition 的 RED 列一致（S4.x 行消失、S6.1 插入可见、S6.3 扫描只有 id=2、S6.4 点查 id=1 无行）。
+- T4：`cargo test --test recovery_unfinished_transaction_test -- --test-threads=1` → **4 passed（S4.1、S4.2、S4.3、S6.4）/ 3 failed（S6.1–S6.3，待 T5）**。
+- T5：同上 → **7 passed / 0 failed**；`cargo test --test session_lifecycle_test -- --test-threads=1` → **7 passed / 0 failed**。
+- 守卫 A（T4 后）：`cargo test --test recovery_committed_tombstone_test -- --test-threads=1` → **18 passed / 0 failed**；`cargo test --lib -- --test-threads=1` → **619 passed / 0 failed / 1 ignored**。
+- 守卫 B（T5 后）：`cargo test --test recovery_committed_tombstone_test --test session_lifecycle_test -- --test-threads=1` → **18 passed / 7 passed**；`cargo test --lib -- --test-threads=1` → **619 passed / 0 failed / 1 ignored**；`cargo test --test backup_test --test checkpoint_test --test checkpoint_skip_test --test checkpoint_redo_reduction_test -- --test-threads=1` → **5 / 2 / 6 / 9 passed，各 0 failed**。
+- 格式与 lint：`rustfmt --edition 2021 --check` 对本次改动的文件无新漂移（`src/wal/recovery.rs` 9 处 = HEAD 基线，`src/wal/checkpoint.rs` 5 处 = HEAD 基线，`src/wal/writer.rs` 0 处，新测试文件 0 处，`tests/session_lifecycle_test.rs` 1 处 = HEAD 基线）；`cargo clippy --all-targets` 在改动的 5 个文件里零告警。
+- T6（M19 分批串行全量，按 `.agents/runbooks/m19-batched-full-regression.md`）：执行时 `ls tests/*.rs | sort` 为 **199** 个文件 → 文件批数 B = ceil(199/12) = **17**（5 批各 11 个、12 批各 12 个），`--lib --bins` 单独成第 18 批。18 批**逐批 cargo 退出码均为 0**，每批摘要行的 failed 均为 0。汇总：**201 条 `test result:` 行 / 3077 passed / 0 failed / 3 ignored**。
+  - 覆盖对账：**missing 0 / extra 0 / duplicate 0**（199 个文件各出现恰好一次；执行前后 `ls tests/*.rs | sort` 一致）。
+  - 与基线对账：基线为 MS65 收尾全量（`6179ed5`，2026-12-06：18 批 / 198 个目标 / 3052 passed / 0 failed / 3 ignored）。基线仍有效——`git diff --stat 6179ed5 HEAD -- tests/` 只有本变更自带的 `recovery_committed_tombstone_test.rs` 与 `tests/fixtures/committed-tombstone/`。差额 **+25** = 新增 `recovery_committed_tombstone_test` 的 18 个 + 新增 `recovery_unfinished_transaction_test` 的 7 个；`session_lifecycle_test` 只翻转断言、用例数不变（基线与现在同为 7 个用例）。目标数两个口径：199 个文件 + `--lib --bins` 一批 = **200 个目标**，**201 条 `test result:` 行**（199 个文件目标各一条 + lib 一条 + bin 一条）。
 
-<默认整节省略；设为 required 时写 `../../evidence/<III-title>/<CCC-title>/README.md` 及所列文件>
+支持的 Acceptance：S4.1–S4.3、S6.1–S6.4 通过（R4、R6 → T3、T4、T5；design D2、D3、D4）；翻转后的 `tests/session_lifecycle_test.rs::uncommitted_row_absent_after_reopen` 通过（S6.5 → T3、T5；design D5）；Iteration 000 的 18 个用例与 `session_lifecycle_test` 其余 6 个用例在改动后仍通过（R3 守卫与既有合同）；M19 分批串行全量每批退出码为 0、failed 为 0，覆盖对账三项为 0，与基线的差额逐项归因成立（T6）。
 
 ### Experience Candidates
 
-<没有候选时整节省略，不写 None；有候选时记录类型、主题、证据和满足产物门槛的原因>
+- Runbook（M19 分批全量的批次编排）：主题——在 `while read` 循环里逐批调用 `cargo test` 时，`cargo` 会继承并消费调用方的 stdin，批次清单会被吃掉（表现为批次目标数翻倍、后续批次为空）；调用处必须把 stdin 重定向到 `/dev/null`（`cargo test ... < /dev/null`）。证据：本次 T6 的前两次编排分别因「`for line in <file>` 迭代的是文件名」与「cargo 消费循环 stdin」被中止，第三次修正后 18 批一次跑完（退出码全 0 / 3077 passed）。该坑在每次收尾全量都会复现并浪费一次全量回归的时间成本，满足可复用操作流程的门槛。既有 `m19-batched-full-regression` 配方本身不变，本候选是执行细节的补充。
 
 ### 未解决问题
 
-<未解决问题；没有则整节省略>
+- 加密库无专门场景：本 Iteration 的 8 个场景都不在加密库上（Gate 2 批准的四条默认假设之一）。标记经 `write_record` 写出，与第 6 步的 `Checkpoint` 记录同路径（密封、截断后保留、读取），该路径由全量里的 `encryption_test` 覆盖，但没有「加密库 + 未结束事务 + 重开」的直接用例。
 
 ## Plan Review
 

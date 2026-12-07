@@ -372,6 +372,12 @@ impl CheckpointManager {
     /// - 截断后位点置 0：此后恢复对已缩短文件全量重放；
     /// - 截断中崩溃留下部分/旧尾部字节 → 解析错误 → 恢复显式失败（不静默丢）。
     ///
+    /// change 2026-12-06-committed-tombstone-recovery（D4）：未结束事务的 Begin
+    /// 标记。九步的第 2.5 步（第 2 步刷页之后、第 3 步 fsync 之前）在位点之后
+    /// 为每个未结束事务补写一条 `BeginTxn` 记录——用途是让恢复按「有
+    /// Begin 无 Commit」识别未结束事务，中和它的落盘版本并重建索引。零工作早
+    /// 退不写标记。
+    ///
     /// MS18-T01: zero-work skip. When nothing is pending — no WAL record
     /// appended since the last checkpoint (`get_write_count() == 0`) and no
     /// dirty buffer-pool page — the whole checkpoint is a no-op: no page
@@ -450,6 +456,21 @@ impl CheckpointManager {
                     .discard_free_releases(release_limit);
                 return Err(WalError::IoError(e.to_string()));
             }
+        }
+
+        // 2.5 (change 2026-12-06-committed-tombstone-recovery，D4)：为未结束
+        //     事务在位点之后补写 Begin 标记。位点之前的 WAL 记录会被第 7 步
+        //     重写截断丢弃——未结束事务（Begin 已落盘、没有终结记录）的 Begin
+        //     因此消失，重开后恢复无从判定它没有结束。标记写在第 1 步捕获的
+        //     lsn 之后，偏移不小于位点，截断后保留；恢复按「有 Begin 无
+        //     Commit」把它归入已知未提交，中和它的落盘版本并重建索引。
+        //     写失败按 `?` 返回，与第 6 步同类。零工作早退不写标记
+        //     （早退要求自上次 checkpoint 以来没有 WAL 追加，上次写下的标记
+        //     仍在 WAL 里）。
+        for tx_id in self.wal_writer.unfinished_tx_ids() {
+            self.wal_writer
+                .write_record(WalRecord::BeginTxn { tx_id })
+                .await?;
         }
 
         // 3. fsync WAL：位点之前的记录持久

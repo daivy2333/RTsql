@@ -1167,19 +1167,28 @@ impl RecoveryManager {
             Self::persist_replayed_tails(&table_manager).await?;
         }
 
+        // change 2026-12-06-committed-tombstone-recovery（D2、D3）：「已知未提交」
+        // 集合在 Step 1.25 之后构造一次，Step 3 的中和与 Step 4 的重建门控共用
+        // 同一个集合——有 Begin 无 Commit，或有 Abort 无 Commit，再减去已提交
+        // 的（先 abort 后 commit 的误用因此不被中和，它的数据记录会被重放）。
+        let mut known_uncommitted_tx_ids: HashSet<u64> =
+            uncommitted_tx_ids.union(&aborted_tx_ids).copied().collect();
+        known_uncommitted_tx_ids.retain(|tx_id| !committed_tx_ids.contains(tx_id));
+
         // Step 3: Mark uncommitted tuples as aborted
-        Self::mark_uncommitted_aborted(&uncommitted_tx_ids, &buffer_pool, &table_manager).await?;
+        Self::mark_uncommitted_aborted(&known_uncommitted_tx_ids, &buffer_pool, &table_manager)
+            .await?;
 
         // Step 4 (R-T0b-R8, D10)：有重放时从最终数据页重建各表 PK 索引并
         // 换入（redo_count == 0 的 clean 打开零变化——不进入重建路径）
-        if redo_count > 0 {
-            // change 2026-12-06-committed-tombstone-recovery（D1）：墓碑判定
-            // 需要「已知未提交」集合——有 Begin 无 Commit，或有 Abort 无
-            // Commit，再减去已提交的（先 abort 后 commit 的误用因此不被中和，
-            // 它的数据记录会被重放）。
-            let mut known_uncommitted_tx_ids: HashSet<u64> =
-                uncommitted_tx_ids.union(&aborted_tx_ids).copied().collect();
-            known_uncommitted_tx_ids.retain(|tx_id| !committed_tx_ids.contains(tx_id));
+        //
+        // change 2026-12-06-committed-tombstone-recovery（D3）：门控放宽为
+        // 「有重放**或**已知未提交集合非空」——未结束事务对索引的改动（新条目、
+        // 被移除的条目）可能已随页驱逐落盘，而 WAL 里没有它的已提交数据记录，
+        // 重开时不发生重放，只有重建能把索引修回来。判据取集合是否非空而不
+        // 是中和了多少个版本：同一条 WAL 重复恢复时结论必须相同，不能因为
+        // 部分已中和的页被刷盘而漏掉重建。
+        if redo_count > 0 || !known_uncommitted_tx_ids.is_empty() {
             Self::rebuild_pk_indexes(
                 &buffer_pool,
                 &table_manager,
@@ -2185,12 +2194,19 @@ impl RecoveryManager {
     /// regardless of commit state. Runs unconditionally (also when
     /// `redo_count == 0`); with no uncommitted transactions it is a no-op,
     /// keeping the clean-open path unchanged.
+    ///
+    /// change 2026-12-06-committed-tombstone-recovery（D2）：输入集合是「已知
+    /// 未提交」——有 Begin 无 Commit，**或有 Abort 无 Commit**，再减去已提交
+    /// 的。有 Abort 记录的事务也在内，因为回滚只在内存里标记墓碑与未提交版本
+    /// （`src/transaction/manager.rs`），标记在崩溃前可能没有落盘：落盘的
+    /// 墓碑带原事务号，重开后按「删除者不在活跃集合」抑制整条链，已提交的行
+    /// 消失。中和后该墓碑带中止标记，扫描不再抑制它，其前驱版本重新可见。
     async fn mark_uncommitted_aborted(
-        uncommitted_tx_ids: &HashSet<u64>,
+        known_uncommitted_tx_ids: &HashSet<u64>,
         buffer_pool: &Arc<BufferPool>,
         table_manager: &Arc<TableManager>,
     ) -> Result<(), WalError> {
-        if uncommitted_tx_ids.is_empty() {
+        if known_uncommitted_tx_ids.is_empty() {
             return Ok(());
         }
         let tables = table_manager.catalog().scan_tables().await.map_err(|e| {
@@ -2263,7 +2279,7 @@ impl RecoveryManager {
                                 else {
                                     continue;
                                 };
-                                if !uncommitted_tx_ids.contains(&vh.create_tx_id()) {
+                                if !known_uncommitted_tx_ids.contains(&vh.create_tx_id()) {
                                     continue;
                                 }
                                 if vh.commit_tx_id().is_none() || vh.is_deleted() {

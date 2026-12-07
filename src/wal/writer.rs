@@ -8,6 +8,7 @@ use super::record::{WalError, WalRecord};
 #[cfg(feature = "crypto")]
 use crate::storage::crypto::{PageCipher, NONCE_SIZE};
 use crate::storage::{consume_io_failpoint, IoFailPoint, IoFailPointSlot};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -45,6 +46,18 @@ pub struct WalWriter {
     /// 加密库打开时持有的页密钥。`None` 时帧字节与明文库相同。
     #[cfg(feature = "crypto")]
     cipher: Option<Arc<PageCipher>>,
+    /// change 2026-12-06-committed-tombstone-recovery（D4）：未结束事务号集合
+    /// ——Begin 帧已交给写盘路径、且没有终结帧成功落盘的事务。
+    ///
+    /// 它描述 WAL 文件自身的内容，与事务管理器的登记进度无关：事务的 Begin
+    /// 帧只要在位点之前落盘，就一定在集合里；Begin 帧还在缓冲里的事务不在
+    /// 集合里，它的 Begin 落在截断之后，不需要标记。写盘失败时集合只许多
+    /// 算——多写的 Begin 标记无害（恢复按「有 Begin 无 Commit」识别未结束事
+    /// 务）。
+    ///
+    /// 锁纪律（M13）：async 路径不持 `std::sync::Mutex` 跨 `.await`——临界
+    /// 区只做集合增删，不含等待点。
+    unfinished_tx_ids: Mutex<HashSet<u64>>,
 }
 
 impl WalWriter {
@@ -136,6 +149,7 @@ impl WalWriter {
             pair_id,
             #[cfg(feature = "crypto")]
             cipher,
+            unfinished_tx_ids: Mutex::new(HashSet::new()),
         })
     }
 
@@ -150,6 +164,24 @@ impl WalWriter {
 
     /// 写入 WAL 记录（异步包装）
     pub async fn write_record(&self, record: WalRecord) -> Result<u64, WalError> {
+        // change 2026-12-06-committed-tombstone-recovery（D4）：未结束事务集合
+        // 的维护。Begin 帧交给写盘路径时记入——不管这一帧最终是否写成功（集
+        // 合只许多算）；终结帧在写成功之后才移出。
+        let begin_tx_id = match &record {
+            WalRecord::BeginTxn { tx_id } => Some(*tx_id),
+            _ => None,
+        };
+        let finish_tx_id = match &record {
+            WalRecord::Commit { tx_id, .. }
+            | WalRecord::CommitTxn { tx_id, .. }
+            | WalRecord::Abort { tx_id }
+            | WalRecord::AbortTxn { tx_id } => Some(*tx_id),
+            _ => None,
+        };
+        if let Some(tx_id) = begin_tx_id {
+            self.unfinished_tx_ids.lock().unwrap().insert(tx_id);
+        }
+
         let inner = record.serialize();
         let file = Arc::clone(&self.file);
         #[cfg(feature = "crypto")]
@@ -184,9 +216,31 @@ impl WalWriter {
         .await
         .map_err(|e| WalError::IoError(e.to_string()))??;
 
+        // D4：终结帧成功落盘后才把事务号移出「未结束」集合。写失败时提前
+        // 返回——事务号留在集合里，集合只许多算，多写的 Begin 标记无害。
+        if let Some(tx_id) = finish_tx_id {
+            self.unfinished_tx_ids.lock().unwrap().remove(&tx_id);
+        }
         self.write_count.fetch_add(1, Ordering::SeqCst);
         self.bytes_appended.fetch_add(frame_len, Ordering::SeqCst);
         Ok(lsn)
+    }
+
+    /// 未结束事务号列表（change 2026-12-06-committed-tombstone-recovery，D4）
+    ///
+    /// 集合内容见字段说明。checkpoint 用它在位点之后补写 Begin 标记，使未结
+    /// 束事务在 WAL 截断后仍可被恢复识别（恢复按「有 Begin 无 Commit」把它
+    /// 归入已知未提交）。
+    pub fn unfinished_tx_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .unfinished_tx_ids
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// fsync WAL 文件
@@ -343,6 +397,27 @@ impl WalWriter {
     /// 遍历 records，对每条调用 serialize_with_lsn(lsn) → write_all
     /// 最后一次性 fsync
     pub async fn write_batch(&self, records: Vec<(u64, WalRecord)>) -> Result<(), WalError> {
+        // change 2026-12-06-committed-tombstone-recovery（D4）：批内的 Begin 帧
+        // 在交给写盘路径时记入；终结帧的移除延后到整批成功之后——整批返回错误
+        // 时批内的终结记录都不移出（集合只许多算）。
+        let mut batch_finish_tx_ids: Vec<u64> = Vec::new();
+        {
+            let mut unfinished = self.unfinished_tx_ids.lock().unwrap();
+            for (_, record) in &records {
+                match record {
+                    WalRecord::BeginTxn { tx_id } => {
+                        unfinished.insert(*tx_id);
+                    }
+                    WalRecord::Commit { tx_id, .. }
+                    | WalRecord::CommitTxn { tx_id, .. }
+                    | WalRecord::Abort { tx_id }
+                    | WalRecord::AbortTxn { tx_id } => {
+                        batch_finish_tx_ids.push(*tx_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let file = Arc::clone(&self.file);
         let count = records.len() as u64;
         // T5（change ms60-cross-file-commit Iteration 001 / Cycle 000）：共享
@@ -385,6 +460,13 @@ impl WalWriter {
         .await
         .map_err(|e| WalError::IoError(e.to_string()))??;
 
+        // D4：整批成功落盘后，批内的终结记录把事务号移出「未结束」集合。
+        {
+            let mut unfinished = self.unfinished_tx_ids.lock().unwrap();
+            for tx_id in &batch_finish_tx_ids {
+                unfinished.remove(tx_id);
+            }
+        }
         self.write_count.fetch_add(count, Ordering::SeqCst);
         // 批内求和后一次原子累加（避免逐帧原子操作）；口径与 `write_record`
         // 同源——该批各帧序列化长度之和。
