@@ -1,6 +1,6 @@
 # 同一事务内删除某主键行再以同一主键插入后，WAL 重放重建索引把同一主键判成重复，该库此后无法打开
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-06
 - Source: 依赖方项目 ewf（`/home/daivy/projects/ewf-cli`）的 MS01 变更实施反馈（Act Response，迭代 003 / Cycle 000-initial，提交 `0297c03`）登记的 Issue 候选；用户 2026-12-06 指令「登记iss就好」构成登记授权。
 - Environment: Linux x86_64（WSL2）。证据 revision：master `55985e8`（登记时 HEAD）；`src/wal/recovery.rs` 最近改动为 `7881b71`。工具链 rustc 1.99.1 / cargo 1.99.1。本条含 2026-12-06 实跑核验（纯 RTsql 脚本复现与依赖方 ewf 命令面复现，见证据节）。
@@ -30,7 +30,9 @@
 
 ## 处置
 
-待用户处置（Status: open；无既定承载）。
+2026-12-07 fixed → change `2026-12-06-committed-tombstone-recovery`（收尾合并 `4702afe`；目录全文在提交 `c4a6cbe`，取回法 `git show c4a6cbe:.agents/changes/2026-12-06-committed-tombstone-recovery/<path>`）：交付 = Iteration 000 `000-committed-delete-classification`——重放索引重建把位点之前已提交的删除判为墓碑、不再为已删行建条目（`src/wal/recovery.rs` `rebuild_pk_indexes`），关闭本条主表现（重放报 `duplicate PK across chains` 拒开、被删行的主键/唯一值被占用）；Iteration 001 `001-unfinished-and-aborted-tx-recovery`——恢复中和集合扩为「已知未提交」（Begin 已落盘且无终结记录落盘的事务）、索引重建门控随该集合、checkpoint 为未结束事务在位点之后保留 Begin 标记，未结束与已回滚事务经 `checkpoint()`、`close()` 或页驱逐落盘的修改重开后不生效。已回滚删除丢行与未结束事务生效两项候选随本变更处置，未另登记。
+
+- 核验（2026-12-07，收尾合并 `4702afe`）：修复前拒开的样本库经修复后重放打开且数据正确（夹具 `tests/fixtures/committed-tombstone/`，`database_left_unopenable_by_old_recovery_opens`），登记时未确认项中的「重放失败后库内数据能否经修复后完整重放恢复」随此关闭；「带唯一索引的表」形态由 S1.3 覆盖，TEXT 主键由 S1.5/S2.4 覆盖；组合主键无可达场景（proposal 明确不做，P4）。关闭依据：两个 Iteration Review Result 均 `accepted`（2026-12-07），收尾验证 M19 分批串行全量 3077 passed / 0 failed / 3 ignored、覆盖对账三项 0；验证结论沿用 change 产物，收尾合并后 `src/`、`tests/` 无后续改动，覆盖未变化，不重跑。上述「修复方向」与本条缺陷位置（`recovery.rs:1938` 判重分支）即 Iteration 000 D1 的落点，行号以登记时 revision 为现场。
 
 - 修复方向：重放的索引重建在判「同一主键重复」时，应把「已提交删除」之后的同主键重插算作该主键的一条存活链；现有链回溯逻辑对已回滚版本有处理，对已提交删除后的重插没有。
 - 依赖方侧的规避（ewf）：把 `ewf_table_map` 的迁移改写从「整表清空后重写」换成「按主键逐行 `UPDATE` / `DELETE` / `INSERT`」，避免同一主键在同一事务内被删后重插。该改法要改 ewf 侧设计里已定稿的映射重写规则，属设计变更，由 ewf 侧 plan 决定，本条不代为决策。
