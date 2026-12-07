@@ -2,7 +2,7 @@
 
 ## Plan Context
 
-- Status: draft
+- Status: ready
 - Cycle Type: initial
 
 **Cycle Scope**
@@ -187,7 +187,7 @@
 
 **Gate 2 Readiness**
 
-未通过，等待用户批准：BLOCKED——用户尚未批准本 Cycle，其中包含 design D4 的修订（标记对象的来源，见 Risks and Notes 第一条）。Step 5 其余十项审查通过：RTM 无 Missing，设计闭合，Cycle 与 change 的 tasks、design 一致，Persisted Evidence 为 none。
+Gate 2 通过（2026-12-07 用户批准计划、design D4 的修订，以及计划交付时列出的四条默认假设：加密库不单设场景、重开多一次索引重建的代价、新测试文件不加 feature 门、页刷盘的搭法）。Step 5 十一项审查全部通过，无 BLOCKED、无 SKIPPED。
 
 **Persisted Evidence**
 
@@ -195,7 +195,7 @@
 
 **Risks and Notes**
 
-- **D4 的修订（待用户批准）**：Gate 1、Gate 2 批准时，D4 的标记对象是「事务管理器的活跃集合」，在 LSN 捕获之后读取。调查发现 `TransactionManager::begin` 先写 WAL、后登记活跃集合（`src/transaction/manager.rs:92`、`:99`），两步之间没有原子性。事务的 Begin 在 quiesce 时已经落盘、登记却落在读取之后，该事务就拿不到标记，它的 Begin 随第 7 步截断消失。此后该事务的页若经驱逐落盘，进程又在下一次 checkpoint 之前崩溃，重开就回到修复前的结果。本 Cycle 改为按 `WalWriter` 已写出的帧取集合，它描述 WAL 文件自身的内容，与登记进度无关。路线不变（checkpoint 在位点之后保留 Begin 标记），需求、场景与验收边界不变。design D4 与 change `tasks.md` 的 T5 已同步修订。
+- **D4 的修订（用户 2026-12-07 批准）**：Gate 1、Gate 2 批准时，D4 的标记对象是「事务管理器的活跃集合」，在 LSN 捕获之后读取。调查发现 `TransactionManager::begin` 先写 WAL、后登记活跃集合（`src/transaction/manager.rs:92`、`:99`），两步之间没有原子性。事务的 Begin 在 quiesce 时已经落盘、登记却落在读取之后，该事务就拿不到标记，它的 Begin 随第 7 步截断消失。此后该事务的页若经驱逐落盘，进程又在下一次 checkpoint 之前崩溃，重开就回到修复前的结果。本 Cycle 改为按 `WalWriter` 已写出的帧取集合，它描述 WAL 文件自身的内容，与登记进度无关。路线不变（checkpoint 在位点之后保留 Begin 标记），需求、场景与验收边界不变。design D4 与 change `tasks.md` 的 T5 已同步修订。
 - **标记对进行中的隐式语句同样写出**：自动提交语句的提交在等会话闸门时，它的事务号在集合里。提交或回滚之后终结记录照常落盘，重开按已提交或已回滚处理。
 - **加密库**：标记经 `write_record` 写出，与第 6 步的 `Checkpoint` 记录走同一条路径（密封、截断后保留、读取）。本 Iteration 没有加密场景，这条路径由既有的加密 checkpoint 测试覆盖。
 - **重开耗时**（design D3）：WAL 里留有未结束或已回滚事务的 Begin、Abort 记录时，重开多一次全表索引重建。其中有一种正常关闭的形态：事务进行中 checkpoint 之后回滚，再正常关闭，WAL 保留 `AbortTxn`，下一次打开重建一次。
