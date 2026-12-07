@@ -144,10 +144,12 @@ async fn uncommitted_row_absent_after_reopen() {
             .await
             .unwrap(),
     );
-    assert_eq!(
-        rows,
-        vec![vec![rtsql::Value::Int(7)]],
-        "an uncommitted insert must still be found after close and reopen, got {rows:?}"
+    // change 2026-12-06-committed-tombstone-recovery（D5）：契约翻转——
+    // 显式事务未提交就 `close()`，重开后该行不可见。库不代替调用方回滚，
+    // 但未结束事务的落盘效果不得在重开后生效。
+    assert!(
+        rows.is_empty(),
+        "an uncommitted insert must not be found after close and reopen, got {rows:?}"
     );
     db.close().await.unwrap();
 }

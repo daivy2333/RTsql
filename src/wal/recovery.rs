@@ -1167,13 +1167,35 @@ impl RecoveryManager {
             Self::persist_replayed_tails(&table_manager).await?;
         }
 
+        // change 2026-12-06-committed-tombstone-recovery（D2、D3）：「已知未提交」
+        // 集合在 Step 1.25 之后构造一次，Step 3 的中和与 Step 4 的重建门控共用
+        // 同一个集合——有 Begin 无 Commit，或有 Abort 无 Commit，再减去已提交
+        // 的（先 abort 后 commit 的误用因此不被中和，它的数据记录会被重放）。
+        let mut known_uncommitted_tx_ids: HashSet<u64> =
+            uncommitted_tx_ids.union(&aborted_tx_ids).copied().collect();
+        known_uncommitted_tx_ids.retain(|tx_id| !committed_tx_ids.contains(tx_id));
+
         // Step 3: Mark uncommitted tuples as aborted
-        Self::mark_uncommitted_aborted(&uncommitted_tx_ids, &buffer_pool, &table_manager).await?;
+        Self::mark_uncommitted_aborted(&known_uncommitted_tx_ids, &buffer_pool, &table_manager)
+            .await?;
 
         // Step 4 (R-T0b-R8, D10)：有重放时从最终数据页重建各表 PK 索引并
         // 换入（redo_count == 0 的 clean 打开零变化——不进入重建路径）
-        if redo_count > 0 {
-            Self::rebuild_pk_indexes(&buffer_pool, &table_manager, &committed_tx_ids).await?;
+        //
+        // change 2026-12-06-committed-tombstone-recovery（D3）：门控放宽为
+        // 「有重放**或**已知未提交集合非空」——未结束事务对索引的改动（新条目、
+        // 被移除的条目）可能已随页驱逐落盘，而 WAL 里没有它的已提交数据记录，
+        // 重开时不发生重放，只有重建能把索引修回来。判据取集合是否非空而不
+        // 是中和了多少个版本：同一条 WAL 重复恢复时结论必须相同，不能因为
+        // 部分已中和的页被刷盘而漏掉重建。
+        if redo_count > 0 || !known_uncommitted_tx_ids.is_empty() {
+            Self::rebuild_pk_indexes(
+                &buffer_pool,
+                &table_manager,
+                &committed_tx_ids,
+                &known_uncommitted_tx_ids,
+            )
+            .await?;
         }
 
         Ok(RecoveryResult {
@@ -1618,8 +1640,13 @@ impl RecoveryManager {
     /// 3. 对每个链尾沿 next_version 回溯，取第一个「已提交 ∧ 非墓碑」版本：
     ///    运行期已提交落盘编码 commit_tx_id = Some(tx)；崩溃前被驱逐的未
     ///    提交副本 commit_tx_id = None，以 create_tx ∈ committed_tx_ids 判定
-    ///    （重放只写已提交编码，R7）。墓碑：创作者 ∈ committed_tx_ids →
-    ///    提交删除，整行不建条目；否则视为未提交删除，继续回溯。
+    ///    （重放只写已提交编码，R7）。墓碑（change 2026-12-06
+    ///    committed-tombstone-recovery 的 D1，与运行期扫描的抑制规则同源——
+    ///    `superseder_suppresses` 按「删除者是否在活跃集合」抑制整条链，
+    ///    重开后没有活跃事务，扫描总是隐藏这样的行）：创作者 ∈
+    ///    committed_tx_ids → 提交删除，整行不建条目；创作者 ∈ 已知未提交集合
+    ///    → 未提交删除，继续回溯；创作者在当前 WAL 里没有任何记录（提交记录
+    ///    已被 checkpoint 截断）→ 提交删除，整行不建条目。
     ///    同值第二条目 → 显式报错（K05 判重职责自 redo 移至此处；MS66
     ///    D8/T5 起按完整 PK 值 `Value::equals` 判重——哈希派生键下碰撞值
     ///    两行都建条目，同值跨链才报错）；
@@ -1630,6 +1657,7 @@ impl RecoveryManager {
         buffer_pool: &Arc<BufferPool>,
         table_manager: &Arc<TableManager>,
         committed_tx_ids: &HashSet<u64>,
+        known_uncommitted_tx_ids: &HashSet<u64>,
     ) -> Result<(), WalError> {
         let tables = table_manager.catalog().scan_tables().await.map_err(|e| {
             WalError::RedoFailed(format!("index rebuild catalog scan failed: {}", e))
@@ -1920,10 +1948,30 @@ impl RecoveryManager {
                 loop {
                     let (vh, key, pk_value, ukeys, skeys) = &slots[&rid];
                     if vh.is_deleted() {
-                        if committed_tx_ids.contains(&vh.create_tx_id()) {
+                        // change 2026-12-06-committed-tombstone-recovery（D1）：
+                        // 墓碑判定与运行期扫描的抑制规则同源——扫描按「删除者
+                        // 是否在活跃集合」抑制整条链，重开后没有活跃事务，扫描
+                        // 总是隐藏这样的行；索引若给这行建条目，就出现「扫描为
+                        // 空、点查有行」与 `Duplicate key`。
+                        //
+                        // 判据（`creator` = 墓碑的创建者事务号）：
+                        // - `creator == 0`：已中止标记（`mark_aborted`），不是已
+                        //   提交删除 → 继续回溯；
+                        // - `creator ∈ committed_tx_ids`：已提交删除 → 整条链
+                        //   不建条目；
+                        // - `creator ∈ known_uncommitted_tx_ids`：已知未提交删除
+                        //   → 继续回溯（既有未提交删除崩溃语义）；
+                        // - 其余：创作者在当前 WAL 里没有任何记录——它的提交记录
+                        //   已被 checkpoint 截断，删除发生在位点之前且已提交 →
+                        //   已提交删除，整条链不建条目。
+                        let creator = vh.create_tx_id();
+                        let committed_delete = creator != 0
+                            && (committed_tx_ids.contains(&creator)
+                                || !known_uncommitted_tx_ids.contains(&creator));
+                        if committed_delete {
                             break; // 提交删除：整行不建条目
                         }
-                        // 未提交删除：继续回溯（既有未提交删除崩溃语义）
+                        // 未提交删除 / 已中止标记：继续回溯
                     } else if vh.commit_tx_id().is_some()
                         || committed_tx_ids.contains(&vh.create_tx_id())
                     {
@@ -2146,12 +2194,19 @@ impl RecoveryManager {
     /// regardless of commit state. Runs unconditionally (also when
     /// `redo_count == 0`); with no uncommitted transactions it is a no-op,
     /// keeping the clean-open path unchanged.
+    ///
+    /// change 2026-12-06-committed-tombstone-recovery（D2）：输入集合是「已知
+    /// 未提交」——有 Begin 无 Commit，**或有 Abort 无 Commit**，再减去已提交
+    /// 的。有 Abort 记录的事务也在内，因为回滚只在内存里标记墓碑与未提交版本
+    /// （`src/transaction/manager.rs`），标记在崩溃前可能没有落盘：落盘的
+    /// 墓碑带原事务号，重开后按「删除者不在活跃集合」抑制整条链，已提交的行
+    /// 消失。中和后该墓碑带中止标记，扫描不再抑制它，其前驱版本重新可见。
     async fn mark_uncommitted_aborted(
-        uncommitted_tx_ids: &HashSet<u64>,
+        known_uncommitted_tx_ids: &HashSet<u64>,
         buffer_pool: &Arc<BufferPool>,
         table_manager: &Arc<TableManager>,
     ) -> Result<(), WalError> {
-        if uncommitted_tx_ids.is_empty() {
+        if known_uncommitted_tx_ids.is_empty() {
             return Ok(());
         }
         let tables = table_manager.catalog().scan_tables().await.map_err(|e| {
@@ -2224,7 +2279,7 @@ impl RecoveryManager {
                                 else {
                                     continue;
                                 };
-                                if !uncommitted_tx_ids.contains(&vh.create_tx_id()) {
+                                if !known_uncommitted_tx_ids.contains(&vh.create_tx_id()) {
                                     continue;
                                 }
                                 if vh.commit_tx_id().is_none() || vh.is_deleted() {
