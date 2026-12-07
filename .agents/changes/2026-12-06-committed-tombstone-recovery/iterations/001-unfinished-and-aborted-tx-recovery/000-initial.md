@@ -265,32 +265,45 @@ Gate 2 通过（2026-12-07 用户批准计划、design D4 的修订，以及计�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-<基于代码、diff 和验证证据的发现；区分阻塞 Acceptance 与非阻塞 Minor finding，偏差原因（Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据）并入本节>
+独立检查（Plan Review，2026-12-07）：完整 diff（merge-base `724319d` → HEAD `1fc617b`；迭代 001 的实现为 `537c927..1fc617b` 单提交）逐文件独立阅读，与 Act Response 的声明逐条核对，不以 Act 自检代替。核对结果：
 
-**Acceptance Gaps**
+1. T4 与代码一致：「已知未提交」集合在 Step 1.25 之后、Step 3 之前构造一次（`(uncommitted ∪ aborted) − committed`），Step 3 用它调用 `mark_uncommitted_aborted`，Step 4 门控为 `redo_count > 0 || !known_uncommitted_tx_ids.is_empty()` 且同一集合传入 `rebuild_pk_indexes`；`RecoveryResult` 六个字段取值不变；两处说明注释按 Required behavior 写明原因。
+2. T5 与代码一致：`WalWriter` 新增 `unfinished_tx_ids` 集合与 `&self` 读入口（排序返回）；`write_record` 的 Begin 帧交写盘路径即记入、终结帧仅在 `write_all` 成功后移出（失败提前返回时留在集合，只许多算）；`write_batch` 在向量 move 前收集批内 Begin 与终结事务号、整批成功后才移除；checkpoint 第 2.5 步位于第 2 步刷页之后、第 3 步 fsync 之前，逐事务追加 `BeginTxn`、写失败按 `?` 返回；零工作早退在第 1 步之前，不写标记。集合更新均不在锁内跨 `.await`（M13 核对成立）。标记偏移不小于第 1 步位点，第 7 步截断保留。
+3. T3 与代码一致：新测试文件 7 个用例与 Task Definition 的场景表逐一对应（会话布置、断言内容与 RED 预期一致；断言在用例内，无判定层；导入面无 `rtsql::network::` 与 `CARGO_BIN_EXE_rtsql`，无文件级 feature 门，逐用例独立 TempDir）。翻转用例只动断言区，用例名、步骤与 2 秒超时未变。
+4. 空间边界成立：全 diff 范围内产品代码只有 `src/wal/recovery.rs`、`src/wal/writer.rs`、`src/wal/checkpoint.rs`；`src/database.rs`、`src/transaction/`、`src/wal/{buffer,reader,record}.rs` 零改动；测试侧只有新文件与翻转用例。Act 的基线有效性声明（`6179ed5` 之后 `tests/` 只有本变更自带文件）经只读 git 复核成立。
+5. Act Response 偏差 1–5 均非实质、已如实记录、核对成立。偏差 2 的语义经代码核对：批内终结号在 `records` move 前收集、整批成功后才移除，与「整批失败不移出」一致。偏差 1 的形参改名与集合新语义相符。
 
-<未满足的既有 Acceptance 及证据；没有则整节删除，不写"无">
+非阻塞 Minor finding：
+
+- F1（Plan 错误，文档级，不需修复）：Plan Context「Risks and Notes」重开耗时一条断言「事务进行中 checkpoint 之后回滚，再正常关闭，WAL 保留 `AbortTxn`，下一次打开重建一次」。按当前代码核对不成立：回滚的 `AbortTxn` 走 WAL 通道（`src/transaction/manager.rs:184`），close 的 checkpoint 在 quiesce（`src/database.rs:1616–1618`）中把它落盘、随后第 1 步才捕获 LSN，midtx 标记同样在 LSN 之前，第 7 步 `rewrite_truncate` 把两者一并截断——重开既无 `AbortTxn` 也无标记，不触发重建。该形态的实际代价低于 Plan 的估计（方向仍与 Gate 2 批准的默认假设一致：崩溃形态才会多一次重建）；Guard S3.4 与全量通过证实行为正确。Plan Context 不可改写，在此记录即可。
+- F2（Act 偏离，接受）：翻转用例除断言与断言消息外还加了 3 行 D5 来源注释，超出 Task Definition「只改断言与断言消息」的字面。注释位于翻转目标用例内、无行为影响，与仓库 change 注释惯例一致，接受。
+- F3（记录项，无需动作）：Act 报告的 Runbook 候选（M19 分批编排中 cargo 消费调用方 stdin，需 `< /dev/null`）按职责属 experience-recorder，由用户指令处置，本 Review 不创建。
+
+当前 change 范围外的实质缺陷候选：无。
 
 **Evidence**
 
-<文件、符号、命令和输出；沿用 Act Response 未失效结论时注明来源>
+- 独立阅读（本次 Review，只读）：
+  - `src/wal/recovery.rs:1175–1178`（集合构造）、`:1184–1186`（Step 3 输入）、`:1198–1206`（门控与 `rebuild_pk_indexes` 传参）、`:1208–1216`（`RecoveryResult` 不变）。
+  - `src/wal/writer.rs:46–58`（字段与锁纪律说明）、`:166–181`（`write_record` 的记入/移出时机）、`:224–243`（`unfinished_tx_ids()` 读入口）、`:399–420` 与 `:463–469`（`write_batch` 的收集与整批成功后移除）。
+  - `src/wal/checkpoint.rs:416–430`（零工作早退先于第 1 步）、`:447`（第 2 步刷页）、`:461–474`（第 2.5 步位置与 `?` 传播）、`:477–493`（fsync、位点、Checkpoint 记录、截断次序不变）。
+  - `tests/recovery_unfinished_transaction_test.rs:141–301`（7 用例与场景表逐一对应）；`tests/session_lifecycle_test.rs:144–155`（翻转后 `assert!(rows.is_empty())`）。
+  - 范围核对：`git diff 724319d..1fc617b --stat`（15 个文件，产品代码仅三个目标文件）；`git diff --stat 6179ed5 1fc617b -- tests/`（仅本变更自带文件）；`git show 537c927 --stat`（迭代 000 修复只触夹具 README 与迭代 000 测试文件，不影响本 Cycle 范围）。
+- 沿用 Act Response 的验证结论（2026-12-07 真实运行；覆盖的代码即 HEAD `1fc617b`，工作区干净，此后未变化）：T3 RED（新文件 7 failed / 0 passed；翻转用例 1 failed / 6 passed，失败形态与 RED 列一致）、T4 中间态（4 passed / 3 failed，S6.1–S6.3 留待 T5）、T5 GREEN（两文件 7 + 7 passed）、守卫 A/B（`recovery_committed_tombstone_test` 18 passed；`--lib` 619 passed / 0 failed / 1 ignored；backup/checkpoint 四目标 5/2/6/9 passed）、rustfmt 与 clippy（改动文件零新漂移、零告警）、T6 M19 分批串行全量（18 批逐批退出码 0、failed 均为 0；201 条 `test result:` 行 / 3077 passed / 0 failed / 3 ignored；覆盖对账 missing/extra/duplicate 均 0；与基线 `6179ed5` 差额 +25 逐项归因成立）。无公共规则 › 验证 列出的重跑情形（结论与代码无矛盾、覆盖代码此后未变、无失败、无用户复现要求），不重复运行。
+- Acceptance 逐项判定：S4.1–S4.3、S6.1–S6.4 与翻转后的 S6.5 经 T5 GREEN 与 T6 全量证实通过；Iteration 000 的 18 个用例与 `session_lifecycle_test` 其余 6 个用例（含 R3 守卫 S3.3、S3.4）经守卫 A/B 与全量证实保持；M19 全量三项判据（逐批退出码 0 与 failed 0、覆盖对账三项为 0、差额归因成立）经 T6 记录证实。
 
 **Follow-up Decision**
 
-<为何接受、为何留在当前 Cycle 修复、为何创建 rework Cycle，或为何必须重新规划>
-
-**Iteration Plan Update**
-
-<仅 `replan-required` 填写目标、范围、依赖、验证方式或验收边界变化；没有则整节省略>
+Acceptance 四项全部满足，两道不可默认检查完成（完成声明背后的真实运行为 Act 2026-12-07 实跑，来源见 Evidence；完整 diff 的独立阅读与声明核对由本 Review 完成，见 Findings），全部发现为非阻塞 Minor（F1 为 Plan 侧文档注记失准、实际代价低于估计；F2、F3 接受或转交），无 Acceptance Gap，无需当前 Cycle 修复，也无需新的执行依据。`tasks.md` 的 Iteration Map 中迭代 001 是最后一个 Iteration，故本 Cycle 判 `accepted`、迭代 001 完成，不创建后继 Cycle，Iteration Plan 保持不变。
 
 **Next Cycle**
 
-<`rework-required` 或 `replan-required` 创建的同一 Iteration 后继 Cycle；当前 Cycle 修复或没有后继时写 None>
+None
 
 **Next Iteration**
 
-<仅在当前 Iteration 被接受后记录下一逻辑 Iteration 路径；没有则写 None>
+None
