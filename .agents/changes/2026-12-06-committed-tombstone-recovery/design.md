@@ -64,9 +64,9 @@
 
 ### D4（R6）：checkpoint 为仍在进行的事务在位点之后保留 Begin 标记
 
-`CheckpointManager::checkpoint` 在页刷盘之后、WAL fsync 与位点写入之前，为当时活跃的每个事务追加一条 `WalRecord::BeginTxn`。这些记录的偏移不小于位点，`rewrite_truncate` 会保留它们。此后凡是被 checkpoint 刷过页的未结束事务，在 WAL 里都有 Begin 记录；恢复按「有 Begin 无 Commit」把它归入已知未提交（D2 中和、D3 重建）。事务之后在同一进程里提交时，`CommitTxn` 追加在标记之后，恢复按已提交处理。
+`CheckpointManager::checkpoint` 在页刷盘之后、WAL fsync 与位点写入之前，为「Begin 已交给写盘路径、且没有终结记录（`Commit`、`CommitTxn`、`Abort`、`AbortTxn`）成功落盘」的每个事务追加一条 `WalRecord::BeginTxn`。这些记录的偏移不小于位点，`rewrite_truncate` 会保留它们。此后凡是被 checkpoint 刷过页的未结束事务，在 WAL 里都有 Begin 记录；恢复按「有 Begin 无 Commit」把它归入已知未提交（D2 中和、D3 重建）。事务之后在同一进程里提交时，`CommitTxn` 追加在标记之后，恢复按已提交处理。
 
-活跃集合的读取位置与事务水位相同：LSN 捕获之后（`src/wal/checkpoint.rs:429`）。此时活跃的事务，其 Begin 必在位点之前，需要标记；此后才开始的事务，Begin 落在位点之后，不需要标记。
+标记对象由 `WalWriter` 按它写出的帧维护：`BeginTxn` 帧交给写盘路径时记入，终结帧成功落盘时移出。集合描述的是 WAL 文件自身的内容，与事务管理器的登记进度无关：事务的 Begin 帧只要在位点之前落盘，就一定在集合里；Begin 帧还在缓冲里的事务不在集合里，它的 Begin 落在截断之后，不需要标记。写盘失败时集合只许多算，多写的标记无害。
 
 崩溃窗口逐个核对：
 
@@ -76,7 +76,7 @@
 | 位点写入之后、截断之前 | 从位点重放，标记在位点之后，可见 |
 | 截断之后、位点归零之前 | 位点超出 WAL 长度，从头重放（`src/wal/recovery.rs:849`），标记可见 |
 
-接口形态：保留现有 `checkpoint(tx_watermark)` 的签名，新增一个同时接收「活跃事务集合读取闭包」的入口，原方法等价于活跃集合为空。生产调用点两处（`src/database.rs:1623` 会话闸门下的 checkpoint 与 `close`，`:1738` 备份）改用新入口；既有 6 处测试调用不变。
+接口形态：`checkpoint(tx_watermark)` 的签名与行为面不变。`CheckpointManager` 已持有 `WalWriter`，九步内直接读取集合，不新增入口；生产调用点（`src/database.rs:1623`、`:1738`）与既有 6 处测试调用都不改。
 
 不受影响的路径：自动 checkpoint 在有其他活跃事务时顺延（`src/database.rs:1330`）；CLI 与 serve 会话在退出时先回滚未提交事务；备份持有独占写闸门，只读的显式事务才可能活跃；有未决的跨文件事务组时整个 checkpoint 被跳过（`src/database.rs:1616`）。
 
@@ -84,6 +84,8 @@
 
 被替代的方案：
 
+- 按事务管理器的活跃集合取标记对象，在 LSN 捕获之后读取（Iteration 001 调查前的方案）。不取：`TransactionManager::begin` 先写 WAL、后登记活跃集合（`src/transaction/manager.rs:92`、`:99`），两步之间没有原子性。checkpoint 读到集合的时刻落在两步之间时，该事务拿不到标记，它的 Begin 随截断消失；该事务的页之后若经驱逐落盘，进程又在下一次 checkpoint 之前崩溃，重开就回到修复前的结果。
+- 重读位点之前的 WAL 来推导未结束事务。不取：每次全量 checkpoint 多一遍 WAL 读，读失败（撕裂尾部）还要另定退路。
 - 连同数据记录一起从被截断的前缀里保留。不取：加密库的帧要解封后按新偏移重新密封，位点的含义也要重新推导。
 - `checkpoint()` 在事务进行中拒绝执行，`close()` 代为回滚。不取：`checkpoint()` 新增错误、`close()` 改变调用方事务的状态、事务进行中 checkpoint 之后再提交的用法（proposal 的 S3.3）失效。
 - 把活跃事务号写进位点文件。不取：位点文件是定长格式。

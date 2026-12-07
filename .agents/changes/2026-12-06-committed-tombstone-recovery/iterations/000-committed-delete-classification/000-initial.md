@@ -229,32 +229,43 @@ Gate 3（每 task 即时 Review）：
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
-<基于代码、diff 和验证证据的发现；区分阻塞 Acceptance 与非阻塞 Minor finding，偏差原因（Plan 遗漏、Plan 错误、Act 偏离、现状变化或新证据）并入本节>
+独立检查的范围：`git diff master...HEAD`（10 个文件）全文；`src/wal/recovery.rs` 的 `full_recover_inner`（`:822–1200`）与 `rebuild_pk_indexes`（`:1647–2175`）改后原文；三个夹具文件与 `target/iss83-damaged/` 同名文件的 `cmp`；`rustfmt --edition 2021 --check` 的漂移计数。
 
-**Acceptance Gaps**
+与 Act Response 一致：
 
-<未满足的既有 Acceptance 及证据；没有则整节删除，不写"无">
+1. 产品代码只有 `src/wal/recovery.rs` 的 4 处 hunk。调用点 `:1173–1190` 构造的集合是 `(uncommitted_tx_ids ∪ aborted_tx_ids) − committed_tx_ids`；签名 `:1647–1652` 新增 `known_uncommitted_tx_ids`；墓碑分支 `:1958–1965` 的判据是 `creator != 0 && (committed_tx_ids.contains(&creator) || !known_uncommitted_tx_ids.contains(&creator))`；说明注释 `:1631–1640` 已同步。`rebuild_pk_indexes` 在 src 与 tests 中只有这一个调用点。
+2. Preserve 清单逐项在改后代码中保持原样：跨链判重与报错文案（`:1976–1980`、`:1996–2000`）、非墓碑版本的存活判定（`:1966–1968`）、`pointed` 的收集与链尾跳过（`:1853–1857`、`:1935–1937`）、唯一与二级条目的构建（`:1983–2008`）、`redo_count == 0` 不进重建（`:1175`）。
+3. Forbidden 清单没有被触及：`git diff --stat master...HEAD` 中 `src/` 只有 `src/wal/recovery.rs`，`tests/` 只有一个新文件和一个新夹具目录。
+4. 18 个用例的名称与 RTM 逐条对应，步骤与断言同 Task Definition 的表一致，两处局部差异见 F1。断言写在用例内，没有判定层，也没有版本或哈希比对。S5.1 把夹具复制到临时目录后再打开，夹具本体不被改写。
+5. 三个夹具文件与来源逐字节一致。`recovery.rs` 的 rustfmt 漂移在 HEAD 与 master 上各 9 处，新测试文件无漂移。
+
+非阻塞 Minor finding：
+
+- F1（Act 局部差异）：`encrypted_deleted_row_absent_and_pk_reusable_after_redo` 没有 S1.1 的第三条断言（点查 id=1 返回存活行），其余两条断言与重插断言都在；`deleted_pk_is_reusable_after_redo` 用两行布置独立建库，没有沿用 S1.1 的三行状态。两处都不影响各自场景的可观察结果。
+- F2（Plan 错误）：测试文件头的门是 `#![cfg(all(feature = "network", feature = "cli"))]`，而文件只 import `rtsql::network::`、核心 API 与 tempfile，没有 bin 锚定。按 `.agents/runbooks/feature-gate-test-surface-anchoring.md` 的规则表，「仅 network」应加 `#![cfg(feature = "network")]`。Plan 的 Implementation Guidance 把 `recovery_tail_persistence_test.rs` 的双锚定门头写成了文件约定，Act 照此执行。影响限于关闭 `cli` 的 feature 组合：该文件被剥空；默认组合与 M19 分批不受影响。
+- F3（Plan 遗漏）：夹具 README 的再生步骤以 `target/iss83-damaged/rtsql-prefix` 为旧构建产物，这个文件没有入库，`cargo clean` 之后按 README 无法再生。先例 `tests/fixtures/legacy/README.md:14–19` 记录了旧构建的 revision 与隔离构建命令。入库夹具是固定输入，测试不依赖再生，所以不阻塞。
+- F4（Plan 错误，Act 已纠正）：Plan 给出的再生命令里 `kill -9 $!` 杀的是管道后台子 shell，不是 rtsql 进程。Act 改用 FIFO 与 rtsql 自身 PID，并写进了 README。
+- F5（新证据，Act 已记录）：库文件头含随机盐，同一套命令再生出的库字节不同。Act 把样本准入条件改为「修复前二进制连续两次打开失败」，README 如实写明。
+- F6（Act 自纠）：加密三个用例初版漏写第三行，RED 形态与 S1.1 不一致；Act 在 T1 内补齐并重跑了 RED 基线。
+- F7（Act 计划外补跑）：三批之外另跑 `session_lifecycle_test`、`visibility_test`、`cte_test`，并用一次性探查文件核对了 S6.3 形态在 master 与改动后相同。都是只读验证，探查文件未入库。
 
 **Evidence**
 
-<文件、符号、命令和输出；沿用 Act Response 未失效结论时注明来源>
+- 沿用 Act Response「验证」（2026-12-07 真实运行；覆盖的代码此后没有变化，`456c47c` 同时包含代码与 Act Response，工作区干净）：RED 基线 4 passed / 14 failed；GREEN 18 passed / 0 failed；`--lib` 619 passed / 0 failed / 1 ignored；批 2 与批 3 各 10 个目标全部 0 failed。
+- Plan 本次运行：`cmp` 三个夹具文件，输出一致；`rustfmt --edition 2021 --check` 对 HEAD 与 master 的 `recovery.rs` 各报 9 处 `Diff in`，对新测试文件无输出；`grep -rn rebuild_pk_indexes src tests` 只有定义、唯一调用点与两处注释引用。
 
 **Follow-up Decision**
 
-<为何接受、为何留在当前 Cycle 修复、为何创建 rework Cycle，或为何必须重新规划>
-
-**Iteration Plan Update**
-
-<仅 `replan-required` 填写目标、范围、依赖、验证方式或验收边界变化；没有则整节省略>
+Iteration 000 的 Acceptance 全部满足：R1、R2、R5 的 14 个场景由失败转为通过，R3 的 4 个守卫改前改后都通过，受影响回归集三批 0 failed。Invariants 与空间边界逐项成立，没有阻塞 finding，也没有要求当前 Cycle 修复的事项。F1–F3 不改变可观察结果，不为此返工；是否另行处理由用户决定。
 
 **Next Cycle**
 
-<`rework-required` 或 `replan-required` 创建的同一 Iteration 后继 Cycle；当前 Cycle 修复或没有后继时写 None>
+None
 
 **Next Iteration**
 
-<仅在当前 Iteration 被接受后记录下一逻辑 Iteration 路径；没有则写 None>
+`.agents/changes/2026-12-06-committed-tombstone-recovery/iterations/001-unfinished-and-aborted-tx-recovery/000-initial.md`

@@ -10,7 +10,7 @@
 | T2 | D1 实现：`rebuild_pk_indexes` 的墓碑判定与调用点，注释同步；T1 全部用例 GREEN，受影响回归集通过 | 000 |
 | T3 | R4、R6 先行测试组：新文件 `tests/recovery_unfinished_transaction_test.rs`（S4.1–S4.3、S6.1–S6.4），翻转 `session_lifecycle_test.rs` 的契约用例（S6.5）；观察 RED | 001 |
 | T4 | D2、D3 实现：中和集合扩为「已知未提交」，重建门控加入该集合非空；S4.1–S4.3、S6.4 GREEN，守卫保持 | 001 |
-| T5 | D4 实现：checkpoint 为活跃事务在位点之后保留 Begin 标记，两个生产调用点改用新入口；S6.1–S6.3、S6.5 GREEN | 001 |
+| T5 | D4 实现：checkpoint 为「Begin 已落盘且没有终结记录落盘」的事务在位点之后保留 Begin 标记；S6.1–S6.3、S6.5 GREEN | 001 |
 | T6 | 收尾验证：M19 分批串行全量与基线对账 | 001 |
 
 ## Iteration Plan
@@ -30,7 +30,7 @@
 - Depends on: Iteration 000（分支序。D1 引入的「已知未提交」集合在本 Iteration 复用于 D2、D3；T3 的测试先于改动建立）
 - Stable result: 已回滚删除的墓碑页落盘后崩溃不再丢行。显式事务未结束时发生 checkpoint（显式 `checkpoint()`、`close()` 或页驱逐），之后重开，该事务的插入不可见、删除被撤销，索引与扫描一致。同一进程内随后提交的事务照常生效。`close()`、`checkpoint()` 的运行期行为不变。
 - Verification boundary（收尾验证分级：全量分批串行）: 判定依据是改动触及两个跨模块的生命周期原语。D4 在 checkpoint 九步里新增一个 WAL 写入点，checkpoint 被 CLI、serve、库 API 与备份共用；D2、D3 改变恢复的中和集合与索引重建的触发条件，影响每一次崩溃后的重开。按 `.agents/runbooks/m19-batched-full-regression.md` 执行，基线为 MS65 收尾全量（2026-12-06，提交 `6179ed5`：18 批 / 198 个目标 / 3052 passed / 0 failed / 3 ignored），其后 `src/` 只有一处文档注释改动。
-- Diagnostic boundary: 失败排查限于 `src/wal/recovery.rs`（Step 1 分类 `:914–961`、Step 3 `:1171` 与 `mark_uncommitted_aborted` `:2149`、重建门控 `:1175`）、`src/wal/checkpoint.rs::checkpoint`（`:402–491`）及其生产调用点（`src/database.rs:1623`、`:1738`）、新测试文件与 `session_lifecycle_test.rs` 的翻转用例。全量批次失败先按失败用例所属文件归入上述边界，归不进的按 runbook「失败测试与本次改动无关」处理并停止。
+- Diagnostic boundary: 失败排查限于 `src/wal/recovery.rs`（Step 1 分类 `:914–961`、Step 3 `:1171` 与 `mark_uncommitted_aborted` `:2188`、重建门控 `:1175`）、`src/wal/checkpoint.rs::checkpoint`（`:402–491`）、`src/wal/writer.rs::WalWriter`（`write_record` `:152–190`、`write_batch` `:345–393`）；调用面（`src/database.rs:1623`、`:1738`）只读核对；另有新测试文件与 `session_lifecycle_test.rs` 的翻转用例。全量批次失败先按失败用例所属文件归入上述边界，归不进的按 runbook「失败测试与本次改动无关」处理并停止。
 - Non-goals: 修复前旧库的追溯修复；proposal「明确不做」的全部内容。
 
 ## 平衡审计
