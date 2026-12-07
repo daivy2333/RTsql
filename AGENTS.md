@@ -253,7 +253,7 @@ agent 可执行的测试和 Review 不形成边界。验证失败时保留当前
 - Iteration 是 change Map 中的逻辑工作单元；Cycle 是该 Iteration 内一次 Plan、Act、Review 的完整执行。
 - change 目录创建时同步建立并切换到分支 `changes/<change-name>`，change 的全部产物和代码只在分支上演进；基点默认主分支，依赖另一活跃 change 时由用户显式决定。
 - 在 change 分支上写入产物的角色，交付时把本次写入提交到该分支；Act 在 Act Response 状态确定后提交本 Cycle 的全部改动。
-- Maintainer 在 change 分支上同步状态并提交收尾改动，`git rm -r .agents/changes/<name>` 提交删除后，以 `--no-ff` merge 合回主分支并删除该分支；收尾授权覆盖 merge 动作。change 目录由此退出主分支，全文保留在 merge 提交的第二父中（`git show <merge>^2:.agents/changes/<name>/<file>`）。
+- Maintainer 在 change 分支上同步状态并提交收尾改动，`git rm -r .agents/changes/<name>` 提交删除后，以 `--no-ff` merge 合回主分支并删除该分支；收尾授权覆盖 merge 动作。change 目录由此退出主分支，全文保留在 merge 提交第二父的父提交中（第二父即产物目录删除提交，`git show <merge>^2^:.agents/changes/<name>/<file>`）。
 - 无法正常收尾的 change，Archivist 分支仍在时先把 change 文档取到主分支，再删除该分支；内容留在 git 历史中，代码不进入主分支，提交由用户完成。
 - analysis、Runbook、Issue、M/I 条目，以及 tasks、milestones 和 SNAPSHOT，均为项目级产物，其独立写入发生在主分支；change 分支上只写 change 自身产物与收尾同步。
 - 分支操作不使用 rebase、force-push 等历史改写。
