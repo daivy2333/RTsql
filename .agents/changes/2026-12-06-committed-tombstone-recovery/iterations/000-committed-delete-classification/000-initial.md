@@ -155,49 +155,77 @@ Gate 2 通过（2026-12-07 用户批准计划与五条假设：R6 目标语义�
 
 ## Act Response
 
-- Status: <reported | blocked>
+- Status: reported
 
 ### 实际改动
 
-<实际完成内容；含修改的文件、符号和作用>
+产品代码（`src/wal/recovery.rs`，4 处 hunk，`src/` 下无其他文件改动）：
+
+1. `RecoveryManager::full_recover_inner` 的 Step 4 调用点（`:1173–1189`）：在 `redo_count > 0` 分支内构造「已知未提交」集合，随 `committed_tx_ids` 一并传入 `rebuild_pk_indexes`。集合取 `uncommitted_tx_ids ∪ aborted_tx_ids` 再减去 `committed_tx_ids`，因此「先 abort 后 commit」的事务不会被中和，其数据记录仍按已提交重放。
+2. `RecoveryManager::rebuild_pk_indexes` 签名（`:1648–1653`）：新增参数 `known_uncommitted_tx_ids: &HashSet<u64>`。该函数只有这一个调用点，调用点已同步。
+3. 回溯循环的墓碑分支（`:1939–1965`）：判据改为
+
+   ```rust
+   let creator = vh.create_tx_id();
+   let committed_delete = creator != 0
+       && (committed_tx_ids.contains(&creator)
+           || !known_uncommitted_tx_ids.contains(&creator));
+   if committed_delete {
+       break; // 提交删除：整行不建条目
+   }
+   ```
+
+   即 `creator == 0`（`mark_aborted` 的已中止标记）继续回溯；`creator ∈ committed_tx_ids` 为已提交删除；`creator ∈ known_uncommitted_tx_ids` 继续回溯；其余（创作者在当前 WAL 无任何记录，提交记录已被 checkpoint 截断）为已提交删除，整条链不建条目。
+4. `rebuild_pk_indexes` 的函数说明注释第 3 条（`:1631–1641`）：同步为上述四类判据，并写明它与运行期扫描的 `superseder_suppresses` 抑制规则同源——扫描按「删除者是否在活跃集合」抑制整条链，重开后没有活跃事务，扫描总是隐藏这样的行。
+
+测试与夹具：
+
+5. `tests/recovery_committed_tombstone_test.rs`（新建）：18 个用例，与 change `tasks.md` 的 RTM 场景逐条对应——S1.1–S1.8（`deleted_row_absent_from_pk_lookup_after_redo` 等 8 个）、S2.1–S2.5（`delete_reinsert_same_tx_before_checkpoint_opens_after_redo` 等 5 个）、S3.1–S3.4（4 个守卫）、S5.1（`database_left_unopenable_by_old_recovery_opens`）。文件头 `#![cfg(all(feature = "network", feature = "cli"))]`；每个用例自带独立 `TempDir`；崩溃助手 `wal_buffer.shutdown()` 后 `drop`，不调用 `close()`；断言直接写在用例内，不经任何判定层。
+6. `tests/fixtures/committed-tombstone/`（新建）：`s1.db`（32832 B）、`s1.wal`（185 B）、`s1.checkpoint`（56 B）自 `target/iss83-damaged/` 逐字节复制（`cmp` 比对一致），文件名保持 `s1.*`（伴生文件按主库名 `with_extension` 定位，改名会失配）；`README.md` 记录来源构建（2026-12-06 16:48 的修复前二进制 `rtsql-prefix`）、再生命令、样本内容（`t_map` 与 `t_items` 两张表）与预期结论。
+
+未改动：`mark_uncommitted_aborted`、`redo_record`、`build_pk_version_maps`、`derive_old_row_id`、重建门控（`redo_count > 0`）、`src/transaction/version_chain.rs`、`src/wal/checkpoint.rs`、`src/database.rs`，以及全部既有测试文件。
 
 ### 与计划的偏差
 
-<偏差、原因和影响；没有则整节省略>
-
-### 阻塞交接
-
-<正常完成整节省略；blocked 时填写：>
-
-- Discovered at: <task / repair item / step / Gate>
-- Expected vs Actual: <Plan 预期与实际情况>
-- Impact: <为何不能按当前 Cycle 继续>
-- Remaining work: <已完成与未开始任务、工作区状态一行>
-- Resume condition: <当前 Cycle 可恢复的条件；需 Review 时说明>
-
-### 阻塞恢复
-
-<常规出路是 Plan Review（rework/replan）。仅当用户直接给出事实、办法或接受风险并明确要求继续当前 Cycle 时追加：记录用户指令、恢复点和需重跑的验证；保留原阻塞交接>
+1. **夹具再生命令**：Plan 给出的 `( ... ) | $B $W/s1.db & sleep 2; kill -9 $!` 杀掉的是管道后台子 shell，不是 rtsql 进程，样本不会被损坏。改用 FIFO 让 rtsql 直接从管道读入 `INSERT`，再 `kill -9` rtsql 自身 PID，可稳定复现「修复前二进制连续两次打开失败」。影响仅限夹具来源，不影响实现与断言。
+2. **再生样本不做字节比对**：库文件头含随机盐，同一套命令再生出的库字节不同（体积一致，32832 B）。因此样本准入条件改为「修复前二进制连续两次打开失败」，测试侧只把入库样本当固定输入，不做版本、哈希或修订比对（`AGENTS.md` 的夹具纪律与禁止身份证明机制条）。`README.md` 已如实写明该限制。
+3. **加密用例初版步骤缺一行**（Act 自身在 T1 内的偏差，已在本任务内修正）：S1.6/S1.7/S1.8 初版漏写第三行 `INSERT INTO t VALUES (3, 30)`，导致 RED 形态与 S1.1 不一致（`COUNT(*)` 得 1 而非 2）。补齐后 RED 形态与 Plan 预期完全一致，RED 基线不受影响。
+4. **R6 的现位结论（超出 Plan 的显式判断，但属 Excluded scope）**：Plan 记录 R6（S6.3，跨 checkpoint 未结束事务）未实跑。Act 用一次性探查文件核对了 master 与改动后的行为：两者完全相同（扫描得 `[[2,20]]`，`pk1` 为空，`pk2` 有行），D1 未改变该形态。该形态仍属 Iteration 001 的 D2/D3/D4 范围。
 
 ### 自检
 
-<自检发现、已修复内容和遗留 Minor 问题；没有发现则整节省略>
+Gate 3（每 task 即时 Review）：
+
+- **T1**：核对工作区只有新增的测试文件与夹具目录，产品代码零改动（T1 结束时 `git diff` 为空）；18 个用例名与 change `tasks.md` 的 RTM 场景逐条对应，无遗漏、无多余；每个用例自带临时目录；未创建 Evidence 目录。发现加密三用例缺第三行，已在本任务内补齐并重跑 RED 基线。
+- **T2**：逐 hunk 阅读完整 diff，确认改动只落在 `full_recover_inner` 调用点、`rebuild_pk_indexes` 签名、回溯循环墓碑分支与函数说明注释四处；Forbidden 清单中的符号与文件全部未改；主键与唯一列的跨链判重及报错文案、非墓碑版本的存活判定、`pointed` 收集与链尾跳过、唯一与二级条目构建、`redo_count == 0` 不进重建的路径全部保持原样。
+- **全量 diff Review**：改动后 `git diff` 只有 4 个 hunk，与 design D1 的判定表一致；`git diff --stat` 确认 `src/` 下只有 `src/wal/recovery.rs` 被修改。
+
+遗留 Minor（非阻塞，不影响 Acceptance）：
+
+- `src/wal/recovery.rs` 存在 9 处 rustfmt 格式漂移，属存量：master 上同样为 9 处，本次未新增（`rustfmt --edition 2021 --check` 逐文件核对）。新测试文件 rustfmt clean。
+- 仓库既有 61 条 clippy lib warning，属存量；`cargo clippy --all-targets` 对本次改动的两个文件无新增警告。
 
 ### 验证
 
-<命令或操作、实际结果、支持的 Acceptance 和结论；沿用既有结论时注明来源>
+均为本会话真实运行，测试串行（`--test-threads=1`），分批执行。
 
-### Persisted Evidence
-
-<默认整节省略；设为 required 时写 `../../evidence/000-committed-delete-classification/000-initial/README.md` 及所列文件>
+- **T1 RED 基线**（改产品代码之前）：`cargo test --test recovery_committed_tombstone_test -- --test-threads=1` → **4 passed / 14 failed**。失败形态与 Plan 预期一致：点查返回已删行、`Duplicate key`、打开失败且消息含 `duplicate PK across chains`。通过的 4 个是守卫用例 S3.1、S3.2、S3.3、S3.4。支持 Acceptance：确认 RED 基准成立。
+- **T2 GREEN**：`cargo test --test recovery_committed_tombstone_test -- --test-threads=1` → **18 passed / 0 failed**。支持 Acceptance：S1.1–S1.8、S2.1–S2.5、S5.1 全部通过（改前失败），S3.1–S3.4 仍通过（守卫未破）。
+- **批 1**：`cargo test --lib -- --test-threads=1` → **619 passed / 0 failed / 1 ignored**。
+- **批 2（10 个目标）**：`cargo test --test mvcc_tombstone_visibility_test --test mvcc_abort_test --test recovery_e2e_test --test recovery_test --test recovery_tail_persistence_test --test recovery_replay_convergence_test --test recovery_error_surface_test --test recovery_wal_convergence_test --test recovery_bounded_read_test --test non_int_pk_recovery_test -- --test-threads=1` → 每个目标 0 failed（11 + 3 + 3 + 6 + 6 + 3 + 3 + 4 + 5 + 3 passed）。
+- **批 3（10 个目标）**：`cargo test --test wal_recovery_large_test --test wal_integration_test --test checkpoint_test --test checkpoint_command_test --test checkpoint_redo_reduction_test --test checkpoint_skip_test --test drop_persistence_test --test ddl_crash_recovery_test --test dml_tombstone_abandon_window_test --test group_recovery_test -- --test-threads=1` → 每个目标 0 failed（6 + 9 + 6 + 2 + 6 + 11 + 6 + 3 + 5 + 2 + 7 passed）。
+- **同域补充目标**（Plan 三批之外补跑）：`cargo test --test session_lifecycle_test --test visibility_test --test cte_test -- --test-threads=1` → 7 / 5 / 14 passed，0 failed。
+- **静态检查**：`cargo clippy --all-targets` 对 `src/wal/recovery.rs` 与 `tests/recovery_committed_tombstone_test.rs` 无新增警告；`rustfmt --edition 2021 --check` 对新测试文件无漂移。
+- **R6 现状核对**：一次性探查文件（已删除）在 master 与改动后各运行一次，跨 checkpoint 未结束事务形态的行为完全相同。支持「D1 未越出 Excluded scope」。
 
 ### Experience Candidates
 
-<没有候选时整节省略，不写 None；有候选时记录类型、主题、证据和满足产物门槛的原因>
+- **Runbook 候选**：主题「用修复前二进制 + FIFO + `kill -9` rtsql 自身 PID 稳定再生『删后重插同主键后打不开』的损坏库样本」。证据：本会话用该流程稳定复现了修复前二进制连续两次打开失败（消息含 `duplicate PK across chains`），并据此产出入库夹具 `tests/fixtures/committed-tombstone/`。满足产物门槛：步骤可重复、结果可观察、跨会话可复用。备注：Runbook 属项目级产物、须写在主分支，本 change 分支不写入，留待收尾同步时由用户决定是否登记。
+- **事实经验候选**（随同一 Runbook 记录）：库文件头含随机盐，同一套操作再生出的库字节不同，样本不可按字节复现——夹具准入只能靠可观察行为（如连续两次打开失败），不能靠哈希比对。
 
 ### 未解决问题
 
-<未解决问题；没有则整节省略>
+- R6（S6.3，跨 checkpoint 未结束事务的形态）仍属 Iteration 001 的 D2/D3/D4 范围。本次 D1 未改变其行为（已实跑核对），也不在本 Cycle 的判定面内。
 
 ## Plan Review
 
