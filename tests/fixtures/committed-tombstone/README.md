@@ -12,7 +12,9 @@ Cycle 000，T1）用于复现 **ISS83** 的固定输入样本。
 
 | 项 | 值 |
 |---|---|
-| 旧构建产物 | `target/iss83-damaged/rtsql-prefix`（发布二进制，构建于 2026-12-06 16:48，早于修复） |
+| 旧构建 revision | `724319d`（本变更的基点，修复提交 `456c47c` 之前的 master；`src/` 与取样所用二进制的源码 `b6745a7` 只差 `55985e8` 的一行文档注释） |
+| 旧构建方式 | `git clone --no-hardlinks --shared <repo> /tmp/rtsql-iss83-prefix`，在该目录 `git checkout --detach 724319d` 后 `cargo build --offline --bin rtsql`（构建在仓库之外的隔离目录，不触碰工作区） |
+| 旧构建产物 | `target/iss83-damaged/rtsql-prefix`（发布二进制，构建于 2026-12-06 16:48，早于修复；没有入库，不存在时按上一行重建） |
 | 工具链 | rustc 1.99.1 / cargo 1.99.1 |
 | 取样现场 | `target/iss83-damaged/`（由本变更的实跑探针产生） |
 | 取样时刻 | 样本在修复前二进制上**已连续两次打开失败**之后的状态 |
@@ -56,7 +58,15 @@ Cycle 000，T1）用于复现 **ISS83** 的固定输入样本。
 全部在**仓库之外**的隔离目录执行（不触碰工作区现场）：
 
 ```bash
+# 0) 修复前二进制。取样现场的产物没有入库，它不存在时从修复前的 master 隔离构建。
 B=target/iss83-damaged/rtsql-prefix
+if [ ! -x "$B" ]; then
+    git clone --no-hardlinks --shared <repo> /tmp/rtsql-iss83-prefix
+    git -C /tmp/rtsql-iss83-prefix checkout --detach 724319d
+    (cd /tmp/rtsql-iss83-prefix && cargo build --offline --bin rtsql)
+    B=/tmp/rtsql-iss83-prefix/target/debug/rtsql
+fi
+
 W=$(mktemp -d)
 
 $B new $W/s1.db
@@ -87,3 +97,7 @@ cp $W/s1.checkpoint tests/fixtures/committed-tombstone/s1.checkpoint
 再生得到的样本与入库样本**体积一致但字节不同**——库文件头携带随机盐，
 字节级复现不可得。入库样本是固定输入，不做字节比对；重新生成时以
 「修复前二进制连续两次打开失败」为准入条件。
+
+2026-12-07 按上述步骤从 `724319d` 重建 debug 二进制并实跑：生成的样本连续
+两次打开失败，报错与文件体积（32832 / 185 / 56）同入库样本；修复后的二进制
+打开它成功，`t_map` 与 `t_items` 的行同上。

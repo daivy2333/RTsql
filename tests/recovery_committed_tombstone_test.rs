@@ -16,7 +16,7 @@
 //! （打开即报 `duplicate PK across chains`），用例复制到临时目录再打开，夹具
 //! 本体不被改写。
 
-#![cfg(all(feature = "network", feature = "cli"))]
+#![cfg(feature = "network")]
 use std::path::{Path, PathBuf};
 
 use rtsql::database::Database;
@@ -119,6 +119,7 @@ async fn deleted_pk_is_reusable_after_redo() {
         ok(&db, "CREATE TABLE u (id INT PRIMARY KEY)").await;
         ok(&db, "INSERT INTO t VALUES (1, 10)").await;
         ok(&db, "INSERT INTO t VALUES (2, 20)").await;
+        ok(&db, "INSERT INTO t VALUES (3, 30)").await;
         ok(&db, "DELETE FROM t WHERE id = 2").await;
         close_and_drop(db).await;
     }
@@ -261,6 +262,11 @@ async fn encrypted_deleted_row_absent_and_pk_reusable_after_redo() {
     assert!(
         rows(&db, "SELECT * FROM t WHERE id = 2").await.is_empty(),
         "the deleted row must be absent from the primary-key lookup"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 1").await,
+        vec![vec![serde_json::json!(1), serde_json::json!(10)]],
+        "the surviving row must still be reachable"
     );
     ok(&db, "INSERT INTO t VALUES (2, 20)").await;
     db.close().await.unwrap();
