@@ -221,7 +221,83 @@ PASS——Step 1-5 审查全部通过（无 TBD/TODO；RTM 无 Missing、无 Sim
 
 ## Act Response
 
-- Status: 
+- Status: reported
+
+### 实际改动
+
+**实现（T4/T5/T6，一次编译闭合落地——`create_executor_from_plan` 穷举 match 使 T4 两变体无法脱离 T6 两臂编译，三任务 First test 先行 RED 后统一实现，见「与计划的偏差」第 5 条）**
+
+- `src/executor/plan.rs`：新节点 `RecursiveCteNode{name, columns, anchor, step, all}`、`RecurseRefNode{name, columns, rows: Option<Arc<Vec<Vec<Value>>>>}`（均 derive(Debug, Clone)）+ 枚举两变体（附 cache 安全性文档：行集不入计划树）。
+- `src/parser/planner/mod.rs`：`PlanBuilder.recursive_step_names` 字段 + `new()` 初始化。
+- `src/parser/planner/query.rs`：
+  - `consume_with` 移除 `with.recursive` 一律拒绝，改逐定义判定（判定臂外既有非递归代码逐字节保留）；子查询内 WITH / 嵌套定义内 WITH 拒绝不变。
+  - 新增 `recursive_definition_shape`（逐定义判定：Union + 右臂表位含本名 → 递归（`all = quantifier == All`）；Select 体 / 零自引用 → S10 非递归通道；INTERSECT/EXCEPT 顶层 / ByName 族 → `UnsupportedStatement` 0A000 点名）。
+  - 新增 `build_recursive_cte_definition`（定义级 ORDER BY/LIMIT/OFFSET/FETCH 点名拒绝 → 锚点构建[push/pop `pending_cte_names`] → 声明列[别名列表沿用既有计数校验与文案] → 步进构建[push/pop `recursive_step_names`] → `validate_recursive_step` 步进树校验 → 自引用计数 ≠1 拒绝 → 步进宽度互校 → 注册 `RecursiveCte` CteDef）。
+  - 新增自由函数 `count_step_table_references`（sqlparser `visit_relations` 平台原生遍历，下探派生表/表达式子查询全部表位）、`synthesize_operand_query`、`validate_recursive_step`（聚合/窗口/HAVING/DISTINCT/嵌套集合操作点名拒绝；RecurseRef 入 SemiJoin/AntiJoin/SubqueryEval/ScalarSubqueryFilter/DerivedScan 容器点名拒绝；嵌套 RecursiveCte 子树不进入）。
+  - `resolve_cte_reference` 步进名臂（置于 pending 检查之后、`cte_plans` 查找之前；`register_table`/`register_binding_scope` 同型登记；引用处列别名清单拒绝同型；返回 `RecurseRef{rows: None}`，不克隆子计划）。
+  - `get_plan_output_columns` 两穷举臂（声明列直出）。
+- `src/executor/plan_format.rs`：`describe` 臂 `RecursiveCte <名> (union=ALL|DISTINCT, columns=[…])`、`RecurseRef <名>`（rows 不渲染）；`render_node` RecursiveCte 下探 anchor→step、RecurseRef 叶。
+- `src/executor/recursive_cte.rs`（新建）：`RecursiveCteExecutor`（锚点一次执行入账产出；逐轮 `replace_recurse_ref` 克隆替换 + `create_executor_from_plan` 重建步进执行器；UNION ALL 空增量即停、UNION 全局去重集 `HashSet<Vec<Value>>` 不动点停止、首现序；空锚点零迭代；budget 按 `SetOperationExecutor` 入账形态 + 队列副本按轮 charge/release）；`replace_recurse_ref` 纯函数（穷举全变体，嵌套 RecursiveCte 不下探，本名匹配）。
+- `src/executor/mod.rs`：`mod recursive_cte` + `RecursiveCteExecutor` 导出 + plan.rs 两节点导出。
+- `src/pipeline.rs`：`create_executor_from_plan` RecurseRef 臂（Some rows → `DerivedScanExecutor::new(rows, Vec::new())`；None → `StorageError::Internal` 防御）与 RecursiveCte 臂（构造执行器 + `with_budget`，`Arc::new(database.clone())`/`Arc::new(routed.clone())` 穿透）；`plan_type_slots` 两穷举臂（Unknown 槽，裁定 3）；`collect_scan_tables`/`plan_output_names`/`extract_column_indices` 防御臂；**prepass 修复**——`extract_all_query_table_names` 把定义名先于定义体提取入 `visible`（偏差 1）。
+- `src/parser/planner/subquery.rs`：`get_subquery_first_column` 两臂（偏差 2）。
+- `src/executor/correlated.rs`：`inject_correlated_values` 两叶臂（偏差 3）。
+
+**测试（T7/T8/T9）**
+
+- `tests/recursive_query_test.rs`（新建，21 用例）：S1 链式（T4 First test）、S3 成环 UNION 首现序（T6 First test）、S5 EXPLAIN 算子+确定性+零副作用（T5 First test）、S2 图遍历 JOIN 基座、S4 六通道（派生表/JOIN/CTAS/INSERT SELECT/IN 子查询/多定义）、S6/S7 拒绝矩阵 12 用例（聚合/HAVING/DISTINCT/窗口/嵌套集合操作/自引用多次/入子查询/入派生表/定义级 ORDER BY/定义级 LIMIT/顶层 INTERSECT·EXCEPT 各断言 0A000 点名；锚点自引用断言既有 `cannot reference itself` 58000）、S8 子查询内 WITH 保持、S10 关键字宽容四形态（含右臂零自引用成功见证）、S11 别名列表+计数不符、S12 空锚点。
+- `tests/recursive_differential_test.rs`（新建，6 用例）：链+分叉（T8 First test）、树形 UNION、成环 UNION 收敛、多定义、通道包裹三形态；白名单四元组机制初始为空，RTsql（`execute_sql`→`to_response`）与 rusqlite 行集稳定排序归一比较，零分歧。
+- `tests/query_memory_test.rs`（增补三用例）：`union_all_cycle_exceeds_budget_53200`（INSERT SELECT + 上限 256 → 53200 + dst 零写入，T9 First test）、`union_cycle_within_budget_converges`（同上限 UNION 收敛首现序）、`recursive_default_zero_limit_succeeds`（无环输入默认零上限）。
+- `tests/cte_test.rs`：`recursive_keyword_rejected` 重写为两条语句成功断言（其余用例逐字节未动——diff 删除行全部位于该函数，11 行；其余 13 用例零修改全绿）。
+
+**文档（T10）**
+
+- `rtsql-docs/SKILL.md`：Read 行 `non-recursive WITH (CTE)` 更新为 `WITH (CTE) including WITH RECURSIVE` 能力描述（递归定义形状、UNION 不动点/UNION ALL 增量、成环用 UNION 指引、超限 53200、递归部分拒绝清单、非递归定义全表面保留）；Refused 段移除行首 `recursive CTEs, `，其余拒绝项逐字节未动。
+
+### 与计划的偏差及原因
+
+1. **prepass 必要补面（pipeline.rs `extract_all_query_table_names`）**：Plan Context 记载「`WITH RECURSIVE` 任何形态在 `consume_with` 被 0A000 拒绝」经 RED 观察证伪——定义体内含自引用的形态被语句级表名预注册先拦截为 42P01（提取器把递归定义体内的自引用名当基表）。修复 = 定义名先于定义体提取入 `visible`（3 行移位 + 注释）。可直接定位的最小必要补面，非递归行为不变（前向引用仍走既有 42P01；`cte_test` 全绿含 `multi_def_forward_ref`）。
+2. **`get_subquery_first_column` 两臂（subquery.rs）**：该形状函数不在 Plan 列举的编译强制面（有 `_` 尾），但行为必需——自引用入 IN 子查询的右支计划 RecurseRef 落 `_` 尾臂误报 "multiple columns"，加臂后 S7 该项按 0A000 容器拒绝。
+3. **`inject_correlated_values` 两叶臂（correlated.rs）**：Plan Context 记其有 wildcard 尾，实为穷举 match（编译强制）；新增两叶臂（递归定义无相关参数占位，叶处理）。
+4. **`recursive_step_names` 元素类型 `(String, Vec<String>)`**（Plan 写 `Vec<String>`）：等价局部实现——RecurseRefNode 需要声明列构造，与名字同栈随 push/pop 携带；配对纪律不变。
+5. **T4/T5/T6 一次编译闭合落地**：`create_executor_from_plan` 为穷举 match（T6 Current behavior 自证「两臂缺失不编译」），Plan 的「编译闭合链」按三形状函数估计，实际含该函数与 correlated.rs；三个 First test（linear_chain/union_cycle/explain）均先行写齐并观察 RED（语句被拒），实现一次落地后 GREEN；逐任务 Gate 3 在 GREEN 后按各自目标范围执行。
+6. **T7 拒绝矩阵「自引用零次」的落位**：T4 判定臂规定右臂零自引用走 S10 成功通道（R7），计划树层 `count != 1` 的零臂经逐定义判定不可达（防御代码保留）；S7 的零自引用面以 `recursive_keyword_permissive_nonrecursive_content` 的零自引用成功用例见证，多次自引用以 `recursive_part_rejections_self_reference_multiple` 0A000 见证。
+7. **测试夹具**：edges 表需要重复 src 的用例带显式 `eid INT PRIMARY KEY`（无显式主键表首列 INT 隐式唯一键会拒绝重复 src 入库）——夹具细节，非实质。
+
+### 自检发现、已修复与遗留 Minor
+
+- 已修复（Gate 3 过程中）：HAVING 拒绝形状改为聚合+GROUP BY+HAVING（纯 GROUP BY 无聚合先被既有 ParseError 拒绝，到不了步进校验）；`recursive_default_zero_limit_succeeds` 初稿误用成环图 + UNION ALL + 零上限（无界遍历挂起——UNION ALL 终止前提是无环，测试改为链式图）；`recursive_cte.rs` 一处 fmt 与 `get_plan_output_columns` 臂/导出清单格式。
+- 修复后重跑受影响验证，全部 GREEN（见下）。
+- 遗留 Minor（不阻塞，供 Plan Review 终审）：
+  1. `tests/cte_test.rs::recursive_keyword_rejected` 函数名仍为 "rejected" 而行为已改为成功断言（按 Task Definition 以该函数为重写锚点保留名字；改名与否交 Plan Review 裁定）。
+  2. `validate_recursive_step` 尾臂 `_ => Ok(0)`（planner 内部函数非编译强制面）——未来新增容器变体会被静默跳过校验；代码注释已注明防御性质。
+  3. 右臂为括号化 Query 的形态（`UNION ALL (SELECT … FROM t)`）进入递归路径后落在既有「Parenthesized set operation operands are not supported」ParseError（42601）——与非递归 UNION 操作数既有拒绝逐字节一致，不在拒绝矩阵清单内。
+
+### 验证命令与实际结果
+
+RED（实现前，全部 `--test-threads=1`）：`cargo test --test recursive_query_test` → 20 failed / 1 passed（`with_inside_subquery_still_rejected` 保持用例设计即双向绿）；`--test recursive_differential_test` → 5 failed / 1 passed（白名单自检）；`--test query_memory_test` → 3 failed / 13 passed；`--test cte_test` → 1 failed（重写用例）/ 13 passed。失败面：无自引用形态 `Unsupported statement type: WITH RECURSIVE …` 0A000（与 Plan Context 记载一致）；自引用形态 `Table 'walk' not found` 42P01（prepass 拦截——偏差 1 根因）。
+
+GREEN（实现后，全部 `--test-threads=1`）：
+
+- `cargo test --test recursive_query_test -- --test-threads=1` → **21 passed; 0 failed**
+- `cargo test --test recursive_differential_test -- --test-threads=1` → **6 passed; 0 failed**（白名单零分歧）
+- `cargo test --test query_memory_test -- --test-threads=1` → **16 passed; 0 failed**
+- `cargo test --test cte_test -- --test-threads=1` → **14 passed; 0 failed**
+- `cargo test --test explain_test -- --test-threads=1` → **10 passed; 0 failed**
+- `cargo test --lib -- --test-threads=1` → **621 passed; 0 failed; 1 ignored**
+- `cargo build` → 0 error，无新增警告（首次全量 lib 并行跑出的 `contiguous_flush_encrypted_pages_roundtrip` FAIL 经隔离三次与串行全量复跑均 GREEN，定性为并行执行互相干扰——M19 串行纪律适用，非产品缺陷，见 Issue 候选）
+
+T10 人工核对（一句话）：`rtsql-docs/SKILL.md` Read 行逐行读——WITH RECURSIVE 能力描述（UNION/UNION ALL 语义、不动点/增量产出、成环输入用 UNION 指引、53200 超限面、递归部分拒绝清单）与 recursive_query_test/query_memory_test 已验证行为一致；Refused 段其余拒绝项逐字节在位；`grep -c "recursive CTEs" rtsql-docs/SKILL.md` = 0，两 README recursive 计数 = 0（未动）。
+
+Persisted Evidence: none（默认省略——Act Response 与测试文件足以承载；未设 required）。
+
+### Experience Candidates
+
+- Issue 候选（当前 change 范围外、有证据）：`cargo test --lib` 默认并行执行下 `storage::file_storage::tests::contiguous_flush_encrypted_pages_roundtrip` 可复现失败（两次全量并行跑均 FAIL），单测隔离三次与 `-- --test-threads=1` 串行全量均 GREEN——并行执行下加密页 roundtrip 测试存在互相干扰面。证据引用本 Act Response 验证节；M19 已规定串行，本项目内按 M19 执行即可规避，登记与否交 Recorder/用户裁定。
+
+### 未解决问题
+
+None（Split signals 未触发：递归执行使用既有语句级 SharedBudget 与去重集语义，无独立内存预算/深度限制设计；循环检测语义由裁定 1 全局去重集承载；差分零白名单分歧，无与 SQLite 需逐项裁定的分歧）。
 
 ## Plan Review
 

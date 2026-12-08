@@ -80,6 +80,13 @@ fn render_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             render_node(&node.left, depth + 1, out);
             render_node(&node.right, depth + 1, out);
         }
+        // MS67：递归 CTE 下探锚点、递归部分两子树（先锚点后步进）；
+        // RecurseRef 无子树。
+        PhysicalPlan::RecursiveCte(node) => {
+            render_node(&node.anchor, depth + 1, out);
+            render_node(&node.step, depth + 1, out);
+        }
+        PhysicalPlan::RecurseRef(_) => {}
         PhysicalPlan::Scan(_)
         | PhysicalPlan::DataScan(_)
         | PhysicalPlan::IndexScan(_)
@@ -431,6 +438,15 @@ fn describe(plan: &PhysicalPlan) -> String {
             if node.all { " ALL" } else { "" },
             node.columns.join(", ")
         ),
+        // MS67：递归算子参数确定性直出（union 形态标志 + 声明列）。
+        PhysicalPlan::RecursiveCte(node) => format!(
+            "RecursiveCte {} (union={}, columns=[{}])",
+            node.name,
+            if node.all { "ALL" } else { "DISTINCT" },
+            node.columns.join(", ")
+        ),
+        // RecurseRef 行只含 CTE 名（rows 字段不渲染——无行数据泄漏面）。
+        PhysicalPlan::RecurseRef(node) => format!("RecurseRef {}", node.name),
         PhysicalPlan::SingleRow => "SingleRow".to_string(),
         PhysicalPlan::Explain(_) => "Explain".to_string(),
         PhysicalPlan::Analyze(node) => format!("Analyze {}", node.table_name),

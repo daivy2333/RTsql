@@ -264,6 +264,9 @@ impl PlanBuilder {
             PhysicalPlan::Distinct(node) => self.get_plan_output_columns(&node.input),
             // MS25 T3: 复合输出列名 = 左侧列名（planner 已校验两侧列数相等）
             PhysicalPlan::SetOperation(node) => node.columns.clone(),
+            // MS67: 递归 CTE / 自引用标记的输出列名 = 声明列（节点字段直出）。
+            PhysicalPlan::RecursiveCte(node) => node.columns.clone(),
+            PhysicalPlan::RecurseRef(node) => node.columns.clone(),
             // MS25 T6: EXPLAIN 输出恒单列 `plan`（表头与行宽一致，I034 纪律）
             PhysicalPlan::Explain(_) => vec!["plan".to_string()],
             PhysicalPlan::Analyze(_) => vec![
@@ -1315,17 +1318,15 @@ impl PlanBuilder {
     /// 全量复用；`pending_cte_names` 在定义构建期间置位（自引用 / 成环拒绝），
     /// push/pop 严格配对。
     ///
-    /// 拒绝面（fail-fast，不静默降级）：子查询内 WITH、`WITH RECURSIVE`（含内容
-    /// 非递归的形态）、嵌套定义内 WITH、列别名列表数量与定义输出列数不符。
+    /// 拒绝面（fail-fast，不静默降级）：子查询内 WITH、嵌套定义内 WITH、列
+    /// 别名列表数量与定义输出列数不符。MS67：`WITH RECURSIVE` 关键字宽容
+    /// （R7 逐定义判定）——体为 UNION 形态且右臂表位含本名才走递归装配；
+    /// 体顶层 INTERSECT/EXCEPT 或 ByName 族点名拒绝；其余形态（含右臂零
+    /// 自引用的 UNION）按既有非递归通道逐字节处理（S10）。
     fn consume_with(&mut self, with: &sqlparser::ast::With) -> Result<(), PlanError> {
         if self.building_subquery {
             return Err(PlanError::ParseError(
                 "WITH inside a subquery is not supported".to_string(),
-            ));
-        }
-        if with.recursive {
-            return Err(PlanError::UnsupportedStatement(
-                "WITH RECURSIVE (recursive common table expressions)".to_string(),
             ));
         }
         for cte in &with.cte_tables {
@@ -1335,6 +1336,12 @@ impl PlanBuilder {
                 ));
             }
             let name = cte.alias.name.value.to_lowercase();
+            if with.recursive {
+                if let Some(all) = Self::recursive_definition_shape(cte.query.as_ref(), &name)? {
+                    self.build_recursive_cte_definition(cte, &name, all)?;
+                    continue;
+                }
+            }
             self.pending_cte_names.push(name.clone());
             let mut definition = (*cte.query).clone();
             definition.with = None;
@@ -1371,6 +1378,169 @@ impl PlanBuilder {
         Ok(())
     }
 
+    /// MS67（Task T4/R7 逐定义判定）：递归定义形态判定——返回 `Some(all)`
+    /// 表示走递归装配（`all` = `UNION ALL` 形态），`None` 表示按既有非递归
+    /// 通道逐字节处理；体顶层 INTERSECT/EXCEPT 或 ByName 族点名拒绝
+    /// （0A000，消息含 CTE 名）。
+    ///
+    /// 递归候选判定 = 体为 `SetOperation{op: Union, quantifier ∈ {None,
+    /// Distinct, All}}` 且右臂 AST 表位含本名 ≥1 次（`visit_relations` 平台
+    /// 原生遍历，下探派生表与表达式子查询内的全部表位）。
+    fn recursive_definition_shape(
+        query: &sqlparser::ast::Query,
+        name: &str,
+    ) -> Result<Option<bool>, PlanError> {
+        let sqlparser::ast::SetExpr::SetOperation {
+            op,
+            set_quantifier,
+            right,
+            ..
+        } = query.body.as_ref()
+        else {
+            // 体为 Select / 括号化 Query / Values：既有非递归通道逐字节（S10）。
+            return Ok(None);
+        };
+        match set_quantifier {
+            sqlparser::ast::SetQuantifier::ByName
+            | sqlparser::ast::SetQuantifier::AllByName
+            | sqlparser::ast::SetQuantifier::DistinctByName => {
+                return Err(PlanError::UnsupportedStatement(format!(
+                    "recursive CTE '{name}': BY NAME set quantifier is not supported in a recursive definition"
+                )));
+            }
+            _ => {}
+        }
+        if *op != sqlparser::ast::SetOperator::Union {
+            let op_name = match op {
+                sqlparser::ast::SetOperator::Intersect => "INTERSECT",
+                sqlparser::ast::SetOperator::Except => "EXCEPT",
+                sqlparser::ast::SetOperator::Union => unreachable!("Union checked above"),
+            };
+            return Err(PlanError::UnsupportedStatement(format!(
+                "recursive CTE '{name}': top-level {op_name} is not supported in a recursive definition; use UNION [ALL]"
+            )));
+        }
+        let self_references = count_step_table_references(right, name);
+        if self_references == 0 {
+            // 右臂零自引用 → 既有非递归通道逐字节（S10）。
+            return Ok(None);
+        }
+        Ok(Some(*set_quantifier == sqlparser::ast::SetQuantifier::All))
+    }
+
+    /// MS67（Task T4）：递归定义装配——定义级边界面 AST 拒绝（0A000）→
+    /// 锚点构建（`pending_cte_names` 置位，锚点自引用走既有 InvalidQuery）→
+    /// 声明列（别名列表沿用既有校验）→ 递归部分构建（`recursive_step_names`
+    /// 置位，自引用位返回 RecurseRef）→ 步进计划树校验 → 宽度互校 → 注册
+    /// `RecursiveCte` 定义进 `cte_plans`。
+    fn build_recursive_cte_definition(
+        &mut self,
+        cte: &sqlparser::ast::Cte,
+        name: &str,
+        all: bool,
+    ) -> Result<(), PlanError> {
+        let sqlparser::ast::SetExpr::SetOperation { left, right, .. } = cte.query.body.as_ref()
+        else {
+            // 形态判定已保证 Union 体；防御臂保持不可达。
+            return Err(PlanError::UnsupportedStatement(format!(
+                "recursive CTE '{name}' requires a top-level UNION [ALL] body"
+            )));
+        };
+        // 定义级 ORDER BY / LIMIT / OFFSET / FETCH 点名拒绝（递归遍历控制
+        // 语义 Non-goal——静默丢弃会让 SQLite 的限深用法无声失效）。
+        if !cte.query.order_by.is_empty() {
+            return Err(PlanError::UnsupportedStatement(format!(
+                "recursive CTE '{name}': definition-level ORDER BY is not supported"
+            )));
+        }
+        if cte.query.limit.is_some() {
+            return Err(PlanError::UnsupportedStatement(format!(
+                "recursive CTE '{name}': definition-level LIMIT is not supported"
+            )));
+        }
+        if cte.query.offset.is_some() {
+            return Err(PlanError::UnsupportedStatement(format!(
+                "recursive CTE '{name}': definition-level OFFSET is not supported"
+            )));
+        }
+        if cte.query.fetch.is_some() {
+            return Err(PlanError::UnsupportedStatement(format!(
+                "recursive CTE '{name}': definition-level FETCH is not supported"
+            )));
+        }
+
+        // 锚点构建：`pending_cte_names` 置位（锚点自引用 → 既有 `cannot
+        // reference itself` 消息/分类不变）；build_set_operand 同型复用。
+        self.pending_cte_names.push(name.to_string());
+        let anchor_plan = self.build_set_operand(left);
+        self.pending_cte_names.pop();
+        let anchor_plan = anchor_plan?;
+
+        // 声明列：别名列表（沿用既有计数校验与覆盖）或缺省锚点输出名。
+        let anchor_query = synthesize_operand_query(left);
+        let mut columns = self.derived_output_columns(&anchor_query, &anchor_plan);
+        if !cte.alias.columns.is_empty() {
+            let aliases: Vec<String> = cte
+                .alias
+                .columns
+                .iter()
+                .map(|ident| ident.value.to_lowercase())
+                .collect();
+            if aliases.len() != columns.len() {
+                return Err(PlanError::InvalidQuery(format!(
+                    "CTE '{}' declares {} column aliases but its query produces {} columns",
+                    name,
+                    aliases.len(),
+                    columns.len()
+                )));
+            }
+            columns = aliases;
+        }
+
+        // 递归部分构建：`recursive_step_names` 置位（resolve_cte_reference
+        // 命中即 RecurseRef）；构建后 pop（push/pop 严格配对）。
+        self.recursive_step_names
+            .push((name.to_string(), columns.clone()));
+        let step_plan = self.build_set_operand(right);
+        self.recursive_step_names.pop();
+        let step_plan = step_plan?;
+
+        // 步进计划树校验：聚合 / 窗口 / HAVING / DISTINCT / 嵌套集合操作、
+        // 自引用入子查询容器 / 派生表 → 点名拒绝（全部 0A000，消息含名）。
+        let found = validate_recursive_step(&step_plan, name)?;
+        // 自引用计数 ≠ 1 → 点名拒绝（0A000）。
+        if found != 1 {
+            return Err(PlanError::UnsupportedStatement(format!(
+                "recursive CTE '{name}': the recursive part must reference '{name}' exactly once, found {found}"
+            )));
+        }
+
+        // 宽度互校：步进输出宽度 = 声明列数（既有计数不符通道同型文案）。
+        let step_columns = self.get_plan_output_columns(&step_plan);
+        if step_columns.len() != columns.len() {
+            return Err(PlanError::InvalidQuery(format!(
+                "CTE '{}' declares {} column aliases but its recursive step produces {} columns",
+                name,
+                columns.len(),
+                step_columns.len()
+            )));
+        }
+
+        let plan = PhysicalPlan::RecursiveCte(crate::executor::RecursiveCteNode {
+            name: name.to_string(),
+            columns: columns.clone(),
+            anchor: Box::new(anchor_plan),
+            step: Box::new(step_plan),
+            all,
+        });
+        self.cte_plans.push(CteDef {
+            name: name.to_string(),
+            columns,
+            plan,
+        });
+        Ok(())
+    }
+
     /// MS25 T5：FROM 基座 / JOIN 右臂的 CTE 查找钩子（置于 `validate_table`
     /// 之前，故 CTE 名遮蔽同名基表）。命中则克隆定义计划为 `DerivedScanNode`
     /// 并按引用处别名（或 CTE 名）注册列信息，供 WHERE / ORDER BY / JOIN 条件
@@ -1385,6 +1555,38 @@ impl PlanBuilder {
             return Err(PlanError::InvalidQuery(format!(
                 "CTE '{}' cannot reference itself",
                 name
+            )));
+        }
+        // MS67：递归部分构建期命中步进名 → `RecurseRef` 标记节点（列名 =
+        // 声明列，行集由执行器每轮注入替换克隆，不克隆任何子计划）。置于
+        // pending 检查之后、`cte_plans` 查找之前；引用处别名登记与列别名
+        // 清单拒绝与既有 CTE 臂同型。
+        let step_entry = self
+            .recursive_step_names
+            .iter()
+            .find(|(n, _)| n == &normalized)
+            .map(|(n, c)| (n.clone(), c.clone()));
+        if let Some((step_name, step_columns)) = step_entry {
+            if let Some(alias) = alias {
+                if !alias.columns.is_empty() {
+                    return Err(PlanError::InvalidQuery(format!(
+                        "column alias list on a reference to CTE '{}' is not supported; declare it as WITH {}(...) AS (...)",
+                        name, name
+                    )));
+                }
+            }
+            let effective = alias
+                .map(|a| a.name.value.to_lowercase())
+                .unwrap_or_else(|| normalized.clone());
+            self.register_table(&effective, step_columns.clone(), "");
+            self.register_binding_scope(effective.clone(), step_columns.clone(), None, None);
+            return Ok(Some((
+                PhysicalPlan::RecurseRef(crate::executor::RecurseRefNode {
+                    name: step_name,
+                    columns: step_columns,
+                    rows: None,
+                }),
+                effective,
             )));
         }
         let definition = self
@@ -5022,6 +5224,121 @@ fn join_combined_columns(plan: &PhysicalPlan) -> Option<&[OutputColumn]> {
         PhysicalPlan::Join(node) | PhysicalPlan::SortMergeJoin(node) => Some(&node.output_columns),
         PhysicalPlan::NestedLoopJoin(node) => Some(&node.output_columns),
         _ => None,
+    }
+}
+
+/// MS67（Task T4）：递归候选判定的右臂 AST 表位扫描——`visit_relations`
+/// 平台原生遍历（sqlparser visitor 特性），下探派生表与表达式子查询内的
+/// 全部表位；命中本名 ≥1 次进入递归路径（自引用位/计数由步进计划树校验
+/// 承担 enforcement）。
+fn count_step_table_references(right: &sqlparser::ast::SetExpr, name: &str) -> usize {
+    let normalized = name.to_lowercase();
+    let mut count = 0usize;
+    let _ = sqlparser::ast::visit_relations(right, |relation: &sqlparser::ast::ObjectName| {
+        if let Some(ident) = relation.0.last() {
+            if ident.value.to_lowercase() == normalized {
+                count += 1;
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    count
+}
+
+/// MS67（Task T4）：把集合操作侧臂合成为零 ORDER BY / LIMIT 的 `Query`
+/// （`build_set_operand` Select 分支同型），供 `derived_output_columns`
+/// 消费锚点列名。
+fn synthesize_operand_query(expr: &sqlparser::ast::SetExpr) -> sqlparser::ast::Query {
+    sqlparser::ast::Query {
+        with: None,
+        body: Box::new(expr.clone()),
+        order_by: Vec::new(),
+        limit: None,
+        limit_by: Vec::new(),
+        offset: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+    }
+}
+
+/// MS67（Task T4）：步进计划树校验——返回本名 `RecurseRef` 计数（≠1 由
+/// 调用方点名拒绝）。聚合 / 窗口 / HAVING / DISTINCT / 嵌套集合操作节点出现
+/// 于步进子树、RecurseRef 位于 SemiJoin/AntiJoin/SubqueryEval/
+/// ScalarSubqueryFilter/DerivedScan 子树内 → `UnsupportedStatement` 点名
+/// 拒绝（0A000，消息含 CTE 名）。嵌套 `RecursiveCte` 子树不进入：其内部
+/// 结构在自身定义期已校验，内部 RecurseRef 属该定义。
+fn validate_recursive_step(plan: &PhysicalPlan, name: &str) -> Result<usize, PlanError> {
+    let unsupported = |what: &str| {
+        PlanError::UnsupportedStatement(format!(
+            "recursive CTE '{name}': {what} is not supported in the recursive part"
+        ))
+    };
+    match plan {
+        PhysicalPlan::Aggregate(_) => Err(unsupported("aggregate functions")),
+        PhysicalPlan::Window(_) => Err(unsupported("window functions")),
+        PhysicalPlan::Having(_) => Err(unsupported("HAVING")),
+        PhysicalPlan::Distinct(_) => Err(unsupported("DISTINCT")),
+        PhysicalPlan::SetOperation(_) => Err(unsupported("nested set operations")),
+        PhysicalPlan::RecurseRef(_) => Ok(1),
+        // 嵌套递归定义：自包含，不进入（防其内部 RecurseRef 污染计数）。
+        PhysicalPlan::RecursiveCte(_) => Ok(0),
+        // 子查询容器 / 派生表：自引用位不合法（proposal 裁定 7——递归表
+        // 不得入子查询，SQLite 同约束）。
+        PhysicalPlan::SemiJoin(node) => {
+            let count = validate_recursive_step(&node.left, name)?
+                + validate_recursive_step(&node.right, name)?;
+            if count > 0 {
+                return Err(unsupported("a recursive reference inside a subquery"));
+            }
+            Ok(0)
+        }
+        PhysicalPlan::AntiJoin(node) => {
+            let count = validate_recursive_step(&node.left, name)?
+                + validate_recursive_step(&node.right, name)?;
+            if count > 0 {
+                return Err(unsupported("a recursive reference inside a subquery"));
+            }
+            Ok(0)
+        }
+        PhysicalPlan::SubqueryEval(node) => {
+            let count = validate_recursive_step(&node.input, name)?
+                + validate_recursive_step(&node.subquery, name)?;
+            if count > 0 {
+                return Err(unsupported("a recursive reference inside a subquery"));
+            }
+            Ok(0)
+        }
+        PhysicalPlan::ScalarSubqueryFilter(node) => {
+            let mut count = validate_recursive_step(&node.input, name)?;
+            for binding in &node.bindings {
+                count += validate_recursive_step(&binding.subquery, name)?;
+            }
+            if count > 0 {
+                return Err(unsupported("a recursive reference inside a subquery"));
+            }
+            Ok(0)
+        }
+        PhysicalPlan::DerivedScan(node) => {
+            let count = validate_recursive_step(&node.subquery, name)?;
+            if count > 0 {
+                return Err(unsupported("a recursive reference inside a derived table"));
+            }
+            Ok(0)
+        }
+        PhysicalPlan::Filter(node) => validate_recursive_step(&node.input, name),
+        PhysicalPlan::Sort(node) => validate_recursive_step(&node.input, name),
+        PhysicalPlan::Limit(node) => validate_recursive_step(&node.input, name),
+        PhysicalPlan::Projection(node) => validate_recursive_step(&node.input, name),
+        PhysicalPlan::Join(node) | PhysicalPlan::SortMergeJoin(node) => {
+            Ok(validate_recursive_step(&node.left, name)?
+                + validate_recursive_step(&node.right, name)?)
+        }
+        PhysicalPlan::NestedLoopJoin(node) => Ok(validate_recursive_step(&node.left, name)?
+            + validate_recursive_step(&node.right, name)?),
+        PhysicalPlan::Explain(node) => validate_recursive_step(&node.input, name),
+        // 其余变体不出现在递归部分计划中（防御臂：叶，无自引用）。
+        _ => Ok(0),
     }
 }
 

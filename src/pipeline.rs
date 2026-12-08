@@ -13,10 +13,10 @@ use crate::executor::{
     HavingExecutor, IndexRangeScanExecutor, IndexScanAllExecutor, IndexScanExecutor,
     InsertExecutor, InsertNode, InsertSelectNode, JoinConfig, JoinExecutor, JoinRelatedConfig,
     LimitExecutor, NestedLoopJoinExecutor, OutputColumn, PhysicalPlan, ProjectionExecutor,
-    ScalarSubqueryFilterExecutor, ScanExecutor, SemiJoinExecutorV2, SetOperationExecutor,
-    SingleRowExecutor, SortExecutor, SortMergeJoinExecutor, SubqueryEvalExecutor,
-    SystemScanExecutor, TruncateExecutor, UpdateExecutor, UpsertExecutor, UpsertNode,
-    UpsertValueExpr, Value, ValueParamSlot, WindowExecutor,
+    RecursiveCteExecutor, ScalarSubqueryFilterExecutor, ScanExecutor, SemiJoinExecutorV2,
+    SetOperationExecutor, SingleRowExecutor, SortExecutor, SortMergeJoinExecutor,
+    SubqueryEvalExecutor, SystemScanExecutor, TruncateExecutor, UpdateExecutor, UpsertExecutor,
+    UpsertNode, UpsertValueExpr, Value, ValueParamSlot, WindowExecutor,
 };
 use crate::parser::placeholder::{assign_placeholder_indices, count_placeholders, PARAM_PREFIX};
 use crate::parser::planner::ViewDef;
@@ -2774,6 +2774,10 @@ fn plan_type_slots(plan: &PhysicalPlan) -> Vec<TypeSlot> {
         // MS64：窗口输出行 = 输入形状 ++ 窗口结果列——类型同样不由声明承载。
         PhysicalPlan::Window(node) => vec![TypeSlot::Unknown; node.output_columns.len()],
         PhysicalPlan::Projection(node) => vec![TypeSlot::Unknown; node.columns.len()],
+        // MS67：递归 CTE / 自引用标记——列类型不做计划期推断（裁定 3），
+        // 声明列全部未知槽，值类型由执行承载。
+        PhysicalPlan::RecursiveCte(node) => vec![TypeSlot::Unknown; node.columns.len()],
+        PhysicalPlan::RecurseRef(node) => vec![TypeSlot::Unknown; node.columns.len()],
         PhysicalPlan::DerivedScan(node) => {
             vec![TypeSlot::Unknown; projected_column_names(&node.columns, &node.projection).len()]
         }
@@ -2895,6 +2899,14 @@ fn collect_scan_tables(plan: &PhysicalPlan, out: &mut Vec<String>) {
             collect_scan_tables(&node.left, out);
             collect_scan_tables(&node.right, out);
         }
+        // MS67（防御臂）：递归定义下探两子树；RecurseRef 叶无表名——外层
+        // 查询路径上 RecursiveCte 恒处 DerivedScan 之下（本函数不下探
+        // DerivedScan 子树），直接形态不会到达此处。
+        PhysicalPlan::RecursiveCte(node) => {
+            collect_scan_tables(&node.anchor, out);
+            collect_scan_tables(&node.step, out);
+        }
+        PhysicalPlan::RecurseRef(_) => {}
         _ => {}
     }
 }
@@ -4181,6 +4193,34 @@ pub(crate) fn create_executor_from_plan<'a>(
                 ) as Box<dyn Executor + Send>)
             }
 
+            PhysicalPlan::RecurseRef(node) => match node.rows {
+                // 执行期注入的本轮行集按步进行形状直出（列序 = RecursiveCte
+                // 声明列序，无二次投影）。
+                Some(rows) => Ok(Box::new(DerivedScanExecutor::new(
+                    (*rows).clone(),
+                    Vec::new(),
+                )) as Box<dyn Executor + Send>),
+                // 计划期 RecurseRef 恒 None——行集只由 RecursiveCteExecutor
+                // 每轮替换注入（防御臂）。
+                None => Err(StorageError::Internal(
+                    "RecurseRef node reached execution without injected rows".into(),
+                )),
+            },
+
+            PhysicalPlan::RecursiveCte(node) => Ok(Box::new(
+                RecursiveCteExecutor::new(
+                    node.name,
+                    node.all,
+                    *node.anchor,
+                    *node.step,
+                    Arc::new(database.clone()),
+                    snapshot,
+                    Arc::new(routed.clone()),
+                    tx_id,
+                )
+                .with_budget(budget.clone()),
+            ) as Box<dyn Executor + Send>),
+
             PhysicalPlan::SingleRow => {
                 // MS13 T9: no-FORM 虚拟单行输入（恰产出一行空行）
                 Ok(Box::new(SingleRowExecutor::new()) as Box<dyn Executor + Send>)
@@ -4345,6 +4385,9 @@ fn plan_output_names(plan: &PhysicalPlan) -> Option<Vec<String>> {
         } else {
             n.projection.iter().map(|&i| n.columns[i].clone()).collect()
         }),
+        // MS67（防御臂）：声明列直出（外层路径恒经 DerivedScan 包裹不直达）。
+        PhysicalPlan::RecursiveCte(n) => Some(n.columns.clone()),
+        PhysicalPlan::RecurseRef(n) => Some(n.columns.clone()),
         PhysicalPlan::Limit(n) => plan_output_names(&n.input),
         PhysicalPlan::SubqueryEval(n) => {
             let mut names = plan_output_names(&n.input)?;
@@ -4605,6 +4648,26 @@ fn extract_column_indices(plan: &PhysicalPlan) -> Result<(HashMap<String, usize>
                 .collect();
             Ok((indices, String::new()))
         }
+        // MS67（防御臂，DerivedScan 臂同型）：声明列 → 索引映射 + 空表名
+        //（外层路径恒经 DerivedScan 包裹不直达）。
+        PhysicalPlan::RecursiveCte(node) => {
+            let indices: HashMap<String, usize> = node
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(idx, col)| (col.to_lowercase(), idx))
+                .collect();
+            Ok((indices, String::new()))
+        }
+        PhysicalPlan::RecurseRef(node) => {
+            let indices: HashMap<String, usize> = node
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(idx, col)| (col.to_lowercase(), idx))
+                .collect();
+            Ok((indices, String::new()))
+        }
         PhysicalPlan::IndexScan(node) => {
             let indices: HashMap<String, usize> = node
                 .columns
@@ -4720,10 +4783,15 @@ fn extract_all_query_table_names(query: &Query) -> Vec<TableRef> {
     let mut tables = Vec::new();
     let mut visible: Vec<String> = Vec::new();
     for cte in &with.cte_tables {
+        // MS67：定义名先于定义体提取入 `visible`——递归定义体内的自引用是
+        // CTE 引用而非基表，不得进入预注册基表面（否则递归定义在计划前被
+        // 本预注册以 42P01 拒绝）。非递归定义体内自引用由 planner 既有
+        // `pending_cte_names` 通道点名拒绝，本处不改变其拒绝归属；后续定义
+        // 可见先前定义的次序不变。
+        visible.push(cte.alias.name.value.to_lowercase());
         let mut definition_tables = extract_all_query_table_names(&cte.query);
         definition_tables.retain(|t| !visible.contains(&t.flat));
         tables.extend(definition_tables);
-        visible.push(cte.alias.name.value.to_lowercase());
     }
     let mut body_tables = extract_query_body_table_names(query);
     body_tables.retain(|t| !visible.contains(&t.flat));
