@@ -174,4 +174,43 @@ None。
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查完成（本 Review @ 8e3921b，工作区干净）：diff eac62d2..8e3921b 仅 `tests/recursive_query_test.rs` 纯插入 +32 行（既有 21 用例逐字节未动，0 删除行）与本 Cycle 文件 Act 区域填充（Plan Context 未触碰）；`src/` 零改动。
+
+- **F-A（Minor，非阻塞，Act 偏离——记录错位）**：Act Response Batch 1 声明「各目标计数按命令字典序对应运行序」不成立。cargo 多目标实际运行序与命令行序不同（本轮定向审计实测同为 pipeline → plan_cache → planner），Act 按命令行序归属计数导致三目标轮转错位：plan_cache 记 17（实为 7）、planner 记 7（实为 122）、pipeline 记 122（实为 17）。多集计数完全一致、8 目标全部 ok / 0 failed——绿结论与 A1 不受影响；正确计数已在本 Review › Evidence 固化，冻结后以本 Review 为准。属验证记录的归属错误，非产品或测试缺陷，不构成 Issue 候选。
+- **F-B（属实，非实质偏差两条核对通过）**：两用例插入位置在定义级家族内（ORDER BY/LIMIT 之后、top_level_intersect_except 之前）——Plan Context 未钉死位置，属实；批内输出经 `grep -E '^(Running|test result)'` 通用工具单步管道过滤、判定直读 test result 行——无判定层，属实。
+- **F-C（属实，Act Response 其余声明与代码/产物逐一相符）**：F4 两见证用例 SQL 与 Plan Context 探针逐字一致、形态与 :400/:415 同型、助手断言为消息点名 CTE 名 + SQLSTATE 0A000 的真实拒绝见证（非错误原因通过）；产品臂在位（query.rs:1463/:1468 definition-level OFFSET/FETCH，判定 `cte.query.offset`/`cte.query.fetch`）；T12 四处 MATCH 行（README.md:343、README.zh-CN.md:343、SKILL.md:263、SKILL.md:268）三拼写齐全；`recursive CTEs` 计数 0；SKILL.md:260 Read 行拒绝清单与 recursive_query_test 12 枚拒绝用例（含本 Cycle OFFSET/FETCH 两枚）一一对应；文档 diff 5ae0757..HEAD 为 3 文件 5 行、全部计划内；沿用 4 目标 + lib 计数与静态统计一致。
+
+无阻塞 Acceptance 的 finding；无 Acceptance Gaps。
+
+**Evidence**
+
+- diff 与产物核对：`git diff --name-only eac62d2..8e3921b` → 仅测试文件 + 本 Cycle 文件；测试文件 diff 纯插入（+32/-0）；Cycle 文件 diff 仅 Act 区域（`- Status: ` → `reported` + 正文）。
+- F-A 定向审计（触发：Act 计数与静态测试函数计数矛盾，按公共规则 › 验证 异常定向审计执行，非重复验证）：`cargo test --test plan_cache_test --test planner_test --test pipeline_test -- --test-threads=1` @ 8e3921b 实跑 → Running 序 pipeline → plan_cache → planner；pipeline_test 17 passed / 0 failed、plan_cache_test 7 passed / 0 failed、planner_test 122 passed / 0 failed。Batch 1 八目标计数多集 {17,26,11,12,6,7,122,17} 与静态计数多集完全一致，全绿成立。
+- 其余计数核对（静态 `#[test]`/`#[tokio::test]` 计数 vs Act 记录）：Batch 2 recursive_query 23 / set_operations 21 / sql_differential 15 / subquery 46 / view 19 / window_function 20 逐项一致；沿用目标 recursive_differential 6 / query_memory 16 / cte 14 / explain 10 一致；foreign_key 11（含 cfg(cli) 模块内用例，默认 features 含 cli）一致。
+- 沿用覆盖复核（只读 git）：`git diff --name-only ea0c942..eac62d2` → 仅 2 个 change iterations `.md`，无代码/测试改动——001 Act Response @ ea0c942 的 4 目标 + lib 结论覆盖未失效，沿用成立。
+- T12 核对（本 Review 独立重跑 grep/diff）：MATCH FULL 四处命中且三拼写齐全；`grep -c 'recursive CTEs' rtsql-docs/SKILL.md` → 0；SKILL.md:260 Read 行含完整递归能力描述与拒绝清单（含 definition-level `ORDER BY`/`LIMIT`/`OFFSET`/`FETCH`）；`git diff 5ae0757..HEAD -- README.md README.zh-CN.md rtsql-docs/SKILL.md` → 3 文件 5 行，正文为两 README FK 清单行 + SKILL.md Read/Schema/Refused 三行，全部计划内。
+- 结构自检（本 Review 独立复核）：D1 ↔ plan.rs:113/:1249；D2 ↔ plan_format.rs:85/:442 两臂 + pipeline.rs:959/:1033 `create_executor_from_plan` 调用点；D3 ↔ src/executor/recursive_cte.rs（mod.rs:119 导出）；D4 ↔ query.rs consume_with:1326 / recursive_definition_shape:1389 / build_recursive_cte_definition:1436 / validate_recursive_step:5271（四定义级臂 :1453-:1470）；D5 ↔ fk_match.rs + ast.rs:4 `foreign_key_match_spelling` + pipeline.rs:145-151 `PlanFailure`/`parse_stage`；D6 ↔ 真实入口测试见证 + M19 两批实跑——全部在位。Review Result 链：000 accepted（:157）、001 accepted（:304）、本 Cycle 本 Review 写入 accepted；无 archived 残留。
+
+**Follow-up Decision**
+
+Acceptance A1-A4 全部满足：A1——14 运行目标两批次全绿（多集一致 + F-A 三目标定向审计实跑证实；4 目标 + lib 沿用注明来源、覆盖未变化复核成立）；A2——两枚 F4 见证用例 GREEN（2 passed + 文件 23 passed，Act 真实运行 @ 本提交内容），R6 定义级四形态全部有测试见证；A3——三文档 MATCH 面四处命中、Read 行拒绝清单与测试见证一一对应、Refused 段 recursive CTEs 移除且其余项在位、文档 diff 仅计划内改动；A4——结构自检四项独立复核通过。F-A 为记录性 Minor finding：Act Response 已随本 Review 冻结，正确计数在本 Review › Evidence 固化，修复仅为一行记录改写、不构成新执行依据需求，按公共规则记录 finding 并返回 accepted，不创建修复。Issue 候选：None。
+
+**change 结构自检最终结论（收尾前置条件）**
+
+1. tasks 状态与实际完成一致：T1-T3 → 000-match-rejection、T4-T10 → 001-recursive-query（均 Act reported + Review accepted）、T11/T12 → 本 Cycle（Act reported + 本 Review accepted）——无悬空任务。2. design 与已实现行为一致：D1-D6 ↔ 符号逐项在位（Evidence 列明）。3. Iteration 与 Cycle 文件齐全：三 Iteration 目录各含 000-initial.md。4. Review Result 与流程状态一致：000/001/002 均 accepted，无 archived 语义残留。
+
+**收尾状态**
+
+本 Iteration 完成；Iteration Map 无剩余 Iteration。全部 task（T1-T12）完成；Next Cycle: None；Next Iteration: None。change 已达收尾条件——收尾由调度器派发 docs-maintainer 执行（本 Review 不执行收尾、不合并、不动全局文档）。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None
