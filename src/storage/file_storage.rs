@@ -2127,6 +2127,51 @@ mod tests {
         assert_eq!(&after_4.data[..], &before_4.data[..]);
     }
 
+    /// ISS84：进程级 `PAGE_WRITE_COUNT` 由整个测试二进制的单页写共享，
+    /// 默认并行执行下会统计进同时段其他用例的写入。合并写形态改用
+    /// 自带包装存储的实例内计数断言——单用例自带独立现场，不依赖
+    /// 并行度，也不引入对执行顺序或并发度的假设。
+    #[cfg(feature = "crypto")]
+    struct RunCountingStorage {
+        inner: Arc<FileStorage>,
+        write_page_calls: AtomicU64,
+        write_page_run_calls: AtomicU64,
+    }
+
+    #[cfg(feature = "crypto")]
+    #[async_trait]
+    impl AsyncStorage for RunCountingStorage {
+        async fn read_page(&self, page_id: PageId) -> Result<Page> {
+            self.inner.read_page(page_id).await
+        }
+
+        async fn write_page(&self, page_id: PageId, page: &Page) -> Result<()> {
+            self.write_page_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.write_page(page_id, page).await
+        }
+
+        async fn write_page_run(&self, pages: Vec<Page>) -> Result<()> {
+            self.write_page_run_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.write_page_run(pages).await
+        }
+
+        async fn allocate_page(&self) -> Result<PageId> {
+            self.inner.allocate_page().await
+        }
+
+        async fn free_page(&self, page_id: PageId) -> Result<()> {
+            self.inner.free_page(page_id).await
+        }
+
+        async fn sync(&self) -> Result<()> {
+            self.inner.sync().await
+        }
+
+        fn page_count(&self) -> u64 {
+            self.inner.page_count()
+        }
+    }
+
     /// 加密库连续两页一次刷出，同一密钥读回明文。
     #[cfg(feature = "crypto")]
     #[tokio::test]
@@ -2138,19 +2183,27 @@ mod tests {
             let id = storage.allocate_page().await.unwrap();
             assert_eq!(id, PageId(expected));
         }
-        let pooled = Arc::clone(&storage);
-        let pool = BufferPool::new(8, pooled).unwrap();
+        let counted = Arc::new(RunCountingStorage {
+            inner: Arc::clone(&storage),
+            write_page_calls: AtomicU64::new(0),
+            write_page_run_calls: AtomicU64::new(0),
+        });
+        let pool = BufferPool::new(8, Arc::clone(&counted) as Arc<dyn AsyncStorage>).unwrap();
         for id in 0..2u64 {
             let guard = pool.get_page(PageId(id)).await.unwrap();
             let fill = 0x11 + id as u8;
             guard.modify_page(|page| page.data.fill(fill));
         }
-        super::reset_page_io_counts();
         pool.flush_all().await.unwrap();
-        let writes = super::page_write_count();
-        assert!(
-            writes < 2,
-            "flush of two encrypted dirty pages wrote {writes} times"
+        assert_eq!(
+            counted.write_page_run_calls.load(Ordering::SeqCst),
+            1,
+            "two contiguous encrypted pages must leave in one coalesced run"
+        );
+        assert_eq!(
+            counted.write_page_calls.load(Ordering::SeqCst),
+            0,
+            "coalesced flush must not fall back to per-page writes"
         );
         for id in 0..2u64 {
             let page = storage.read_page(PageId(id)).await.unwrap();
