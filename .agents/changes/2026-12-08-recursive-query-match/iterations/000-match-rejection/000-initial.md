@@ -151,3 +151,44 @@ None
 ### 未解决问题
 
 None（收口回归与文档终审属 Iteration 002 T11/T12，照计划执行）
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+独立检查方式：完整阅读 `git diff 11df485..e43f5f0`（12 files，+444/−54）并对照 Act Response 逐项核对；未发现声明与代码不符、输出可疑或 diff 与声明偏离，无重跑情形（公共规则 › 验证），Act 已覆盖且结论未失效的验证全部沿用（来源：本 Cycle Act Response › 验证）。
+
+1. **九拒绝形态 + 两控制组与里程碑 Scope 一致（核对通过）**：`tests/foreign_key_test.rs::fk_match_spelling_declaration_matrix` 恰为 FULL/PARTIAL/SIMPLE × 表级 / 列级内联 / `ON DELETE CASCADE` 前置九个 `expect_error_sqlstate(needle="FOREIGN KEY MATCH <拼写>", "0A000")`；父表照常可写 + 同名（无 MATCH）表重建成功为表不创建见证。`fk_match_full_named_rejection_zero_side_effect` 另含拒绝后同名建表 + 父写子写过 FK 门。SIMPLE 同面点名是 proposal 需求裁定 5（MS67 默认），边界内。两控制组断言形状正确：非 FK 上下文 MATCH 断言含 `"Parse error"` 且不含 `"FOREIGN KEY MATCH"`；无 MATCH FK 建表成功。
+2. **真解析错误字节等价（代码级独立复核通过，含 Empty SQL 与 42601 通道）**：旧通道 = `parse_stage` 解出 `PlanError::ParseError` 内层裸文本（sqlparser 原文），漏斗拼 `"Parse error: "` 前缀；新通道 = `PlanFailure::from` 的 `ParseError` 专用臂取 `e.to_string()`（`src/pipeline.rs:184-187`），而 `PlanError::ParseError` Display 本身即单层 `"Parse error: "`（`src/parser/error.rs:85`）——不叠加 `Plan error: `，两路逐字节一致。Empty SQL 旧漏斗输出 `"Parse error: Empty SQL"` + 42601，新 `PlanFailure` 同值。四个 pipeline 漏斗（:1609/:2089/:2187/:2361）`Some(failure.sqlstate.to_string())` 对真解析错误 = 旧 `Some(PARSE_SQLSTATE)`；CLI one-shot（`src/cli/mod.rs:1399-1408`）与会话（`src/cli/session.rs:564-573`）对 42601 保持 `None`（与旧 `None` 等价），能力点名携 `Some("0A000")`——即 design D5 声明的行为面变化，非回归。多语句拒绝不经 `parse_stage` 失败路径，未触碰。
+3. **`parameter_count_mismatch` 合同不变（核对通过）**：`PARSE_SQLSTATE` 仅 `const` → `pub(crate) const`，:2240 使用点 diff 未触碰；`fk_resolve_action` / `fk_reject_characteristics`、planner、sqlparser 依赖与版本均不在 diff 中。既有声明矩阵用例（含 (9) MATCH `is_err()` 断言）逐字节未动，变更前后均通过（该断言只断言失败，不锁消息）。
+4. **T3 四处文档行与实际拒绝面一致（核对通过）**：`README.md:343`、`README.zh-CN.md:343`、`rtsql-docs/SKILL.md:263`（Schema 行越界形态括注）与 `:268`（Refused 段 FK 部分）均只在 FK 越界清单内补 `MATCH FULL`/`MATCH PARTIAL`/`MATCH SIMPLE` 拼写；`:268` 行首 `recursive CTEs` 未动（Iteration 001 T10 之面，T3 Forbidden 遵守）；其余文档内容不在 diff 中。清单文字与 T1 实际拒绝面（三拼写点名、0A000、同清单并列 SET DEFAULT/DEFERRABLE 族）一致。
+5. **四项偏差分类（均非实质，不阻塞）**：
+   - 偏差 1（session.rs 适配）＝ **Plan 遗漏**：Investigation Facts 生产调用方列表漏列 `src/cli/session.rs:913` 的 `parse_stage` 调用点（漏斗清单只覆盖 pipeline.rs 内部五处 + cli/mod.rs）。类型化后不编译，Act 按可直接定位的必要后果适配，合同取 cli/mod.rs Preserve 条款同形——处理正确；真解析错误退出形态逐字节等价（代码核对第 2 条），能力点名携分类与 one-shot 一致。
+   - 偏差 2（pipeline.rs 内部两单测改写）＝ **Plan 遗漏**：Plan 未点名 src 内部单测编码旧 `String` 合同；A4 保护对象（`tests/parser_test.rs`、`tests/pipeline_test.rs`）经 diff 核实零修改，A4 本身成立。改写为 `parse_stage` 合同变更的必要后果，断言方向（单层前缀 + 42601）与字节等价结论一致。
+   - 偏差 3（dump_restore.rs:165 / lifecycle.rs:1074 未适配）＝ 处理正确的边界情形：两处经 `PlanFailure` Display（= message）编译不变；SQL 为内部生成 `SELECT * FROM <quote_ident>`，解析恒成功，防御分支不可达；若触发仅包裹文本内多出规范前缀，不构成 Preserve 条款漏斗义务。非实质。
+   - 偏差 4（rustfmt）＝ 非实质：改动文件新增漂移清零、既有漂移未清理，符合 Surgical Changes 与「不清理无关代码」。
+   - 无 Act 偏离、无现状变化、无新证据类偏差。
+6. **Minor findings（不阻塞，不要求修复）**：Act Response 记载 `execute_text` 行号 :905，实际 :913（Act 自身编辑导致的行号漂移，历史记载微差）；扫描窗口为「REFERENCES 之后任意距离」（T1 Forbidden 明文规定的 P5 模式），理论上解析失败且恰含该词序的非 FK 语句会走点名通道——只改报错通道、语句本就失败，属 design D5 既定取舍，非缺陷。
+7. **验证结论沿用与静态一致性核对**：Act 报告的计数与代码状态逐一相符——`foreign_key_test` 11 / `parser_test` 6 / `pipeline_test` 17 / `planner_test` 122 个测试函数（`#[test]`/`#[tokio::test]` 计数）与回归集报告一致；lib 过滤 `parse_stage fk_match` 恰解析为 5 个测试（`parse_stage_*` 三枚 + `parser::fk_match::tests` 两枚按模块路径命中）；`fk_match` 过滤在 RED 轮 4 用例中 2 passed（两控制组）/ 2 failed（两拒绝用例）与用例结构一致。RED→GREEN 时序为单次 Act 提交内的过程记载，代码终态与全部断言形状与之相容，按环境默认可信沿用。
+8. **Issue 候选**：None。
+
+**Evidence**
+
+- 独立阅读：完整 diff `11df485..e43f5f0`（12 files）；`src/parser/fk_match.rs` 判别逻辑（Whitespace 跳过、REFERENCES 判别窗口、MATCH+拼写相邻词对、非词法 token 打断相邻性、tokenizer 失败返回 None）与 T1 Forbidden 规定的 P5 模式逐条相符；`src/parser/ast.rs::parse_sql` 失败回退臂（解析成功路径不运行扫描）。
+- 代码核对：`src/pipeline.rs:150-193`（parse_stage 类型化 + `From<PlanError>` ParseError 专用臂）、:1609/:2089/:2187/:2361 四漏斗、:2240 parameter_count_mismatch 未动；`src/parser/error.rs:85`（ParseError Display 单层前缀）与 sqlstate 映射（ParseError→42601、UnsupportedConstraint→0A000）；`src/cli/mod.rs:1399-1408`、`src/cli/session.rs:500-511/:564-573/:916`、`src/dump_restore.rs:525-530`、`src/dump_restore.rs:165` 与 `src/cli/lifecycle.rs:1074`（偏差 3 论证）。
+- 文档核对：四处清单行 diff；`grep` 佐证（`:268` 行首 recursive CTEs 在位）。
+- 沿用 Act Response 验证结论（来源：本 Cycle Act Response › 验证；静态核对无矛盾，未重跑）：RED 2 passed/2 failed、GREEN fk_match 4 passed、lib 过滤 5 passed、回归集 11+6+17+122 全绿、全量 lib 621 passed/0 failed/1 ignored（格式收尾前）、A5 grep 四处行。
+
+**Follow-up Decision**
+
+接受（accepted）：A1–A5 全部满足（证据见上），四项偏差全部非实质且已按必要后果正确处理，无需当前 Cycle 修复——不创建后继 Cycle，Iteration Plan（tasks.md Iteration 000 条目）保持不变。TDD、范围、字节等价不变量与 Surgical Changes 均未破坏。
+
+**Next Cycle**
+
+None（本 Cycle 完成；Iteration 000 的 Acceptance 已全部满足，无 rework/replan）
+
+**Next Iteration**
+
+`.agents/changes/2026-12-08-recursive-query-match/iterations/001-recursive-query/`（Iteration Map 下一逻辑 Iteration，T4–T10；目录与首个 Cycle 文件未展开——按 goal 授权由调度器依本 Review Result 派发展开，本 Review 不创建其产物）
