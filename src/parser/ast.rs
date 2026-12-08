@@ -1,12 +1,22 @@
 //! AST helper functions for extracting information from sqlparser AST
 
 use crate::parser::error::PlanError;
+use crate::parser::fk_match::foreign_key_match_spelling;
 use sqlparser::ast::*;
 
-/// 解析 SQL 字符串，返回 Statement 列表
+/// 解析 SQL 字符串，返回 Statement 列表。
+///
+/// sqlparser 解析失败时运行 FK MATCH 族点名扫描（MS67 / ISS82，design D5：
+/// 「先解析、失败后扫描」——解析成功的语句永不扫描，行为逐字节不变）：
+/// 命中 `FOREIGN KEY … REFERENCES … MATCH FULL|PARTIAL|SIMPLE` 拼写返回
+/// `UnsupportedConstraint`（0A000 点名拼写），未命中透出原通用 `ParseError`。
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>, PlanError> {
-    sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql)
-        .map_err(|e| PlanError::ParseError(e.to_string()))
+    sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::GenericDialect {}, sql).map_err(|e| {
+        match foreign_key_match_spelling(sql) {
+            Some(what) => PlanError::UnsupportedConstraint(what),
+            None => PlanError::ParseError(e.to_string()),
+        }
+    })
 }
 
 /// 顶层语句 catch-all 的能力名（MS19-T02）：取 sqlparser Display 的首词

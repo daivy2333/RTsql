@@ -142,23 +142,26 @@ pub async fn execute_with_params(
 
 /// Pipeline 阶段 1：SQL 文本 → AST。
 ///
-/// `parse_sql` 失败时返回**裸解析器错误文本**（无前缀；单层 `Parse error:`
-/// 前缀由错误分类漏斗点统一赋予，ISS11）；解析后语句集为空时返回
-/// `Err("Empty SQL")`。编排器将 Err 文本包成 `Response::Error`。
-pub async fn parse_stage(sql: &str) -> std::result::Result<Vec<Statement>, String> {
-    let statements = parse_sql(sql).map_err(|e| match e {
-        PlanError::ParseError(msg) => msg,
-        other => other.to_string(),
-    })?;
+/// `parse_sql` 失败时返回类型化 [`PlanFailure`]：真解析错误 message =
+/// `Parse error: <sqlparser 文本>`（单层前缀，ISS11），SQLSTATE 42601；
+/// FK MATCH 族点名（MS67）message = `Plan error: Unsupported constraint:
+/// FOREIGN KEY MATCH <拼写>`，SQLSTATE 0A000。解析后语句集为空时返回
+/// `Parse error: Empty SQL`（42601）。编排器将 Err 包成 `Response::Error`。
+pub async fn parse_stage(sql: &str) -> std::result::Result<Vec<Statement>, PlanFailure> {
+    let statements = parse_sql(sql).map_err(PlanFailure::from)?;
     if statements.is_empty() {
-        return Err("Empty SQL".to_string());
+        return Err(PlanFailure {
+            message: "Parse error: Empty SQL".to_string(),
+            sqlstate: PARSE_SQLSTATE,
+        });
     }
     Ok(statements)
 }
 
 /// 解析阶段失败的 SQLSTATE（MS19-T02：语法错误统一 42601，含 "Empty SQL"
-/// 退化形态——`parse_stage` 保持返回 `String`，分类在漏斗点赋予）。
-const PARSE_SQLSTATE: &str = "42601";
+/// 退化形态——类型化通道由 `parse_stage` 直接赋予，漏斗点改用
+/// `PlanFailure.sqlstate`；`parameter_count_mismatch` 沿用本常量）。
+pub(crate) const PARSE_SQLSTATE: &str = "42601";
 
 /// Pipeline 阶段 2 的类型化失败（MS19-T02）：`Display` 与既有 `String` 错误
 /// 逐字节等价（`Plan error: ` 前缀在此引入；ISS11：解析类错误以
@@ -1606,10 +1609,10 @@ pub async fn execute_in_tx_with_params(
 ) -> std::result::Result<SqlOutcome, SqlError> {
     let mut statements = match parse_stage(sql).await {
         Ok(s) => s,
-        Err(message) => {
+        Err(failure) => {
             return Err(SqlError {
-                message: format!("Parse error: {message}"),
-                sqlstate: Some(PARSE_SQLSTATE.to_string()),
+                message: failure.message,
+                sqlstate: Some(failure.sqlstate.to_string()),
             })
         }
     };
@@ -2086,10 +2089,10 @@ async fn execute_staged(
     }
     let mut statements = match parse_outcome {
         Ok(s) => s,
-        Err(message) => {
+        Err(failure) => {
             return Err(SqlError {
-                message: format!("Parse error: {message}"),
-                sqlstate: Some(PARSE_SQLSTATE.to_string()),
+                message: failure.message,
+                sqlstate: Some(failure.sqlstate.to_string()),
             });
         }
     };
@@ -2184,10 +2187,10 @@ pub(crate) async fn plan_prepared(
 ) -> std::result::Result<(PhysicalPlan, usize), SqlError> {
     let mut statements = match parse_stage(sql).await {
         Ok(s) => s,
-        Err(message) => {
+        Err(failure) => {
             return Err(SqlError {
-                message: format!("Parse error: {message}"),
-                sqlstate: Some(PARSE_SQLSTATE.to_string()),
+                message: failure.message,
+                sqlstate: Some(failure.sqlstate.to_string()),
             })
         }
     };
@@ -2358,10 +2361,10 @@ async fn prepare_cursor_plan(
 ) -> std::result::Result<PhysicalPlan, SqlError> {
     let mut statements = match parse_stage(sql).await {
         Ok(statements) => statements,
-        Err(message) => {
+        Err(failure) => {
             return Err(SqlError {
-                message: format!("Parse error: {message}"),
-                sqlstate: Some(PARSE_SQLSTATE.to_string()),
+                message: failure.message,
+                sqlstate: Some(failure.sqlstate.to_string()),
             })
         }
     };
@@ -5266,34 +5269,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parse_stage_invalid_sql_returns_raw_parser_error() {
+    async fn parse_stage_invalid_sql_returns_typed_parse_failure() {
         // Unmatched parenthesis is unambiguously rejected by sqlparser.
-        // ISS11：parse_stage 返回裸解析器文本（无 `Parse error:` 前缀），
-        // 单层前缀由错误分类漏斗点统一赋予。
+        // MS67：parse_stage 返回类型化 PlanFailure——message 与漏斗点旧拼装
+        //（`Parse error: ` + 裸解析器文本）逐字节一致，分类随错误携带。
         let err = parse_stage("SELECT (1 FROM t")
             .await
             .expect_err("parse should fail");
         assert!(
-            !err.starts_with("Parse error:"),
-            "parse_stage must not add a prefix, got: {}",
-            err
+            err.message.starts_with("Parse error: "),
+            "single Parse error prefix expected, got: {}",
+            err.message
         );
         assert!(
-            err.contains("sql parser error"),
+            err.message.contains("sql parser error"),
             "raw sqlparser text expected, got: {}",
-            err
+            err.message
+        );
+        assert_eq!(
+            err.sqlstate, "42601",
+            "parse-class SQLSTATE, got: {}",
+            err.message
         );
     }
 
     #[tokio::test]
     async fn parse_stage_empty_sql_returns_empty_error() {
         let err = parse_stage("").await.expect_err("empty should fail");
-        assert_eq!(err, "Empty SQL");
+        assert_eq!(err.message, "Parse error: Empty SQL");
+        assert_eq!(err.sqlstate, "42601");
 
         let err_ws = parse_stage("   \n\t  ")
             .await
             .expect_err("whitespace should fail");
-        assert_eq!(err_ws, "Empty SQL");
+        assert_eq!(err_ws.message, "Parse error: Empty SQL");
+        assert_eq!(err_ws.sqlstate, "42601");
     }
 
     // ---- plan_stage ----

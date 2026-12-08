@@ -104,3 +104,50 @@ PASS——Step 1-5 审查全部通过（无 TBD；RTM 无 Missing/Simplified；t
 - README/SKILL.md 行号锚点按 master@5ae0757 采集；若 HEAD 漂移以 grep 关键词重定位（非实质）。
 - CLI one-shot 对能力类失败新增 SQLSTATE 渲染是本设计的行为面变化（`ExitStatus::Sql` 第二载荷 Some）——由 proposal/design 明示（M22：用户可见面变化不得静默吸收）；CLI 渲染层的 suffix 呈现不在本任务改动面（渲染逻辑既有）。
 - 扫描函数对多语句串（`parse_sql` 返回 Vec 的输入）按全文扫描——多语句串在漏斗点本就 `multi_statement_rejected`，扫描只影响解析失败串的报错通道，无行为风险。
+
+## Act Response
+
+- Status: reported
+
+### 实际改动
+
+- 新建 `src/parser/fk_match.rs`：`foreign_key_match_spelling(sql: &str) -> Option<&'static str>`——P5 判别（跳过 `Whitespace` 后，`Word(REFERENCES)` 之后任意距离出现 `Word(MATCH)+Word(FULL|PARTIAL|SIMPLE)` 相邻词对即命中；按 `Word.value` 大小写不敏感比较，不依赖 keyword 枚举；非词法 token 打断 MATCH 相邻性、不打断 REFERENCES 判别窗口；tokenizer 自身失败返回 `None`）。模块内单测两枚：判别矩阵命中半面（五种 FK 拼法 + 小写变体）、不命中半面（FTS 式 `MATCH`、字符串字面量含 "MATCH FULL"、REFERENCES 后无 MATCH 的声明、无 REFERENCES 的 MATCH FULL 词对）。
+- `src/parser/mod.rs`：挂 `pub mod fk_match;`。
+- `src/parser/ast.rs::parse_sql`：失败回退臂——sqlparser 解析失败时运行扫描，命中返回 `PlanError::UnsupportedConstraint("FOREIGN KEY MATCH FULL"|"FOREIGN KEY MATCH PARTIAL"|"FOREIGN KEY MATCH SIMPLE")`，未命中原样透出 `ParseError`；解析成功路径不运行扫描。
+- `src/pipeline.rs`：`parse_stage` 返回类型 `String` → `PlanFailure`（真解析错误 message = `"Parse error: <sqlparser 文本>"`，经既有 `PlanFailure::from`，与旧漏斗拼装逐字节一致；空语句集 = `PlanFailure{message: "Parse error: Empty SQL", sqlstate: "42601"}`）；`PARSE_SQLSTATE` 改 `pub(crate)`（`parameter_count_mismatch`（:2240）不动、照常沿用）；四处漏斗改用 `failure.message`/`failure.sqlstate`——`execute_in_tx_with_params`、`execute_inner` 主臂、`plan_prepared`、`prepare_cursor_plan`。
+- `src/cli/mod.rs`（one-shot `run_sql`）：42601 类保持 `ExitStatus::Sql(_, None)`，其余分类传 `Some(f.sqlstate)`（Preserve 条款；MATCH 点名现携 0A000 渲染，渲染逻辑既有）。
+- `src/cli/session.rs`（会话漏斗，与计划的偏差 1）：`TextFailure::Parse` 载荷 `String` → `PlanFailure`；`execute_text` 与会话失败渲染同 one-shot 合同——42601 类 `None`、其余分类 `Some`。
+- `src/dump_restore.rs::restore_replay`：`RestoreFailure::Parse.message` 直接取 `f.message`（真解析错误与 Empty SQL 逐字节等价）。
+- `tests/foreign_key_test.rs`：邻接既有声明矩阵新增 4 用例——`fk_match_full_named_rejection_zero_side_effect`（T1 先行测试 + 零副作用）、`fk_match_spelling_declaration_matrix`（九形态 + 表未创建见证）、控制组 `non_fk_match_keeps_generic_parse_error`、`fk_match_control_without_spelling_succeeds`；既有用例（含 (9) MATCH 经解析层报错断言）逐字节未动。
+- 文档（T3）：`README.md:343`、`README.zh-CN.md:343`、`rtsql-docs/SKILL.md:263`（Schema 行）与 `:268`（Refused 段 FK 部分）四处 FK 越界形态清单补 `MATCH FULL` / `MATCH PARTIAL` / `MATCH SIMPLE` 拼写；其余行逐字节未动（:268 行首 recursive CTEs 未动，属 Iteration 001 T10）。
+
+### 与计划的偏差
+
+1. `src/cli/session.rs` 漏斗（`execute_text` :905 → `TextFailure::Parse` → 渲染 :561）在 Plan Context 漏斗清单之外（Investigation Facts 生产调用方列表未含），类型化后不编译——按可直接定位的必要后果适配，合同取 `cli/mod.rs:1401` Preserve 条款同形；真解析错误退出形态逐字节等价（`"Parse error: " + 裸文本`、sqlstate `None`），能力点名携 `Some("0A000")`。
+2. `src/pipeline.rs` 内部单测两枚编码旧 `String` 合同（`parse_stage_invalid_sql_returns_raw_parser_error`、`parse_stage_empty_sql_returns_empty_error`），随 `parse_stage` 合同变更为必要后果改写为类型化断言（前者更名 `parse_stage_invalid_sql_returns_typed_parse_failure`，断言单层前缀 + sqlstate 42601）。A4 保护的两集成文件（`parser_test.rs`、`pipeline_test.rs`）零修改通过。
+3. `src/dump_restore.rs::select_all_rows`（:165）与 `src/cli/lifecycle.rs`（:1074）未改动：`PlanFailure` 的 Display 即 `message`，编译照旧；两处 SQL 为内部生成的 `SELECT * FROM <quote_ident 表>`，解析恒成功（与视图/CHECK 重解析同一论证），防御分支若触发会在包裹文本内多出规范 `Parse error: ` 前缀——不可达面，无可观察行为差异，不构成 Preserve 条款所指漏斗字节等价义务。
+4. 文件格式：工作区 master 本就存在大范围 rustfmt 漂移（HEAD 基线 528 处，仓库无 rustfmt 配置）；本 Cycle 对改动文件做「新增漂移清零」（cli/mod.rs import 分组、dump_restore.rs match 臂收拢、fk_match.rs 两处 assert、pipeline.rs 一处 assert_eq），既有漂移一律未清理（Surgical Changes）；按文件计数核对，改动文件漂移数与 HEAD 基线持平。
+
+### Gate 3 自检（逐任务）
+
+- T1 PASS：目标文件/符号全部落地；扫描只在解析失败路径运行（`map_err` 回退臂，解析成功语句零变化）；判别矩阵单测全绿；`parameter_count_mismatch`、`fk_resolve_action`/`fk_reject_characteristics`、planner、sqlparser 依赖与版本零改动；真解析错误漏斗输出字节等价（类型化单测断言前缀与 42601；parser/pipeline/planner 集成面零修改通过）。构建无新增警告（仅既有 caller_operation_test/wal_pair_integrity_test 两未触碰测试文件的存量告警）。
+- T2 PASS：九形态 needle + 0A000 全部成立；零副作用成立（拒绝后同名表可建、父写与子写通过 FK 门）；两控制组变更前 GREEN（RED 观察轮实跑：4 用例 2 passed / 2 failed，控制组在通过侧）与变更后 GREEN；既有声明矩阵用例未动；独立 TempDir、串行执行。
+- T3 PASS：`grep -n 'MATCH'` 证实四处清单行各含 MATCH；人工逐行核对（S16/A5 人工项）：四处清单文字与 T1 实际拒绝面一致——三拼写均点名、与 `SET DEFAULT`/`DEFERRABLE` 族并列同清单、recursive CTEs 字样未动。
+
+### 验证（真实运行）
+
+- RED（变更前实跑）：`cargo test --test foreign_key_test -- --test-threads=1 fk_match` → 2 passed / 2 failed；失败消息 `expected error containing "FOREIGN KEY MATCH FULL", got: Parse error: sql parser error: Expected ',' or ')' after column definition, found: MATCH at Line: 1, Column 84`（与 Plan Context 起点探针一致）。
+- GREEN（实现后）：同命令 → 4 passed（named / matrix / 两控制组）。
+- 模块单测（最终状态）：`cargo test --lib -- --test-threads=1 parse_stage fk_match` → 5 passed。
+- 受影响回归集（最终状态）：`cargo test --test foreign_key_test --test parser_test --test pipeline_test --test planner_test -- --test-threads=1` → 11 + 6 + 17 + 122 全部 passed（A4：parser_test/pipeline_test 零修改通过；planner_test 为 Iteration Plan 验证边界内 parse_sql 公共入口共享目标）。
+- 全量 lib（格式收尾前实跑）：`cargo test --lib -- --test-threads=1` → 621 passed / 0 failed / 1 ignored；格式收尾只动排版，定向复跑上两条确认结论未失效。
+- A5：`grep -n 'MATCH' README.md README.zh-CN.md rtsql-docs/SKILL.md` → 四处清单行各含 MATCH；`grep -n 'recursive CTEs' rtsql-docs/SKILL.md` → :268 行首未动。
+- 格式核对：`cargo fmt -- --check` 对 HEAD 基线 worktree 逐文件计数比对，改动文件漂移数与基线持平，本 Cycle 未新增漂移。
+
+### Experience Candidates
+
+None
+
+### 未解决问题
+
+None（收口回归与文档终审属 Iteration 002 T11/T12，照计划执行）

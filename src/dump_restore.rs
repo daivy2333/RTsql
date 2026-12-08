@@ -525,11 +525,7 @@ pub(crate) async fn ensure_restore_empty(db: &Database) -> Result<(), RestoreFai
 pub(crate) async fn restore_replay(db: &Database, sql_text: &str) -> Result<(), RestoreFailure> {
     let statements = match parse_stage(sql_text).await {
         Ok(statements) => statements,
-        Err(e) => {
-            return Err(RestoreFailure::Parse {
-                message: format!("Parse error: {e}"),
-            })
-        }
+        Err(f) => return Err(RestoreFailure::Parse { message: f.message }),
     };
     let total = statements.len();
     for (index, stmt) in statements.iter().enumerate() {
