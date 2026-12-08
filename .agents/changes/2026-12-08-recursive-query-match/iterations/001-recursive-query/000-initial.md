@@ -301,4 +301,63 @@ None（Split signals 未触发：递归执行使用既有语句级 SharedBudget 
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+独立检查方式：完整阅读 diff 4411473..ea0c942（15 文件，+1955/−30）与对应工作区代码，逐条核对 Act Response 声明、S1-S13 场景覆盖、拒绝矩阵、UNION/预算语义与差分白名单；Act 的 GREEN 验证结论按公共规则 › 验证 沿用（HEAD=ea0c942、工作区干净、覆盖未变化）。发现如下，全部非阻塞。
+
+- F1（偏差 1 的伴生可观察行为变化，Plan 遗漏 + Act 声明不精确）：prepass 修复（`extract_all_query_table_names` 定义名先于定义体入 `visible`）改变了**非递归** WITH 自引用形态的可观察错误通道——修复前 prepass（`register_table`，pipeline.rs:5121，在 `build_plan` 之前运行）把定义体内自引用名当基表拦截为 42P01 "Table 'x' not found"（机制由 Act RED 实录同源证实：递归自引用形态在 consume_with 放行后即被 42P01 拦截）；修复后到达 planner `pending_cte_names`，报 `Invalid query: CTE 'x' cannot reference itself`（58000）。定向审计实跑证实现状（CLI one-shot，见 Evidence）。定性：超出 T4 Preserve「非递归 WITH 全通道逐字节不变」的字面，但（a）拒绝/接受结果类不变（计划期拒绝、零副作用）；（b）修复后通道恰是 MS25 文档化的点名拒绝面（pending_cte_names，R3-S2「定义内自引用点名拒绝」），修复消除的是 prepass 42P01 对该文档面的遮蔽，方向与设计一致；（c）无 Acceptance 引用该形态的错误通道，`cte_test::self_reference_rejected`（宽松断言 `contains("cte")`）两态均绿，无测试钉死任一通道。Act 声明「非递归行为不变」不精确（前向引用不变属实，自引用错误通道已变）——记入本 Finding，不阻塞。后续处置建议（非要求）：调度器可用轻量路径收紧 `self_reference_rejected` 断言钉死现可达的点名拒绝；不纳入本 change。
+- F2（形状函数盘点不完整，Plan 遗漏）：`get_subquery_first_column`（偏差 2，行为必需——否则自引用入 IN 子查询被误报 "multiple columns" 而非 0A000 容器拒绝）与 `inject_correlated_values`（偏差 3，实为穷举 match 编译强制）未列入 Plan Context 的触碰面清单。两处修复均为同型最小补臂，已读代码核实。非阻塞。
+- F3（零自引用 + 非 UNION 顶层运算符的判定序）：`recursive_definition_shape` 在自引用计数检查**之前**拒绝 INTERSECT/EXCEPT 顶层与 ByName 族，故 `WITH RECURSIVE t AS (SELECT 1 INTERSECT SELECT 2)`（零自引用）走 0A000 点名拒绝而非非递归通道。这与 Task Definition T4 行为项 2、design D4「体顶层运算符非 UNION 族 → 点名拒绝」一致——R6/R7 的张力已由获批执行依据裁定，Act 遵循执行依据，非 Act 偏离；测试 `recursive_part_rejections_top_level_intersect_except` 用的正是零自引用形态，覆盖一致。
+- F4（OFFSET/FETCH 拒绝臂无直接测试见证）：R6 要求定义级 OFFSET/FETCH 点名拒绝，代码臂存在（`build_recursive_cte_definition` 四臂齐备）；但 S6/S7 场景文本只列 ORDER BY/LIMIT，测试矩阵未含 OFFSET/FETCH 用例——与场景/RTM（「定义级 ORDER BY 等」）一致，属场景面之外的防御臂，不构成 Acceptance 缺口。
+- F5（预算入账口径核实）：UNION 幸存行携带 drain 流入账 + 结果/去重集补入账（双重计入，保守方向——提前失败安全）；队列副本逐轮 `charge(queue_bytes)`/`release` 配对无泄漏；重复行 `release`；`RecurseRef` 臂 `DerivedScanExecutor::new((*rows).clone(), …)` 的深拷贝未入账，但与 drain 已入账的同一逻辑增量行重合，无净漏账面。`rows_bytes` 为 query_budget.rs:36 既有函数（本 diff 未触碰 query_budget.rs，row_bytes 口径零改动）。UNION 去重复用 `HashSet<Vec<Value>>`（Value 手工 Eq/Hash，set_operation.rs:13 文档化 NULL==NULL——单一 NULL 语义源），首现序与 SetOperationExecutor 同型。逐迭代重建经 `create_executor_from_plan`（`snapshot.clone()`、语句级同一 `SharedBudget` Arc 经 `with_budget(budget.clone())` 穿透、tx_id/routed 透传）——与 D3/T6 要求一致。
+- F7 项偏差分类（全部非阻塞，无 Acceptance 缺口）：
+  | 偏差 | 分类 | 判定 |
+  |---|---|---|
+  | 1. prepass `extract_all_query_table_names` 补面 | Plan 遗漏（Plan Context「任何形态被 consume_with 拒绝」被 RED 证伪——prepass 先拦截；伴生 F1） | 必要、最小（3 行移位+注释）、非递归主面不变；非阻塞 |
+  | 2. `get_subquery_first_column` 两臂 | Plan 遗漏（行为必需面未盘点） | 同型补臂；非阻塞 |
+  | 3. `inject_correlated_values` 两叶臂 | Plan 遗漏（穷举面误记 wildcard 尾） | 编译强制叶臂；非阻塞 |
+  | 4. `recursive_step_names` 元素类型 `(String, Vec<String>)` | Act 偏离（等价局部实现） | 非实质（局部结构，不影响可观察行为/责任边界）；非阻塞 |
+  | 5. T4/T5/T6 一次编译闭合落地 | Act 偏离（任务时序） | 三个 First test 均先行 RED 实录，TDD 时序保持；非阻塞 |
+  | 6. 「自引用零次」落位 S10 成功见证 | Plan 内部张力（S7 文本 vs R7/T4 裁定），Task Definition 已裁定，Act 遵循执行依据 | 计划树层零臂为防御代码（不可达）；见证方式合理；非阻塞 |
+  | 7. 夹具 `eid INT PRIMARY KEY` | Act 偏离（夹具细节） | 隐式首列唯一键拒绝重复 src 的既有行为所致；非实质 |
+- Minor 三项处置：
+  1. `cte_test::recursive_keyword_rejected` 函数名保留而行为为成功断言——**接受保留**：doc 注释已明示 MS67 重写语义，改名属外观性 churn 且需重跑 cte_test 维持 Gate 4 诚实性，无 Acceptance 必要性；误导风险由注释缓解。
+  2. `validate_recursive_step` 尾臂 `_ => Ok(0)`——**接受**：非编译强制面的防御臂，注释已注明；编译强制面（`replace_recurse_ref`、pipeline/形状函数臂）均为穷举，漏臂风险由编译闭合承载。
+  3. 括号化右臂落既有 ParseError——**接受**：与非递归 UNION 操作数既有拒绝逐字节一致，不在 R6 矩阵清单内，面一致。
+- Issue 候选评估：`cargo test --lib` 默认并行下 `contiguous_flush_encrypted_pages_roundtrip` FAIL（两次并行 FAIL、隔离三次与串行全量 GREEN）——证据链成立（命令与结果已录 Act Response 验证节；本 diff 未触碰 src/storage，缺陷在 change 范围外成立）。维持「只报告不登记」，登记由调度器派发 Recorder 裁定；M19 串行纪律已规避项目内影响。
+
+**Acceptance Gaps**
+
+A1-A8 逐项对照代码与测试核实，全部满足，无缺口：
+
+- A1（S1/S2/S11/S12）：`linear_chain_union_all_matches_sqlite`、`graph_traversal_join_base`（基表+CTE 双源，行集断言）、`column_alias_list_and_defaults`（别名生效经外层 `SELECT k` 名字解析见证 + 别名计数不符 58000 + 步进宽度不符）、`empty_anchor_zero_rows`。
+- A2（S3）：`union_cycle_terminates_with_dedup` 首现序断言 + 差分 `cycle_union_converges_matches_sqlite`。
+- A3（S9）：`union_all_cycle_exceeds_budget_53200`（53200 + 固定消息 + dst 零写入）、`union_cycle_within_budget_converges`（同上限 256B 对照）、`recursive_default_zero_limit_succeeds`（无环默认零上限）。
+- A4（S5）：`explain_shows_recursive_operator`（`RecursiveCte` + `RecurseRef walk` 名单列、两连渲染逐字节一致、EXPLAIN 后真实执行结果不变）。
+- A5（S4）：`channels_derived_join_ctas_insert_select_subquery` 六通道（派生表/JOIN/CTAS/INSERT SELECT/IN 子查询/多定义）与直接消费对照一致。
+- A6（S6/S7/S8）：12 项拒绝（聚合/HAVING/DISTINCT/窗口/嵌套集合操作/自引用多次/入子查询/入派生表/定义级 ORDER BY/定义级 LIMIT/顶层 INTERSECT·EXCEPT——各断言消息含 CTE 名 + 0A000 `UnsupportedStatement`；锚点自引用两形态断言既有 `cannot reference itself` 58000）；`with_inside_subquery_still_rejected` 两形态既有消息不变。
+- A7（S10/S13）：`recursive_keyword_permissive_nonrecursive_content` 四形态（单定义/多定义全非递归/UNION 零自引用/UNION 零自引用引真实基表）；`cte_test::recursive_keyword_rejected` 重写诚实——原两条被拒语句改为成功断言且行值断言，其余 13 用例 diff 零触碰。
+- A8：差分 6 用例（链+分叉/树形 UNION/成环 UNION/多定义/通道包裹三形态），`KNOWN_DIVERGENCES` 初始为空 + 结构自检，归一仅稳定排序（类型映射 Bool→0/1 与 SQLite 整数对齐，数据面纯 INT），无语义分歧被吸收。
+
+Iteration Plan 保持不变（无 replan 要素）。
+
+**Evidence**
+
+- diff 全读：`git diff 4411473..ea0c942`（15 文件）；关键符号实读：query.rs（consume_with/recursive_definition_shape/build_recursive_cte_definition/resolve_cte_reference 步进臂/count_step_table_references/validate_recursive_step/get_plan_output_columns 臂）、recursive_cte.rs 全文、pipeline.rs 两执行臂 + 四形状臂 + prepass、plan.rs/plan_format.rs/subquery.rs/correlated.rs/mod.rs。
+- 定向审计（异常复核，非重复已过验证）：`target/debug/rtsql`（ea0c942 构建）one-shot 对空库执行 `WITH cte AS (SELECT v FROM cte) SELECT * FROM cte` → `{"error":"...Plan error: Invalid query: CTE 'cte' cannot reference itself...","sqlstate":"58000"}`——证实 F1 现状通道为 planner 点名拒绝；修复前通道（42P01）由 Act Response RED 实录（同提取器行为，`Table 'walk' not found`）+ 代码机制链（register_table 先于 build_plan，pipeline.rs:272/276 同序）推定。
+- 沿用验证（来源：Act Response 验证节，工作区干净、覆盖未变化）：recursive_query_test 21 绿、recursive_differential_test 6 绿、query_memory_test 16 绿、cte_test 14 绿、explain_test 10 绿、`cargo test --lib -- --test-threads=1` 621 绿、cargo build 0 error。
+- 交叉引用核查：`replace_recurse_ref` 仅 recursive_cte.rs、`validate_recursive_step` 仅 query.rs、`rows_bytes` query_budget.rs:36 既有、Value 手工 Eq/Hash（value.rs:329/:352/:356）与 set_operation.rs:13 NULL 语义文档。
+
+**Follow-up Decision**
+
+接受（accepted）：A1-A8 全部由代码与测试真实满足，七项偏差均非阻塞（Plan 遗漏为主，Act 偏离均为非实质局部选择且 TDD 时序保持），三项 Minor 按 Findings 处置（保留/接受/接受），无既有 Acceptance 未满足项，无需当前 Cycle 修复，无需 rework/replan——无任何 finding 达到「实现不达标、Act 偏离计划或 Plan 遗漏需要新执行依据」的门槛。F1 的后续断言收紧建议与 Issue 候选登记均为范围外可选项，交调度器/用户裁定，不构成本 Iteration 的完成条件。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+Iteration 002（收口验证与文档一致性终审，tasks.md Map 在案，T11/T12）——按 goal 注入由调度器另行派发后展开（`iterations/002-<收口>/000-initial.md` 尚不存在，本 Review 不创建、不展开）；Starting point 展开时优先引用本 Cycle 最终 Act Response 的改动、验证结论与本 accepted Review。
