@@ -425,6 +425,38 @@ async fn recursive_part_rejections_definition_limit() {
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }
 
+/// R6-S7：定义级 OFFSET 点名拒绝（001 Review F4 见证——SKILL.md 拒绝清单
+/// 已声明面，测试钉死）。
+#[tokio::test]
+async fn recursive_part_rejections_definition_offset() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    seed_chain(&db).await;
+    assert_recursive_rejected(
+        &db,
+        "WITH RECURSIVE walk(n) AS (SELECT 1 UNION ALL SELECT dst FROM edges JOIN walk ON src = walk.n OFFSET 1) SELECT n FROM walk",
+        "walk",
+    )
+    .await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
+/// R6-S7：定义级 FETCH 点名拒绝（001 Review F4 见证——SKILL.md 拒绝清单
+/// 已声明面，测试钉死）。
+#[tokio::test]
+async fn recursive_part_rejections_definition_fetch() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+    seed_chain(&db).await;
+    assert_recursive_rejected(
+        &db,
+        "WITH RECURSIVE walk(n) AS (SELECT 1 UNION ALL SELECT dst FROM edges JOIN walk ON src = walk.n FETCH FIRST 1 ROWS ONLY) SELECT n FROM walk",
+        "walk",
+    )
+    .await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await;
+}
+
 /// R6-S7：递归体顶层 INTERSECT / EXCEPT 点名拒绝。
 #[tokio::test]
 async fn recursive_part_rejections_top_level_intersect_except() {

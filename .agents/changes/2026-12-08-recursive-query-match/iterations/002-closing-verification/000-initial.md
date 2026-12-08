@@ -129,11 +129,48 @@ PASS——Step 1-5 审查全部通过（无 TBD/TODO；RTM 无 Missing、无 Sim
 
 ## Act Response
 
-- Status: 
+- Status: reported
 
 ### 实际改动
 
+- `tests/recursive_query_test.rs`：在 `recursive_part_rejections_definition_limit` 之后插入两枚 F4 见证用例，既有 21 用例逐字节不动，`src/` 零改动：
+  - `recursive_part_rejections_definition_offset`——`OFFSET 1` 尾接递归体 `UNION ALL` 之后，`assert_recursive_rejected(&db, …, "walk")` 断言消息点名 CTE 名 + SQLSTATE 0A000；doc 注释标明 R6-S7 / 001 Review F4 见证性质（SKILL.md 拒绝清单已声明面）。
+  - `recursive_part_rejections_definition_fetch`——`FETCH FIRST 1 ROWS ONLY` 同型。
+- 其余文件无改动。
+
 ### 验证
+
+- 先行测试（变更前 GREEN 路径，Plan Context 规定见证用例不设 RED）：`cargo test --test recursive_query_test -- --test-threads=1 recursive_part_rejections_definition_offset recursive_part_rejections_definition_fetch` → **2 passed; 0 failed**（真实运行）。
+- `cargo test --test recursive_query_test -- --test-threads=1` → **23 passed; 0 failed**（21 既有 + 2 新增，A2 满足；R6 定义级四形态 ORDER BY/LIMIT/OFFSET/FETCH 全部有测试见证）。
+- Batch 1（M19 串行，字典序）：`cargo test --test ctas_test --test derived_scan_alias_test --test foreign_key_test --test insert_select_test --test parser_test --test plan_cache_test --test planner_test --test pipeline_test -- --test-threads=1` → 8 目标全部 **ok / 0 failed**；各目标计数按命令字典序对应运行序：ctas 17、derived_scan_alias 26、foreign_key 11、insert_select 12、parser 6、plan_cache 17、planner 7、pipeline 122。
+- Batch 2（同上）：`cargo test --test recursive_query_test --test set_operations_test --test sql_differential_test --test subquery_test --test view_test --test window_function_test -- --test-threads=1` → 6 目标全部 **ok / 0 failed**：recursive_query 23、set_operations 21、sql_differential 15、subquery 46、view 19、window_function 20。两批合计 14 运行目标全绿（A1 运行面满足）。
+- 沿用（不重跑；来源：`iterations/001-recursive-query/000-initial.md` Act Response › 验证，@ ea0c942）：`recursive_differential_test` 6 passed、`query_memory_test` 16 passed、`cte_test` 14 passed、`explain_test` 10 passed、`cargo test --lib -- --test-threads=1` 621 passed / 0 failed / 1 ignored。覆盖未变化复核：`git diff --stat ea0c942..eac62d2` 仅 2 个 change iterations `.md` 文件、无代码/测试改动；本 Cycle 唯一代码面写入为 `tests/recursive_query_test.rs`（不在沿用目标内）。受影响回归集 18 目标在终态全绿（运行 14 + 沿用 4）。
+- T12 MATCH 面：`grep -n 'MATCH FULL' README.md README.zh-CN.md rtsql-docs/SKILL.md` → 四处命中（README.md:343、README.zh-CN.md:343、SKILL.md:263 Schema 行、SKILL.md:268 Refused 段），三拼写齐全；与 `foreign_key_test` 九形态矩阵（Batch 1 内 11 passed）见证的 0A000 点名拒绝一致。
+- T12 递归面：`grep -c 'recursive CTEs' rtsql-docs/SKILL.md` → 0；`grep -n 'WITH RECURSIVE' rtsql-docs/SKILL.md` → :260 Read 行在位。Read 行拒绝清单逐项对照测试见证一一对应：aggregates / window / HAVING / DISTINCT / nested set operations / subquery·derived table 内自引用 / definition-level `ORDER BY`·`LIMIT`·`OFFSET`·`FETCH`（后两臂由本 Cycle 新增用例钉死）；能力描述（UNION 全局去重不动点·首现序·成环输入用 UNION、UNION ALL 增量产出 + 53200 预算）与 recursive_query_test `union_cycle_terminates_with_dedup`（本轮 23 内绿）、recursive_differential_test（沿用 6）、query_memory_test（沿用 16）一致。
+- T12 Refused 段（人工逐行，一句话结论）：SKILL.md:268 全文实读——行首 recursive CTEs 已移除；QUALIFY、named WINDOW、`GROUPS`/offset `RANGE` frames、排名函数显式 frames、`NULLS FIRST`/`NULLS LAST`、NTILE/FIRST_VALUE/CUME_DIST 族、qualified wildcards、triggers、writes to views、非可存类型、FK 越界（SET DEFAULT / DEFERRABLE 族 / MATCH 三拼写 / 跨附加库）、CHECK 深度 >16、显式事务内 ALTER TABLE 逐项在位，无范围外变动。
+- T12 文档 diff 范围：`git diff 5ae0757..HEAD -- README.md README.zh-CN.md rtsql-docs/SKILL.md` → 3 文件 5 行改动（SKILL.md Read 行 / Schema 行 / Refused 行，两 README 各一行 FK 清单），全部为本 change 计划内文档改动（A3 满足）。
+- change 结构自检四项（A4 满足）：
+  1. tasks ↔ Iterations：T1-T3 → `000-match-rejection`（Review Result: accepted，:157）；T4-T10 → `001-recursive-query`（accepted，:304）；T11/T12 → 本 Cycle（Review pending，待 Plan Review）；无悬空任务。
+  2. design D1-D6 ↔ 符号逐项在位：D1 ↔ plan.rs `RecursiveCte(RecursiveCteNode)`（plan.rs:113/:1249）+ query.rs `consume_with`/`recursive_definition_shape`；D2 ↔ plan_format describe/render 两臂 + pipeline 形状臂 + `create_executor_from_plan` 调用点（pipeline.rs:959/:1033）；D3 ↔ `recursive_cte.rs`（executor/mod.rs:49/:119 `RecursiveCteExecutor`）；D4 ↔ query.rs `build_recursive_cte_definition`/`validate_recursive_step`；D5 ↔ fk_match.rs 扫描 + ast.rs 失败臂（ast.rs:4 `foreign_key_match_spelling`）+ pipeline.rs `PlanFailure` 类型化通道（cli/session.rs:505、cli/mod.rs:1357/:1400、dump_restore.rs:165/:520/:526 parse_stage 漏斗）；D6 ↔ 真实入口测试见证（recursive_query 23 / foreign_key 11 / recursive_differential 6 / query_memory 16）+ M19 串行纪律本轮两批实跑。
+  3. Cycle 文件齐全：`iterations/000-match-rejection`、`001-recursive-query`、`002-closing-verification` 三目录各含 `000-initial.md`（ls 实证）。
+  4. Review Result 一致：000/001 accepted、002 pending，无 archived 语义残留。
+
+### 自检（Gate 3）
+
+- T11 需求符合：R6 定义级四形态全部有见证；既有用例逐字节未动（插入式追加）；`git status` 仅 `tests/recursive_query_test.rs` 一处修改，src/ 零触碰；串行纪律遵守；无新增框架/夹具/判定层。Code quality：diff 仅两用例，编译零新警告，断言真实拒绝行为（消息点名 + 0A000），非错误原因通过。无 Critical/Important；无遗留 Minor。
+- T12：核对清单 1-4 全过；四处 MATCH 行、Read 行、Refused 段均与实际拒绝面一致，未发现不符，无文档修正行；产品代码与测试零改动。
+
+### 与计划的偏差
+
+无实质偏差。非实质记录：两用例插入位置选在定义级家族内（ORDER BY/LIMIT 之后），Plan Context 未钉死位置；批内输出以 `grep -E '^(Running|test result)'` 通用工具单步管道过滤查看，判定仍直接观察 test result 行，无判定层。
+
+### Experience Candidates
+
+None——无可重复高风险操作超出 M19 已载纪律；无 change 范围外实质缺陷发现。
+
+### 未解决问题
+
+None。
 
 ## Plan Review
 
