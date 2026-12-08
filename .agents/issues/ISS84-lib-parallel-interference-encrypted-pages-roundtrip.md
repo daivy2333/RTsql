@@ -1,6 +1,6 @@
 # `cargo test --lib` 默认并行执行下 `contiguous_flush_encrypted_pages_roundtrip` 可复现失败——并行执行互相干扰面（非产品缺陷），项目按 M19 串行纪律规避
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-08
 - Source: MS67 change `2026-12-08-recursive-query-match` Iteration 001 / Cycle 000 Act Response（Status: reported，提交 `ea0c942`）「Experience Candidates」登记的 Issue 候选（候选原文注明「当前 change 范围外、有证据」，定性并行互扰非产品缺陷，「登记与否交 Recorder/用户裁定」）。登记依据：用户 goal 指令（2026-12-08，「继续规划实施 MS67，要求遵守各种规范」）按公共规则 › 阶段边界 autopilot 例外构成 MS67 范围内阶段推进的显式授权，Act Response 报告的 Issue 候选按调度路由登记属 goal 完成的标准环节。
 - Environment: Linux x86_64（WSL2）。证据 revision：change 分支 `changes/2026-12-08-recursive-query-match` @ `ea0c942` 的运行现场（2026-12-08 采集；属历史现场，不作为当前项目描述）；该用例所在 `src/storage/file_storage.rs` 不在 MS67 改动面全集内（Act Response Investigation Facts「改动面全集」）。登记时主仓库 master HEAD `5ae0757`（工作区干净）。本条核心变量是执行方式：`cargo test --lib` 默认并行度 vs `-- --test-threads=1`；采集记录未含 cargo/rustc 版本与实际并行线程数。
@@ -28,6 +28,8 @@
 - 恢复：以 `-- --test-threads=1` 串行复跑通过——这也是 M19 规定的唯一合法执行方式。
 
 ## 处置
+
+2026-12-08 fixed → 轻量修复（master `66d47d8`，仅 `src/storage/file_storage.rs` 测试模块，+60/−7）：根因由 Unconfirmed 落定为 Confirmed——进程级测试计数器 `PAGE_WRITE_COUNT` 是全测试二进制共享的 static 且只计单页写（`write_page_blocking` 路径），`cargo test --lib` 默认并行下同文件其他用例的单页写落入本用例 reset 与读取之间的窗口即膨胀计数致假失败，与登记时两次并行 FAIL、隔离与串行均 GREEN 的证据形态一致，「非产品缺陷」定性成立；修复为本用例改用测试专用包装存储 `RunCountingStorage`（`src/storage/file_storage.rs:2135`）在实例内计数，断言收紧为 `write_page_run_calls == 1` 且 `write_page_calls == 0`（`contiguous_flush_encrypted_pages_roundtrip`，`src/storage/file_storage.rs:2178`），单用例自带独立现场、不依赖并行度，产品代码未动。验证结论（修复提交内实跑在案）：改前默认并行 RED（618 passed / 1 failed）→ 改后默认并行与串行全量均 619 passed / 0 failed / 1 ignored，目标用例隔离 GREEN。登记时三项未确认项随之落定：互扰机制已定位（进程级计数器窗口竞争）；「现场形态是否满足 M19『单用例自带独立现场』」已随迁移满足；默认并行度失败概率维持未量化（性质已明确为窗口竞争条件）。未解决（后续候选，不阻塞本条关闭）：同文件内其余依赖进程级计数器的用例未迁移（ISS84 两次并行全量未观察到其失败，暴露概率低，可按同模式后续轻量迁移）；`record_page_submit`/`PAGE_SYNC_COUNT` 与 io_uring 族计数器暴露面未评估。本项关闭按用户 goal 授权（2026-12-08「把实施过程中发现的iss纳入规划解决」，ISS84 已按轻量路径修复完成、按调度路由「Issue 已修复待关（轻量修复完成）」执行关闭）落笔，替代下方「修复归属：待裁定」。
 
 - 当前规避（证据支持）：按 M19 串行纪律规避——M19 明文 SHALL NOT 用默认并行度跑任何测试调用（含单元测试与定向运行），公共规则 › 验证 同样要求所有测试串行执行；遵守纪律时该失败面不可触发。
 - 对当前 change 的影响：无——MS67 Iteration 001 全部验证按 `--test-threads=1` 串行执行，GREEN 结论（含串行 lib 全量 621/0/1）不受两次并行 FAIL 影响；Act 已定性非产品缺陷，不阻塞 change。
