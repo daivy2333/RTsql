@@ -2,7 +2,7 @@
 
 - Status: closed
 - Filed: 2026-12-08
-- Source: MS67 change `2026-12-08-recursive-query-match` Iteration 001 / Cycle 000 Act Response（Status: reported，提交 `ea0c942`）「Experience Candidates」登记的 Issue 候选（候选原文注明「当前 change 范围外、有证据」，定性并行互扰非产品缺陷，「登记与否交 Recorder/用户裁定」）。登记依据：用户 goal 指令（2026-12-08，「继续规划实施 MS67，要求遵守各种规范」）按公共规则 › 阶段边界 autopilot 例外构成 MS67 范围内阶段推进的显式授权，Act Response 报告的 Issue 候选按调度路由登记属 goal 完成的标准环节。
+- Source: MS67 change `2026-12-08-recursive-query-match` Iteration 001 / Cycle 000 Act Response（Status: reported，提交 `ea0c942`）「Experience Candidates」登记的 Issue 候选（候选原文注明「当前 change 范围外、有证据」，定性并行互扰非产品缺陷，「登记与否交 Recorder/用户裁定」）。登记依据：用户 goal 指令（2026-12-08，「继续规划实施 MS67，要求遵守各种规范」）按公共规则 › 路由 的 autopilot 例外构成 MS67 范围内阶段推进的显式授权，Act Response 报告的 Issue 候选按调度路由登记属 goal 完成的标准环节。
 - Environment: Linux x86_64（WSL2）。证据 revision：change 分支 `changes/2026-12-08-recursive-query-match` @ `ea0c942` 的运行现场（2026-12-08 采集；属历史现场，不作为当前项目描述）；该用例所在 `src/storage/file_storage.rs` 不在 MS67 改动面全集内（Act Response Investigation Facts「改动面全集」）。登记时主仓库 master HEAD `5ae0757`（工作区干净）。本条核心变量是执行方式：`cargo test --lib` 默认并行度 vs `-- --test-threads=1`；采集记录未含 cargo/rustc 版本与实际并行线程数。
 
 ## 缺陷描述
