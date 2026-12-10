@@ -101,7 +101,7 @@ RTsql（**v0.2.0**）— 异步协程驱动的高性能嵌入式关系型数据�
 - `src/wal/` — WalWriter（`Arc<Mutex<File>>` 持久句柄、`rewrite_truncate` 原地截断、`bytes_appended`/`checkpoint_bytes_threshold` 原子水位、`DbIdentity 0x0D` 身份帧——空 WAL 追加、`rewrite_truncate` 头部前置、reader 跳过）；Reader（LSN 逐帧、新旧格式嗅探以 CRC 为判据）；Buffer（同一时刻只有一个 `do_flush` 写盘；`append_commit_and_wait` 在该次 `write_batch` 返回后唤醒等待者，写盘失败仍返回 `Ok(())`；`shutdown` 刷出缓冲并 join，此后未达容量的 `append` 不再被定时器写走）；组决议记录 `GroupPrepare 0x0B`（参与者文件，数据记录之后、决议之前）与 `GroupDecision 0x0C`（只写主库）进入类型白名单与帧嗅探；组协议持久化等待走检查通道 `append_and_wait_checked`（结果槽回写该次 `write_batch` 实际结果，既有 `append_commit_and_wait` 行为不变）；`ColumnNarrowing 0x0A` 载荷可选尾段携带 DROP COLUMN 后存活 CHECK 清单（`u16 count | count × (u16 name_len | name | u16 expr_len | expr)`，仅清单变化写出；节存在但解析失败按 `IncompleteRecord` 显式失败）；`ColumnNarrowingV2 0x0E` 载荷携带 `dropped_column_name` 显式列名（0x0A 编解码与语义零改动）；`TableRename 0x0F`（载荷 `tx_id|old_name|new_name`——意图与 `CommitTxn` 同次持久且先落，恢复仅发布已提交意图按序幂等收敛〔目录新名/子表 FK 父名/本表 CHECK 限定引用/视图 SQL/`__columns`/`__tables` 六面〕并做 redo 名翻译，checkpoint 截断前发布未收敛意图，pending 名守卫登记跨重开连续）；Checkpoint（v2 位点带配对锚——明文 56B = 24B 位点 + 32B 头盐锚、加密库新写入 88B 密封记录，16/24 字节旧位点仍可读，陈旧位点打开点名拒绝。九步重写截断、为未结束事务（Begin 已落盘且无终结记录落盘）在位点之后保留 Begin 标记、零工作守卫三条件早退、`tx_watermark` 闭参两处位点写入）；Recovery（位点过滤 redo、失败显式 Err、位置寻址重放〔`row_id` 写入、`add_slot_with_logical_id` 强制落位、溢出链重分配 + locator 幂等、DELETE 墓碑重放〕、`redo_count > 0` 索引去信任——磁盘版本多映射派生 `old_row_id` + PK/唯一/二级三索引重建 + catalog 根写回 + `persist_replayed_tails` tail 写回、`mark_uncommitted_aborted` 未提交行中性化——中和集合为 WAL 已写出帧中的「已知未提交」（Begin 已落盘且无终结记录落盘的事务），该集合非空时才触发索引重建，已回滚删除的落盘墓碑重开不丢行、恢复发布通道显式收集 DROP COLUMN 意图记录（V2 携被删列名、V1 无名走 fallback）并依意图记录尾段安装存活约束清单、`build_pk_version_maps` keyless 桶按 tuple 字节追踪、`redo_table_lookup_error` TableNotFound 定向指因、`RecoveryResult.wal_had_tx_records`、打开时库文件族配对核对——残缺 WAL 点名携 WAL 路径、孤立/外来 WAL 与外来位点打开点名拒绝、恢复决议判定——uncommitted ∩ prepared 按准备记录携带的主库路径直读主库 WAL 找 `GroupDecision`（commit 并入 redo、abort 或无决议走既有中性化、主库 WAL 不可读或无该组记录显式错误点名组 id 与主库路径））
 - `src/network/` — Server（Semaphore 并发限流、`shutdown_token`）；PgProtocol（write_buf 批写 + TCP_NODELAY、Date/Timestamp OID 1082/1114 + 定宽文本编码、错误响应按类携带 SQLSTATE）；`pg_extended.rs` ExtendedSession（Extended Query 消息处理与状态机）；`pg_messages.rs`（Extended Query 响应消息 builder）；`connection.rs`（PgConnectionHandler 连接处理器，每连接一个任务）；JsonProtocol
 
-## 目录约定
+## 关键目录
 
 - 源码: `src/`
 - 集成测试: `tests/`（199 个 `tests/*.rs`；分批串行执行约束见 project-model M19）
@@ -126,8 +126,8 @@ RTsql（**v0.2.0**）— 异步协程驱动的高性能嵌入式关系型数据�
 
 ## 仓库现场
 
-- **分支**: master
-- **工作区**: 干净。
+- **分支**: master（上游 `origin/master`）。
+- **工作区**: 非干净——ISS84 条目与项目记忆条目 M23 有未提交改动。
 
 ## 权威文档
 

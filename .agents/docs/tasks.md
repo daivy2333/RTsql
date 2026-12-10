@@ -2,12 +2,6 @@
 
 路线叙述、依赖关系图、平衡与拆分审计，以及与 change 的同步规则。Milestone 条目各自成文于 `.agents/docs/milestones/`，运行状态由 `docs-maintainer` 按用户指令同步；路线结构由 `milestone-planner` 规划与调整。进行中、待办与阻塞由各 `MSxx` 的 Status 与活跃 change 表达，完成叙事只写在对应 `MSxx` 的 Status 一处。
 
-## 命名与编号规范
-
-- **MSxx**：Milestone 编号（2 位零填充，递增不重用）。
-- **状态**：`planned` / `ready` / `active` / `completed` / `superseded`；阻塞由所属 change 的 Cycle 状态承载，MS 层不设 `blocked`。
-- 实施单位是 change：每个 change 内按 Iteration 与 Cycle 组织任务，任务编号在 change 的 `tasks.md` 与 Cycle 文件中分配，不在本文件登记。
-
 ## 路线叙述
 
 初版后统一路线（2026-09-24 规划、2026-10-01 用户批准重排：功能补齐前置、性能优化殿后独立，均无硬前置，编号与执行序无关；2026-10-19 用户批准底层设计批 MS30–MS32 前置）。2026-10-23 性能批 MS22 退出本图，退回 improvements，候选见 `.agents/memory/improvements/`。MS45–MS60 已完成。2026-11-29 用户新增 MS61–MS62，均无硬前置，建议序 MS61 在前。2026-12-01 用户新增 MS63–MS64，均无硬前置，建议序 MS63 在前；I107 与 I102 先做只读评估，结论作为下一批路线的输入。2026-12-04 用户新增 MS65–MS68：依赖方 ewf 的 7 条能力需求全部纳入——ISS67、ISS68、I109 与 I112 余项组成 MS65，I107 组成 MS66，ISS69 组成 MS67，ISS70 与 I103 的冲突检测部分组成 MS68；ISS71 经实跑确认已由 MS60 交付，不立项。建议序 MS66 → MS65 → MS67 → MS68：用户 2026-12-04 裁定 MS65 的外键与 ADD COLUMN 带约束纳入 TEXT 键，键编码工作提前到 MS66，MS66 成为 MS65 的硬前置；MS67 与 MS68 仍无硬前置，序自由。I107 改为随 MS66 立项，取代它与 I102 同批只读评估的安排；I102 的只读评估保留。2026-12-05 依赖方登记库模式 `dump`/`restore` 入口（ISS72），用户裁定并入已有阶段，归 MS66：与本阶段同属 `dump`/`restore` 工具面，且是四个未完成阶段里唯一开工的，交付最早。2026-12-07 用户裁定 ISS82（外键 `MATCH` 族声明的计划期点名拒绝）并入 MS67：两者同在计划层，处理范围只取点名拒绝面，`MATCH FULL` 语义列为非目标。
@@ -85,3 +79,5 @@ MS68 可串行化隔离（无硬前置）
 - 已批准的 change 在 `.agents/changes/` 中管理；change 收尾（Review Result 为 `accepted`）后，`docs-maintainer` 将结果同步到对应 milestone 的 Status 与 Related changes。
 - milestone 的成果、稳定基线、依赖调整由 `milestone-planner` 执行；本文件不保存未批准想法。
 - 已完成 change 的全文保留在 git 历史中（收尾合并提交的第二父），不在工作区重复保留。
+- **MSxx 编号与状态取值**：按 `milestone-planner` 技能的 `milestone-template.md` 执行——编号递增且不复用已删除编号，状态枚举为 `planned`/`ready`/`active`/`completed`/`superseded`，阻塞由所属 change 的 Cycle 状态承载，MS 层不设 `blocked`。
+- 实施单位是 change：每个 change 内按 Iteration 与 Cycle 组织任务，任务编号在 change 的 `tasks.md` 与 Cycle 文件中分配，不在本文件登记。
