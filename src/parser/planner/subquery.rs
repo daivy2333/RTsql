@@ -935,6 +935,27 @@ impl PlanBuilder {
                     None => Err(PlanError::SubqueryReturnsMultipleColumns),
                 }
             }
+            // MS67：递归算子基座（RecursiveCte 定义体内的 IN 子查询右支）——
+            // 返回声明首列，形状面不误报多列；自引用入子查询的点名拒绝由
+            // 步进计划树校验承担（0A000）。
+            PhysicalPlan::RecursiveCte(node) => {
+                if node.columns.is_empty() {
+                    return Err(PlanError::SubqueryReturnsMultipleColumns);
+                }
+                Ok(ColumnRef {
+                    table: Some(node.name.clone()),
+                    column: node.columns[0].clone(),
+                })
+            }
+            PhysicalPlan::RecurseRef(node) => {
+                if node.columns.is_empty() {
+                    return Err(PlanError::SubqueryReturnsMultipleColumns);
+                }
+                Ok(ColumnRef {
+                    table: Some(node.name.clone()),
+                    column: node.columns[0].clone(),
+                })
+            }
             _ => Err(PlanError::SubqueryReturnsMultipleColumns),
         }
     }

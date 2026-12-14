@@ -246,6 +246,11 @@ pub struct PlanBuilder {
     /// MS25 T5：正在构建的 CTE 名称栈（定义计划构建期间置位）——命中即
     /// 自引用 / 成环，点名拒绝。push/pop 严格配对。
     pub(crate) pending_cte_names: Vec<String>,
+    /// MS67：正在构建递归部分的 CTE 名称与声明列栈（递归部分构建期间置位）
+    /// ——`resolve_cte_reference` 命中即返回 `RecurseRef` 标记节点。push/pop
+    /// 严格配对，与 `pending_cte_names` 同纪律；栈深恒 1（同时只构建一个
+    /// 递归定义）。
+    pub(crate) recursive_step_names: Vec<(String, Vec<String>)>,
     /// MS21 Iter005 (T5-b/D12)：语句级视图注册表——持久化视图的名称、定义
     /// SQL 与列名清单，由 pipeline 的 plan 阶段按语句注入（`Database.views`
     /// 的快照）。CREATE VIEW 重名检查、定义内既有视图引用合法性（T5-b）与
@@ -336,6 +341,7 @@ impl PlanBuilder {
             attached_tables: std::collections::HashSet::new(),
             cte_plans: Vec::new(),
             pending_cte_names: Vec::new(),
+            recursive_step_names: Vec::new(),
             views: HashMap::new(),
             table_aliases: HashMap::new(),
             binding_scopes: Vec::new(),

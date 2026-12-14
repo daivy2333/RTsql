@@ -114,7 +114,11 @@ pub fn inject_correlated_values(plan: &PhysicalPlan, param_values: &[(String, Va
         // Leaf or DML nodes: no sub-plans, no predicates. MS60 Iter004: CALL
         // 实参为纯 Value（无表达式子树）——占位符槽位由 pipeline
         // materialize_params 直接物化，不经相关参数注入链。
-        PhysicalPlan::Scan(_)
+        // MS67：递归 CTE 定义以语句级顶层上下文构建（无外层行上下文，体内
+        // 不产生相关参数占位），RecurseRef 无表达式子树——叶处理。
+        PhysicalPlan::RecursiveCte(_)
+        | PhysicalPlan::RecurseRef(_)
+        | PhysicalPlan::Scan(_)
         | PhysicalPlan::IndexScan(_)
         | PhysicalPlan::IndexScanAll(_)
         | PhysicalPlan::IndexRangeScan(_)

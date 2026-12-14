@@ -234,22 +234,26 @@ async fn two_scalar_refs_same_rows() {
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }
 
-/// R3-S1：`WITH RECURSIVE` 关键字拒绝（含内容非递归的形态）。
+/// R3-S1（MS67 重写）：`WITH RECURSIVE` 关键字宽容——内容非递归的定义走
+/// 既有非递归 CTE 通道成功（R7 逐定义判定；递归面回归见 recursive_query_test.rs）。
 #[tokio::test]
 async fn recursive_keyword_rejected() {
     let dir = tempdir().unwrap();
     let db = Database::open(&db_path(&dir)).await.unwrap();
 
-    for sql in [
-        "WITH RECURSIVE cte AS (SELECT 1 AS v) SELECT v FROM cte",
-        "WITH RECURSIVE cte AS (SELECT 1 AS v), other AS (SELECT 2 AS v) SELECT v FROM other",
-    ] {
-        let msg = error_msg(to_response(db.execute_sql(sql).await));
-        assert!(
-            msg.contains("RECURSIVE"),
-            "{sql}: RECURSIVE 点名拒绝, got {msg}"
-        );
-    }
+    let rows = query_rows(to_response(
+        db.execute_sql("WITH RECURSIVE cte AS (SELECT 1 AS v) SELECT v FROM cte")
+            .await,
+    ));
+    assert_eq!(rows, vec![vec![json!(1)]]);
+
+    let rows = query_rows(to_response(
+        db.execute_sql(
+            "WITH RECURSIVE cte AS (SELECT 1 AS v), other AS (SELECT 2 AS v) SELECT v FROM other",
+        )
+        .await,
+    ));
+    assert_eq!(rows, vec![vec![json!(2)]]);
 
     db.wal_buffer.as_ref().unwrap().shutdown().await;
 }

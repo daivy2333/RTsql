@@ -13,10 +13,10 @@ use crate::executor::{
     HavingExecutor, IndexRangeScanExecutor, IndexScanAllExecutor, IndexScanExecutor,
     InsertExecutor, InsertNode, InsertSelectNode, JoinConfig, JoinExecutor, JoinRelatedConfig,
     LimitExecutor, NestedLoopJoinExecutor, OutputColumn, PhysicalPlan, ProjectionExecutor,
-    ScalarSubqueryFilterExecutor, ScanExecutor, SemiJoinExecutorV2, SetOperationExecutor,
-    SingleRowExecutor, SortExecutor, SortMergeJoinExecutor, SubqueryEvalExecutor,
-    SystemScanExecutor, TruncateExecutor, UpdateExecutor, UpsertExecutor, UpsertNode,
-    UpsertValueExpr, Value, ValueParamSlot, WindowExecutor,
+    RecursiveCteExecutor, ScalarSubqueryFilterExecutor, ScanExecutor, SemiJoinExecutorV2,
+    SetOperationExecutor, SingleRowExecutor, SortExecutor, SortMergeJoinExecutor,
+    SubqueryEvalExecutor, SystemScanExecutor, TruncateExecutor, UpdateExecutor, UpsertExecutor,
+    UpsertNode, UpsertValueExpr, Value, ValueParamSlot, WindowExecutor,
 };
 use crate::parser::placeholder::{assign_placeholder_indices, count_placeholders, PARAM_PREFIX};
 use crate::parser::planner::ViewDef;
@@ -142,23 +142,26 @@ pub async fn execute_with_params(
 
 /// Pipeline 阶段 1：SQL 文本 → AST。
 ///
-/// `parse_sql` 失败时返回**裸解析器错误文本**（无前缀；单层 `Parse error:`
-/// 前缀由错误分类漏斗点统一赋予，ISS11）；解析后语句集为空时返回
-/// `Err("Empty SQL")`。编排器将 Err 文本包成 `Response::Error`。
-pub async fn parse_stage(sql: &str) -> std::result::Result<Vec<Statement>, String> {
-    let statements = parse_sql(sql).map_err(|e| match e {
-        PlanError::ParseError(msg) => msg,
-        other => other.to_string(),
-    })?;
+/// `parse_sql` 失败时返回类型化 [`PlanFailure`]：真解析错误 message =
+/// `Parse error: <sqlparser 文本>`（单层前缀，ISS11），SQLSTATE 42601；
+/// FK MATCH 族点名（MS67）message = `Plan error: Unsupported constraint:
+/// FOREIGN KEY MATCH <拼写>`，SQLSTATE 0A000。解析后语句集为空时返回
+/// `Parse error: Empty SQL`（42601）。编排器将 Err 包成 `Response::Error`。
+pub async fn parse_stage(sql: &str) -> std::result::Result<Vec<Statement>, PlanFailure> {
+    let statements = parse_sql(sql).map_err(PlanFailure::from)?;
     if statements.is_empty() {
-        return Err("Empty SQL".to_string());
+        return Err(PlanFailure {
+            message: "Parse error: Empty SQL".to_string(),
+            sqlstate: PARSE_SQLSTATE,
+        });
     }
     Ok(statements)
 }
 
 /// 解析阶段失败的 SQLSTATE（MS19-T02：语法错误统一 42601，含 "Empty SQL"
-/// 退化形态——`parse_stage` 保持返回 `String`，分类在漏斗点赋予）。
-const PARSE_SQLSTATE: &str = "42601";
+/// 退化形态——类型化通道由 `parse_stage` 直接赋予，漏斗点改用
+/// `PlanFailure.sqlstate`；`parameter_count_mismatch` 沿用本常量）。
+pub(crate) const PARSE_SQLSTATE: &str = "42601";
 
 /// Pipeline 阶段 2 的类型化失败（MS19-T02）：`Display` 与既有 `String` 错误
 /// 逐字节等价（`Plan error: ` 前缀在此引入；ISS11：解析类错误以
@@ -1606,10 +1609,10 @@ pub async fn execute_in_tx_with_params(
 ) -> std::result::Result<SqlOutcome, SqlError> {
     let mut statements = match parse_stage(sql).await {
         Ok(s) => s,
-        Err(message) => {
+        Err(failure) => {
             return Err(SqlError {
-                message: format!("Parse error: {message}"),
-                sqlstate: Some(PARSE_SQLSTATE.to_string()),
+                message: failure.message,
+                sqlstate: Some(failure.sqlstate.to_string()),
             })
         }
     };
@@ -2086,10 +2089,10 @@ async fn execute_staged(
     }
     let mut statements = match parse_outcome {
         Ok(s) => s,
-        Err(message) => {
+        Err(failure) => {
             return Err(SqlError {
-                message: format!("Parse error: {message}"),
-                sqlstate: Some(PARSE_SQLSTATE.to_string()),
+                message: failure.message,
+                sqlstate: Some(failure.sqlstate.to_string()),
             });
         }
     };
@@ -2184,10 +2187,10 @@ pub(crate) async fn plan_prepared(
 ) -> std::result::Result<(PhysicalPlan, usize), SqlError> {
     let mut statements = match parse_stage(sql).await {
         Ok(s) => s,
-        Err(message) => {
+        Err(failure) => {
             return Err(SqlError {
-                message: format!("Parse error: {message}"),
-                sqlstate: Some(PARSE_SQLSTATE.to_string()),
+                message: failure.message,
+                sqlstate: Some(failure.sqlstate.to_string()),
             })
         }
     };
@@ -2358,10 +2361,10 @@ async fn prepare_cursor_plan(
 ) -> std::result::Result<PhysicalPlan, SqlError> {
     let mut statements = match parse_stage(sql).await {
         Ok(statements) => statements,
-        Err(message) => {
+        Err(failure) => {
             return Err(SqlError {
-                message: format!("Parse error: {message}"),
-                sqlstate: Some(PARSE_SQLSTATE.to_string()),
+                message: failure.message,
+                sqlstate: Some(failure.sqlstate.to_string()),
             })
         }
     };
@@ -2771,6 +2774,10 @@ fn plan_type_slots(plan: &PhysicalPlan) -> Vec<TypeSlot> {
         // MS64：窗口输出行 = 输入形状 ++ 窗口结果列——类型同样不由声明承载。
         PhysicalPlan::Window(node) => vec![TypeSlot::Unknown; node.output_columns.len()],
         PhysicalPlan::Projection(node) => vec![TypeSlot::Unknown; node.columns.len()],
+        // MS67：递归 CTE / 自引用标记——列类型不做计划期推断（裁定 3），
+        // 声明列全部未知槽，值类型由执行承载。
+        PhysicalPlan::RecursiveCte(node) => vec![TypeSlot::Unknown; node.columns.len()],
+        PhysicalPlan::RecurseRef(node) => vec![TypeSlot::Unknown; node.columns.len()],
         PhysicalPlan::DerivedScan(node) => {
             vec![TypeSlot::Unknown; projected_column_names(&node.columns, &node.projection).len()]
         }
@@ -2892,6 +2899,14 @@ fn collect_scan_tables(plan: &PhysicalPlan, out: &mut Vec<String>) {
             collect_scan_tables(&node.left, out);
             collect_scan_tables(&node.right, out);
         }
+        // MS67（防御臂）：递归定义下探两子树；RecurseRef 叶无表名——外层
+        // 查询路径上 RecursiveCte 恒处 DerivedScan 之下（本函数不下探
+        // DerivedScan 子树），直接形态不会到达此处。
+        PhysicalPlan::RecursiveCte(node) => {
+            collect_scan_tables(&node.anchor, out);
+            collect_scan_tables(&node.step, out);
+        }
+        PhysicalPlan::RecurseRef(_) => {}
         _ => {}
     }
 }
@@ -4178,6 +4193,34 @@ pub(crate) fn create_executor_from_plan<'a>(
                 ) as Box<dyn Executor + Send>)
             }
 
+            PhysicalPlan::RecurseRef(node) => match node.rows {
+                // 执行期注入的本轮行集按步进行形状直出（列序 = RecursiveCte
+                // 声明列序，无二次投影）。
+                Some(rows) => Ok(Box::new(DerivedScanExecutor::new(
+                    (*rows).clone(),
+                    Vec::new(),
+                )) as Box<dyn Executor + Send>),
+                // 计划期 RecurseRef 恒 None——行集只由 RecursiveCteExecutor
+                // 每轮替换注入（防御臂）。
+                None => Err(StorageError::Internal(
+                    "RecurseRef node reached execution without injected rows".into(),
+                )),
+            },
+
+            PhysicalPlan::RecursiveCte(node) => Ok(Box::new(
+                RecursiveCteExecutor::new(
+                    node.name,
+                    node.all,
+                    *node.anchor,
+                    *node.step,
+                    Arc::new(database.clone()),
+                    snapshot,
+                    Arc::new(routed.clone()),
+                    tx_id,
+                )
+                .with_budget(budget.clone()),
+            ) as Box<dyn Executor + Send>),
+
             PhysicalPlan::SingleRow => {
                 // MS13 T9: no-FORM 虚拟单行输入（恰产出一行空行）
                 Ok(Box::new(SingleRowExecutor::new()) as Box<dyn Executor + Send>)
@@ -4342,6 +4385,9 @@ fn plan_output_names(plan: &PhysicalPlan) -> Option<Vec<String>> {
         } else {
             n.projection.iter().map(|&i| n.columns[i].clone()).collect()
         }),
+        // MS67（防御臂）：声明列直出（外层路径恒经 DerivedScan 包裹不直达）。
+        PhysicalPlan::RecursiveCte(n) => Some(n.columns.clone()),
+        PhysicalPlan::RecurseRef(n) => Some(n.columns.clone()),
         PhysicalPlan::Limit(n) => plan_output_names(&n.input),
         PhysicalPlan::SubqueryEval(n) => {
             let mut names = plan_output_names(&n.input)?;
@@ -4602,6 +4648,26 @@ fn extract_column_indices(plan: &PhysicalPlan) -> Result<(HashMap<String, usize>
                 .collect();
             Ok((indices, String::new()))
         }
+        // MS67（防御臂，DerivedScan 臂同型）：声明列 → 索引映射 + 空表名
+        //（外层路径恒经 DerivedScan 包裹不直达）。
+        PhysicalPlan::RecursiveCte(node) => {
+            let indices: HashMap<String, usize> = node
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(idx, col)| (col.to_lowercase(), idx))
+                .collect();
+            Ok((indices, String::new()))
+        }
+        PhysicalPlan::RecurseRef(node) => {
+            let indices: HashMap<String, usize> = node
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(idx, col)| (col.to_lowercase(), idx))
+                .collect();
+            Ok((indices, String::new()))
+        }
         PhysicalPlan::IndexScan(node) => {
             let indices: HashMap<String, usize> = node
                 .columns
@@ -4717,10 +4783,15 @@ fn extract_all_query_table_names(query: &Query) -> Vec<TableRef> {
     let mut tables = Vec::new();
     let mut visible: Vec<String> = Vec::new();
     for cte in &with.cte_tables {
+        // MS67：定义名先于定义体提取入 `visible`——递归定义体内的自引用是
+        // CTE 引用而非基表，不得进入预注册基表面（否则递归定义在计划前被
+        // 本预注册以 42P01 拒绝）。非递归定义体内自引用由 planner 既有
+        // `pending_cte_names` 通道点名拒绝，本处不改变其拒绝归属；后续定义
+        // 可见先前定义的次序不变。
+        visible.push(cte.alias.name.value.to_lowercase());
         let mut definition_tables = extract_all_query_table_names(&cte.query);
         definition_tables.retain(|t| !visible.contains(&t.flat));
         tables.extend(definition_tables);
-        visible.push(cte.alias.name.value.to_lowercase());
     }
     let mut body_tables = extract_query_body_table_names(query);
     body_tables.retain(|t| !visible.contains(&t.flat));
@@ -5266,34 +5337,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parse_stage_invalid_sql_returns_raw_parser_error() {
+    async fn parse_stage_invalid_sql_returns_typed_parse_failure() {
         // Unmatched parenthesis is unambiguously rejected by sqlparser.
-        // ISS11：parse_stage 返回裸解析器文本（无 `Parse error:` 前缀），
-        // 单层前缀由错误分类漏斗点统一赋予。
+        // MS67：parse_stage 返回类型化 PlanFailure——message 与漏斗点旧拼装
+        //（`Parse error: ` + 裸解析器文本）逐字节一致，分类随错误携带。
         let err = parse_stage("SELECT (1 FROM t")
             .await
             .expect_err("parse should fail");
         assert!(
-            !err.starts_with("Parse error:"),
-            "parse_stage must not add a prefix, got: {}",
-            err
+            err.message.starts_with("Parse error: "),
+            "single Parse error prefix expected, got: {}",
+            err.message
         );
         assert!(
-            err.contains("sql parser error"),
+            err.message.contains("sql parser error"),
             "raw sqlparser text expected, got: {}",
-            err
+            err.message
+        );
+        assert_eq!(
+            err.sqlstate, "42601",
+            "parse-class SQLSTATE, got: {}",
+            err.message
         );
     }
 
     #[tokio::test]
     async fn parse_stage_empty_sql_returns_empty_error() {
         let err = parse_stage("").await.expect_err("empty should fail");
-        assert_eq!(err, "Empty SQL");
+        assert_eq!(err.message, "Parse error: Empty SQL");
+        assert_eq!(err.sqlstate, "42601");
 
         let err_ws = parse_stage("   \n\t  ")
             .await
             .expect_err("whitespace should fail");
-        assert_eq!(err_ws, "Empty SQL");
+        assert_eq!(err_ws.message, "Parse error: Empty SQL");
+        assert_eq!(err_ws.sqlstate, "42601");
     }
 
     // ---- plan_stage ----

@@ -10,7 +10,9 @@ use super::{
 };
 use crate::database::Database;
 use crate::diagnostics::{Collect, DiagnosticsConfig, Module, StageTimer};
-use crate::pipeline::{bump_schema_version, parse_stage, with_statement_summary};
+use crate::pipeline::{
+    bump_schema_version, parse_stage, with_statement_summary, PlanFailure, PARSE_SQLSTATE,
+};
 use crate::storage::catalog::{CatalogKind, CatalogRow};
 use crate::transaction::TransactionSession;
 use sqlparser::dialect::GenericDialect;
@@ -498,8 +500,9 @@ async fn session_loop(
 /// 显示文本，由失败策略包装。会话自写文案构造，不改 one-shot 的
 /// `sql_failure_message`。
 enum TextFailure {
-    /// `parse_stage` 的裸解析错误文本。
-    Parse(String),
+    /// `parse_stage` 的类型化解析失败（message 含单层 `Parse error:` 前缀，
+    /// MS67 起携 SQLSTATE 分类）。
+    Parse(PlanFailure),
     Statement {
         k: usize,
         statement_text: String,
@@ -558,7 +561,16 @@ async fn apply_failure_policy(
     };
     let status =
         match failure {
-            TextFailure::Parse(e) => ExitStatus::Sql(format!("Parse error: {e}"), None),
+            // parse 类失败（42601）维持无 SQLSTATE 渲染（ISS11）；能力点名等
+            // 其余分类携 SQLSTATE（MS67，与 one-shot 漏斗同合同）。
+            TextFailure::Parse(f) => ExitStatus::Sql(
+                f.message,
+                if f.sqlstate == PARSE_SQLSTATE {
+                    None
+                } else {
+                    Some(f.sqlstate.to_string())
+                },
+            ),
             TextFailure::Statement {
                 k,
                 statement_text,
@@ -902,7 +914,7 @@ async fn execute_text(
         parse_timer.finish("parse");
         let statements = match parsed {
             Ok(statements) => statements,
-            Err(e) => return Err(TextFailure::Parse(e)),
+            Err(f) => return Err(TextFailure::Parse(f)),
         };
         let mut through_pipeline = false;
         for stmt in &statements {

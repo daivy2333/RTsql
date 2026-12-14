@@ -6,6 +6,7 @@ use crate::executor::value::RangeSentinel;
 use crate::executor::{ColumnType, Value};
 use crate::storage::page_format::{ColumnType as StorageColumnType, Key};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// 排序列定义
 #[derive(Debug, Clone)]
@@ -102,6 +103,19 @@ pub enum PhysicalPlan {
     Distinct(DistinctNode),
     /// 集合操作节点（MS25 T3 — `UNION [ALL]` / `INTERSECT` / `EXCEPT`）
     SetOperation(SetOperationNode),
+    /// 递归 CTE 定义节点（MS67 — `WITH RECURSIVE <名> AS (<锚点> UNION [ALL]
+    /// <递归部分>)`）
+    ///
+    /// 引用点克隆包 `DerivedScan`（与非递归 CTE 同形态）；执行由
+    /// `RecursiveCteExecutor` 逐迭代重建步进执行器承担。节点自包含 Clone
+    /// （行集不入计划树——`RecurseRefNode.rows` 计划期恒 `None`），plan cache
+    /// 克隆安全。
+    RecursiveCte(RecursiveCteNode),
+    /// 递归部分自引用标记节点（MS67）
+    ///
+    /// 计划期恒 `rows: None`；执行期由 `RecursiveCteExecutor` 每轮把上轮增量
+    /// 行集注入**替换后的克隆**（本节点在计划树中不可变）。
+    RecurseRef(RecurseRefNode),
     /// 计划树文本输出节点（MS25 T6 — `EXPLAIN <SELECT>`）
     ///
     /// 仅包装被观测的内层计划：pipeline 构造臂**不构造内层执行器**（派生表急切
@@ -1228,6 +1242,34 @@ pub struct SetOperationNode {
     pub all: bool,
     /// 复合输出列名（= 左侧列名）
     pub columns: Vec<String>,
+}
+
+/// 递归 CTE 定义节点（MS67 — `WITH RECURSIVE`）。
+#[derive(Debug, Clone)]
+pub struct RecursiveCteNode {
+    /// 递归 CTE 名（小写归一，与 `register_table` 键纪律一致）
+    pub name: String,
+    /// 输出列名（列别名列表优先，否则为锚点输出名）
+    pub columns: Vec<String>,
+    /// 锚点计划（构建期自引用经 `pending_cte_names` 走既有拒绝）
+    pub anchor: Box<PhysicalPlan>,
+    /// 递归部分计划（自引用位以 `RecurseRef` 标记；计划树已过步进校验）
+    pub step: Box<PhysicalPlan>,
+    /// `UNION ALL` = true（按迭代增量产出）；`UNION` = false（全局去重集
+    /// 不动点停止）
+    pub all: bool,
+}
+
+/// 递归部分自引用标记节点（MS67）。
+#[derive(Debug, Clone)]
+pub struct RecurseRefNode {
+    /// 递归 CTE 名（小写归一——执行期替换匹配键）
+    pub name: String,
+    /// 输出列名（= 递归 CTE 声明列）
+    pub columns: Vec<String>,
+    /// 执行期注入的本轮行集（计划期恒 `None`——行集只由执行器替换注入克隆，
+    /// 不入计划树）
+    pub rows: Option<Arc<Vec<Vec<Value>>>>,
 }
 
 /// 计划树包装节点（MS25 T6 — `EXPLAIN <SELECT>`）

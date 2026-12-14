@@ -4,6 +4,7 @@
 
 pub mod ast;
 pub mod error;
+pub mod fk_match;
 pub mod placeholder;
 pub mod planner;
 pub mod rewrite;

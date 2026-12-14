@@ -17,7 +17,7 @@ use crate::parser::planner::{
 use crate::parser::PlanBuilder;
 use crate::pipeline::{
     execute_stage_in_tx_routed, execute_stage_routed, parse_stage, plan_stage_routed, AttachRoute,
-    RoutedTables,
+    RoutedTables, PARSE_SQLSTATE,
 };
 use crate::result::{value_to_json, SqlOutcome};
 use crate::storage::StorageError;
@@ -1396,9 +1396,16 @@ async fn run_sql(
     // 整段 SQL 只解析一次。
     let statements = match parse_stage(sql).await {
         Ok(statements) => statements,
-        // parse 错误无 SQLSTATE 分类（单层 `Parse error:` 前缀 + 文本自带行列
-        // 定位，ISS11；前缀由本漏斗点统一赋予，parse_stage 返回裸解析器文本）。
-        Err(e) => return ExitStatus::Sql(format!("Parse error: {e}"), None),
+        // parse 类失败（42601）维持无 SQLSTATE 渲染（ISS11：单层 `Parse error:`
+        // 前缀在 PlanFailure.message 内）；能力点名等其余分类携 SQLSTATE（MS67）。
+        Err(f) => {
+            let sqlstate = if f.sqlstate == PARSE_SQLSTATE {
+                None
+            } else {
+                Some(f.sqlstate.to_string())
+            };
+            return ExitStatus::Sql(f.message, sqlstate);
+        }
     };
 
     // MS10-T04：分片逐条执行。每条语句独立 plan/execute，结果顺序渲染写

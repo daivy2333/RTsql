@@ -44,6 +44,9 @@ mod plan_format;
 mod predicate;
 mod projection;
 pub(crate) mod query_budget;
+/// MS67 Iteration 001（T6）：递归 CTE 执行器——逐迭代重建步进执行器、UNION
+/// 全局去重集不动点 / UNION ALL 增量产出、语句级预算入账。
+mod recursive_cte;
 mod result;
 mod scalar_subquery_filter;
 mod scan;
@@ -98,9 +101,10 @@ pub use plan::{
     DropTableNode, DropViewNode, ExplainNode, FilterNode, HavingNode, IndexRangeScanNode,
     IndexScanAllNode, IndexScanNode, InsertNode, InsertSelectNode, JoinCondition, JoinNode,
     JoinSide, LimitNode, NestedLoopJoinNode, NestedLoopJoinType, OrderByColumn, OutputColumn,
-    PhysicalPlan, ProjectionItem, ProjectionNode, ScalarSubqueryBinding, ScalarSubqueryFilterNode,
-    ScanNode, SecondaryEqualityProbe, SemiJoinNode, SetOpKind, SetOperationNode, SortNode,
-    SubqueryEvalNode, TruncateNode, UpdateAssignment, UpdateNode, UpdateValue, UpsertAssignment,
+    PhysicalPlan, ProjectionItem, ProjectionNode, RecurseRefNode, RecursiveCteNode,
+    ScalarSubqueryBinding, ScalarSubqueryFilterNode, ScanNode, SecondaryEqualityProbe,
+    SemiJoinNode, SetOpKind, SetOperationNode, SortNode, SubqueryEvalNode, TruncateNode,
+    UpdateAssignment, UpdateNode, UpdateValue, UpsertAssignment,
     UpsertNode, UpsertValueExpr, ValueParamSlot, WindowFrameBoundSpec, WindowFrameSpec,
     WindowFuncKind, WindowFuncSpec, WindowNode,
 };
@@ -112,6 +116,7 @@ pub use predicate::{
 };
 pub use projection::ProjectionExecutor;
 pub use query_budget::QueryBudget;
+pub use recursive_cte::RecursiveCteExecutor;
 pub use result::ExecResult;
 pub use scalar_subquery_filter::ScalarSubqueryFilterExecutor;
 pub use scan::ScanExecutor;

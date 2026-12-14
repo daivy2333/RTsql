@@ -398,3 +398,101 @@ async fn window_operator_respects_query_memory_budget() {
     );
     assert_eq!(rows.len(), 4, "默认不限制窗口查询返回全部行: {rows:?}");
 }
+
+// ------------------------------------------------- MS67 Iteration 001：递归查询预算（T9/S9）
+
+/// 成环边表 1→2→3→1 + 空目标表 dst(n INT)。
+async fn setup_cycle_edges(db: &Database) {
+    db.execute_sql("CREATE TABLE edges (src INT, dst INT)")
+        .await
+        .unwrap();
+    db.execute_sql("INSERT INTO edges VALUES (1, 2), (2, 3), (3, 1)")
+        .await
+        .unwrap();
+    db.execute_sql("CREATE TABLE dst (n INT)").await.unwrap();
+}
+
+/// S9「UNION ALL 成环超限」：上限 256B 下成环增量逐行入账必然超限 →
+/// 53200 整句失败零写入（T6 落地前写 → RED：语句被 0A000 拒绝非超限错误）。
+#[tokio::test]
+async fn union_all_cycle_exceeds_budget_53200() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&dir.path().join("t.db")).await.unwrap();
+    setup_cycle_edges(&db).await;
+    db.set_query_memory_limit(256);
+    let result = db
+        .execute_sql(
+            "INSERT INTO dst WITH RECURSIVE walk(n) AS (SELECT 1 UNION ALL SELECT dst FROM edges JOIN walk ON src = walk.n) SELECT n FROM walk",
+        )
+        .await;
+    let err = result.expect_err("成环 UNION ALL SHALL 超限整句失败");
+    assert_eq!(
+        err.sqlstate.as_deref(),
+        Some("53200"),
+        "递归超限 SQLSTATE SHALL 53200: {err:?}"
+    );
+    assert!(
+        err.message.contains("query memory limit exceeded"),
+        "超限消息 SHALL 固定: {}",
+        err.message
+    );
+
+    // 零副作用：失败语句不写入目标表。
+    let rows = rows_of(db.execute_sql("SELECT count(*) FROM dst").await.unwrap());
+    assert_eq!(rows, vec![vec![rtsql::executor::Value::Int(0)]]);
+}
+
+/// S9「UNION 对照收敛」：同输入同上限（256B）UNION 形态由去重集保证不动点
+/// 停止、正常收敛。
+#[tokio::test]
+async fn union_cycle_within_budget_converges() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&dir.path().join("t.db")).await.unwrap();
+    setup_cycle_edges(&db).await;
+    db.set_query_memory_limit(256);
+    let rows = rows_of(
+        db.execute_sql(
+            "WITH RECURSIVE walk(n) AS (SELECT 1 UNION SELECT dst FROM edges JOIN walk ON src = walk.n) SELECT n FROM walk",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("UNION 对照 SHALL 在上限内收敛: {e:?}")),
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![rtsql::executor::Value::Int(1)],
+            vec![rtsql::executor::Value::Int(2)],
+            vec![rtsql::executor::Value::Int(3)]
+        ],
+        "首现序确定结果"
+    );
+}
+
+/// 默认 `limit=0` 路径递归查询成功（既有默认面用例同型）。无环输入——
+/// UNION ALL 的终止前提是无环；默认零上限不提供预算截断。
+#[tokio::test]
+async fn recursive_default_zero_limit_succeeds() {
+    let dir = TempDir::new().unwrap();
+    let db = Database::open(&dir.path().join("t.db")).await.unwrap();
+    db.execute_sql("CREATE TABLE edges (src INT, dst INT)")
+        .await
+        .unwrap();
+    db.execute_sql("INSERT INTO edges VALUES (1, 2), (2, 3)")
+        .await
+        .unwrap();
+    let rows = rows_of(
+        db.execute_sql(
+            "WITH RECURSIVE walk(n) AS (SELECT 1 UNION ALL SELECT dst FROM edges JOIN walk ON src = walk.n) SELECT n FROM walk",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("默认零上限路径递归查询 SHALL 成功: {e:?}")),
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![rtsql::executor::Value::Int(1)],
+            vec![rtsql::executor::Value::Int(2)],
+            vec![rtsql::executor::Value::Int(3)]
+        ]
+    );
+}

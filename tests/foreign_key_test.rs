@@ -932,6 +932,179 @@ async fn create_table_foreign_key_declaration_matrix() {
     expect_affected(&db, "ALTER TABLE c ADD COLUMN ref INT REFERENCES p (id)").await;
 }
 
+// ===========================================================================
+// MS67 Iteration 000 — FK MATCH 族声明计划期点名拒绝（R9/S14、R10/S15）
+// ===========================================================================
+
+/// S14：`FOREIGN KEY … REFERENCES … MATCH FULL` 表级声明以 0A000 点名拒绝
+/// （消息含 `FOREIGN KEY MATCH FULL`），表不创建；拒绝后同名表（无 MATCH）
+/// 可建、FK 写入门照常（零副作用）。
+#[tokio::test]
+async fn fk_match_full_named_rejection_zero_side_effect() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    exec_ok(&db, "CREATE TABLE p (id INT PRIMARY KEY, v INT)").await;
+
+    expect_error_sqlstate(
+        &db,
+        "CREATE TABLE c (id INT PRIMARY KEY, p_id INT, \
+         FOREIGN KEY (p_id) REFERENCES p (id) MATCH FULL)",
+        "FOREIGN KEY MATCH FULL",
+        "0A000",
+    )
+    .await;
+
+    // 零副作用：拒绝后同名表（无 MATCH）可建，父写与子写通过 FK 门。
+    exec_ok(
+        &db,
+        "CREATE TABLE c (id INT PRIMARY KEY, p_id INT, \
+         FOREIGN KEY (p_id) REFERENCES p (id))",
+    )
+    .await;
+    exec_ok(&db, "INSERT INTO p VALUES (1, 10)").await;
+    exec_ok(&db, "INSERT INTO c VALUES (1, 1)").await;
+}
+
+/// S14 全形态：FULL / PARTIAL / SIMPLE × 表级、列级内联、`ON DELETE CASCADE`
+/// 前置组合九形态各自 0A000 点名拒绝（消息含 `FOREIGN KEY MATCH <拼写>`），
+/// 父表照常可写、同名表（无 MATCH）可建（表未创建见证）。
+#[tokio::test]
+async fn fk_match_spelling_declaration_matrix() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    exec_ok(&db, "CREATE TABLE p (id INT PRIMARY KEY, v INT)").await;
+
+    // 表级。
+    expect_error_sqlstate(
+        &db,
+        "CREATE TABLE m_t_full (id INT PRIMARY KEY, p_id INT, \
+         FOREIGN KEY (p_id) REFERENCES p (id) MATCH FULL)",
+        "FOREIGN KEY MATCH FULL",
+        "0A000",
+    )
+    .await;
+    expect_error_sqlstate(
+        &db,
+        "CREATE TABLE m_t_partial (id INT PRIMARY KEY, p_id INT, \
+         FOREIGN KEY (p_id) REFERENCES p (id) MATCH PARTIAL)",
+        "FOREIGN KEY MATCH PARTIAL",
+        "0A000",
+    )
+    .await;
+    expect_error_sqlstate(
+        &db,
+        "CREATE TABLE m_t_simple (id INT PRIMARY KEY, p_id INT, \
+         FOREIGN KEY (p_id) REFERENCES p (id) MATCH SIMPLE)",
+        "FOREIGN KEY MATCH SIMPLE",
+        "0A000",
+    )
+    .await;
+
+    // 列级内联。
+    expect_error_sqlstate(
+        &db,
+        "CREATE TABLE m_c_full (id INT PRIMARY KEY, p_id INT REFERENCES p (id) MATCH FULL)",
+        "FOREIGN KEY MATCH FULL",
+        "0A000",
+    )
+    .await;
+    expect_error_sqlstate(
+        &db,
+        "CREATE TABLE m_c_partial (id INT PRIMARY KEY, p_id INT REFERENCES p (id) MATCH PARTIAL)",
+        "FOREIGN KEY MATCH PARTIAL",
+        "0A000",
+    )
+    .await;
+    expect_error_sqlstate(
+        &db,
+        "CREATE TABLE m_c_simple (id INT PRIMARY KEY, p_id INT REFERENCES p (id) MATCH SIMPLE)",
+        "FOREIGN KEY MATCH SIMPLE",
+        "0A000",
+    )
+    .await;
+
+    // `ON DELETE CASCADE` 前置组合。
+    expect_error_sqlstate(
+        &db,
+        "CREATE TABLE m_o_full (id INT PRIMARY KEY, p_id INT, \
+         FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE MATCH FULL)",
+        "FOREIGN KEY MATCH FULL",
+        "0A000",
+    )
+    .await;
+    expect_error_sqlstate(
+        &db,
+        "CREATE TABLE m_o_partial (id INT PRIMARY KEY, p_id INT, \
+         FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE MATCH PARTIAL)",
+        "FOREIGN KEY MATCH PARTIAL",
+        "0A000",
+    )
+    .await;
+    expect_error_sqlstate(
+        &db,
+        "CREATE TABLE m_o_simple (id INT PRIMARY KEY, p_id INT, \
+         FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE MATCH SIMPLE)",
+        "FOREIGN KEY MATCH SIMPLE",
+        "0A000",
+    )
+    .await;
+
+    // 九次拒绝零副作用见证：父表照常可写，同名表（无 MATCH）可建。
+    expect_affected(&db, "INSERT INTO p VALUES (1, 10)").await;
+    exec_ok(
+        &db,
+        "CREATE TABLE m_t_full (id INT PRIMARY KEY, p_id INT, \
+         FOREIGN KEY (p_id) REFERENCES p (id))",
+    )
+    .await;
+}
+
+/// S15 控制组：非 FK 上下文的 `MATCH` 维持通用 Parse error（消息不点名
+/// `FOREIGN KEY MATCH`——扫描不得在解析失败之外触发）。
+#[tokio::test]
+async fn non_fk_match_keeps_generic_parse_error() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    exec_ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, body STRING)").await;
+    exec_ok(&db, "INSERT INTO t VALUES (1, 'x')").await;
+
+    match db.execute_sql("SELECT * FROM t WHERE body MATCH 'x'").await {
+        Err(e) => {
+            assert!(
+                e.message.contains("Parse error"),
+                "generic parse error expected, got: {}",
+                e.message
+            );
+            assert!(
+                !e.message.contains("FOREIGN KEY MATCH"),
+                "control must not name FK MATCH, got: {}",
+                e.message
+            );
+        }
+        other => panic!("expected error for MATCH outside FK, got {other:?}"),
+    }
+}
+
+/// S15 控制组：无 MATCH 拼写的同构 FK 声明成功（扫描不误伤既有声明面）。
+#[tokio::test]
+async fn fk_match_control_without_spelling_succeeds() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&db_path(&dir)).await.unwrap();
+
+    exec_ok(&db, "CREATE TABLE p (id INT PRIMARY KEY, v INT)").await;
+    exec_ok(
+        &db,
+        "CREATE TABLE c (id INT PRIMARY KEY, p_id INT, \
+         FOREIGN KEY (p_id) REFERENCES p (id))",
+    )
+    .await;
+    exec_ok(&db, "INSERT INTO p VALUES (1, 10)").await;
+    exec_ok(&db, "INSERT INTO c VALUES (1, 1)").await;
+}
+
 #[cfg(feature = "cli")]
 mod cli {
     use super::*;
