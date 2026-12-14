@@ -1,6 +1,6 @@
 # FK MATCH FULL / MATCH PARTIAL 声明在解析期被 sqlparser 通用 Parse error 拒绝——计划期点名拒绝矩阵未覆盖 MATCH（能力缺口 + 报错可读性缺口，非本仓行为缺陷）
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-06
 - Source: 2026-12-06 用户文档同步探针如实发现（文档同步提交 `03d2b87` 的如实偏离注记：「MATCH 在解析期被 sqlparser 拒绝，不列入计划期点名清单」）。登记依据：用户指令 2026-12-06（原话：「如实记录问题到 iss，以后或许需要解决」）。机制在案来源：MS65 Iter001 T4 Investigation Facts（归档产物，`git show 7e8563e:.agents/changes/2026-12-05-ms65-table-definition-evolution/iterations/001-foreign-keys/000-initial.md` 可取回）。本条是能力缺口与报错可读性缺口登记，不是已交付 FK 行为的缺陷指控；MS65 已带此行为 accepted 收尾（非回归、非缺陷）。
 - Environment: Linux x86_64（WSL2）。证据 revision：master `03d2b87`（登记时 HEAD，docs-only 提交——README.md / README.zh-CN.md / rtsql-docs/SKILL.md 三文件，工作区干净）；release 真二进制（`cargo build --release`，构建时间 2026-12-06 16:48，早于 HEAD 仅因 HEAD 为纯文档提交，代码面与二进制一致）；sqlparser 0.44.0。本条含 2026-12-06 实跑核验（`/tmp/rtsql-iss82-probe/` 探针库，见证据节）。
@@ -29,7 +29,9 @@ None。2026-12-06 用户文档同步探针中发现（文档清单与实跑的�
 
 ## 处置
 
-待用户处置（Status: open；当前依赖方无此需求，无既定承载）。解决路径（届时 reopen 时走 improvements / milestone 规划，属新功能面，非 fix-batch）：
+2026-12-14 fixed → change `2026-12-08-recursive-query-match`（收尾合并 `85e51aa`，进入 master；目录全文在提交 `64a9bea`（收尾合并第二父的父提交），取回法 `git show 64a9bea:.agents/changes/2026-12-08-recursive-query-match/<path>`）：Iteration 000 `000-match-rejection` 交付本条预期的计划期点名拒绝面——解析入口前置 MATCH 扫描（新模块 `src/parser/fk_match.rs`，只在解析失败回退臂生效，不动 sqlparser 依赖与版本，即下方「报错可读性面」路径），`MATCH FULL` / `MATCH PARTIAL` / `MATCH SIMPLE` × 表级、列级内联、`ON DELETE` 前置组合九拒绝形态均以 0A000 能力名点名拒绝（消息点名具体拼写）、表不创建零副作用，同 Iteration 将 `parse_stage` 失败通道由裸 `String` 类型化为 `PlanFailure{message, sqlstate}`、能力类解析失败携 SQLSTATE 到达全部漏斗；验证为 `tests/foreign_key_test.rs` 增 4 用例（九拒绝形态矩阵 + 两控制组 + 拒绝零副作用）与 README.md / README.zh-CN.md / rtsql-docs/SKILL.md 三处计划期点名拒绝清单补 MATCH，收口回归与文档一致性终审经 Iteration 002 `002-closing-verification` Review accepted。`MATCH FULL` 的完整语义实现是 MS67 明确非目标（依赖方无此需求，非本条缺陷诉求的一部分——本条诉求是拒绝层级与报错可读性，已达成），后续落点见 MS67 Stable result。本项关闭按用户 goal 授权（2026-12-14「继续规划实施 MS67，要求遵守各种规范」，按公共规则 › 路由 autopilot 例外构成 MS67 范围内阶段推进授权；MS67 已交付收尾，其 Consumes 的两条 Issue 按调度路由关闭属 goal 完成标准环节）落笔；下方「解决路径」为登记时计划原文保留作历史，本次走其中的报错可读性面路径。
+
+解决路径（届时 reopen 时走 improvements / milestone 规划，属新功能面，非 fix-batch）：
 
 - 能力面：升级或定制 sqlparser 的 FK 解析分支使 MATCH 进入 AST（或前置语法预处理），随后扩展计划期 FK 声明矩阵——`MATCH FULL` 进计划期点名拒绝或实现语义、`MATCH PARTIAL` 点名拒绝；实现 FULL 需同步扩展 FK 门的 NULL 豁免规则（全部引用列非 NULL 才豁免，与现行为任一列 NULL 即豁免不同）并覆盖五写口与持久化面。
 - 报错可读性面（独立于能力面、成本更低）：解析层报错不含 MATCH 字样，若前置预处理或升级解析器，可把 MATCH 拼写引导到 0A000 点名文案。

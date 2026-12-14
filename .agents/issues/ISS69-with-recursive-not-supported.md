@@ -1,6 +1,6 @@
 # WITH RECURSIVE 被计划期点名拒绝——依赖方 ewf 的引用图遍历、环检测与阻塞传播需要递归查询（依赖方能力需求，非本仓行为缺陷）
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-04
 - Source: 依赖方项目 ewf（`/home/daivy/projects/ewf-cli`）的能力需求登记。登记依据：用户指令 2026-12-04（原话：「之前我们不是只传递了两个iss么，尽管有些路径这边可以进行补充，但是最好还是都传递到数据库那一侧，因为那个数据库也是我在做，这些工作迟早都会做」）+ ewf 项目规范 `M03-rtsql-capability-requests.md`。需求分析正文：`/home/daivy/projects/ewf-cli/.agents/analysis/2026-12-04-rtsql-interface-and-ewf-data-model.md`。本条是能力缺失登记，不是本仓已有行为的缺陷指控。
 - Environment: Linux x86_64（WSL2）。证据代码 revision：master `d42a1a9`（登记时 HEAD）；sqlparser 0.44.0。本条未实跑任何命令，结论来自源码与文档阅读。
@@ -29,7 +29,9 @@ None。需求在 ewf 设计阶段调查中发现，未引发故障。
 
 ## 处置
 
-待用户处置（用户 2026-12-04 表示会在本仓处理）。ewf 侧当前规避方式：边表 `(from_id INTEGER, to_id INTEGER, kind TEXT)` 加应用层内存遍历，不阻塞 ewf 自身实施。
+2026-12-14 fixed → change `2026-12-08-recursive-query-match`（收尾合并 `85e51aa`，进入 master；目录全文在提交 `64a9bea`（收尾合并第二父的父提交），取回法 `git show 64a9bea:.agents/changes/2026-12-08-recursive-query-match/<path>`）：Iteration 001 `001-recursive-query` 交付 `WITH RECURSIVE` 端到端——递归定义消费与自引用、UNION 不动点停止 / UNION ALL 增量产出、成环输入 UNION 确定结果、UNION ALL 成环超每语句查询内存预算 53200 整句失败零副作用、`EXPLAIN` 输出递归算子、派生表 / JOIN / CTAS / INSERT SELECT / 子查询 / 多定义通道可用，关闭本条登记的递归查询能力缺口；验证为 `tests/recursive_query_test.rs` 23 用例与 `tests/recursive_differential_test.rs` 6 用例对 rusqlite 内存库差分白名单零分歧，收口回归与文档一致性终审经 Iteration 002 `002-closing-verification` Review accepted。登记时未确认项随之落定：UNION ALL 形态与循环检测语义已交付，未设独立深度限制，递归执行受每语句查询内存预算约束（超限 53200 整句失败）；缺陷描述所列拒绝面中「子查询内 WITH、嵌套定义内 WITH」的放开不随本次交付，仍属后续落点（MS67 Stable result）。本项关闭按用户 goal 授权（2026-12-14「继续规划实施 MS67，要求遵守各种规范」，按公共规则 › 路由 autopilot 例外构成 MS67 范围内阶段推进授权；MS67 已交付收尾，其 Consumes 的两条 Issue 按调度路由关闭属 goal 完成标准环节）落笔。
+
+ewf 侧当前规避方式：边表 `(from_id INTEGER, to_id INTEGER, kind TEXT)` 加应用层内存遍历，不阻塞 ewf 自身实施。
 
 编号说明：顺延编号 ISS69（登记时 `.agents/issues/` 已有 ISS64–ISS68）。
 
