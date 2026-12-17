@@ -2,7 +2,7 @@
 
 > 采集日期: 2026-12-17
 > Captured revision: 852ad920062bca3615f11dd012cf0ec28593f4e5
-> See also: [开源方向与自研 Server 协议](2026-12-15-product-direction-and-server-protocol.md), [工程方向与用户定义语义](2026-11-29-engineering-directions-and-user-defined-semantics.md), [引擎模式与遗留知识](engine-patterns-legacy-knowledge.md)
+> See also: [开源方向与自研 Server 协议](2026-12-15-product-direction-and-server-protocol.md), [工程方向与用户定义语义](2026-11-29-engineering-directions-and-user-defined-semantics.md), [引擎模式与遗留知识](engine-patterns-legacy-knowledge.md), [审计复核、处置分级与开发阶段建议](2026-12-17-audit-triage-and-development-direction.md)
 
 ## 目标与范围
 
@@ -13,6 +13,8 @@
 专家咨询：`code-review`（架构、质量、安全、性能）、`testing`（测试策略与覆盖）、`backend`（接口契约、错误语义、事务与协议边界）三名只读专家，经 Orca `omp` worker 派发。未咨询 `frontend`（项目无 Web/图形界面），未咨询 `comments`/`slop`（不属本次主题）。专家报告已由评审者独立核对源码与测试；复核后的测试计数为 `tests/*.rs` 共 201 个，其中 80 个带 `cfg(feature = "network")`，108 个引用 `network::protocol`。
 
 本次回答六个问题：1) 业务功能面现状与缺口；2) 隔离、并发与提交合同；3) 安全与资源边界；4) 测试策略与覆盖；5) 架构分层、公共 API 与测试支撑；6) 下一步优先级。方法为只读静态阅读，未运行动态测试、构建、clippy、fuzz 或 benchmark，未修改产品代码。
+
+后续专家复核、对本文事实的更正、处置分级与开发阶段建议见 [审计复核、处置分级与开发阶段建议](2026-12-17-audit-triage-and-development-direction.md)；本文与复核结论不一致处，以复核文档为准。
 
 ## 已确认事实、推断与未确认项
 

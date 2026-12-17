@@ -1,6 +1,7 @@
 # RTsql 开源方向、三入口与自研 Server 协议 讨论记录
 
 > 日期: 2026-12-15
+> See also: [审计复核、处置分级与开发阶段建议](2026-12-17-audit-triage-and-development-direction.md)
 
 ## 想法
 
