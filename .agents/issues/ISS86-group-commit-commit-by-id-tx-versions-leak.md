@@ -41,6 +41,8 @@ None。2026-12-14 MS68 规划期源码调查发现，未引发故障。
 
 修复归属与时机：`commit_by_id` 同时是活跃 change `2026-12-14-ms68-serializable-isolation` T1 的目标函数（该 change 要在 `commit` / `commit_by_id` / `abort_by_id` 清理每事务账面，`000-initial.md:86`；并明确本泄漏不在本 Cycle 修，`:205`）。为避免与 T1 并行修改同一函数，建议在该 change 收尾合并后于 master 另案修复，或由调度器决定在其分支上增补 Iteration；T1 的账面清理不得依赖 `tx_versions` 被清空。修复点为在 `commit_by_id` 成功移出活跃集后执行 `self.tx_versions.write().await.remove(&tx_id)`，并补一条 `commit_by_id` 清理断言（现有 `tests/mvcc_commit_test.rs:175` 只覆盖 `commit`）。本单元只登记，未修复。
 
+2026-12-18 用户批准新路线：scheduled → MS69（待实施）。
+
 ## 证据
 
 - 泄漏事实：`src/transaction/manager.rs:297-305`（`commit_by_id` 全文，无 `tx_versions` 清理；doc 注释 `:296`）、`:147`（`commit` 清理）、`:198`（`abort_by_id` 清理）、`:308-325`（`commit_mark_versions` 定向读）、`:292-294`（`advance_past`，id 不复用）、`:212-246`（`discard_tx_version_tables`）、`:337`（`abort_cleanup_versions`）。

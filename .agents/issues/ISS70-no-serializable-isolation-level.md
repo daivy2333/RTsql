@@ -35,6 +35,8 @@ None。需求在 ewf 设计阶段调查中发现，未引发故障。
 
 编号说明：顺延编号 ISS70（登记时 `.agents/issues/` 已有 ISS64–ISS69）。
 
+2026-12-18 路线同步：scheduled → MS68（活跃 change 实施中）。
+
 ## 证据
 
 - 位置：`src/transaction/mod.rs:20-32`（隔离级别枚举与语义注释）、`src/database.rs:1010-1011`（可见性分派）、`src/database.rs:549`、`:559`（打开入口）。

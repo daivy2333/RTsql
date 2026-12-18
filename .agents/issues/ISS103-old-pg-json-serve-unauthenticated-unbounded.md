@@ -28,6 +28,8 @@ None。只读审计发现，未引发已记录故障。
 
 同类排查：Not yet（登记时）。规划提案中归属自研 Server 协议与旧协议退役阶段（待用户批准后更新为 scheduled → MSxx）；不补 PG 认证/TLS/会话。
 
+2026-12-18 用户批准新路线：scheduled → MS75（按退役删除旧入口处置）。
+
 ## 证据
 
 - `.agents/analysis/2026-12-17-business-surface-and-architecture-audit.md`「资源、编码与网络」「复核后的处置分级与阶段建议」「边界与失败路径」。

@@ -49,6 +49,8 @@ None。2026-12-14 MS68 规划期并发复现中发现，未引发用户、数据
 
 修复方向（供后续单元参考，未验证）：使默认级别下的 auto-commit 写语句互斥（例如独占写闸门或等价串行化），并定位同一主键两条可见行的版本链/索引维护竞态；`Duplicate key` / `Key not found` 的错误分类是否需要 SQLSTATE 单独裁定。
 
+2026-12-18 用户批准新路线：scheduled → MS69（待实施）。
+
 ## 证据
 
 - 现象与输出：change worktree `/home/daivy/orca/workspaces/RTsql/2026-12-14-ms68-serializable-isolation/.agents/changes/2026-12-14-ms68-serializable-isolation/iterations/000-serializable-core/000-initial.md:30-31`（Investigation Facts；提交 `e70731e`，基点 `d73e848`）；同 change `/home/daivy/orca/workspaces/RTsql/2026-12-14-ms68-serializable-isolation/.agents/changes/2026-12-14-ms68-serializable-isolation/design.md:46-47`（复现全文）、`:52`（推断）、`:162`（风险 5）、`:12` 与 `:204`（排除 scope）。

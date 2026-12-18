@@ -29,6 +29,8 @@ None。2026-12-17 只读审计发现，未引发已记录的用户或数据故�
 
 同类排查：Not yet（登记时）。规划提案中归属默认隔离与并发写正确性阶段（待用户批准后更新为 scheduled → MSxx）。
 
+2026-12-18 用户批准新路线：scheduled → MS69（待实施）。
+
 ## 证据
 
 - `.agents/analysis/2026-12-17-business-surface-and-architecture-audit.md`「隔离与并发」「边界与失败路径」「测试、验证入口与影响面」。

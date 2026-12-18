@@ -25,6 +25,8 @@ None。只读审计发现，未引发已记录故障。
 
 同类排查：Not yet（登记时）。规划提案中归属事务终局与持久化合同阶段（待用户批准后更新为 scheduled → MSxx）；修复前先补确定性复现。
 
+2026-12-18 用户批准新路线：scheduled → MS70（待实施，先补确定性复现）。
+
 ## 证据
 
 - `.agents/analysis/2026-12-17-business-surface-and-architecture-audit.md`「隔离与并发」「边界与失败路径」「推断」。

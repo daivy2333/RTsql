@@ -29,6 +29,8 @@ None。只读审计发现，未引发已记录故障。
 
 同类排查：Not yet（登记时）。规划提案中归属公共门面、诊断与验证基线阶段（待用户批准后更新为 scheduled → MSxx）。
 
+2026-12-18 用户批准新路线：scheduled → MS72（待实施）。
+
 ## 证据
 
 - `.agents/analysis/2026-12-17-business-surface-and-architecture-audit.md`「测试、验证入口与影响面」。
