@@ -8,6 +8,8 @@
 
 2026-12-18 用户依据 `.agents/analysis/2026-12-15-product-direction-and-server-protocol.md` 与 `.agents/analysis/2026-12-17-business-surface-and-architecture-audit.md` 调整产品方向定位：RTsql 为开源通用异步关系型数据库，三个入口（嵌入式库 API、CLI、自研 server）共享同一引擎；不预设应用场景，不以上线服务或商业分发为目标，不按最小集合裁剪，已列方向最终都做，分发后置；放弃 PostgreSQL/MySQL 线协议、SQL 方言与系统表兼容，旧 PG/JSON 服务退役；自研 server v1 使用 HTTPS + HTTP/JSON、NDJSON 流式结果，多库注册表、用户/角色/库表列权限、TLS、基本审计、显式会话/事务句柄（TTL、取消、幂等），管理面停写备份与格式升级，行级安全后置；库 API 1.0 前只承诺窄公开门面；文件格式建立代际兼容与升级合同。2026-12-18 用户批准新增 MS69–MS81：MS69 默认隔离与并发写正确性（用户选定方案 C 真实 RepeatableRead）；MS70 事务终局、持久化与取消合同；MS71 显式事务 DDL 与错误合同（用户选定实现完整可回滚 DDL）；MS72 库门面、诊断与验证基线；MS73 存储与加密畸形输入边界；MS74 导出、备份与格式代际兼容合同；MS75 自研 Server 协议、会话事务与旧协议退役；MS76 服务端身份、权限与传输安全；MS77 多库注册表、管理面与在线备份；MS78 服务端与组件性能基准基线；MS79 临时表；MS80 触发器；MS81 跨进程多写者。2026-12-17 审计问题登记为 ISS87–ISS106，原 I115–I120、I110、I111、I114 与 I101 服务端余项按对应阶段纳入；I121 复制/高可用、I102、I113、I103 并行部分与分发发布等留在 D-candidates。
 
+2026-12-20 用户 goal 指令授权新增 MS82–MS97：依据 `.agents/analysis/2026-12-20-lean-formal-verification-applicability.md` 与用户裁定的三项前提（`formal/` 引入 Mathlib；契约模型 + 定理 + 差分/属性测试对齐；先做模块适用性评估再排期），把 13 个模块的 Lean 形式化验证排入路线。分层顺序：MS82 先行建立 `formal/` 工作区与 `Formal.Shared` 共享契约层（单负责人、无硬前置，ready）；随后按模块分组并行——MS83 纯函数与决策模块（Result、TableStats、Diagnostics、Cli），MS84 导出恢复（依赖 MS74），MS85 解析规则核，MS86–MS87 执行器语义内核与高级算子/写路径，MS88 与 MS93 存储格式编解码与 BTree/页可见性（依 MS73/MS74），MS89 与 MS92 WAL 记录编解码与 checkpoint/恢复协议（依 MS73），MS90–MS91 事务可见性与会话、组提交两阶段协议，MS94 网络协议纯编解码与映射（依 MS75 协议定稿与旧协议退役）；MS95 数据库写闸门与备份前置、MS96 管道入口决策与错误合同为跨模块协调器，MS97 收口全量 `lake build` 与全模块对齐映射。除 MS82 ready 外新增条目因前置未收尾均为 planned；MS68/MS69（及 MS70/MS71）合并会改变 Transaction/Database/Pipeline 契约基线，相关条目已写明重定基线前置。ISS107（Value 相等/哈希不一致）的修复由本次 Lean 形式化验证实施 change 的专门 Iteration 承载（M23）；MS82 消耗 ISS107 并在冻结共享 `Value` 契约时以修复后语义为准（IEEE 相等、-0.0 哈希归一为 +0.0、NaN 的 Eq 自反性例外显式假设），MS86/MS87 的相等/去重/分组建模同以此基线。抽象状态机类模块 MOD01/02/06/07 只声明「模型在假设范围内满足定理 + 场景测试对齐」，不得声称实现已被验证；各模块里程碑 Exit criteria 均写明受影响目标局部 `lake build Formal.<Module>` 与 Rust 对齐测试按 M19 分批、每批 `--test-threads=1`、批间串行，完整 `lake build` 属全量验证，须取仓库级锁 `<git-common-dir>/full-test.lock` 并按项目 Runbook 等待策略执行。
+
 ## 依赖关系图
 
 ```
@@ -63,6 +65,21 @@ MS76 ──→ MS78
 MS77 ──→ MS79 临时表 ──→ MS80 触发器
 MS74 ──→ MS81 跨进程多写者
 MS77 ──→ MS81
+MS82 Formal 工作区与共享契约层（无硬前置）
+MS82 ──→ MS83 纯函数与决策模块形式化
+MS82 ──→ MS84 导出恢复渲染与前置契约 · MS74 ──→ MS84
+MS82 ──→ MS85 解析规则核
+MS82 ──→ MS86 执行器语义内核 ──→ MS87 执行器集合、窗口、递归与写路径约束门
+MS82 ──→ MS88 存储格式与编解码契约 · MS73 ──→ MS88 · MS74 ──→ MS88
+MS82 ──→ MS89 WAL 记录与位点编解码 · MS73 ──→ MS89
+MS82 ──→ MS90 事务可见性与会话状态机 · MS68/MS69/MS70 ──→ MS90
+MS82 ──→ MS91 组提交两阶段协议 · MS89/MS90 ──→ MS91
+MS82 ──→ MS92 WAL Checkpoint 与恢复状态机 · MS89/MS91 ──→ MS92
+MS82 ──→ MS93 存储 BTree 与页可见性 · MS88/MS90 ──→ MS93
+MS82 ──→ MS94 网络协议纯编解码与映射 · MS75 ──→ MS94
+MS82 ──→ MS95 数据库写闸门与备份前置 · MS68/MS69/MS70/MS90/MS91 ──→ MS95
+MS82 ──→ MS96 管道入口决策与错误合同 · MS68/MS69/MS70/MS71/MS85/MS88/MS90 ──→ MS96
+MS83/MS84/MS85/MS87/MS92/MS93/MS94/MS95/MS96 ──→ MS97 Formal 全量构建与对齐收口
 ```
 
 ## 平衡与拆分审计
@@ -79,6 +96,8 @@ MS77 ──→ MS81
 - ISS82（外键 `MATCH` 族声明的计划期点名拒绝）并入 MS67，不另立阶段，用户 2026-12-07 裁定：它与 MS67 同在计划层，改动面是外键声明校验矩阵及其之前的解析入口，验证走真实入口的拒绝结果；现状是 `MATCH` 声明由 sqlparser 在解析期以通用 Parse error 拒绝，不达计划期。处理范围只取点名拒绝面，`MATCH FULL` 语义列为 MS67 的非目标，它的改动面进入外键门的 NULL 豁免规则、写入口与目录持久化，属于已完成的 MS65 的故障域，ISS82 记录当前依赖方没有这个需求。递归查询与 `MATCH` 点名拒绝互不依赖，可以分别交付和回退；并入依据是用户要求并入已有阶段，拆分信号记在条目里。
 
 - MS69–MS81 按 2026-12-17 审计的阶段建议与故障域划分，承载 2026-12-15 方向与审计缺陷：MS69 单独承载默认隔离与 ISS85/ISS86/ISS87（方案 C 会翻转既有基线，需独立）；MS70 聚合事务终局、持久化、取消、写闸门与 BufferPool（同一集成结果）；MS71 承载用户选定完整可回滚 DDL 与 SQLSTATE/错误脱敏，拆分信号在条目中；MS72 聚合公开门面、诊断与验证基线；MS73 与 MS74 按畸形输入资源边界、导出/备份/格式兼容拆为两个独立故障域（无硬前置，可与 P2a 并行）；MS75–MS78 按协议与会话事务、身份权限安全、多库管理面、性能基准拆分，基准独立以免把测量与功能交付混同；MS79–MS81 按临时表、触发器、跨进程多写者拆分，后两者需先做设计验证。依赖：MS69 依赖 MS68，MS70→MS71→MS72，MS75 依赖 MS70–MS72，MS76 依赖 MS75，MS77 依赖 MS76 与 MS74，MS78 依赖 MS75 与 MS76，MS79→MS80 在 MS77 后，MS81 依赖 MS74 与 MS77；依赖无环，所有依赖编号存在。
+
+- MS82–MS97 是 2026-12-20 goal 授权的 Lean 形式化验证路线，依据 `.agents/analysis/2026-12-20-lean-formal-verification-applicability.md` 与用户三项前提。按模型形态与故障域分组：MS82 共享工作区/共享契约先行且单负责人；MS83 合并四个纯函数/决策小模块（Result、TableStats、Diagnostics、Cli）共用固定向量与属性测试形态，各自保留独立 `Formal.<Module>` 目标，拆分信号记在条目；MS84 导出恢复独立依赖 MS74；MS85 解析规则核独立；MS86–MS87 按执行器语义内核与高级算子/写路径分两阶段；MS88–MS93 将存储格式编解码与 BTree/页可见性分开，MS89–MS92 将 WAL 编解码与 checkpoint/恢复协议分开，MS90–MS91 将事务可见性/会话与组提交协议分开，均以可独立构建验收的阶段作为检查点；MS94 网络薄面等 MS75 协议定稿与旧协议退役后建模；MS95/MS96 为跨模块协调器，MS97 在仓库级全量锁下完成全量 `lake build` 与全模块对齐映射收口。依赖无环且所有编号存在；MS68/MS69/MS70/MS71/MS73/MS74/MS75 作为相关基线前置；每条里程碑写明局部构建、全量锁与 M19 分批串行验证要求；MOD01/02/06/07 显式限定只声明模型在假设范围内满足定理 + 场景测试对齐，不声称实现已验证。ISS107（Value 相等/哈希不一致）的修复由 Lean 实施 change 的专门 Iteration 承载（M23）；MS82 与 MS86/MS87 的 Consumes 包含 ISS107，MS82 冻结共享 `Value` 契约时以修复后语义为准。
 
 <!-- arc: a61891f --> 11 段已归档 (2026-10-20)：MS18-MS21、MS23-MS29 已完成里程碑段（用户指令「做完了的不管时间长短也都进行归档」；MS22/MS30-MS32 planned 保留；各段 Status/Outcome/Scope 原文经 git show a61891f:.agents/docs/tasks.md 取回）
 
