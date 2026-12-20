@@ -1,6 +1,6 @@
 # References
 
-只登记目录树与 SNAPSHOT 之外的外部指针：外部文档、URL、上游依赖、仓库外的产物，以及源码路径速查表。项目内产物（analysis、Runbook、Issue、change、M/I/MS 条目）不登记 R，用 `ls` 与 `grep` 检索。条目标题即为检索线索，正文不复制目标内容。
+只登记目录树与 SNAPSHOT 之外的外部指针：外部文档、URL、上游依赖、仓库外的产物，以及源码路径速查表。项目内产物（analysis、Runbook、Issue、change、M/I/MS/MOD 条目）不登记 R，用 `ls` 与 `grep` 检索。条目标题即为检索线索，正文不复制目标内容。
 
 <!-- arc: ARC-202609092322 --> 1 条已归档 (2026-09-09) → 归档 change ARC-202609092322 的 proposal（全文在 git 历史中）。
 
