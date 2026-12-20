@@ -72,6 +72,8 @@ None。静态核查发现，未引发已记录的用户故障。
 
 残留边界：NaN 路径不受本次修复影响——NaN ≠ NaN 保持，集合/去重/分组路径按 IEEE 语义处理（哈希容器中 NaN 不因相等而合并）；`canonical_key_bytes` 对 NaN 仍返回 `None`，键位路径仍拒绝 NaN 键值。后续不得把 NaN 在 DISTINCT/集合中的行为写成已修复。
 
+进展（2026-12-20）：修复由 change `2026-12-20-lean-formal-verification` 的 Iteration 000 / Cycle 000 承载，并已被 Plan Review 判定 `accepted`；实现提交为该 change 分支 `changes/2026-12-20-lean-formal-verification` 上的提交 `abf46a1`（回归测试位置与同类排查结论见该 Cycle 的 Act Response「ISS107 关闭指针（供 Recorder 关闭时引用）」）。change 分支尚未合并进 master，主分支仍存在本缺陷，故本 Issue 保持 `open`，暂不关闭；关闭条件：change 合并进 master 后由 Recorder 执行关闭（状态迁移记录：无状态迁移，2026-12-20 保持 `open`，原因：修复仅在 change 分支、尚未合并；指针：change `2026-12-20-lean-formal-verification` 提交 `abf46a1`）。
+
 ## 证据
 
 - 源码：`src/executor/value.rs:329-348`（`PartialEq`）、`:352`（`impl Eq`）、`:356-377`（`Hash`）、`:458-487`（`Value::equals`）、`:979-995`（`canonical_key_bytes` 文档与 `-0.0` 归一/NaN `None`）；`src/executor/value_ref.rs:31-75`（同型实现）。
