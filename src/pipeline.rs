@@ -2021,6 +2021,21 @@ async fn execute_stage_in_tx_routed_gated(
             {
                 Ok(executor) => {
                     let response = execute_executor(executor).await;
+                    // MS69 T2-R1：路由参与库执行器命中过期 begin 快照写时只毒化
+                    // 参与库事务并返回 40001；返回调用方之前同步毒化主库逻辑
+                    // 事务，后续主库语句/游标/COMMIT 沿既有毒化检查点拒绝或
+                    // 整笔回滚。该错误码仅由 begin 快照过期写产生（RC 语句视图
+                    // 回退、约束失败与 DatabaseLocked 不产生 40001），主库自身
+                    // 冲突已由主库执行器毒化。
+                    if attached_participant.is_some()
+                        && matches!(
+                            &response,
+                            Err(err)
+                                if err.sqlstate.as_deref() == Some(SERIALIZATION_FAILURE_SQLSTATE)
+                        )
+                    {
+                        database.transaction_manager.poison(tx_id).await;
+                    }
                     // MS31-T01：列元数据装配（与隐式事务路径同点、同单源）。
                     Ok(attach_column_metadata(response?, output_columns, output_types))
                 }

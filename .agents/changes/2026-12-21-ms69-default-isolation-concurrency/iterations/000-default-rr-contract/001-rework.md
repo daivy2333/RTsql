@@ -107,3 +107,54 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入第 1 条
 - 父 Cycle 非阻塞观察（不属本修复）：`default_queued_write_after_rollback_reads_committed_state` 沿用既有 `sleep 50ms` 排队证明形态（与 `single_writer_guard_test::queue_round` 同型，ISS106 既有范围）；`Snapshot::is_statement_view` 为公开方法（可考虑 `pub(crate)`）；约束失败用例未在失败后继续执行同事务语句。上述不阻塞本 Iteration 验收，不纳入 T2-R1。
 - 跨文件只读附加表在显式 RR 事务中仍为目标库语句视图（MS20 边界，父 Cycle 已记录），不属本缺口。
 - 停机条件：若复现/修复中出现新范围实质缺陷，按父 Cycle 停止条件与 M20/M23 回报；同一问题连续修复 3 次未解决按公共规则停止。
+
+## Act Response
+
+- Status: reported
+
+### 实际改动
+
+完成 repair item T2-R1（路由参与库过期写冲突毒化整笔逻辑事务），修改 `src/pipeline.rs`、`tests/default_isolation_test.rs` 与当前 Cycle 的 Act Response：
+
+- `src/pipeline.rs::execute_stage_in_tx_routed_gated`（in-tx 通用臂 `_` 错误返回路径）：当 `attached_participant` 存在且 `execute_executor` 返回 SQLSTATE `40001` 时，在返回调用方之前调用 `database.transaction_manager.poison(tx_id)`，把参与库执行器产生的过期 begin 快照写冲突同步毒化到主库逻辑事务。参与库执行器仍按既有 `resolve_row_lookup` 毒化参与事务并返回 `StorageError::SerializationFailure`；传播仅限路由参与目标与 40001（`SERIALIZATION_FAILURE_SQLSTATE`），普通约束失败、`DatabaseLocked`、RC 语句视图回退不产生 40001，不触发主事务毒化；后续主库/路由语句与游标打开复用既有 `is_poisoned` 检查点返回 `serialization_poisoned_error`，`Database::commit` 复用既有 `commit_dispatch` 毒化分支走 `rollback` 中止主库与全部参与者并返回 `SerializationFailure` 40001。未改 `src/database.rs`（`commit_dispatch`/`rollback` 既有路径无需改动）与执行器/组提交协议。
+- `tests/default_isolation_test.rs`：文件头补 Cycle 001 说明；新增 `default_tx_participant_stale_write_poisons_transaction`（含独立 TempDir 两库夹具 `open_routed_pair`、真实路由计划 `routed_plan`、确定性冲突触发辅助 `trigger_routed_participant_stale_write`）。用例主库/附加库均默认 RR（主 `t(id,n)`、附加 `o.u(id,n)`），tx2 持附加库写闸门写未提交值 5，主库 tx1 先写 `t=9` 后发起路由 `UPDATE o.u SET n = n + 1 WHERE id = 1`；轮询附加库 `active_transactions()` 出现参与事务（≠ tx2 id）作为确定性同步点并确认路由语句未返回后提交 tx2；断言语句 40001/固定前缀、主库与参与库事务均毒化、后续主库 SELECT/routed UPDATE/`open_rows_in_tx` 均 40001、`main.commit(tx1)` 返回 `StorageError::SerializationFailure`（sqlstate 40001/前缀）、主库 `t` 回滚为 0、附加库 `u` 保留 5、两库 `active_transactions()`/`tx_versions()` 为空且主/参与毒化清除、新事务重试读到 5 并提交串行等价 6；同一测试追加直接 `ROLLBACK` 同形路径（清理两库毒化/活跃集/账目与闸门释放后新事务可继续写主库与路由目标并组提交）。
+
+### 与计划的偏差
+
+- 无实质偏差：仅改 Task Definition 允许的 `src/pipeline.rs` 与 `tests/default_isolation_test.rs`；`src/database.rs` 经核对 `commit_dispatch`/`rollback` 既有毒化回滚与参与者清理、写闸门释放路径已满足要求，未改动。测试按 Task Definition 可选建议在同一用例内追加了直接 `rollback` 路径并补文件头说明。
+- 实现方案选择（当前执行依据内的机制选择）：采用在 `execute_stage_in_tx_routed_gated` 通用臂按参与目标执行结果的 40001 传播毒化主事务；理由——复用既有 `resolve_row_lookup` 毒化参与事务与 `commit_dispatch`/`rollback` 既有终结/清理/闸门释放路径，单点最小改动且不新增毒化注册表、公共 API 或执行器签名改动；被替代方案（给 DML 执行器传入主库 TransactionManager/主 tx 上下文，或引入独立“组合事务毒化”状态）会改动执行器构造面或增加第二权威毒化状态，不采用。未出现需按 M24 咨询专家的领域判断分叉。
+
+### 自检
+
+- 先行场景：正常路径为路由参与库过期 begin 快照写返回 40001 并毒化整笔逻辑事务，后续主库/routed 语句与游标拒绝 40001，COMMIT 整笔回滚并返回 40001；异常路径为普通约束失败、DatabaseLocked、RC 语句视图回退不返回 40001 且不毒化主事务；边界场景为参与库已先于其他语句登记/复用、COMMIT 与直接 ROLLBACK 两条终结路径、两库毒化/账目清理及写闸门在回滚后释放可继续组提交。
+- Gate 3 任务级检查通过：Requirement/Scenario（R3/S4、S6、S8 跨文件组合路径；A4/A6）与 Task Definition 文件/符号/错误路径覆盖；RED→GREEN 真实运行；diff 仅计划内两文件且无未声明修改；错误、边界、状态与资源生命周期正确（毒化仅在参与目标返回 40001 时传播，锁序 `write_gate → session_gate` 与释放顺序沿用既有路径，无跨 `.await` 持 `std::sync::Mutex`，无新增 eprintln/println，无身份证明机制或判定层）；无新增 Rust 编译警告（仅既有 `~/.cargo/config` 弃用提示）。
+- 测试形态：新用例自带独立 TempDir，`--test-threads=1` 执行，使用附加库活跃集轮询作为确定性同步点（10s deadline 仅作挂起失败保护），不依赖执行顺序、并行度或批次边界；DELETE/UPSERT/INSERT…SELECT 归一 Upsert 共用 `resolve_row_lookup` 与 `execute_stage_in_tx_routed_gated` 同一错误返回臂，传播路径相同。
+- 自检发现与修复：实现前 RED 仅暴露计划指明的缺口；实现后无新增 Critical/Important 发现，无遗留 Minor。未创建 Evidence 目录（Plan 未设 required，Persisted Evidence 省略）。
+
+### 验证
+
+环境：Linux x86_64 WSL2，cargo/rustc 1.99.1；所有调用均 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、`--test-threads=1`，批次间严格串行并重定向 stdin `/dev/null`；本 Cycle 为受影响回归集（默认档），未运行无目标过滤的全量调用、未取仓库级全量锁（全量属 Iteration 001 T6）。实际结果：
+
+- RED（新增用例后、实现前）：`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test default_isolation_test default_tx_participant_stale_write_poisons_transaction -- --test-threads=1` → 退出码 101，0 passed / 1 failed / 0 ignored（13 filtered）；失败断言 `tests/default_isolation_test.rs:918` `participant stale write must poison the logical main transaction`（主库 `is_poisoned(false)`；0.03s）。
+- GREEN（实现后）：同一命令 → 退出码 0，1 passed / 0 failed / 0 ignored（13 filtered）。
+- `default_isolation_test` 全目标：`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test default_isolation_test -- --test-threads=1` → 14 passed / 0 failed / 0 ignored（0.80s）。
+
+受影响回归集（M19 分 2 批，每批一次独立调用、`--test-threads=1`、批间串行；8 目标/批）：
+
+| 批次 | 目标 | 退出码 | passed | failed | ignored |
+|---|---|---|---|---|---|
+| B01 | `--lib`、`--bins`、`default_isolation_test`、`isolation_level_test`、`mvcc_tombstone_visibility_test`、`serializable_isolation_test`、`single_writer_guard_test`、`tx_statement_test` | 0 | 626+0+14+9+11+18+18+21 = **717** | **0** | 1（lib 既有 ignored） |
+| B02（复核） | `concurrent_test`、`cross_db_dml_test`、`explicit_tx_test`、`full_table_dml_test`、`group_commit_protocol_test`、`group_tx_session_test`、`statement_cancellation_test`、`upsert_test` | 0 | 10+19+21+12+10+9+9+36 = **126** | **0** | 0 |
+
+- B02 首跑在 `explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 失败（20 passed / 1 failed，点查返回重复行 `[[1,"a"],[1,"a"]]`；此前 concurrent 10/0、cross_db_dml 19/0），与既有 open ISS109 根因（显式事务 UPDATE→DELETE 回滚按 HashSet 顺序重复还原索引条目）一致、非本 change 引入；按 M19 不稳定验证规则整批复核一次，8 目标全部通过（上表 B02，126 passed / 0 failed / 0 ignored），按复核通过记录首跑失败。
+- 汇总：2 批 / 16 目标（17 条 `test result:` 行，含 lib 与 bin 各一条）/ **843 passed / 0 failed / 1 ignored**（717+126=843，较父 Cycle 842 多新增用例 1）。
+- Lean：None（无形式化义务；未触 `formal/` 或 Lean 契约）。Persisted Evidence 省略（none），未创建 Evidence 目录。
+
+### Experience Candidates
+
+None（本轮无新增候选；B02 首跑命中的既有偶发失败对应已登记 open Issue ISS109，非本 change 引入，见未解决问题）。
+
+### 未解决问题
+
+- 既有 open Issue `ISS109-update-delete-rollback-duplicate-index-entries`（`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 偶发重复索引条目）：本 change 范围外、非本 change 引入，本 Cycle 未修复；B02 首跑命中、整批复核通过，按 ISS109 文档与 M19 不稳定验证规则记录，留给既有承载流程。
+- Iteration 001 的 T4（默认/RC auto-commit 独占串行与 ISS85）、T5（并发写/冲突率基准）、T6（中英文 README、模块边界同步清单与 M19 分批全量）按计划未在本 Cycle 实施；README、模块条目、Issue 处置与全局状态同步留给后续单元。

@@ -1,21 +1,29 @@
 //! MS69 Iteration 000 / Cycle 000（默认 RepeatableRead 合同）：
 //! 默认 `Database::open` 的显式事务 begin 快照（扫描/索引/DML 读路径）、
 //! auto-commit 语句视图、过期快照写 40001/毒化与写闸门终态交接。
+//! Cycle 001（T2-R1）：路由参与库过期写冲突毒化整笔逻辑事务。
 //!
 //! 判定一律读 lib 真实入口的返回：`Database::execute_sql` /
 //! `execute_in_tx` 的 `SqlOutcome` / `SqlError`（含 SQLSTATE）、行集、
 //! affected 计数、`RowCursor`、`TransactionSession` 与 `DatabaseLocked`
 //! 文案；每个用例自带独立 TempDir 现场。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
 use rtsql::database::Database;
+use rtsql::parser::parse_sql;
+use rtsql::pipeline::{
+    execute_stage_in_tx_routed, plan_stage_routed, AttachRoute, RoutedTables,
+};
 use rtsql::result::{SqlError, SqlOutcome};
 use rtsql::storage::StorageError;
 use rtsql::transaction::{Transaction, TransactionSession};
+use rtsql::PhysicalPlan;
 use rtsql::Value;
 
 fn db_path(dir: &TempDir) -> PathBuf {
@@ -782,5 +790,326 @@ async fn queued_rollback_round(round: usize) {
         scalar_int(&db, "SELECT n FROM t WHERE id = 1").await,
         20,
         "round {round}: fresh writer must accumulate from the pre-rollback value"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T2-R1：路由参与库过期写冲突毒化整笔逻辑事务
+// ---------------------------------------------------------------------------
+
+/// 独立 TempDir 的两库路由现场：主库 `t(id,n)`、附加库 `o.u(id,n)` 各一行
+/// (1, 0)，两库均为默认 RepeatableRead。
+async fn open_routed_pair(dir: &TempDir) -> (Database, Database, AttachRoute) {
+    let main = Database::open(&dir.path().join("main.db")).await.unwrap();
+    let attached = Database::open(&dir.path().join("attached.db")).await.unwrap();
+    exec_ok(&main, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await;
+    exec_ok(&main, "INSERT INTO t VALUES (1, 0)").await;
+    exec_ok(&attached, "CREATE TABLE u (id INT PRIMARY KEY, n INT)").await;
+    exec_ok(&attached, "INSERT INTO u VALUES (1, 0)").await;
+    let mut dbs = HashMap::new();
+    dbs.insert("o".to_string(), Arc::new(attached.clone()));
+    (main, attached, AttachRoute::new(dbs))
+}
+
+async fn routed_plan(
+    main: &Database,
+    route: &AttachRoute,
+    sql: &str,
+) -> (PhysicalPlan, RoutedTables) {
+    let stmts = parse_sql(sql).expect("parse routed sql");
+    let stmt = stmts.first().expect("one statement");
+    let mut routed = RoutedTables::new();
+    let plan = plan_stage_routed(main, sql, stmt, Some(route), &mut routed)
+        .await
+        .unwrap_or_else(|e| panic!("plan {sql}: {e}"));
+    (plan, routed)
+}
+
+/// 触发路由参与库过期 begin 快照写冲突：其他事务先在附加库写未提交值并
+/// 持附加库写闸门；`main_tx` 的路由 UPDATE 先开启参与事务取得旧快照，
+/// 再阻塞在附加库写闸门上；其他事务提交释放闸门后语句命中过期快照。
+/// 以附加库 `active_transactions()` 出现参与事务作为确定性同步点。
+async fn trigger_routed_participant_stale_write(
+    main: &Database,
+    attached: &Database,
+    route: &AttachRoute,
+    main_tx: &Transaction,
+    committed_other: i64,
+) -> (u64, SqlError) {
+    let other = attached.begin().await.unwrap();
+    let other_id = other.id();
+    exec_in_tx_ok(
+        attached,
+        &other,
+        &format!("UPDATE u SET n = {committed_other} WHERE id = 1"),
+    )
+    .await;
+
+    let (plan, routed) = routed_plan(main, route, "UPDATE o.u SET n = n + 1 WHERE id = 1").await;
+    let main_for_task = main.clone();
+    let main_tx_id = main_tx.id();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let result = execute_stage_in_tx_routed(&main_for_task, plan, main_tx_id, &routed).await;
+        let _ = done_tx.send(result);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let participant_tx_id = loop {
+        let active = attached.transaction_manager.active_transactions().await;
+        if let Some(&id) = active.iter().find(|&&id| id != other_id) {
+            break id;
+        }
+        match done_rx.try_recv() {
+            Ok(result) => panic!(
+                "routed statement returned before the attached write gate was released: {result:?}"
+            ),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                panic!("routed statement task ended before participant registration")
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the routed participant transaction to register"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+
+    match done_rx.try_recv() {
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+        Ok(result) => panic!(
+            "routed statement must wait while another writer holds the attached write gate: {result:?}"
+        ),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            panic!("routed statement task ended unexpectedly while waiting on the attached write gate")
+        }
+    }
+
+    attached.commit(other).await.expect("blocking writer commit");
+    let result = done_rx
+        .await
+        .expect("routed statement task must deliver its result");
+    task.await.expect("routed statement task must join cleanly");
+    let error = expect_serialization_failure(result, "routed participant stale write").await;
+    (participant_tx_id, error)
+}
+
+/// R3/A4/A6 跨文件组合路径：路由参与库过期写冲突的 40001 毒化整笔逻辑事务
+/// ——主库后续语句/游标/路由语句拒绝 40001；COMMIT 回滚主库与全部参与者并
+/// 返回 40001 分类，先提交者效果保留；直接 ROLLBACK 同样清理成功；新事务
+/// 整笔重试得到串行等价结果。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_tx_participant_stale_write_poisons_transaction() {
+    let dir = TempDir::new().unwrap();
+    let (main, attached, route) = open_routed_pair(&dir).await;
+
+    let tx1 = main.begin().await.unwrap();
+    let tx1_id = tx1.id();
+    exec_in_tx_ok(&main, &tx1, "UPDATE t SET n = 9 WHERE id = 1").await;
+
+    let (participant_tx_id, error) =
+        trigger_routed_participant_stale_write(&main, &attached, &route, &tx1, 5).await;
+    assert!(
+        error.message.starts_with("serialization failure: "),
+        "routed conflict error must keep the fixed prefix, got {:?}",
+        error.message
+    );
+    assert!(
+        main.transaction_manager.is_poisoned(tx1_id).await,
+        "participant stale write must poison the logical main transaction"
+    );
+    assert!(
+        attached
+            .transaction_manager
+            .is_poisoned(participant_tx_id)
+            .await,
+        "the participant transaction must remain poisoned"
+    );
+
+    let select_err = expect_serialization_failure(
+        main.execute_in_tx("SELECT n FROM t WHERE id = 1", &tx1)
+            .await,
+        "poisoned main SELECT after routed conflict",
+    )
+    .await;
+    assert!(
+        select_err
+            .message
+            .contains("was aborted by a serialization conflict"),
+        "poisoned statement must name the abort, got {:?}",
+        select_err.message
+    );
+    let cursor_err = match main.open_rows_in_tx("SELECT n FROM t", &tx1).await {
+        Ok(_) => panic!("poisoned logical transaction must refuse to open a cursor"),
+        Err(err) => err,
+    };
+    assert_serialization_failure(&cursor_err, "poisoned main cursor open");
+    let (poisoned_routed, poisoned_routed_tables) =
+        routed_plan(&main, &route, "UPDATE o.u SET n = n + 1 WHERE id = 1").await;
+    expect_serialization_failure(
+        execute_stage_in_tx_routed(&main, poisoned_routed, tx1_id, &poisoned_routed_tables).await,
+        "poisoned routed UPDATE",
+    )
+    .await;
+
+    // COMMIT 检测毒化 → 既有回滚路径整笔收尾（主库 + 参与者）→ 返回 40001。
+    let commit_err = main
+        .commit(tx1)
+        .await
+        .expect_err("COMMIT of the poisoned logical transaction must fail");
+    assert!(
+        matches!(commit_err, StorageError::SerializationFailure(_)),
+        "COMMIT must report SerializationFailure, got {commit_err:?}"
+    );
+    assert_eq!(commit_err.sqlstate(), Some(SERIALIZATION_FAILURE));
+    assert!(
+        commit_err.to_string().starts_with("serialization failure: "),
+        "COMMIT failure keeps the fixed prefix, got {commit_err}"
+    );
+
+    assert_eq!(
+        scalar_int(&main, "SELECT n FROM t WHERE id = 1").await,
+        0,
+        "prior main write must be rolled back with the whole logical transaction"
+    );
+    assert_eq!(
+        scalar_int(&attached, "SELECT n FROM u WHERE id = 1").await,
+        5,
+        "the first committer's attached write must survive"
+    );
+    assert!(
+        !main.transaction_manager.is_poisoned(tx1_id).await,
+        "COMMIT rollback must clear the main poison marker"
+    );
+    assert!(
+        !attached
+            .transaction_manager
+            .is_poisoned(participant_tx_id)
+            .await,
+        "COMMIT rollback must clear the participant poison marker"
+    );
+    assert!(
+        main.transaction_manager
+            .active_transactions()
+            .await
+            .is_empty(),
+        "COMMIT rollback must leave no active main transaction"
+    );
+    assert!(
+        attached
+            .transaction_manager
+            .active_transactions()
+            .await
+            .is_empty(),
+        "COMMIT rollback must leave no active participant transaction"
+    );
+    assert!(
+        main.transaction_manager.tx_versions().await.is_empty(),
+        "COMMIT rollback must clear main tx_versions"
+    );
+    assert!(
+        attached.transaction_manager.tx_versions().await.is_empty(),
+        "COMMIT rollback must clear participant tx_versions"
+    );
+
+    // 新事务整笔重试：读到 5 并写入/提交串行等价结果 6。
+    let retry = main.begin().await.unwrap();
+    let (retry_select, retry_select_routed) =
+        routed_plan(&main, &route, "SELECT n FROM o.u WHERE id = 1").await;
+    match execute_stage_in_tx_routed(&main, retry_select, retry.id(), &retry_select_routed)
+        .await
+        .expect("retry routed read")
+    {
+        SqlOutcome::Rows { rows, .. } => assert_eq!(rows, vec![vec![Value::Int(5)]]),
+        other => panic!("retry routed read: expected Rows, got {other:?}"),
+    }
+    let (retry_update, retry_update_routed) =
+        routed_plan(&main, &route, "UPDATE o.u SET n = n + 1 WHERE id = 1").await;
+    match execute_stage_in_tx_routed(&main, retry_update, retry.id(), &retry_update_routed)
+        .await
+        .expect("retry routed update")
+    {
+        SqlOutcome::AffectedRows(n) => assert_eq!(n, 1),
+        other => panic!("retry routed update: expected AffectedRows(1), got {other:?}"),
+    }
+    main.commit(retry).await.expect("retry commit");
+    assert_eq!(
+        scalar_int(&attached, "SELECT n FROM u WHERE id = 1").await,
+        6
+    );
+    assert_eq!(
+        scalar_int(&main, "SELECT n FROM t WHERE id = 1").await,
+        0
+    );
+
+    // 直接 ROLLBACK 路径：同形冲突毒化后 `Database::rollback` 成功，完成两库
+    // 中止清理、毒化清除与写闸门释放。
+    let tx3 = main.begin().await.unwrap();
+    let tx3_id = tx3.id();
+    exec_in_tx_ok(&main, &tx3, "UPDATE t SET n = 7 WHERE id = 1").await;
+    let (rollback_participant_id, rollback_error) =
+        trigger_routed_participant_stale_write(&main, &attached, &route, &tx3, 10).await;
+    assert_serialization_failure(&rollback_error, "rollback-path routed stale write");
+    assert!(main.transaction_manager.is_poisoned(tx3_id).await);
+    assert!(
+        attached
+            .transaction_manager
+            .is_poisoned(rollback_participant_id)
+            .await
+    );
+
+    main.rollback(tx3)
+        .await
+        .expect("ROLLBACK of the poisoned logical transaction must succeed");
+    assert_eq!(
+        scalar_int(&main, "SELECT n FROM t WHERE id = 1").await,
+        0,
+        "direct ROLLBACK must discard the prior main write"
+    );
+    assert_eq!(
+        scalar_int(&attached, "SELECT n FROM u WHERE id = 1").await,
+        10,
+        "direct ROLLBACK keeps the first committer's attached write"
+    );
+    assert!(!main.transaction_manager.is_poisoned(tx3_id).await);
+    assert!(
+        !attached
+            .transaction_manager
+            .is_poisoned(rollback_participant_id)
+            .await
+    );
+    assert!(
+        main.transaction_manager
+            .active_transactions()
+            .await
+            .is_empty()
+    );
+    assert!(
+        attached
+            .transaction_manager
+            .active_transactions()
+            .await
+            .is_empty()
+    );
+    assert!(main.transaction_manager.tx_versions().await.is_empty());
+    assert!(attached.transaction_manager.tx_versions().await.is_empty());
+
+    // 两库写闸门均已释放：新事务可继续写主库与路由目标并组提交。
+    let fresh = main.begin().await.unwrap();
+    exec_in_tx_ok(&main, &fresh, "UPDATE t SET n = 1 WHERE id = 1").await;
+    let (fresh_update, fresh_routed) =
+        routed_plan(&main, &route, "UPDATE o.u SET n = n + 1 WHERE id = 1").await;
+    execute_stage_in_tx_routed(&main, fresh_update, fresh.id(), &fresh_routed)
+        .await
+        .expect("fresh routed update after rollback");
+    main.commit(fresh).await.expect("fresh commit after rollback");
+    assert_eq!(
+        scalar_int(&main, "SELECT n FROM t WHERE id = 1").await,
+        1
+    );
+    assert_eq!(
+        scalar_int(&attached, "SELECT n FROM u WHERE id = 1").await,
+        11
     );
 }
