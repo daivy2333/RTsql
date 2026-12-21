@@ -129,8 +129,9 @@ async fn i033_update_delete_scan_empty_after_restart() {
     );
 }
 
-/// R1-S1: while a delete is uncommitted, a concurrent default-path (no
-/// snapshot) scan sees the pre-delete committed version.
+/// R1-S1: while a delete is uncommitted, a concurrent default-path scan
+/// (MS69 statement view excludes the active deleter) sees the pre-delete
+/// committed version.
 #[tokio::test]
 async fn uncommitted_delete_scan_sees_pre_delete_version() {
     let dir = tempdir().unwrap();
@@ -406,11 +407,12 @@ async fn flushed_uncommitted_insert_does_not_resurrect() {
     );
 }
 
-/// Default-path baseline guard: an uncommitted insert from an explicit
-/// transaction stays visible to a concurrent default-path scan (current
-/// no-snapshot semantics, unchanged by this change).
+/// Default RepeatableRead contract (MS69): an uncommitted insert from an
+/// explicit transaction is invisible to a concurrent default-path scan
+/// (statement view excludes active writers), and becomes visible only after
+/// the writing transaction commits.
 #[tokio::test]
-async fn default_path_uncommitted_insert_visible_baseline() {
+async fn default_path_uncommitted_insert_is_invisible() {
     let dir = tempdir().unwrap();
     let db = open_db_at(&dir.path().join("rr-baseline.db")).await;
     create_t(&db).await;
@@ -423,13 +425,17 @@ async fn default_path_uncommitted_insert_visible_baseline() {
     );
 
     let scan = rows(to_response(db.execute_sql("SELECT * FROM t").await), "scan");
-    assert_eq!(
-        scan,
-        vec![row(7, 70)],
-        "default path: uncommitted insert stays visible to snapshot-less scans (current semantics)"
+    assert!(
+        scan.is_empty(),
+        "default RepeatableRead: uncommitted insert must be invisible to an auto-commit scan, got {scan:?}"
     );
 
-    db.rollback(tx).await.unwrap();
+    db.commit(tx).await.unwrap();
+    let scan = rows(
+        to_response(db.execute_sql("SELECT * FROM t").await),
+        "post-commit scan",
+    );
+    assert_eq!(scan, vec![row(7, 70)]);
 }
 
 /// D10 (001-replan T6-R3): after a restart, the tx id allocator must hand

@@ -17,9 +17,10 @@ mod version_chain;
 /// Configured at open time via `Database::open_with_isolation` and fixed for
 /// the lifetime of the database; there is no runtime switching.
 ///
-/// - `RepeatableRead` (default): the historical semantics — statement
-///   snapshots stay `None`, scans keep their no-snapshot visibility byte for
-///   byte.
+/// - `RepeatableRead` (default): explicit transactions read their begin
+///   snapshot across scans, indexes and DML read paths; a write based on a
+///   stale begin snapshot aborts with SQLSTATE `40001` and poisons the
+///   transaction (MS69).
 /// - `ReadCommitted`: every statement evaluates against a snapshot taken at
 ///   statement start, so only transactions already committed at that point
 ///   are visible (dirty reads excluded); a transaction still sees its own

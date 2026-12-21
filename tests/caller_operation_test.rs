@@ -19,6 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
 /// 断言单条 SQL 成功。
 async fn ok(db: &Database, sql: &str) {
@@ -425,6 +426,9 @@ async fn operation_read_rows_sees_committed_state() {
 
 /// async 让出与放弃回收（R9 单文件面）：CALL future 在 handler await 点被
 /// 丢弃 → 守卫登记 → 下一条写语句前既有回收路径中止半途写。
+///
+/// MS69 T5：等待点用 handler 侧的 `Notify` 确定性控制点（不轮询 SELECT——
+/// 默认 RR 语句视图按合同不读未提交写）。
 #[tokio::test]
 async fn abandoned_call_future_registers_guard_and_next_write_reclaims() {
     let dir = tempfile::tempdir().unwrap();
@@ -432,34 +436,38 @@ async fn abandoned_call_future_registers_guard_and_next_write_reclaims() {
     {
         let db = Database::open(&path).await.unwrap();
         ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v STRING)").await;
-        // handler：写一行（未提交）后永久挂起——await 让出点。
-        let handler: OperationHandler = Arc::new(|ctx: OperationContext, args: Vec<Value>| {
-            Box::pin(async move {
-                ctx.write_row("t", vec![args[0].clone(), args[1].clone()])
-                    .await?;
-                std::future::pending::<()>().await;
-                Ok(())
+        // handler：写一行（未提交）后通知测试并永久挂起——await 让出点。
+        let written = Arc::new(Notify::new());
+        let handler: OperationHandler = {
+            let written = written.clone();
+            Arc::new(move |ctx: OperationContext, args: Vec<Value>| {
+                let written = written.clone();
+                Box::pin(async move {
+                    ctx.write_row("t", vec![args[0].clone(), args[1].clone()])
+                        .await?;
+                    written.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                })
             })
-        });
+        };
         db.register_operation("hang", 2, handler).expect("register");
         let caller = db.clone();
         let handle =
             tokio::spawn(async move { caller.execute_sql("CALL hang(1, 'abandoned')").await });
-        // 等 handler 的写到达（语句未提交版本对无快照读可见）。
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let current = rows(&db, "SELECT id, v FROM t").await;
-            if current.len() == 1 {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "handler write never became visible"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // 等 handler 的写到达控制点（超时只作挂起保护，不作通过判据）。
+        tokio::time::timeout(Duration::from_secs(5), written.notified())
+            .await
+            .expect("handler write control point must be reached");
         // await 点丢弃 → 守卫析构登记。
         handle.abort();
+        let join_error = handle
+            .await
+            .expect_err("aborted CALL task must not complete successfully");
+        assert!(
+            join_error.is_cancelled(),
+            "aborted CALL task must end cancelled, got {join_error:?}"
+        );
         // 下一条写语句先回收（DML 臂 reclaim 先于 begin）→ 半途写中止。
         ok(&db, "INSERT INTO t VALUES (2, 'after')").await;
         assert_eq!(

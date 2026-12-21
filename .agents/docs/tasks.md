@@ -12,6 +12,8 @@
 
 2026-12-20 Lean 形式化验证路线当前落点：MS82（`formal/` 工作区与 `Formal.Shared`）与 MS83（`Formal.Result`/`Formal.TableStats`/`Formal.Diagnostics`/`Formal.Cli`）已在 change `2026-12-20-lean-formal-verification` 分支交付并 accepted（提交 `5d42115`、`f0bb985`），尚未合并进 master，MS 状态保持 active；MS85 的 Iteration 004 已通过 Gate 2 置 ready，可直接开工，无外部阻塞前置；MS84 因 MS74 未合并与 ISS96/ISS97/ISS98 保持 open 处于 draft 阻塞，解阻按 Replan Cycle 协议重定基线后再过 Gate 2；后续迭代的外部前置映射（MS68/69/70 → Iteration 009–011/014/015、MS71 → Iteration 015、MS73 → Iteration 007/008、MS74 → Iteration 003/007、MS75 → Iteration 013）以 change 的 `tasks.md` 为权威位置，本文件不复制。
 
+2026-12-21 MS69 默认隔离与并发写正确性已完成收尾并合入 master（change `2026-12-21-ms69-default-isolation-concurrency`，Status 与完成叙事见 `.agents/docs/milestones/MS69-default-isolation-concurrency.md`）；MS70 的硬前置已满足，产品路线 MS70–MS72 与 Lean 路线 MS85 等按既定路线继续。
+
 ## 依赖关系图
 
 ```
@@ -54,7 +56,7 @@ MS65 表定义演进 ✓（硬前置 MS66）
 MS66 ──(键编码与非 INT 键基础)──→ MS65
 MS67 递归查询与外键 MATCH 声明点名拒绝 ✓（无硬前置）
 MS68 可串行化隔离 ✓（无硬前置）
-MS68 ──→ MS69 默认隔离与并发写正确性 ──→ MS70 事务终局、持久化与取消合同 ──→ MS71 显式事务 DDL 与错误合同 ──→ MS72 库门面、诊断与验证基线
+MS68 ──→ MS69 默认隔离与并发写正确性 ✓ ──→ MS70 事务终局、持久化与取消合同 ──→ MS71 显式事务 DDL 与错误合同 ──→ MS72 库门面、诊断与验证基线
 MS73 存储与加密畸形输入边界（无硬前置）· MS74 导出、备份与格式代际兼容合同（无硬前置）
 MS70 ──→ MS75 自研 Server 协议、会话事务与旧协议退役
 MS71 ──→ MS75

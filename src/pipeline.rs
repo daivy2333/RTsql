@@ -618,9 +618,11 @@ enum WriteGatePolicy {
     Held,
 }
 
-/// MS68（T3/D7）：auto-commit 写形状语句的语句级写闸门。默认级别沿用共享
-/// 类（MS62 Iteration 004 D15：语句之间不互斥）；Serializable 取独占类，
-/// 并发同行写语句串行执行（否则版本链 / 索引维护会互相踩踏）。
+/// MS69（T4/D4；Iteration 003 T9/D9）：auto-commit 写形状语句的语句级写闸门。
+/// 持有类别按「写形状类别 + 会话隔离级别」分派：默认 RR/RC 的 6 个 DML/CALL
+/// 形状取独占（ISS85/R5 串行保持），9 个 DDL 形状取共享（DDL 之间按既有
+/// 按表窄化合同并发）；Serializable 全部 15 个写形状仍取独占。两类 guard
+/// 都持至语句事务提交/回滚完成、随本语句作用域释放。
 enum AutoCommitWriteGate {
     Shared {
         _guard: tokio::sync::OwnedRwLockReadGuard<()>,
@@ -631,18 +633,21 @@ enum AutoCommitWriteGate {
 }
 
 impl AutoCommitWriteGate {
-    /// 按**会话主库**的隔离级别取闸门类别（附加目标闸门与主库叶同判）。
+    /// 按写形状类别与会话隔离级别取共享或独占 guard（共享/独占同一预算与
+    /// `DatabaseLocked` 错误面）。
     async fn acquire(
         db: &Database,
         isolation: IsolationLevel,
+        kind: WritePlanKind,
     ) -> std::result::Result<Self, SqlError> {
-        match isolation {
-            IsolationLevel::Serializable => Ok(Self::Exclusive {
+        if kind.takes_exclusive_gate(isolation) {
+            Ok(Self::Exclusive {
                 _guard: db.acquire_write_gate().await?,
-            }),
-            IsolationLevel::RepeatableRead | IsolationLevel::ReadCommitted => Ok(Self::Shared {
+            })
+        } else {
+            Ok(Self::Shared {
                 _guard: db.acquire_write_gate_shared().await?,
-            }),
+            })
         }
     }
 }
@@ -673,13 +678,18 @@ async fn execute_stage_routed_gated(
     // auto-commit 每语句即完整事务，持至语句完成（语义同型）；超预算
     // `DatabaseLocked` 族点名（既有语句错误漏斗，CLI 语句面 exit 3）。
     //
-    // MS62 Iteration 004（T12-R4/design D15）：语句级持有为共享类——语句
-    // 之间不互斥（并发 auto-commit 写语句并发执行，MS33/34 进程内形状），
-    // 对登记独占持有与备份停写窗口按同一预算通道排队/超时。
-    // MS68（T3/D7）：闸门类别按会话主库的隔离级别分派——Serializable 取
-    // 独占类（并发 auto-commit 写语句串行等价），默认级别仍取共享类。
-    let _write_gate = if policy == WriteGatePolicy::Acquire && write_plan_kind(&plan).is_some() {
-        Some(AutoCommitWriteGate::acquire(database, database.isolation).await?)
+    // MS62 Iteration 004（T12-R4/design D15）：语句级持有曾为共享类（语句
+    // 之间不互斥）；MS69 T4（D4）曾全部隔离级别统一取独占类。MS69
+    // Iteration 003（T9/D9）：按写形状类别 + 会话隔离级别分派——默认 RR/RC
+    // 的 DML/CALL 独占（ISS85）、DDL 共享（既有按表窄化并发合同），
+    // Serializable 全部 15 写形状独占。
+    let _write_gate = if policy == WriteGatePolicy::Acquire {
+        match write_plan_kind(&plan) {
+            Some(kind) => Some(
+                AutoCommitWriteGate::acquire(database, database.isolation, kind).await?,
+            ),
+            None => None,
+        }
     } else {
         None
     };
@@ -949,7 +959,7 @@ async fn execute_stage_routed_gated(
             // 用域持至本语句事务终结（auto-commit 语句即完整事务，与叶主库
             // 闸门纪律同源；叶 `:504` 持有的是主库闸门，本点持有目标库闸门，
             // 锁序「自身主库闸门 → 参与库闸门」单向不变）。主库目标零改动：
-            // 回落分支即同一 `Database`，叶已持其共享类闸门（T12-R4/D15），
+            // 回落分支即同一 `Database`，叶已持其独占闸门（MS69 T4/D4），
             // 无条件再取将自锁——写优先 RwLock 下待决写者卡死后续读者，而
             // 写者等本语句先放的读持有。不进持有注册表（D14 裁定）：注册表
             // 服务跨语句事务，本路径事务生灭于单语句且两条 abort 直连路径不
@@ -962,10 +972,14 @@ async fn execute_stage_routed_gated(
             // 命中路由即原样返回 `database` 引用），地址相等 ⇔ 主库回落分支，
             // 与 `Arc::ptr_eq` 语义逐点等价（附带目标经 `Arc` 解引用取
             // `&Database`，同一堆分配同址）。
-            // MS68（T3）：类别与主库叶同判（会话主库的 isolation）——Serializable
-            // 下附加目标的并发写同样串行化。
+            // MS69（T4/D4）：附加目标与主库叶同取独占写闸门（全部隔离级别）——
+            // 并发写同一附加表同样串行等价。MS69 Iteration 003（T9/D9）：本臂
+            // 只服务 DML 形状（始终独占）；按写形状类别 + 会话主库隔离级别经
+            // 同一构造点取 guard。
             let _target_write_gate = if !std::ptr::eq(target_db, database) {
-                Some(AutoCommitWriteGate::acquire(target_db, database.isolation).await?)
+                let kind = write_plan_kind(&plan)
+                    .expect("the DML arm plan must be classified as a write shape");
+                Some(AutoCommitWriteGate::acquire(target_db, database.isolation, kind).await?)
             } else {
                 None
             };
@@ -974,6 +988,9 @@ async fn execute_stage_routed_gated(
             // transaction, buffer pool and WAL all belong to the target db.
             let tx = target_db.transaction_manager.begin().await;
             let tx_id = tx.id();
+            // MS69（T1/D1）：auto-commit DML 以隐式事务 begin 快照解析行
+            //（目标库自身事务管理器/隔离级别）。
+            let statement_snapshot = target_db.statement_snapshot(Some(tx_id)).await;
             // MS34 Iter000（T01）：语句作用域守卫——语句 future 被放弃时守卫
             // 析构，tx id 记入登记表，由下一个触发点回收；仍在并发执行中的
             // 语句不产生登记项，另一条语句的回收不会中止它。正常提交或中止
@@ -988,10 +1005,16 @@ async fn execute_stage_routed_gated(
                 .map(|tm| HashMap::from([(local_name.to_string(), tm)]));
 
             let executor_creation_start = submetric_start();
-            let executor =
-                match create_executor_from_plan(plan, database, Some(tx_id), None, routed, &budget)
-                    .await
-                {
+            let executor = match create_executor_from_plan(
+                plan,
+                database,
+                Some(tx_id),
+                statement_snapshot,
+                routed,
+                &budget,
+            )
+            .await
+            {
                     Ok(e) => e,
                     Err(e) => {
                         // 中止失败时保留登记项——下一个触发点重试回收。
@@ -1058,9 +1081,9 @@ async fn execute_stage_routed_gated(
         _ => {
             // Query path (and any non-DML/non-DDL).
             // MS09 Iter000 (D4): under Read Committed, the statement
-            // evaluates against a snapshot taken at statement start; the
-            // default RepeatableRead path stays `None` (byte-for-byte
-            // unchanged).
+            // evaluates against a snapshot taken at statement start; MS69
+            // (D1) makes default RepeatableRead auto-commit queries use the
+            // same statement view.
             let statement_snapshot = database.statement_snapshot(None).await;
             let executor_creation_start = submetric_start();
             let executor = match create_executor_from_plan(
@@ -1107,42 +1130,72 @@ pub(crate) fn readonly_rejection(db: &Database, plan: &PhysicalPlan) -> Option<S
     }
     let kind = write_plan_kind(plan)?;
     Some(SqlError {
-        message: format!("cannot execute {kind} in a read-only session"),
+        message: format!("cannot execute {} in a read-only session", kind.name),
         sqlstate: Some(READ_ONLY_SQLSTATE.to_string()),
     })
+}
+
+/// MS69 Iteration 003（T9/D9）：写形状类别——6 个 DML/CALL 形状（`Data`）
+/// 与 9 个 DDL 形状（`Ddl`）。类别与名字同由 [`write_plan_kind`] 的 15 变体
+/// 清单派生，不另建第二份形状清单。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WritePlanClass {
+    /// 数据面写：全部隔离级别取独占写闸门（ISS85/R5）。
+    Data,
+    /// DDL 写：默认 RR/RC 取共享写闸门（既有按表窄化合同）；Serializable
+    /// 仍取独占写闸门。
+    Ddl,
+}
+
+/// 写形状描述符：名字服务只读 25006 拒绝文案，类别服务写闸门分派。
+#[derive(Clone, Copy)]
+struct WritePlanKind {
+    name: &'static str,
+    class: WritePlanClass,
+}
+
+impl WritePlanKind {
+    /// 是否取独占写闸门：数据面写全部隔离级别独占；DDL 仅 Serializable 独占，
+    /// 默认 RR 与 RC 取共享。
+    fn takes_exclusive_gate(self, isolation: IsolationLevel) -> bool {
+        match self.class {
+            WritePlanClass::Data => true,
+            WritePlanClass::Ddl => isolation == IsolationLevel::Serializable,
+        }
+    }
 }
 
 /// MS62 T5：写形状分类单源——15 写变体清单（实测以 `readonly_rejection`
 /// 现持臂为准）。`readonly_rejection`（25006 面）与两叶写闸门消费同一判定；
 /// 新增写变体必须加臂，读形状落 `None` 不误伤（契约测试在 Plan Review 侧
 /// 核对枚举完备性）。
-fn write_plan_kind(plan: &PhysicalPlan) -> Option<&'static str> {
-    let kind = match plan {
-        PhysicalPlan::Insert(_) => "INSERT",
-        PhysicalPlan::Upsert(_) => "UPSERT",
+fn write_plan_kind(plan: &PhysicalPlan) -> Option<WritePlanKind> {
+    let (name, class) = match plan {
+        PhysicalPlan::Insert(_) => ("INSERT", WritePlanClass::Data),
+        PhysicalPlan::Upsert(_) => ("UPSERT", WritePlanClass::Data),
         // MS20-T02 Iter001：INSERT SELECT 是 INSERT 形态，同一只读拒绝面
         //（新变体显式加臂——守卫先于源求值与目标写入）。
-        PhysicalPlan::InsertSelect(_) => "INSERT",
-        PhysicalPlan::Update(_) => "UPDATE",
-        PhysicalPlan::Delete(_) => "DELETE",
-        PhysicalPlan::CreateTable(_) => "CREATE TABLE",
-        PhysicalPlan::CreateTableAsSelect(_) => "CREATE TABLE AS SELECT",
-        PhysicalPlan::CreateIndex(_) => "CREATE INDEX",
-        PhysicalPlan::AlterTable(_) => "ALTER TABLE",
-        PhysicalPlan::DropIndex(_) => "DROP INDEX",
-        PhysicalPlan::Truncate(_) => "TRUNCATE",
-        PhysicalPlan::CreateView(_) => "CREATE VIEW",
-        PhysicalPlan::DropView(_) => "DROP VIEW",
+        PhysicalPlan::InsertSelect(_) => ("INSERT", WritePlanClass::Data),
+        PhysicalPlan::Update(_) => ("UPDATE", WritePlanClass::Data),
+        PhysicalPlan::Delete(_) => ("DELETE", WritePlanClass::Data),
+        PhysicalPlan::CreateTable(_) => ("CREATE TABLE", WritePlanClass::Ddl),
+        PhysicalPlan::CreateTableAsSelect(_) => ("CREATE TABLE AS SELECT", WritePlanClass::Ddl),
+        PhysicalPlan::CreateIndex(_) => ("CREATE INDEX", WritePlanClass::Ddl),
+        PhysicalPlan::AlterTable(_) => ("ALTER TABLE", WritePlanClass::Ddl),
+        PhysicalPlan::DropIndex(_) => ("DROP INDEX", WritePlanClass::Ddl),
+        PhysicalPlan::Truncate(_) => ("TRUNCATE", WritePlanClass::Ddl),
+        PhysicalPlan::CreateView(_) => ("CREATE VIEW", WritePlanClass::Ddl),
+        PhysicalPlan::DropView(_) => ("DROP VIEW", WritePlanClass::Ddl),
         // MS60 Iter004（T12）：CALL 写形状——可达面为 lib 调用方在只读打开的
         // `Database` 上注册操作后 CALL（CLI/serve 注册表恒空 → 计划期 42883
         // 先于本点）。
-        PhysicalPlan::Call(_) => "CALL",
-        PhysicalPlan::DropTable(_) => "DROP TABLE",
+        PhysicalPlan::Call(_) => ("CALL", WritePlanClass::Data),
+        PhysicalPlan::DropTable(_) => ("DROP TABLE", WritePlanClass::Ddl),
         // 防御臂：新增写变体未纳入枚举时不得误拒读形状（由契约测试在
         // Plan Review 侧核对枚举完备性）。
         _ => return None,
     };
-    Some(kind)
+    Some(WritePlanKind { name, class })
 }
 
 /// 只读写拒绝的 SQLSTATE 分类（PG `read_only_sql_transaction`，MS19 R2 通道）。
@@ -1719,7 +1772,7 @@ pub async fn execute_in_tx_with_params(
 /// DML nodes consume the caller's `tx_id` (`create_executor_from_plan`
 /// contract from MS06-T01) and run without any implicit transaction
 /// wrapping. Query and other nodes receive `Some(tx_id)` as well but ignore
-/// it for visibility (scans stay `snapshot: None`, semantics unchanged).
+/// it for visibility (scans consume the transaction's statement snapshot).
 /// DDL executes immediately and clears the plan cache, mirroring the
 /// implicit path. A failed statement returns an error response and leaves
 /// the transaction alive for the caller to commit or roll back.
@@ -1750,10 +1803,13 @@ async fn execute_stage_in_tx_routed_gated(
     routed: &RoutedTables,
     policy: WriteGatePolicy,
 ) -> std::result::Result<SqlOutcome, SqlError> {
-    // MS68（T2/D3/R4）：串行化冲突毒化的事务不排队、不产生任何副作用——
-    // 任何语句（含读）在本叶第一行即返回 40001，先于只读拒绝与写闸门。
-    if database.isolation == IsolationLevel::Serializable
-        && database.transaction_manager.is_poisoned(tx_id).await
+    // MS68（T2/D3/R4）/ MS69（T2/D3）：串行化冲突毒化的事务不排队、不产生
+    // 任何副作用——RR 与 Serializable 的任何语句（含读）在本叶第一行即返回
+    // 40001，先于只读拒绝与写闸门。
+    if matches!(
+        database.isolation,
+        IsolationLevel::RepeatableRead | IsolationLevel::Serializable
+    ) && database.transaction_manager.is_poisoned(tx_id).await
     {
         return Err(serialization_poisoned_error(tx_id));
     }
@@ -1818,8 +1874,6 @@ async fn execute_stage_in_tx_routed_gated(
             participant_db.register_tx_write_gate(*participant_tx_id, guard);
         }
     }
-    let attached_participant_tx =
-        attached_participant.map(|(_, participant_tx_id)| participant_tx_id);
     // MS32 Iter003（design D4）：语句级预算（与 `execute_stage_routed` 同点
     // 构造——两叶子覆盖全部执行入口）。
     let budget: SharedBudget = Arc::new(QueryBudget::new(database.query_memory_limit()));
@@ -1981,16 +2035,22 @@ async fn execute_stage_in_tx_routed_gated(
         _ => {
             // MS09 Iter000 (D4): in-transaction statements take their
             // statement-start snapshot with the transaction's own id as the
-            // reader (self writes stay visible via `is_visible_self`); the
-            // default RepeatableRead path stays `None`.
+            // reader (self writes stay visible via `is_visible_self`); MS69
+            // (D1) extends the same snapshot threading to default
+            // RepeatableRead begin snapshots.
             //
             // MS60 Iter003（T8）：附加写目标 → 执行器以参与事务 id 构造（版本
             // 头 / WAL / record_version 落在附加文件自身，D10）；主库目标与
-            // 纯读语句维持主事务 id。附加 DML 计划无扫描子树，快照传 `None`
-            // ——主库派生的快照对象不进入附加文件执行器构造（D10）；参与文件
-            // 的扫描快照在扫描臂按参与库自身解析（`participant_scan_snapshot`）。
-            let (effective_tx_id, statement_snapshot) = match attached_participant_tx {
-                Some(participant_tx_id) => (participant_tx_id, None),
+            // 纯读语句维持主事务 id。MS69（T1/D1）：快照按有效事务所属库
+            //（主库或参与库）自身 `statement_snapshot(Some(effective_tx_id))`
+            // 解析——参与库快照不借用主库派生对象。
+            let (effective_tx_id, statement_snapshot) = match &attached_participant {
+                Some((participant_db, participant_tx_id)) => (
+                    *participant_tx_id,
+                    participant_db
+                        .statement_snapshot(Some(*participant_tx_id))
+                        .await,
+                ),
                 None => (tx_id, database.statement_snapshot(Some(tx_id)).await),
             };
             match create_executor_from_plan(
@@ -2005,6 +2065,21 @@ async fn execute_stage_in_tx_routed_gated(
             {
                 Ok(executor) => {
                     let response = execute_executor(executor).await;
+                    // MS69 T2-R1：路由参与库执行器命中过期 begin 快照写时只毒化
+                    // 参与库事务并返回 40001；返回调用方之前同步毒化主库逻辑
+                    // 事务，后续主库语句/游标/COMMIT 沿既有毒化检查点拒绝或
+                    // 整笔回滚。该错误码仅由 begin 快照过期写产生（RC 语句视图
+                    // 回退、约束失败与 DatabaseLocked 不产生 40001），主库自身
+                    // 冲突已由主库执行器毒化。
+                    if attached_participant.is_some()
+                        && matches!(
+                            &response,
+                            Err(err)
+                                if err.sqlstate.as_deref() == Some(SERIALIZATION_FAILURE_SQLSTATE)
+                        )
+                    {
+                        database.transaction_manager.poison(tx_id).await;
+                    }
                     // MS31-T01：列元数据装配（与隐式事务路径同点、同单源）。
                     Ok(attach_column_metadata(response?, output_columns, output_types))
                 }
@@ -2497,11 +2572,14 @@ pub(crate) async fn open_rows(
     tx_id: Option<u64>,
 ) -> std::result::Result<RowCursor, SqlError> {
     let plan = prepare_cursor_plan(database, sql, params).await?;
-    // MS68（T2-R1/D3/R4）：毒化的 Serializable 事务在游标打开入口同样
-    // 返回 40001——先于只读拒绝与行产判定，解析/计划错误优先级不变。
+    // MS68（T2-R1/D3/R4）/ MS69（T2/D3）：毒化的 RR/Serializable 事务在游标
+    // 打开入口同样返回 40001——先于只读拒绝与行产判定，解析/计划错误优先级
+    // 不变。
     if let Some(tx_id) = tx_id {
-        if database.isolation == IsolationLevel::Serializable
-            && database.transaction_manager.is_poisoned(tx_id).await
+        if matches!(
+            database.isolation,
+            IsolationLevel::RepeatableRead | IsolationLevel::Serializable
+        ) && database.transaction_manager.is_poisoned(tx_id).await
         {
             return Err(serialization_poisoned_error(tx_id));
         }
@@ -2545,8 +2623,12 @@ impl RowCursor {
         let batch = match self.executor.next_batch(max).await {
             Ok(batch) => batch,
             Err(error) => {
+                let message = match &error {
+                    crate::storage::StorageError::SerializationFailure(_) => error.to_string(),
+                    _ => format!("Execution error: {error}"),
+                };
                 let error = SqlError {
-                    message: format!("Execution error: {error}"),
+                    message,
                     sqlstate: storage_error_sqlstate(&error),
                 };
                 self.error = Some(error.clone());
@@ -2594,8 +2676,15 @@ async fn execute_executor(
             Ok(None) => break,
             Err(e) => {
                 finish_delivered_rows(0);
+                // MS69（T2）：过期快照写的 SerializationFailure 与 Serializable
+                // 冲突错误共用固定文案前缀 `serialization failure: `；其余执行
+                // 错误保持既有 `Execution error: ` 前缀。
+                let message = match &e {
+                    crate::storage::StorageError::SerializationFailure(_) => e.to_string(),
+                    _ => format!("Execution error: {}", e),
+                };
                 return Err(SqlError {
-                    message: format!("Execution error: {}", e),
+                    message,
                     sqlstate: storage_error_sqlstate(&e),
                 });
             }
@@ -3135,21 +3224,33 @@ async fn open_or_reuse_participant(
     participant_tx.id()
 }
 
-/// MS60 Iter003（T8）：参与文件的扫描快照解析——命中路由且该库已登记参与
-/// 时，快照取参与库自身 `statement_snapshot(Some(参与 tx id))`（RR 下为
-/// `None`——与既有主库单文件事务读现状同机制；RC 下读者为参与 tx id，读己
-/// 之写成立且主库 tx id 不进入附加文件可见性判定——D10）。未命中（非参与
-/// 文件、主库扫描、auto-commit 面）返回 `None`，调用方维持穿线现状。
+/// MS60 Iter003（T8）/ MS69（T1）：路由表的扫描快照解析——命中路由时取
+/// 目标库自身快照：
+/// - 已登记参与事务（显式事务写入过该附加文件）：参与库
+///   `statement_snapshot(Some(参与 tx id))`（RC 下读者为参与 tx id，读己之
+///   写成立且主库 tx id 不进入附加文件可见性判定——D10；MS69 起 RR 返回
+///   参与库 begin 快照）；
+/// - 未登记参与事务（auto-commit 读或显式事务只读附加表）：参与库自身
+///   `statement_snapshot(None)` 语句视图（各文件事务 id 空间独立，主库
+///   high_water/活跃集不得跨文件误判附加表可见性）。
+///
+/// 未命中路由（主库扫描）返回 `None`，调用方维持主库穿线快照。
 async fn participant_scan_snapshot(
     database: &Database,
     routed: &RoutedTables,
     table_name: &str,
     main_tx_id: Option<u64>,
 ) -> Option<Snapshot> {
-    let main_tx_id = main_tx_id?;
     let entry = routed.get(table_name)?;
-    let participant_tx_id = database.in_tx_participant_tx_id(main_tx_id, &entry.db)?;
-    entry.db.statement_snapshot(Some(participant_tx_id)).await
+    if let Some(main_tx_id) = main_tx_id {
+        if let Some(participant_tx_id) = database.in_tx_participant_tx_id(main_tx_id, &entry.db) {
+            return entry
+                .db
+                .statement_snapshot(Some(participant_tx_id))
+                .await;
+        }
+    }
+    entry.db.statement_snapshot(None).await
 }
 
 /// MS60 Iter004（T12/D12/D13）：操作上下文的工具集实现（A10 最小面——按当前
@@ -3321,9 +3422,9 @@ impl OperationContext {
     }
 
     /// 按当前语句快照读一个表的全部可见行——DataScan 臂 + 既有扫描臂快照
-    /// 穿线：已参与文件按参与库自身快照解析（`participant_scan_snapshot`，
-    /// 读己之写）、未参与附加文件维持主快照穿线（003 事实 8 现状口径）、
-    /// 主库按语句主 tx id 语句视图（RR `None` 与两叶子同源解析）。
+    /// 穿线：路由表按目标库自身快照解析（`participant_scan_snapshot`：参与
+    /// 事务读己之写；未登记参与事务取目标库自身语句视图），主库按语句主
+    /// tx id 解析（RR begin 快照 / auto-commit 语句视图与两叶子同源）。
     pub async fn read_rows(&self, table: &str) -> std::result::Result<Vec<Vec<Value>>, SqlError> {
         let (db, local_name, routed_key) = self.resolve_table(table);
         let mut routed = RoutedTables::new();
@@ -3445,10 +3546,11 @@ async fn compile_pipeline_checks(
 /// for SELECT-side nodes (Scan/Filter/Join/Aggregate/...). Callers must wrap DML
 /// in a real `Transaction` from `TransactionManager::begin()`; see `execute_inner`.
 ///
-/// `snapshot` is the statement-start Read Committed snapshot (MS09 Iter000,
-/// D4) — `None` under the default RepeatableRead path, which keeps every scan
-/// construction byte-for-byte unchanged. It threads to all scan nodes and to
-/// subquery/derived-table rebuilds.
+/// `snapshot` is the statement snapshot (MS09 Iter000 D4; MS69 D1 default
+/// RepeatableRead begin snapshot / auto-commit statement view, RC statement
+/// view, Serializable begin snapshot / statement view). `None` remains the
+/// legacy direct-construction path. It threads to all scan nodes, DML
+/// executors and subquery/derived-table rebuilds.
 ///
 /// `routed` 是本语句计划期判定的跨库路由表（MS20 T2）：键为限定扁平名
 /// （`"o.u"`），值是该限定名所属的附加库实例。扫描臂据此取 schema、缓冲池与
@@ -3680,7 +3782,9 @@ pub(crate) fn create_executor_from_plan<'a>(
                     )
                     // MS63（D7）：计划期编译的 CHECK 约束产物装配进两臂求值门。
                     .with_checks(node.checks)
-                    .with_foreign_key_parents(fk_parents),
+                    .with_foreign_key_parents(fk_parents)
+                    // MS69（T1/D1）：DML 写前读路径消费语句快照。
+                    .with_snapshot(snapshot),
                 ) as Box<dyn Executor + Send>)
             }
 
@@ -3710,7 +3814,9 @@ pub(crate) fn create_executor_from_plan<'a>(
                     .with_foreign_key_parents(fk_parents)
                     // MS65 Iter001（T6）：语句级 TableManager 注入（FK 消费者
                     // 反查与处置段）。
-                    .with_table_manager(db.table_manager.clone()),
+                    .with_table_manager(db.table_manager.clone())
+                    // MS69（T1/D1）：DML 写前读路径消费语句快照。
+                    .with_snapshot(snapshot),
                 ) as Box<dyn Executor + Send>)
             }
 
@@ -3731,7 +3837,9 @@ pub(crate) fn create_executor_from_plan<'a>(
                     .with_pk_probe(node.pk_probe)
                     // MS65 Iter001（T6）：语句级 TableManager 注入（FK 消费者
                     // 反查与处置段）。
-                    .with_table_manager(db.table_manager.clone()),
+                    .with_table_manager(db.table_manager.clone())
+                    // MS69（T1/D1）：DML 写前读路径消费语句快照。
+                    .with_snapshot(snapshot),
                 ) as Box<dyn Executor + Send>)
             }
 

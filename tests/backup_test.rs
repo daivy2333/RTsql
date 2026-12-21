@@ -11,12 +11,15 @@
 //!   零文件副作用（S9/S10）；
 //! - kill -9 尾部态备份行数 = 重开源库观测真值（S2）。
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::time::Duration;
 
 use tempfile::TempDir;
 
 use rtsql::database::Database;
+use rtsql::executor::ddl_commit_window::{arm_ddl_commit_window, CommitWindowGate};
 use rtsql::result::SqlOutcome;
 use rtsql::Value;
 
@@ -61,6 +64,36 @@ async fn seed_baseline(db: &Database, rows: i64) {
     exec_ok(db, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await;
     for i in 0..rows {
         exec_ok(db, &format!("INSERT INTO t VALUES ({i}, {i})")).await;
+    }
+}
+
+const ANCHOR_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 把一条 DDL 停在「提交完成 → 目录应用」窗口内（夹具失效即失败）。
+async fn park_at_commit_window<F>(statement: &mut Pin<Box<F>>, gate: &CommitWindowGate)
+where
+    F: Future<Output = Result<SqlOutcome, rtsql::result::SqlError>>,
+{
+    let mut anchor = Box::pin(async {
+        tokio::time::timeout(ANCHOR_TIMEOUT, async {
+            loop {
+                if gate.reached() {
+                    return true;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(
+            "the commit-window anchor must be reachable: the fixture statement did not reach it in time",
+        )
+    });
+    tokio::select! {
+        biased;
+        _ = &mut anchor => {}
+        outcome = &mut *statement => panic!(
+            "statement finished before the commit window was reached: {outcome:?}"
+        ),
     }
 }
 
@@ -340,4 +373,131 @@ async fn backup_yields_to_inflight_autocommit_dml_without_deadlock() {
         close_and_release(copy).await;
         close_and_release(db).await;
     }
+}
+
+/// ISS110：`backup_to` 产出仅单 `.db` 副本（无站点/WAL 伴生）；副本以读写
+/// 打开看到存量行并建立水位，插入的新事务 id 高于存量最大 id，关闭重开后
+/// 存量与新行都在。
+#[tokio::test]
+async fn backup_copy_reopens_read_write_with_watermark() {
+    let dir = TempDir::new().unwrap();
+    let src = db_path(&dir);
+    let backup_dir = dir.path().join("backup");
+    std::fs::create_dir(&backup_dir).unwrap();
+    let dest = backup_dir.join("copy.db");
+
+    let db = Database::open(&src).await.unwrap();
+    seed_baseline(&db, 3).await;
+    let summary = db.backup_to(&dest).await.expect("backup_to");
+    assert_eq!(summary.table_rows.get("t"), Some(&3));
+
+    let mut entries: Vec<String> = std::fs::read_dir(&backup_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["copy.db".to_string()],
+        "backup output must be a single .db file"
+    );
+    assert!(!dest.with_extension("checkpoint").exists());
+    assert!(!dest.with_extension("wal").exists());
+    close_and_release(db).await;
+
+    {
+        let copy = Database::open(&dest).await.expect("copy opens read-write");
+        assert_eq!(
+            count_rows(&copy, "t").await,
+            3,
+            "existing rows must be visible after read-write open"
+        );
+        let opened = copy.transaction_manager.current_tx_id();
+        assert!(
+            opened > 0,
+            "page scan must establish a watermark on read-write open"
+        );
+        exec_ok(&copy, "INSERT INTO t VALUES (99, 99)").await;
+        let after = copy.transaction_manager.current_tx_id();
+        assert!(
+            after > opened,
+            "new tx id must be strictly above the observed watermark"
+        );
+        close_and_release(copy).await;
+    }
+
+    let copy = Database::open_readonly(&dest)
+        .await
+        .expect("reopen copy read-only");
+    assert_eq!(
+        count_rows(&copy, "t").await,
+        4,
+        "reopen must see existing and newly inserted rows"
+    );
+    assert!(
+        copy_has_id(&copy, 99).await,
+        "the inserted row must survive reopen"
+    );
+    close_and_release(copy).await;
+}
+
+/// MS69 Iteration 003（T9/D9）：在途 auto-commit DDL 持写闸门期间，`backup_to`
+/// 停写窗口必须等待（不产出副本）；DDL 完成后备份成功，副本只读行数等于
+/// 在途窗口基线、源库行数不变。
+#[tokio::test]
+async fn backup_waits_for_inflight_auto_commit_ddl() {
+    let dir = TempDir::new().unwrap();
+    let src = db_path(&dir);
+    let dest = copy_path(&dir);
+    let db = Database::open(&src).await.unwrap();
+    seed_baseline(&db, 5).await;
+
+    let gate = arm_ddl_commit_window(&src);
+    let mut ddl = Box::pin(db.execute_sql("ALTER TABLE t DROP COLUMN n"));
+    park_at_commit_window(&mut ddl, &gate).await;
+
+    let backup_task = {
+        let db = db.clone();
+        let dest = dest.clone();
+        tokio::spawn(async move { db.backup_to(&dest).await })
+    };
+    for _ in 0..1000 {
+        if backup_task.is_finished() {
+            panic!("backup_to must wait for the in-flight auto-commit DDL");
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !dest.exists(),
+        "waiting backup must not produce the destination file"
+    );
+
+    gate.release();
+    ddl.await
+        .expect("the in-flight DDL must complete after release");
+    let summary = backup_task
+        .await
+        .expect("backup task join")
+        .expect("backup_to must succeed after the DDL releases");
+    assert_eq!(
+        summary.table_rows.get("t"),
+        Some(&5),
+        "backup window row count must match the baseline"
+    );
+
+    let copy = Database::open_readonly(&dest)
+        .await
+        .expect("backup copy must open read-only");
+    assert_eq!(
+        count_rows(&copy, "t").await,
+        5,
+        "copy must hold the baseline rows"
+    );
+    close_and_release(copy).await;
+    assert_eq!(
+        count_rows(&db, "t").await,
+        5,
+        "source rows must be unchanged"
+    );
+    close_and_release(db).await;
 }

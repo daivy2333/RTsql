@@ -5,8 +5,11 @@
 //! committed view at statement start: other transactions' uncommitted writes
 //! are invisible, commits between statements become visible to later
 //! statements, and a transaction sees its own uncommitted writes. The default
-//! (Repeatable Read) path is byte-for-byte unchanged. RED per Plan Context T1:
-//! `open_with_isolation` and `IsolationLevel` do not exist yet (compile RED).
+//! (Repeatable Read) path has its own real begin-snapshot contract since MS69
+//! (see `default_isolation_test.rs`); this file locks the RC contract and the
+//! committed auto-commit result shape shared with the default path.
+//! Historical Plan Context T1 RED: `open_with_isolation` and `IsolationLevel`
+//! did not exist yet (compile RED).
 
 #![cfg(feature = "network")]
 use rtsql::database::Database;

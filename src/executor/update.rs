@@ -9,7 +9,7 @@ use crate::storage::{
     read_tuple_from_data_page, write_tuple_to_data_page, BufferPool, PageId, Result, RowId,
     StorageError, TableMeta,
 };
-use crate::transaction::{TransactionManager, VersionHeader};
+use crate::transaction::{Snapshot, TransactionManager, VersionHeader};
 use crate::wal::{WALBuffer, WalRecord};
 use std::sync::Arc;
 
@@ -73,6 +73,9 @@ pub struct UpdateExecutor {
     /// MS65 Iter001（T6）：语句级资源注入（pipeline 计划臂；直呼构造缺省
     /// `None`——无 FK 消费者枚举面，行为不变）。
     table_manager: Option<Arc<crate::storage::data::TableManager>>,
+    /// MS69 T1：语句快照（pipeline 计划臂注入；直呼构造缺省 `None` 保持既有
+    /// 最新槽语义——`Some` 时按版本链解析快照可见版本）。
+    snapshot: Option<Snapshot>,
 }
 
 impl UpdateExecutor {
@@ -105,6 +108,7 @@ impl UpdateExecutor {
             checks: Vec::new(),
             fk_gate: super::foreign_key::ForeignKeyGate::default(),
             table_manager: None,
+            snapshot: None,
         }
     }
 
@@ -135,6 +139,13 @@ impl UpdateExecutor {
     /// `None`——无 FK 消费者枚举面（有消费者的表只经 pipeline 路径更新）。
     pub fn with_table_manager(mut self, table_manager: Arc<crate::storage::data::TableManager>) -> Self {
         self.table_manager = Some(table_manager);
+        self
+    }
+
+    /// MS69 T1：装配语句快照（pipeline 计划臂注入；直呼构造缺省 `None`
+    /// 保持既有最新槽行为）。
+    pub fn with_snapshot(mut self, snapshot: Option<Snapshot>) -> Self {
+        self.snapshot = snapshot;
         self
     }
 }
@@ -188,6 +199,16 @@ impl Executor for UpdateExecutor {
                         .update_all_with_reference_check(entries, &consumers)
                         .await?;
                     Ok(Some(ExecResult::AffectedRows(affected)))
+                } else if self.snapshot.is_some() {
+                    let mut affected = 0u64;
+                    for (key, rid) in entries {
+                        let lookup = self.lookup_candidate(rid).await?;
+                        let Some((resolved_rid, _)) = self.resolve_candidate(lookup).await? else {
+                            continue;
+                        };
+                        affected += self.update_row_at(&key, resolved_rid, true).await?;
+                    }
+                    Ok(Some(ExecResult::AffectedRows(affected)))
                 } else {
                     let mut affected = 0u64;
                     for (key, rid) in entries {
@@ -221,31 +242,81 @@ impl UpdateExecutor {
             Some(probe) => {
                 let mut located = None;
                 for row_id in self.table_meta.index_manager.search_all(key).await? {
-                    let Some(values) = super::insert::read_visible_row_values(
-                        &self.buffer_pool,
-                        row_id,
-                        &self.schema,
-                        &self.table_meta.defaults,
-                    )
-                    .await?
-                    else {
-                        continue; // 墓碑 / 不可读槽
+                    let lookup = self.lookup_candidate(row_id).await?;
+                    let values = match &lookup {
+                        super::insert::RowLookup::Visible { values, .. } => values.clone(),
+                        super::insert::RowLookup::Absent => continue,
+                        super::insert::RowLookup::Stale {
+                            visible_row_id, ..
+                        } => {
+                            match super::insert::read_visible_row_values(
+                                &self.buffer_pool,
+                                *visible_row_id,
+                                &self.schema,
+                                &self.table_meta.defaults,
+                            )
+                            .await?
+                            {
+                                Some(values) => values,
+                                None => continue,
+                            }
+                        }
                     };
                     let Some(stored) = values.get(self.table_meta.pk_index) else {
                         continue;
                     };
-                    if super::insert::pk_value_matches(stored, probe) {
-                        located = Some(row_id);
-                        break;
+                    if !super::insert::pk_value_matches(stored, probe) {
+                        continue;
                     }
+                    if let Some((resolved, _)) = self.resolve_candidate(lookup).await? {
+                        located = Some(resolved);
+                    }
+                    break;
                 }
                 located.ok_or(StorageError::KeyNotFound)
             }
             None => match self.table_meta.index_manager.search(key).await? {
-                Some(id) => Ok(id),
+                Some(id) => {
+                    if self.snapshot.is_none() {
+                        Ok(id)
+                    } else {
+                        let lookup = self.lookup_candidate(id).await?;
+                        match self.resolve_candidate(lookup).await? {
+                            Some((resolved, _)) => Ok(resolved),
+                            None => Err(StorageError::KeyNotFound),
+                        }
+                    }
+                }
                 None => Err(StorageError::KeyNotFound),
             },
         }
+    }
+
+    async fn lookup_candidate(&self, rid: RowId) -> Result<super::insert::RowLookup> {
+        super::insert::lookup_row_for_write(
+            &self.buffer_pool,
+            rid,
+            &self.schema,
+            &self.table_meta.defaults,
+            self.snapshot.as_ref(),
+        )
+        .await
+    }
+
+    async fn resolve_candidate(
+        &self,
+        lookup: super::insert::RowLookup,
+    ) -> Result<Option<(RowId, Vec<Value>)>> {
+        super::insert::resolve_row_lookup(
+            lookup,
+            self.snapshot.as_ref(),
+            &self.buffer_pool,
+            &self.tx_manager,
+            self.tx_id,
+            &self.schema,
+            &self.table_meta.defaults,
+        )
+        .await
     }
 
     /// FK 检查段的赋值预演（只读，T6 检查段输入）：对旧行快照解析全部赋值
@@ -349,16 +420,28 @@ impl UpdateExecutor {
     ) -> Result<u64> {
         let mut affected_rows: Vec<Vec<Value>> = Vec::new();
         let mut replacement_rows: Vec<Vec<Value>> = Vec::new();
-        for (_key, rid) in &entries {
-            let Some(old_values) = super::insert::read_visible_row_values(
-                &self.buffer_pool,
-                *rid,
-                &self.schema,
-                &self.table_meta.defaults,
-            )
-            .await?
-            else {
-                continue; // 墓碑 / 不可读槽——非受影响行
+        let mut resolved_entries: Vec<(Vec<u8>, RowId)> = Vec::with_capacity(entries.len());
+        for (key, rid) in entries {
+            let old_values = if self.snapshot.is_some() {
+                let lookup = self.lookup_candidate(rid).await?;
+                let Some((resolved_rid, values)) = self.resolve_candidate(lookup).await? else {
+                    continue;
+                };
+                resolved_entries.push((key, resolved_rid));
+                values
+            } else {
+                let Some(old_values) = super::insert::read_visible_row_values(
+                    &self.buffer_pool,
+                    rid,
+                    &self.schema,
+                    &self.table_meta.defaults,
+                )
+                .await?
+                else {
+                    continue; // 墓碑 / 不可读槽——非受影响行
+                };
+                resolved_entries.push((key, rid));
+                old_values
             };
             let new_values = self.preview_assigned_row(&old_values)?;
             affected_rows.push(old_values);
@@ -375,7 +458,7 @@ impl UpdateExecutor {
         )
         .await?;
         let mut affected = 0u64;
-        for (key, rid) in entries {
+        for (key, rid) in resolved_entries {
             affected += self.update_row_at(&key, rid, true).await?;
         }
         let mut processed = std::collections::HashSet::new();

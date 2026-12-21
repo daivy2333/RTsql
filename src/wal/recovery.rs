@@ -1167,6 +1167,14 @@ impl RecoveryManager {
             Self::persist_replayed_tails(&table_manager).await?;
         }
 
+        // change 2026-12-21-ms69-default-isolation-concurrency Iteration 004
+        // （T11/D10）：恢复期提交标记回填——事务内 checkpoint 刷出的未提交
+        // 页槽（commit_tx_id = None）在提交后崩溃时，WAL 已判提交（含
+        // Step 1.25 promoted 成员）但脏页丢失；回填 `commit_tx_id =
+        // Some(create_tx_id)`，覆盖 redo_count == 0 与 > 0 两条路径。
+        Self::backfill_committed_headers(&committed_tx_ids, &buffer_pool, &table_manager)
+            .await?;
+
         // change 2026-12-06-committed-tombstone-recovery（D2、D3）：「已知未提交」
         // 集合在 Step 1.25 之后构造一次，Step 3 的中和与 Step 4 的重建门控共用
         // 同一个集合——有 Begin 无 Commit，或有 Abort 无 Commit，再减去已提交
@@ -2178,6 +2186,134 @@ impl RecoveryManager {
             // MS35（`free-page-lifecycle` R3）：释放完成标记——本次释放的锚点写
             // = 上面的目录 root 更新（步骤 4），已发出。
             buffer_pool.complete_free_release(&released, &anchors);
+        }
+
+        Ok(())
+    }
+
+    /// change 2026-12-21-ms69-default-isolation-concurrency Iteration 004（T11/D10）：
+    /// 恢复期提交标记回填——对 WAL 已判提交（`committed_tx_ids`，含 Step 1.25
+    /// 组决议 promoted 成员）的事务，扫描所有活基表数据页链，把尚未带提交
+    /// 编码（`commit_tx_id = None`、creator 为真实事务号、非墓碑）的页槽回填为
+    /// `VersionHeader::commit(creator)`（`commit_tx_id = Some(create_tx_id)`，
+    /// 保留 `next_version`）。
+    ///
+    /// 集合为空时直接返回（clean open 零扫描）；未提交/已中止事务不在
+    /// `committed_tx_ids` 内，由既有 `mark_uncommitted_aborted` 路径中和；
+    /// 墓碑（`DELETED_TX_ID`）跳过不改写。闭包内只读收集，闭包外经既有
+    /// `update_version_header_in_data_page` 写回；损坏槽沿用 `RecoverySkip`
+    /// 报告，写失败映射 `WalError::RedoFailed` 使打开显式失败。
+    async fn backfill_committed_headers(
+        committed_tx_ids: &HashSet<u64>,
+        buffer_pool: &Arc<BufferPool>,
+        table_manager: &Arc<TableManager>,
+    ) -> Result<(), WalError> {
+        if committed_tx_ids.is_empty() {
+            return Ok(());
+        }
+        let tables = table_manager.catalog().scan_tables().await.map_err(|e| {
+            WalError::RedoFailed(format!(
+                "commit header backfill catalog scan failed: {}",
+                e
+            ))
+        })?;
+
+        for row in tables {
+            // MS21 Iter005 (T5-a/D12): view-definition rows have no TableMeta
+            // and no data pages — nothing to backfill.
+            if row.kind == CatalogKind::View {
+                continue;
+            }
+            let meta = table_manager
+                .get_table(&row.table_name)
+                .await
+                .map_err(|e| {
+                    WalError::RedoFailed(format!(
+                        "commit header backfill: table '{}' lookup failed: {}",
+                        row.table_name, e
+                    ))
+                })?;
+
+            let mut page_id = Some(meta.data_page_head);
+            while let Some(pid) = page_id {
+                // MS37 T5（T5）：扫描类的跳过记录——跳过必须被报出（不得静默）。
+                let mut skips: Vec<RecoverySkip> = Vec::new();
+                let (next_page, fixes) = buffer_pool
+                    .with_page_data(
+                        pid,
+                        |data| -> crate::storage::Result<(u32, Vec<(u16, VersionHeader)>)> {
+                            let slotted = SlottedPageRef::new(data);
+                            let mut fixes = Vec::new();
+                            if slotted.slot_count_exceeds_capacity() {
+                                skips.push(RecoverySkip::Page {
+                                    page_id: pid.0,
+                                    slot_count: slotted.slot_count(),
+                                });
+                                return Ok((slotted.header().next_page_id, fixes));
+                            }
+                            for index in 0..slotted.slot_count() {
+                                let Some(slot) = slotted.get_slot(index) else {
+                                    continue;
+                                };
+                                let Some(slot_data) = slotted.get_slot_data_checked(&slot) else {
+                                    skips.push(RecoverySkip::Slot {
+                                        page_id: pid.0,
+                                        slot_index: index,
+                                        offset: slot.offset as usize,
+                                        length: slot.length as usize,
+                                    });
+                                    continue;
+                                };
+                                if slot_data.len() < VersionHeader::SIZE {
+                                    continue;
+                                }
+                                let Some(vh) =
+                                    VersionHeader::from_bytes(&slot_data[..VersionHeader::SIZE])
+                                else {
+                                    continue;
+                                };
+                                let Some(creator) = vh.committed_backfill_tx_id() else {
+                                    continue;
+                                };
+                                if committed_tx_ids.contains(&creator) {
+                                    fixes.push((slot.logical_id, vh.commit(creator)));
+                                }
+                            }
+                            Ok((slotted.header().next_page_id, fixes))
+                        },
+                    )
+                    .await
+                    .map_err(|e| {
+                        WalError::RedoFailed(format!(
+                            "commit header backfill scan of table '{}' page {:?} failed: {}",
+                            row.table_name, pid, e
+                        ))
+                    })?;
+
+                report_recovery_skips(
+                    &format!("commit header backfill of table '{}'", row.table_name),
+                    &RecoverySkipCount::of(&skips),
+                    &skips,
+                );
+
+                for (logical_id, fixed) in fixes {
+                    let rid = RowId::new(pid.0 as u32, logical_id);
+                    update_version_header_in_data_page(buffer_pool, rid, fixed, &[])
+                        .await
+                        .map_err(|e| {
+                            WalError::RedoFailed(format!(
+                                "commit header backfill write of {:?} failed: {}",
+                                rid, e
+                            ))
+                        })?;
+                }
+
+                page_id = if next_page == 0 {
+                    None
+                } else {
+                    Some(PageId(next_page as u64))
+                };
+            }
         }
 
         Ok(())

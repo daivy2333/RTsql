@@ -2,7 +2,7 @@
 //!
 //! Covers the `Database::begin/commit/rollback/execute_in_tx` public API:
 //! atomic multi-statement commit, rollback residue-freeness (including
-//! snapshot-less DataScan), tx usability after failed statements, observable
+//! full-table DataScan), tx usability after failed statements, observable
 //! double-commit/rollback errors, implicit auto-commit compatibility, and
 //! tx-id reuse across every statement inside one transaction.
 
@@ -147,7 +147,7 @@ async fn explicit_tx_allows_ddl_and_dml_together() {
 }
 
 /// R1/S1.2: rollback removes every uncommitted write — no residue for
-/// snapshot-less DataScan (`SELECT *`), PK lookup, or the index.
+/// full-table DataScan (`SELECT *`), PK lookup, or the index.
 #[tokio::test]
 async fn explicit_tx_rollback_leaves_no_insert_residue() {
     let (db, _dir) = open_db().await;
@@ -194,7 +194,7 @@ async fn explicit_tx_rollback_leaves_no_insert_residue() {
 }
 
 /// R1/S1.2: rollback of an UPDATE restores the previous version without
-/// duplicating rows for snapshot-less scans.
+/// duplicating rows in scans.
 #[tokio::test]
 async fn explicit_tx_rollback_restores_updated_value() {
     let (db, _dir) = open_db().await;

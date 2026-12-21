@@ -21,6 +21,9 @@ pub struct Snapshot {
     tx_id: u64,
     high_water: u64,
     active_tx_ids: HashSet<u64>,
+    /// MS69（T2）：`statement_view`（RC 语句视图）与事务 begin 快照的区分——
+    /// 过期快照写的行级冲突只对 begin 快照生效（RC 保持无 40001）。
+    statement_view: bool,
 }
 
 impl Snapshot {
@@ -29,6 +32,7 @@ impl Snapshot {
             tx_id,
             high_water: tx_id,
             active_tx_ids: active_tx_ids.into_iter().collect(),
+            statement_view: false,
         }
     }
 
@@ -45,6 +49,7 @@ impl Snapshot {
             tx_id: self_tx_id,
             high_water,
             active_tx_ids: active_tx_ids.into_iter().collect(),
+            statement_view: true,
         }
     }
 
@@ -57,6 +62,11 @@ impl Snapshot {
     /// fast paths must consume this, not the reader's own id).
     pub fn high_water(&self) -> u64 {
         self.high_water
+    }
+
+    /// MS69（T2）：是否为 RC 语句视图（非事务 begin 快照）。
+    pub fn is_statement_view(&self) -> bool {
+        self.statement_view
     }
 
     /// Check if a version is visible to this snapshot

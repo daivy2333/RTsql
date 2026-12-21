@@ -21,7 +21,7 @@ use crate::storage::{
     read_tuple_from_data_page, update_version_header_in_data_page, write_tuple_to_data_page,
     BufferPool, PageId, Result, RowId, StorageError, TableMeta,
 };
-use crate::transaction::{TransactionManager, VersionHeader};
+use crate::transaction::{Snapshot, TransactionManager, VersionHeader};
 use crate::wal::{WALBuffer, WalRecord};
 use std::sync::Arc;
 
@@ -77,6 +77,9 @@ pub struct UpsertExecutor {
     /// 对齐一条父表 meta 快照（pipeline 计划臂构造期解析；直呼构造缺省空
     /// 清单）。插入臂恒门；DO UPDATE 臂仅 SET 清单触及 FK 列时对合并行门。
     fk_gate: super::foreign_key::ForeignKeyGate,
+    /// MS69 T1：语句快照（pipeline 计划臂注入；直呼构造缺省 `None` 保持既有
+    /// 最新槽语义——`Some` 时按版本链解析快照可见版本）。
+    snapshot: Option<Snapshot>,
 }
 
 impl UpsertExecutor {
@@ -113,6 +116,7 @@ impl UpsertExecutor {
             wal_buffer,
             checks: Vec::new(),
             fk_gate: super::foreign_key::ForeignKeyGate::default(),
+            snapshot: None,
         }
     }
 
@@ -130,6 +134,94 @@ impl UpsertExecutor {
         self.fk_gate = super::foreign_key::ForeignKeyGate::new(parents);
         self
     }
+
+    /// MS69 T1：装配语句快照（pipeline 计划臂注入；直呼构造缺省 `None`
+    /// 保持既有最新槽行为）。
+    pub fn with_snapshot(mut self, snapshot: Option<Snapshot>) -> Self {
+        self.snapshot = snapshot;
+        self
+    }
+
+    /// MS69 T1：冲突仲裁候选的快照解析与值核验——`snapshot: None` 保持既有
+    /// `read_visible_row_values` 命中/容忍语义；`Some` 时按版本链解析快照
+    /// 可见版本，无可见版本（`Absent`）不构成冲突，`Stale` 在与探测值匹配
+    /// 后经 `resolve_row_lookup` 收敛。
+    async fn match_conflict_candidate<F>(&self, rid: RowId, matches: F) -> Result<Option<RowId>>
+    where
+        F: FnOnce(&[Value]) -> bool,
+    {
+        if self.snapshot.is_none() {
+            let Some(values) = super::insert::read_visible_row_values(
+                &self.buffer_pool,
+                rid,
+                &self.schema,
+                &self.table_meta.defaults,
+            )
+            .await?
+            else {
+                // 不可读/墓碑候选保持既有命中语义（冲突处理/容忍臂）。
+                return Ok(Some(rid));
+            };
+            return Ok(matches(&values).then_some(rid));
+        }
+        // 悬空索引条目容忍（夹具/损坏态）：起点槽不可读仍按既有冲突候选交
+        // REPLACE 容忍臂按键清理，不得被快照解析误判为「快照外不存在」。
+        match self.buffer_pool.read_version_header(rid).await {
+            Ok(_) => {}
+            Err(StorageError::SlotNotFound(_)) => return Ok(Some(rid)),
+            Err(e) => return Err(e),
+        }
+        let lookup = super::insert::lookup_row_for_write(
+            &self.buffer_pool,
+            rid,
+            &self.schema,
+            &self.table_meta.defaults,
+            self.snapshot.as_ref(),
+        )
+        .await?;
+        let values = match &lookup {
+            super::insert::RowLookup::Visible { values, .. } => values.clone(),
+            super::insert::RowLookup::Absent => return Ok(None),
+            super::insert::RowLookup::Stale {
+                visible_row_id, ..
+            } => {
+                match super::insert::read_visible_row_values(
+                    &self.buffer_pool,
+                    *visible_row_id,
+                    &self.schema,
+                    &self.table_meta.defaults,
+                )
+                .await?
+                {
+                    Some(values) => values,
+                    None => return Ok(None),
+                }
+            }
+        };
+        if !matches(&values) {
+            return Ok(None);
+        }
+        match &lookup {
+            super::insert::RowLookup::Visible { row_id, .. } => Ok(Some(*row_id)),
+            super::insert::RowLookup::Absent => Ok(None),
+            super::insert::RowLookup::Stale { .. } => {
+                let resolved = super::insert::resolve_row_lookup(
+                    lookup,
+                    self.snapshot.as_ref(),
+                    &self.buffer_pool,
+                    &self.tx_manager,
+                    self.tx_id,
+                    &self.schema,
+                    &self.table_meta.defaults,
+                )
+                .await?;
+                Ok(resolved.map(|(row_id, _)| row_id))
+            }
+        }
+    }
+
+    /// MS69 T1：按快照解析写前冲突行（`apply_do_update` 写基础 rid 来自
+    /// 仲裁结果，已由 `match_conflict_candidate` 解析）。
 
     /// FK 检查段的 DO UPDATE 合并行预演（只读，T6 检查段输入）：镜像
     /// `apply_do_update` 的赋值解析面——Literal / `excluded`（取自插入行）/
@@ -267,23 +359,15 @@ impl UpsertExecutor {
                         .search_all(key.as_bytes())
                         .await?
                     {
-                        // 不可读/墓碑候选保持修复前 search 命中语义：作为冲突
-                        // 候选交冲突处理（REPLACE 容忍臂清理契约，MS21 2.6）。
-                        let Some(values) = super::insert::read_visible_row_values(
-                            &self.buffer_pool,
-                            rid,
-                            &self.schema,
-                            &self.table_meta.defaults,
-                        )
-                        .await?
-                        else {
-                            hits.push(rid);
-                            continue;
-                        };
-                        if values.get(self.pk_index).is_some_and(|stored| {
-                                super::insert::pk_value_matches(stored, &row[self.pk_index])
-                        }) {
-                            hits.push(rid);
+                        if let Some(resolved) = self
+                            .match_conflict_candidate(rid, |values| {
+                                values.get(self.pk_index).is_some_and(|stored| {
+                                    super::insert::pk_value_matches(stored, &row[self.pk_index])
+                                })
+                            })
+                            .await?
+                        {
+                            hits.push(resolved);
                         }
                     }
                 }
@@ -298,24 +382,18 @@ impl UpsertExecutor {
                     };
                     let probe: Vec<Value> = entry.columns.iter().map(|&i| row[i].clone()).collect();
                     for rid in entry.index.search_all(key.as_bytes()).await? {
-                        let Some(values) = super::insert::read_visible_row_values(
-                            &self.buffer_pool,
-                            rid,
-                            &self.schema,
-                            &self.table_meta.defaults,
-                        )
-                        .await?
-                        else {
-                            // 不可读候选按冲突处理（PK 臂同款语义）。
-                            hits.push(rid);
-                        continue;
-                    };
-                        let stored: Vec<Value> =
-                            entry.columns.iter().map(|&i| values[i].clone()).collect();
-                        if crate::executor::key_columns_match(&stored, &probe) {
-                        hits.push(rid);
+                        let columns = &entry.columns;
+                        if let Some(resolved) = self
+                            .match_conflict_candidate(rid, |values| {
+                                let stored: Vec<Value> =
+                                    columns.iter().map(|&i| values[i].clone()).collect();
+                                crate::executor::key_columns_match(&stored, &probe)
+                            })
+                            .await?
+                        {
+                            hits.push(resolved);
+                        }
                     }
-                }
                 }
                 Ok(hits)
             }
@@ -344,22 +422,16 @@ impl UpsertExecutor {
                     let probe: Vec<Value> = entry.columns.iter().map(|&i| row[i].clone()).collect();
                     let mut hits = Vec::new();
                     for rid in entry.index.search_all(key.as_bytes()).await? {
-                        let Some(values) = super::insert::read_visible_row_values(
-                            &self.buffer_pool,
-                            rid,
-                            &self.schema,
-                            &self.table_meta.defaults,
-                        )
-                        .await?
-                        else {
-                            // 不可读候选按冲突处理（PK 臂同款语义）。
-                            hits.push(rid);
-                            continue;
-                        };
-                        let stored: Vec<Value> =
-                            entry.columns.iter().map(|&i| values[i].clone()).collect();
-                        if crate::executor::key_columns_match(&stored, &probe) {
-                            hits.push(rid);
+                        let columns = &entry.columns;
+                        if let Some(resolved) = self
+                            .match_conflict_candidate(rid, |values| {
+                                let stored: Vec<Value> =
+                                    columns.iter().map(|&i| values[i].clone()).collect();
+                                crate::executor::key_columns_match(&stored, &probe)
+                            })
+                            .await?
+                        {
+                            hits.push(resolved);
                         }
                     }
                     return Ok(hits);
@@ -375,22 +447,15 @@ impl UpsertExecutor {
                             .search_all(key.as_bytes())
                             .await?
                         {
-                            let Some(values) = super::insert::read_visible_row_values(
-                                &self.buffer_pool,
-                                rid,
-                                &self.schema,
-                                &self.table_meta.defaults,
-                            )
-                            .await?
-                            else {
-                                // 不可读候选按冲突处理（修复前 search 命中语义）。
-                                hits.push(rid);
-                                continue;
-                            };
-                            if values.get(idx).is_some_and(|stored| {
-                                super::insert::pk_value_matches(stored, &row[idx])
-                            }) {
-                                hits.push(rid);
+                            if let Some(resolved) = self
+                                .match_conflict_candidate(rid, |values| {
+                                    values.get(idx).is_some_and(|stored| {
+                                        super::insert::pk_value_matches(stored, &row[idx])
+                                    })
+                                })
+                                .await?
+                            {
+                                hits.push(resolved);
                             }
                         }
                         return Ok(hits);

@@ -143,7 +143,7 @@ async fn sql_handler_rejects_commit_same_source_as_execute_sql() {
 //   R1/S1 tx_commit_roundtrip_visible_after_reopen
 //   R1/S2 tx_rollback_leaves_no_residue
 //   R1/S3 in_tx_select_sees_own_uncommitted_insert
-//   R1/S4 in_tx_select_after_update_yields_both_versions
+//   R1/S2 in_tx_select_after_update_yields_new_version_only
 //   R1/S5 in_tx_ddl_survives_rollback
 //   R2/S1 reject_set_transaction          R2/S2 reject_savepoint_and_release
 //   R2/S3 reject_begin_with_modes         R2/S4 reject_chain_forms
@@ -326,11 +326,11 @@ fn in_tx_select_sees_own_uncommitted_insert() {
     );
 }
 
-/// R1/S4: in-transaction SELECT after UPDATE yields both versions
-/// (snapshot-free scan: uncommitted new version does not suppress the old
-/// one — documented engine semantics). ROLLBACK keeps 'a' on reopen.
+/// R1/S2: in-transaction SELECT after UPDATE yields only the new version
+/// (default RepeatableRead begin snapshot: the transaction's own uncommitted
+/// new version suppresses the old one). ROLLBACK keeps 'a' on reopen.
 #[test]
-fn in_tx_select_after_update_yields_both_versions() {
+fn in_tx_select_after_update_yields_new_version_only() {
     let dir = cli_fixture();
     run_cli_ok(
         dir.path(),
@@ -349,17 +349,16 @@ fn in_tx_select_after_update_yields_both_versions() {
     assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);
     let docs = json_docs(&out.stdout);
     assert_eq!(docs.len(), 4, "four statements: {:?}", out.stdout);
-    let mut names: Vec<String> = docs[2]["rows"]
+    let names: Vec<String> = docs[2]["rows"]
         .as_array()
         .expect("select rows")
         .iter()
         .map(|r| r[0].as_str().unwrap().to_string())
         .collect();
-    names.sort();
     assert_eq!(
         names,
-        vec!["a".to_string(), "b".to_string()],
-        "snapshot-free in-tx scan must yield both versions"
+        vec!["b".to_string()],
+        "in-tx scan must yield only the transaction's new version"
     );
 
     let rows = select_rows(dir.path(), "SELECT name FROM t", "reopen select");

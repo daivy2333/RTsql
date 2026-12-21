@@ -4023,6 +4023,63 @@ impl TableManager {
         Ok(false)
     }
 
+    /// ISS110：打开期缺水位（无站点/WAL、站点水位 0、16B/撕裂站点）时的
+    /// 只读兜底扫描——遍历当前活基表（视图不入 `tables`）沿 `data_page_head`
+    /// 数据页链读取每页槽的版本头，返回可安全推进分配器的最大事务 id。
+    /// 只读：不修改页、不写盘；槽结构损坏（槽数越界/非法或短槽）按不贡献
+    /// id 跳过，页面 I/O 与认证错误照常传播。
+    pub(crate) async fn max_data_page_tx_id(&self) -> Result<u64> {
+        // 先收集链头并释放表映射锁，页读取 await 不持锁（M13）。
+        let heads: Vec<PageId> = {
+            let tables = self.tables.read().await;
+            tables.values().map(|meta| meta.data_page_head).collect()
+        };
+        let mut max_tx_id = 0u64;
+        for head in heads {
+            let mut visited: HashSet<PageId> = HashSet::new();
+            let mut current = head;
+            while current.0 != 0 && visited.insert(current) {
+                let (next_page, page_max) = self
+                    .buffer_pool
+                    .with_page_data(current, |data| -> Result<(u32, u64)> {
+                        let slotted = SlottedPageRef::new(data);
+                        if slotted.slot_count_exceeds_capacity() {
+                            // 页头槽数越界：结构损坏不贡献、停止该链，避免
+                            // 跟随后续可疑页指针把打开变为失败。
+                            return Ok((0, 0));
+                        }
+                        let mut page_max = 0u64;
+                        for index in 0..slotted.slot_count() {
+                            let Some(slot) = slotted.get_slot(index) else {
+                                continue;
+                            };
+                            let Some(slot_data) = slotted.get_slot_data_checked(&slot) else {
+                                continue;
+                            };
+                            if slot_data.len() < VersionHeader::SIZE {
+                                continue;
+                            }
+                            let Some(vh) =
+                                VersionHeader::from_bytes(&slot_data[..VersionHeader::SIZE])
+                            else {
+                                continue;
+                            };
+                            page_max = page_max.max(vh.watermark_tx_id());
+                        }
+                        Ok((slotted.header().next_page_id, page_max))
+                    })
+                    .await?;
+                max_tx_id = max_tx_id.max(page_max);
+                current = if next_page == 0 {
+                    PageId(0)
+                } else {
+                    PageId(next_page as u64)
+                };
+            }
+        }
+        Ok(max_tx_id)
+    }
+
     /// Iter 002 T9 (change 2026-09-30-catalog-durability-and-cli-surface):
     /// walk the table's data page chain from `data_page_head` and report the
     /// terminal page against the catalog-persisted `data_page_tail`. Read-only
@@ -5842,6 +5899,121 @@ mod tests {
             count_live_rows(&tm, &meta).await,
             4,
             "rows on healed pages plus the new row must all be reachable"
+        );
+    }
+
+    /// ISS110：打开期水位扫描读取活基表数据页版本头——纳入普通已提交、未提交、
+    /// 墓碑 deleter id，排除中止槽哨兵；短槽与越界槽跳过且不报错。
+    #[tokio::test]
+    async fn data_page_tx_watermark_scans_headers_and_skips_corrupt_slots() {
+        use crate::storage::MemoryStorage;
+
+        let storage = Arc::new(MemoryStorage::new());
+        let pool = Arc::new(BufferPool::new(16, storage.clone()).unwrap());
+        let tm = TableManager::new(pool.clone(), storage).await.unwrap();
+        tm.create_table("t", vec![("id".to_string(), ColumnType::Int)], "id")
+            .await
+            .unwrap();
+        let meta = tm.get_table("t").await.unwrap();
+        let payload = [0u8; 8];
+        tm.write_tuple(&meta, &VersionHeader::new(3, Some(7)), &payload)
+            .await
+            .unwrap();
+        tm.write_tuple(&meta, &VersionHeader::new(9, None), &payload)
+            .await
+            .unwrap();
+        tm.write_tuple(
+            &meta,
+            &VersionHeader::new(11, None).mark_deleted(),
+            &payload,
+        )
+        .await
+        .unwrap();
+        tm.write_tuple(
+            &meta,
+            &VersionHeader::new(5, None).mark_aborted(),
+            &payload,
+        )
+        .await
+        .unwrap();
+        // 高 id 槽若被误解析会抬高水位：短槽（长度 5）与越界槽（长度 0xFFFF）
+        // 都必须按不贡献 id 跳过，不把扫描变成打开失败。
+        tm.write_tuple(&meta, &VersionHeader::new(2, Some(88)), &payload)
+            .await
+            .unwrap();
+        tm.write_tuple(&meta, &VersionHeader::new(2, Some(99)), &payload)
+            .await
+            .unwrap();
+
+        let head = meta.data_page_head;
+        let guard = pool.get_page(head).await.unwrap();
+        guard.modify_page(|page| {
+            let slot_count = u16::from_le_bytes([page.data[1], page.data[2]]);
+            assert_eq!(slot_count, 6, "fixture: all slots live on one page");
+            let short_dir =
+                crate::storage::Page::PAGE_SIZE - 5 * crate::storage::page_format::Slot::SIZE;
+            page.data[short_dir + 4..short_dir + 6].copy_from_slice(&5u16.to_le_bytes());
+            let oob_dir =
+                crate::storage::Page::PAGE_SIZE - 6 * crate::storage::page_format::Slot::SIZE;
+            page.data[oob_dir + 4..oob_dir + 6].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        });
+        drop(guard);
+
+        assert_eq!(
+            tm.max_data_page_tx_id().await.unwrap(),
+            11,
+            "watermark must include tombstone deleter and exclude sentinels/corrupt slots"
+        );
+    }
+
+    /// ISS110：扫描的页链环保护与槽数越界损坏页——环终止不挂起；槽数越界页
+    /// 跳过不报错且健康表仍贡献水位。
+    #[tokio::test]
+    async fn data_page_tx_watermark_handles_cycle_and_slot_count_overflow() {
+        use crate::storage::MemoryStorage;
+
+        let storage = Arc::new(MemoryStorage::new());
+        let pool = Arc::new(BufferPool::new(16, storage.clone()).unwrap());
+        let tm = TableManager::new(pool.clone(), storage).await.unwrap();
+        for table in ["healthy", "cyclic"] {
+            tm.create_table(table, vec![("id".to_string(), ColumnType::Int)], "id")
+                .await
+                .unwrap();
+        }
+        let healthy = tm.get_table("healthy").await.unwrap();
+        tm.write_tuple(&healthy, &VersionHeader::new(4, Some(23)), &[0u8; 8])
+            .await
+            .unwrap();
+        let cyclic = tm.get_table("cyclic").await.unwrap();
+        tm.write_tuple(&cyclic, &VersionHeader::new(5, Some(99)), &[0u8; 8])
+            .await
+            .unwrap();
+
+        let page = cyclic.data_page_head;
+        {
+            let guard = pool.get_page(page).await.unwrap();
+            guard.modify_page(|data| {
+                let next = page.0 as u32;
+                data.data[5..9].copy_from_slice(&next.to_le_bytes());
+            });
+        }
+        assert_eq!(
+            tm.max_data_page_tx_id().await.unwrap(),
+            99,
+            "cyclic chain must terminate and still count the visited page"
+        );
+
+        {
+            let guard = pool.get_page(page).await.unwrap();
+            guard.modify_page(|data| {
+                let overflow = (crate::storage::page_format::MAX_PAGE_SLOTS + 1) as u16;
+                data.data[1..3].copy_from_slice(&overflow.to_le_bytes());
+            });
+        }
+        assert_eq!(
+            tm.max_data_page_tx_id().await.unwrap(),
+            23,
+            "slot-count overflow page must be skipped without failing the scan"
         );
     }
 }

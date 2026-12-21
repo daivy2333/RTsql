@@ -1411,3 +1411,107 @@ async fn legacy_g1_db_accepts_two_consecutive_writes() {
         vec![serde_json::json!(2), serde_json::json!("second-round")]
     );
 }
+
+/// ISS110：无站点/WAL 的 legacy 固定样本读写打开建立水位——存量行可见，
+/// `current_tx_id() >= 3`，插入新行分配严格大于 3 的 id，关闭重开存量与新行
+/// 都可见，仓库样本字节不变。
+#[tokio::test]
+async fn legacy_open_advances_watermark_without_site() {
+    for (fixture, table, count_sql, insert_sql, new_id, new_name, max_existing) in [
+        (
+            "legacy_g1.db",
+            "users",
+            "SELECT COUNT(*) FROM users",
+            "INSERT INTO users VALUES (4, 'dave', 6.0)",
+            4i64,
+            "dave",
+            3u64,
+        ),
+        (
+            "legacy_g2.db",
+            "people",
+            "SELECT COUNT(*) FROM people",
+            "INSERT INTO people VALUES (4, 'dee', 6.0)",
+            4i64,
+            "dee",
+            // legacy_g2.db 的活基表数据页版本头 create/commit id 最大为 2
+            // （people=1，notes=2；固定样本字节已核对）。
+            2u64,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let source = fixture_path(fixture);
+        let source_before = std::fs::read(&source).expect("read legacy fixture");
+        let db_path = copy_fixture(dir.path(), fixture);
+        assert!(
+            !db_path.with_extension("wal").exists()
+                && !db_path.with_extension("checkpoint").exists(),
+            "{fixture}: fixture must open without companion files"
+        );
+
+        {
+            let dbh = Database::open(&db_path).await.expect("open legacy db");
+            let count = db_rows(
+                dbh.execute_sql(count_sql)
+                    .await
+                    .expect("count existing rows"),
+            );
+            assert_eq!(
+                count,
+                vec![vec![serde_json::json!(3)]],
+                "{fixture}: existing rows must be visible"
+            );
+            let opened = dbh.transaction_manager.current_tx_id();
+            assert!(
+                opened >= max_existing,
+                "{fixture}: watermark must be at least the max existing version id {max_existing}, got {opened}"
+            );
+            let outcome = dbh
+                .execute_sql(insert_sql)
+                .await
+                .expect("insert into legacy table");
+            assert_eq!(
+                outcome,
+                SqlOutcome::AffectedRows(1),
+                "{fixture}: insert outcome"
+            );
+            let after = dbh.transaction_manager.current_tx_id();
+            assert!(
+                after > opened && after > max_existing,
+                "{fixture}: new tx id must be strictly above the opened watermark and existing max {max_existing}, got {after}"
+            );
+            dbh.close().await.expect("close after write");
+        }
+
+        {
+            let dbh = Database::open(&db_path).await.expect("reopen legacy db");
+            let count = db_rows(
+                dbh.execute_sql(count_sql)
+                    .await
+                    .expect("count rows after reopen"),
+            );
+            assert_eq!(
+                count,
+                vec![vec![serde_json::json!(4)]],
+                "{fixture}: existing and new rows must survive reopen"
+            );
+            let name = db_rows(
+                dbh.execute_sql(&format!("SELECT name FROM {table} WHERE id = {new_id}"))
+                    .await
+                    .expect("query new row"),
+            );
+            assert_eq!(
+                name,
+                vec![vec![serde_json::json!(new_name)]],
+                "{fixture}: new row values"
+            );
+            dbh.close().await.expect("close reopened legacy db");
+        }
+
+        assert_eq!(
+            std::fs::read(&source).expect("reread legacy fixture"),
+            source_before,
+            "{fixture}: repository sample must stay unchanged"
+        );
+    }
+}
