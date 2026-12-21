@@ -145,3 +145,117 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入第 1 条
 - ISS110/ISS111/ISS112 的 Issue 文件与状态由 Recorder 维护（本 change 不修改）；Act Response 记录三份修复的文件/根因/验证证据与 `git bisect` 结论供合入 master 后关闭/更新；模块同步清单按 D10 增补项由后续 docs-maintainer 同步。
 - M24：D10 已咨询只读 `code-review` 专家并记录采纳结论/被替代方案；实施中若前提失效（需改页/WAL/站点格式、可见性公式、恢复协议、`rebuild_pk_indexes` 门控或 `session_gate`/提交顺序），停止并返回 Plan 按 M24 重新咨询，不自行扩权。
 - 停止条件：同一验证点连续失败 3 次或同一问题连续修复 3 次未解决按公共规则停止并回报；锁被占用按 Runbook 等待至释放或用户取消，无法加锁或用户取消按停止条件停止，不启动第二个全量。
+
+## Act Response
+
+- Status: reported
+
+### 实际改动
+
+**T11（已完成，Gate 3 / Gate 4 通过；ISS112 修复，design D10 方向 A）**
+
+- `src/transaction/version_chain.rs`：在 `VersionHeader` 新增只读 helper `committed_backfill_tx_id(&self) -> Option<u64>`——仅当 `commit_tx_id` 未设置（`None`，`commit_tx_id().is_some()` 同时排除已提交与 `DELETED_TX_ID` 墓碑哨兵）且 creator 为真实事务号（排除 `0` 中止标记、`UNSET_TX_ID`、`DELETED_TX_ID` 哨兵）时返回 `Some(create_tx_id)`；不改哨兵常量、水位/`watermark_tx_id`/`commit()` 编码语义。新增库内单测 `transaction::version_chain::tests::test_committed_backfill_tx_id_candidates`。
+- `src/wal/recovery.rs`：在 `RecoveryManager::full_recover_inner` 的 Step 2 redo 与 `persist_replayed_tails` 之后、Step 3 `mark_uncommitted_aborted` 与 Step 4 `rebuild_pk_indexes` 之前，新增并调用 `RecoveryManager::backfill_committed_headers(&committed_tx_ids, &buffer_pool, &table_manager)`：
+  - `committed_tx_ids`（Step 1.25 组决议 promoted 成员并入之后）为空直接返回（clean open 零扫描）；非空时经 `catalog().scan_tables()` 遍历活基表、跳过 `CatalogKind::View`，沿 `meta.data_page_head` 数据页链扫描槽；闭包内只读收集满足 `vh.committed_backfill_tx_id() = Some(creator)` 且 `committed_tx_ids.contains(&creator)` 的槽，闭包外经既有 `update_version_header_in_data_page(buffer_pool, rid, vh.commit(creator), &[])` 写回（`commit_tx_id = Some(create_tx_id)`，`VersionHeader::commit` 保留 `next_version`，不移动槽/不改 tuple 字节）；
+  - 损坏页/损坏槽走既有 `RecoverySkip` + `report_recovery_skips` 报告（复用 `recovery.rs` 既有格式，无新增直写出口或选项）；写回失败映射 `WalError::RedoFailed` 使打开显式失败；闭包内不 await、不递归调用 BufferPool 方法（M13），写回在闭包外；
+  - 覆盖 `redo_count == 0` 与 `redo_count > 0` 两条路径（位于 redo 之后统一回填）；未提交/已中止事务不在 `committed_tx_ids` 内，不触碰，由既有 `mark_uncommitted_aborted` 中和；墓碑（`DELETED_TX_ID`）跳过不改写；不改 `rebuild_pk_indexes` 门控、`redo_tuple_at_row_id` 短路、`Snapshot::is_visible`/`is_visible_self`/`statement_view`/`statement_snapshot`、页/WAL/文件/站点格式或 DDL/写闸门/隔离级别/显式事务语义。
+- 测试（全部落既有文件，保持 `tests/*.rs` N=204；既有测试断言未改、未删、未弱化）：
+  - `tests/recovery_committed_tombstone_test.rs`：新增 `flush_pages` 夹具 helper（WAL `do_flush()` + `buffer_pool.flush_all()`，不截断 WAL）与 7 个用例——`committed_insert_with_flushed_page_survives_crash_after_redo`（非墓碑 INSERT 提交前页刷盘/`redo_count>0` 路径）、`update_and_rekey_after_midtx_checkpoint_survive_crash`、`mixed_redo_and_backfill_after_midtx_checkpoint_survive_crash`、`multi_version_chain_after_midtx_checkpoint_survives_crash`、`repeated_crash_recovery_after_midtx_checkpoint_is_idempotent`、`encrypted_commit_after_midtx_checkpoint_survives_crash`（`#[cfg(feature = "crypto")]`，沿用 `KEY`/`open_with_key` 模式）、`multi_table_commit_after_midtx_checkpoint_survives_crash`；既有 18 用例（含失败用例 `commit_after_midtx_checkpoint_survives_crash`）原样保留。
+  - `tests/recovery_unfinished_transaction_test.rs`：新增 `committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs`（committed tx1 回填时，aborted tx3 回滚删除与 uncommitted tx2 插入不生效、行仍可见、PK 可复用、点查/扫描一致）；既有 7 用例断言不变。
+  - `tests/group_recovery_test.rs`：新增 helper `make_prepared_participant_after_midtx_checkpoint` 与用例 `promoted_prepared_txn_after_midtx_checkpoint_backfills_commit_headers`（参与者事务内 checkpoint 后崩溃、手写 `GroupPrepare`、主库 `GroupDecision(commit)` promoted）；既有 5 用例断言不变。
+- 未修改项目级产物（milestones、全局 tasks、模块条目、M/I/R、SNAPSHOT、Issue、README）、未新增依赖/身份证明机制/判定层/专用脚本/`evidence/`；未改 `tests/*.rs` 数量（仍 204）；未修改 `Plan Context` / `Plan Review`。
+
+**T8（已完成；修复后 M19 分批全量门通过）**
+
+- 在 T11 最终树（上述 5 个改动文件）上持仓库级排他锁完整重跑 18 批；T8 期间未修改产品代码、测试或配置，仅随后写入本 Act Response。
+
+### 与计划的偏差
+
+- T11 新增防误标用例（`tests/recovery_unfinished_transaction_test.rs::committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs`）初版按「同时保持 tx2 未提交与 tx3 显式写事务」构造时，第二写事务命中 MS69 单写者写闸门返回 `DatabaseLocked`（`tests/recovery_unfinished_transaction_test.rs:330`）；这是既有合同而非缺陷。调整为单写者顺序：tx1 提交 → tx3 `DELETE` + `rollback` → tx2 `INSERT` 后崩溃，保留 aborted 与 uncommitted 两类 WAL 记录并重新观察行为 RED → 修复后 GREEN，覆盖目标不变。
+- 提交-检查点并发窗口的定向探测使用临时测试用例（加在既有 `tests/recovery_unfinished_transaction_test.rs`，运行后立即移除；最终 diff 无该用例，`tests/*.rs` 仍 N=204），未新增测试文件或持久化产物；结果见「验证」T11 窗口核对。
+- 其余实现与计划一致：修复方向、落点、调用顺序、门控/格式/可见性不变约束、测试落点与 T8 锁/分批策略均按 Plan Context 执行，无其他偏差。
+
+### 自检
+
+- Gate 3 任务级短表（T11）：
+  - 需求符合：恢复期提交标记回填位于 redo/`persist_replayed_tails` 后、`mark_uncommitted_aborted`/`rebuild_pk_indexes` 前，覆盖 `redo_count == 0` 与 `> 0`、promoted 成员、多表/多版本链/加密/重复恢复；墓碑跳过、未提交/中止不误标、保留 `next_version`；`committed_tx_ids` 为空零扫描；损坏槽复用 `RecoverySkip`，写失败 `RedoFailed`；未改可见性公式、恢复门控、格式、DDL/写闸门/事务语义。既有 `commit_after_midtx_checkpoint_survives_crash` 断言不改转 GREEN；新增同根因用例先 RED 后 GREEN；既有 18/7/5 用例全通过。
+  - 测试：先行测试全部来自真实 lib 入口（`Database::open`/`open_with_key`、`begin`/`execute_in_tx`/`execute_sql`、`checkpoint`、`commit`/`rollback`、`wal_buffer.shutdown()` 后 drop 的 `crash` 夹具、`close` 再开），独立 `TempDir`、确定性步骤（无墙钟 sleep/执行顺序依赖）；`--test-threads=1`、串行单目标/单批调用；M13（闭包无 await、无递归 BufferPool）、M19（批内串行、不默认并行）、M22（无新增 `println!`/`eprintln!` 直写出口，沿用既有 `report_recovery_skips`）；无新增身份证明机制/判定层/专用脚本/`evidence/`。
+  - 计划内/代码：diff 仅允许的 5 个源码/测试文件；`git diff --stat` 不触及可见性/格式/项目级产物；`Snapshot`/`data_scan.rs`/`database.rs`/`checkpoint.rs`/`manager.rs` 等只读核对未修改；`VersionHeader::commit` 既有墓碑保护复用；helper 将哨兵判定集中在 `version_chain.rs`，未在 `recovery.rs` 复制哨兵常量；编译无新增警告（仅既有 `~/.cargo/config` 弃用提示）。
+  - 遗留 Minor：无（性能取舍按 Plan：仅恢复且 `committed_tx_ids` 非空时多一遍轻量数据页链扫描，未做基准，不阻塞）。
+- T8 自检：18 批全部一次独立调用、批间严格串行、`--test-threads=1`、stdin `/dev/null`；每批退出码 0、逐批 `^test result: ` 摘要 failed 全 0；覆盖对账 missing/extra/duplicate 全 0；锁持至末批并已释放；无未解释失败、无新增 Issue 候选（除 T11 窗口待确认候选，见 Experience Candidates）；全量开始后未改代码。
+- 结构自检：T11/T8 实际状态与 `## Act Response` 一致；未创建 `evidence/`（none）；未编辑 Plan Review 或 Plan Context。
+
+### 验证
+
+环境：Linux x86_64；cargo 1.99.1 / rustc 1.99.1；测试调用使用 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、`--test-threads=1`、stdin `/dev/null`；T11 定向/定向回归未取全量锁，T8 全量按 M19 取仓库级排他锁后串行执行。
+
+- **T11 动态定位（`git bisect`）**：在独立临时 worktree `/tmp/rtsql-iss112-bisect`（`git worktree add --detach /tmp/rtsql-iss112-bisect f7020f4`，独立 `CARGO_TARGET_DIR=/tmp/rtsql-iss112-bisect-target`，不切换当前 worktree、不访问主仓库工作区；结束后 `git worktree remove --force` 并删除临时 target）执行：
+  - 单步命令（每步单目标、串行、不取全量锁）：`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/tmp/rtsql-iss112-bisect-target cargo test --test recovery_committed_tombstone_test commit_after_midtx_checkpoint_survives_crash -- --test-threads=1 < /dev/null`。
+  - 端点确认：`f7020f4` → 退出 101，0 passed / 1 failed / 0 ignored（`tests/recovery_committed_tombstone_test.rs:609` `left: 0 / right: 1`）；`9a4bcdd` → 退出 0，1 passed / 0 failed / 0 ignored。
+  - `git bisect start f7020f4 9a4bcdd` 逐步结果：`72d6e65` → 退出 101，0/1/0 → bad；`966a071` → 退出 101，0/1/0 → bad；`58485bd` → 退出 0，1/0/0 → good。
+  - 动态结论：首个 bad commit 为 `966a071db8b28e499b987bc5a31826c5b42bdaea`（`fix(rr): 落地 MS69 默认 RepeatableRead 快照、过期写 40001/毒化与组提交账目清理——Iteration 000 T1–T3 与 Act Response`），与 Plan 静态收窄一致；该提交经默认 RR 快照/可见性过滤暴露既有恢复协议缺口（`src/wal` 在该范围未改），非 T9/T10 引入。
+- **T11 先行 RED（修复前）**：
+  - 库内 helper 单测：`cargo test --lib test_committed_backfill_tx_id_candidates -- --test-threads=1 < /dev/null` → 退出 101，编译错误 `E0599: no method named committed_backfill_tx_id`（7 处调用），确认 helper 测试先行。
+  - 既有失败用例：`cargo test --test recovery_committed_tombstone_test commit_after_midtx_checkpoint_survives_crash -- --test-threads=1 < /dev/null`（`f7020f4`/bisect 端点）→ 退出 101，0 passed / 1 failed / 0 ignored，`:609 left 0 / right 1`。
+  - 新增用例逐条（每条命令 `cargo test --test <file> <case> -- --test-threads=1 < /dev/null`，修复前）均退出 101，0 passed / 1 failed / 0 ignored：`committed_insert_with_flushed_page_survives_crash_after_redo`（`:727 left 1 / right 2`）；`update_and_rekey_after_midtx_checkpoint_survive_crash`（`:770 left [[1,10]] / right [[1,11]]`）；`mixed_redo_and_backfill_after_midtx_checkpoint_survive_crash`（`:815 left 2 / right 3`）；`multi_version_chain_after_midtx_checkpoint_survives_crash`（`:868 left 1 / right 2`）；`repeated_crash_recovery_after_midtx_checkpoint_is_idempotent`（`:913 left 0 / right 1`）；`encrypted_commit_after_midtx_checkpoint_survives_crash`（`:982 left 0 / right 1`）；`multi_table_commit_after_midtx_checkpoint_survives_crash`（`:1025 left 0 / right 1`）；`recovery_unfinished_transaction_test::committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs`（`:336 left [] / right [[Int(2)]]`）；`group_recovery_test::promoted_prepared_txn_after_midtx_checkpoint_backfills_commit_headers`（`:238 left [] / right [[Int(10)]]`）。
+- **T11 GREEN（修复后）**：
+  - `cargo test --lib test_committed_backfill_tx_id_candidates -- --test-threads=1 < /dev/null` → 退出 0，1 passed / 0 failed / 0 ignored（631 filtered out）。
+  - `cargo test --test recovery_committed_tombstone_test -- --test-threads=1 < /dev/null` → 退出 0，**25 passed / 0 failed / 0 ignored**（既有 18 例 + 新增 7 例；原失败用例不改断言转 GREEN）。
+  - `cargo test --test recovery_unfinished_transaction_test -- --test-threads=1 < /dev/null` → 退出 0，**8 passed / 0 failed / 0 ignored**（既有 7 + 新增 1）。
+  - `cargo test --test group_recovery_test -- --test-threads=1 < /dev/null` → 退出 0，**6 passed / 0 failed / 0 ignored**（既有 5 + 新增 1）。
+- **T11-B01–B05 定向回归**（每批一次独立 `cargo test --test ... -- --test-threads=1 < /dev/null` 调用，批间串行，不取全量锁）：
+  - B01（11 目标：`recovery_committed_tombstone_test`、`recovery_unfinished_transaction_test`、`recovery_wal_convergence_test`、`recovery_replay_convergence_test`、`recovery_tail_persistence_test`、`recovery_e2e_test`、`recovery_test`、`recovery_error_surface_test`、`recovery_bounded_read_test`、`mvcc_commit_test`、`mvcc_abort_test`）：退出 0，11 条摘要行，合计 **70 passed / 0 failed / 0 ignored**。
+  - B02（11 目标：`mvcc_record_test`、`mvcc_tombstone_visibility_test`、`wal_recovery_large_test`、`non_int_pk_recovery_test`、`ddl_crash_recovery_test`、`default_isolation_test`、`isolation_level_test`、`explicit_tx_test`、`readonly_session_test`、`checkpoint_test`、`checkpoint_skip_test`）：首跑退出 101，5 条摘要行合计 48 passed / 1 failed / 0 ignored（`explicit_tx_test` 20 passed / 1 failed / 0 ignored，失败为已知 open ISS109 `rollback_of_update_then_delete_restores_pre_update_version`，其余 6 目标未执行）；按 Runbook 单用例复核 `cargo test --test explicit_tx_test rollback_of_update_then_delete_restores_pre_update_version -- --test-threads=1 < /dev/null` → 退出 101，0 passed / 1 failed / 0 ignored（20 filtered out）；整批复核（同 11 目标一次独立调用）→ 退出 0，11 条摘要行，合计 **104 passed / 0 failed / 0 ignored**；按既有 ISS109 处置记录首跑失败、复核通过计通过，不修复不登记新 Issue。
+  - B03（10 目标：`checkpoint_command_test`、`checkpoint_redo_reduction_test`、`wal_auto_checkpoint_test`、`insert_select_test`、`upsert_test`、`update_index_maintenance_test`、`dml_tombstone_abandon_window_test`、`group_recovery_test`、`group_commit_protocol_test`、`group_tx_session_test`）：退出 0，10 条摘要行，合计 **113 passed / 0 failed / 0 ignored**。
+  - B04（8 目标：`cross_db_dml_test`、`encryption_test`、`wal_integration_test`、`wal_record_test`、`wal_buffer_test`、`write_failure_state_test`、`backup_test`、`default_concurrency_test`）：退出 0，8 条摘要行，合计 **78 passed / 0 failed / 0 ignored**。
+  - B05（`cargo test --lib --bins -- --test-threads=1 < /dev/null`）：退出 0，2 条摘要行；`lib` 631 passed / 0 failed / 1 ignored，`bin` 0 passed / 0 failed / 0 ignored；合计 **631 passed / 0 failed / 1 ignored**。
+- **提交-检查点并发窗口核对**：
+  - 静态核对：`src/transaction/manager.rs::commit` 仅在 `wal.append(CommitTxn)` + `append_commit_and_wait` 期间持 `wal.session_gate()`，释放后才调 `commit_mark_versions`；`Database::commit_dispatch` 在 `transaction_manager.commit` 返回后才 `release_tx_write_gate`；`Database::checkpoint_under_session_gate` 只取 `session_gate`（不取 `write_gate`），`CheckpointManager::checkpoint` 步骤 1 在当前 WAL 尾取 LSN、步骤 2 `flush_all`、步骤 7 `rewrite_truncate(lsn)`。因此存在代码级理论交错路径：并发 checkpoint 在 CommitTxn 持久化后、`commit_mark_versions` 完成前取得 session_gate，刷出页头 None 且截断位点前的 CommitTxn；崩溃后 WAL 无该提交事务号，方向 A 无回填依据（若事务仍在活跃集合，checkpoint 2.5 还可能写 BeginTxn 使其被恢复中和）。
+  - 定向探测：在既有 `tests/recovery_unfinished_transaction_test.rs` 临时追加 `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]` 用例 `probe_concurrent_commit_and_checkpoint_keeps_committed_rows`（12 轮 × 800 行单条多值 INSERT 的显式事务；`tokio::spawn` 提交与克隆 `Database::checkpoint` 并发，`crash` 后重开断言 `COUNT(*) == 800`），运行 `cargo test --test recovery_unfinished_transaction_test probe_concurrent_commit_and_checkpoint_keeps_committed_rows -- --test-threads=1 --nocapture < /dev/null` → 退出 0，1 passed / 0 failed / 0 ignored（12 轮均保留 800 行，未复现丢失）；探测用例已移除，最终树无残留。
+  - 结论：静态交错路径存在但本次 12 轮定向并发未动态复现，未达到「动态确认可达」；不触发停止条件，不改变 ISS112 的 D10 方向 A 修复（该确定性用例不命中窗口）。按 M20/M23 将该窗口作为 Issue 候选交 `experience-recorder` 登记待确认（见 Experience Candidates），本 Cycle 不扩大修改 `session_gate`/提交顺序或恢复协议。
+- **T8 修复后 M19 分批全量（最终树）**：
+  - 全量验证：直接获得锁（`exec 9>"$(git rev-parse --git-common-dir)/full-test.lock"`，路径 `/home/daivy/projects/RTsql/.git/full-test.lock`；`flock -n 9` 成功，`LOCK_ACQUIRED=direct`）并持至 B18 结束；结果：**全部 18 批退出码 0，逐批 0 failed，合计 3186 passed / 0 failed / 3 ignored**。锁在末批后随 shell 退出释放，随后 `flock -n 9` 检查输出 `LOCK_FREE`；全量前 `pgrep -x cargo` / `pgrep -x rustc` 无运行进程（未与 Lean 路线并发 cargo）。
+  - 分批口径：执行时实际 `ls tests/*.rs | sort` 得 N=204，`B = ceil(204/12) = 17`，`short = B*12 - N = 0` ⇒ B01–B17 每批 12 个字典序文件，B18 为 `--lib --bins`；每批一次独立 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test <f1> … --test <f12> -- --test-threads=1 < /dev/null`，批间串行；B18 为 `cargo test --lib --bins -- --test-threads=1 < /dev/null`。
+  - 18 批批次表（目标清单 / 退出码 / 摘要行 / passed/failed/ignored）：
+
+    | 批号 | 目标清单 | 退出码 | 摘要行 | passed/failed/ignored |
+    |---|---|---|---|---|
+    | B01 | add_column_constraint_test, aggregate_extension_test, aggregate_output_shape_test, aggregate_test, alter_constraint_evolution_test, alter_table_test, attach_session_test, auto_increment_test, backup_cli_test, backup_test, btree_merge_test, btree_scale_test | 0 | 12 | 151/0/0 |
+    | B02 | btree_split_test, btree_test, busy_timeout_test, cache_perf_test, caller_operation_test, caller_operation_tx_test, catalog_bounded_read_test, catalog_durability_test, chain_join_test, check_command_test, checkpoint_command_test, checkpoint_redo_reduction_test | 0 | 12 | 107/0/0 |
+    | B03 | checkpoint_skip_test, checkpoint_test, cli_main_profiling_test, cli_session_test, cli_test, composite_index_lifecycle_test, composite_index_runtime_test, concurrent_test, connection_limit_test, constraint_enforcement_test, cross_db_dml_test, cross_db_query_test | 0 | 12 | 321/0/2 |
+    | B04 | crypto_off_build_test, ctas_test, cte_test, data_page_bounded_read_test, database_file_lock_test, datetime_function_test, datetime_type_test, ddl_catalog_transactional_test, ddl_crash_recovery_test, ddl_layout_publication_test, ddl_rewrite_consistency_test, decimal_blob_test | 0 | 12 | 131/0/0 |
+    | B05 | default_concurrency_test, default_declaration_test, default_isolation_test, default_precheck_test, derived_scan_alias_test, diagnostics_comparison_test, diagnostics_facade_test, diagnostics_statement_test, diagnostics_wait_test, dml_tombstone_abandon_window_test, dml_tx_id_test, drop_persistence_test | 0 | 12 | 123/0/0 |
+    | B06 | drop_table_free_test, e2e_test, encryption_test, executor_test, explain_test, explicit_tx_test, expression_e2e_test, file_header_test, file_storage_io_test, foreign_key_test, free_page_lifecycle_test, full_table_dml_test | 0 | 12 | 195/0/0 |
+    | B07 | gc_test, group_by_expr_test, group_commit_protocol_test, group_recovery_test, group_statement_matrix_test, group_tx_session_test, hash_join_build_side_test, import_input_surface_test, index_key_encoding_evaluation_test, index_manager_test, index_page_ownership_stack_overflow_test, index_page_ownership_test | 0 | 12 | 89/0/0 |
+    | B08 | index_range_routing_test, index_read_bounded_read_test, index_write_atomicity_test, insert_column_list_test, insert_select_test, isolation_level_test, join_output_resolution_test, join_reorder_test, join_test, key_type_conformance_test, keyless_eq_routing_test, keyless_row_test | 0 | 12 | 109/0/0 |
+    | B09 | legacy_compat_test, library_dump_restore_test, limit_test, memory_db_test, ms53_allocator_measure, ms53_copy_measure, mvcc_abort_test, mvcc_commit_test, mvcc_record_test, mvcc_tombstone_visibility_test, nested_loop_join_test, network_protocol_test | 0 | 12 | 83/0/0 |
+    | B10 | network_server_test, no_from_select_test, non_int_pk_persistence_test, non_int_pk_recovery_test, non_int_primary_key_test, non_int_secondary_index_test, non_int_unique_constraint_test, order_by_alias_sort_test, outer_join_test, overflow_page_test, param_binding_test, parser_test | 0 | 12 | 134/0/0 |
+    | B11 | pg_extended_test, pg_integration_test, pg_messages_test, pg_protocol_test, pipeline_test, plan_cache_test, plan_exec_test, planner_test, predicate_test, prefetch_test, prepared_statement_test, projection_expression_test | 0 | 12 | 248/0/0 |
+    | B12 | projection_test, pushdown_test, query_memory_test, readonly_session_test, recovery_bounded_read_test, recovery_committed_tombstone_test, recovery_e2e_test, recovery_error_surface_test, recovery_replay_convergence_test, recovery_tail_persistence_test, recovery_test, recovery_unfinished_transaction_test | 0 | 12 | 116/0/0 |
+    | B13 | recovery_wal_convergence_test, recursive_differential_test, recursive_query_test, release_durability_precondition_test, release_path_bounded_read_test, rename_table_test, result_consumption_test, runtime_test, scalar_function_test, scalar_subquery_comparison_test, schema_persistence_test, secondary_index_equality_test | 0 | 12 | 135/0/0 |
+    | B14 | secondary_index_test, select_distinct_test, self_join_test, serializable_isolation_test, serve_test, session_lifecycle_test, set_operations_test, single_writer_guard_test, sort_merge_join_test, sort_test, sql_differential_test, statement_cancellation_test | 0 | 12 | 174/0/0 |
+    | B15 | storage_test, string_index_runtime_test, string_index_sql_test, string_secondary_index_test, structural_property_test, subquery_alias_binding_test, subquery_test, subset_insert_test, sync_loader_test, system_table_test, table_alias_resolution_test, table_manager_test | 0 | 12 | 163/0/0 |
+    | B16 | table_statistics_test, truncate_test, tx_statement_test, typed_api_test, typed_batch_write_test, update_expression_test, update_index_maintenance_test, upsert_test, value_test, version_chain_test, view_test, visibility_test | 0 | 12 | 168/0/0 |
+    | B17 | wal_auto_checkpoint_test, wal_buffer_test, wal_handle_test, wal_integration_test, wal_pair_integrity_test, wal_record_test, wal_recovery_large_test, wal_writer_test, window_function_test, write_failure_state_test, write_path_slot_bounds_test, write_type_conformance_test | 0 | 12 | 108/0/0 |
+    | B18 | `--lib --bins`（lib + bin 两条摘要） | 0 | 2 | 631/0/1（lib 631/0/1、bin 0/0/0） |
+
+  - 合计对账：18 批全部退出 0、failed 0；合计 **3186 passed / 0 failed / 3 ignored**、**206 条** `^test result: ` 摘要行；目标口径 = 204 个 `tests/*.rs` 文件目标 + `--lib --bins` 作为 1 个批次目标 = **205 个目标**（B18 的 lib/bin 各产 1 条摘要，故摘要行 = 204 + 2 = 206）。
+  - 覆盖对账（以执行时实际 `ls tests/*.rs | sort` 的 204 个文件名为基准，对执行批次目标清单逐项比对）：**missing 0 / extra 0 / duplicate 0**；`--lib --bins` 在批次清单出现 1 次；覆盖无缺口。
+  - 失败复核：T8 18 批无 failed，无单用例/整批复核需要；既有 open `ISS109` 未在 T8 命中；未发现未解释失败或新的测试不稳。
+- **ISS110 / ISS111 / ISS112 关闭证据（供 `experience-recorder` 合入 master 后关闭/更新，Issue 文件本分支未改）**：
+  - ISS110：Iteration 002 T7（`1979fbe`）已交付打开期 tx-id 水位（`VersionHeader::watermark_tx_id`、`max_data_page_tx_id`/`advance_past`）与只读/缺水位可见性修复；前序结论 T7-B01 697/0/1、T7-B02 255/0/2、T7-B03 129/0/0 沿用；本最终树 T8 全量含 `readonly_session_test`（B12 通过）、`version_chain_test`（B16 通过）、`mvcc_*`（B09 通过）等受影响目标，最终树全量 0 failed。
+  - ISS111：Iteration 003 T9/T10（`f7020f4`）已交付默认 RR/RC auto-commit DDL 共享写闸门（`src/database.rs::acquire_write_gate_shared`、`src/pipeline.rs::write_plan_kind`/`AutoCommitWriteGate` 共享/独占分派）与中英文 README 同步；前序 T9-B01 116/0/0、T9-B02 首跑命中 ISS109 后复核 138/0/0、T9-B03 101/0/0 沿用；本最终树 T8 全量含 `ddl_layout_publication_test`（B04 通过）、`ddl_crash_recovery_test`、`ddl_catalog_transactional_test`、`serializable_isolation_test`（B14 通过）、`backup_test`（B01 通过）、`single_writer_guard_test`（B14 通过）等受影响目标，最终树全量 0 failed。
+  - ISS112：本轮 T11 修复（`src/transaction/version_chain.rs::committed_backfill_tx_id`、`src/wal/recovery.rs::backfill_committed_headers`）与 `git bisect` 首个 bad `966a071` 定位；RED/GREEN 见上（既有失败用例 `commit_after_midtx_checkpoint_survives_crash` 不改断言转 GREEN；新增 9 用例含库内单测先 RED 后 GREEN）；`recovery_committed_tombstone_test` 25/0/0、`recovery_unfinished_transaction_test` 8/0/0、`group_recovery_test` 6/0/0；T11-B01–B05 定向回归全通过（最终合计 996 passed / 0 failed / 1 ignored，首跑 B02 命中既有 ISS109 后复核通过并记录）；T8 修复后最终树 M19 18 批全量 3186/0/3、覆盖对账全 0。
+- Persisted Evidence 省略（none），未创建 `evidence/` 目录。Lean：None（未改 `formal/` 或 Lean 契约）。
+
+### Experience Candidates
+
+- Issue（M20/M23，当前 Cycle 范围外、待确认的实质并发缺陷候选，交 `experience-recorder` 登记）：**提交-检查点并发窗口**——`TransactionManager::commit` 在 `CommitTxn` 持久化并释放 `wal.session_gate()` 后才执行 `commit_mark_versions`，而 `Database::checkpoint_under_session_gate` 只取 `session_gate`、不取 `write_gate`；并发 checkpoint 若在该窗口取位点 LSN 后 `flush_all` 刷出页头 None 并 `rewrite_truncate(lsn)` 截断位点前的 `CommitTxn`，崩溃后 WAL 判定不到该提交事务，方向 A 回填无据（若事务仍在活跃集，checkpoint 步骤 2.5 补写 `BeginTxn` 还可能使其被恢复中和）。证据：本轮 T11 静态核对 `src/transaction/manager.rs:143-197,427-438`、`src/database.rs:1661-1710`、`src/wal/checkpoint.rs:408-497`，以及临时多线程定向并发探测（12 轮 × 800 行，提交与 checkpoint 并发，`crash` 后计数均 800，未复现；临时用例已移除）。原因：静态交错存在但动态未复现，且修复需改 `session_gate`/提交-检查点顺序或恢复协议（并发与生命周期原语），不属于本 Cycle 的 ISS112 最小修复范围，需后续 `plan`/M24 承载确认。
+- 其余 Experience Candidates：None（未产生其他可复用 Runbook 或新增 Issue；既有 open ISS109 保持 open，不重复登记）。
+
+### 未解决问题
+
+- 当前 Cycle 阻塞项：无（T11、T8 均完成并通过验证）。
+- 提交-检查点并发窗口：按上述 Issue 候选交 `experience-recorder` 登记待确认，待后续 `plan` 按 M20/M23/M24 评估是否承载；不在本 Cycle 修复。
+- 既有 open `ISS109`（`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 偶发重复索引条目）：保持既有处置（不修复、不弱化断言）；本轮 T11-B02 首跑命中，单用例复核失败、整批复核通过；T8 全量未命中。
+- `ISS110`/`ISS111` 既有修复与 `ISS112` 本轮修复的 Issue 文件状态由 `experience-recorder` 按合入 master 后的结果维护；`MOD01`/`MOD02`/`MOD05` 等模块同步清单按 design D10 增补项交后续 `docs-maintainer`，本分支未编辑项目级产物。

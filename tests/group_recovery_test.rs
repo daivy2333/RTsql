@@ -181,6 +181,68 @@ async fn missing_primary_wal_fails_open_naming_group_and_path() {
     );
 }
 
+/// 参与者库（事务内 checkpoint 形态）：建表收口 → 重开 → 显式事务未提交
+/// INSERT → 事务内 checkpoint（未提交页刷盘、数据记录截断）→ 崩溃 → 手写
+/// 组准备记录。
+async fn make_prepared_participant_after_midtx_checkpoint(
+    dir: &Path,
+    group_id: u64,
+    primary_path: &Path,
+) -> (PathBuf, u64) {
+    let participant = dir.join("participant-checkpoint.db");
+    {
+        let db = Database::open(&participant).await.unwrap();
+        ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await;
+        db.close().await.unwrap();
+        drop(db);
+    }
+
+    let db = Database::open(&participant).await.unwrap();
+    let tx = db.begin().await.unwrap();
+    let tx_id = tx.id();
+    db.execute_in_tx("INSERT INTO t VALUES (1, 10)", &tx)
+        .await
+        .unwrap();
+    db.checkpoint().await.unwrap();
+    crash(db).await;
+
+    let wal_len = std::fs::metadata(participant.with_extension("wal"))
+        .unwrap()
+        .len();
+    let writer = WalWriter::open(&participant).unwrap();
+    writer
+        .write_batch(vec![(
+            wal_len,
+            WalRecord::GroupPrepare {
+                tx_id,
+                group_id,
+                primary_path: primary_path.to_string_lossy().into_owned(),
+            },
+        )])
+        .await
+        .unwrap();
+    (participant, tx_id)
+}
+
+/// 组 promoted 成员：事务内 checkpoint 后崩溃、仅主库 GroupDecision(commit)
+/// promoted → 恢复期回填提交标记，成员已提交行可见。
+#[tokio::test]
+async fn promoted_prepared_txn_after_midtx_checkpoint_backfills_commit_headers() {
+    let dir = TempDir::new().unwrap();
+    let primary = dir.path().join("primary.db");
+    let (participant, tx_id) =
+        make_prepared_participant_after_midtx_checkpoint(dir.path(), GROUP, &primary).await;
+    write_primary_decision(&primary, GROUP, GroupVerdict::Commit, &[tx_id]).await;
+
+    let db = Database::open(&participant).await.unwrap();
+    assert_eq!(
+        rows(&db, "SELECT n FROM t WHERE id = 1").await,
+        vec![vec![Value::Int(10)]],
+        "the promoted member's committed row must be visible after commit-header backfill"
+    );
+    db.close().await.unwrap();
+}
+
 /// R12 协议级见证：无准备记录的普通未提交事务行为不变——主库 WAL 缺席仍打开
 /// 成功（证明未触发决议查询），行不可见（既有未提交中性化）。
 #[tokio::test]

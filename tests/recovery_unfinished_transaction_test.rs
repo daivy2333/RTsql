@@ -299,3 +299,63 @@ async fn inflight_transaction_with_flushed_pages_has_no_effect_and_index_matches
     assert_only_row_one_survives(&db).await;
     db.close().await.unwrap();
 }
+
+/// S6.5 — 已提交事务（tx1）触发恢复回填时，未提交（tx2）与已回滚（tx3）
+/// 事务不得被误标为已提交：tx1 的新行与删除生效，tx2 插入不可见，tx3 的
+/// 回滚删除不生效，扫描与主键点查一致。
+#[tokio::test]
+async fn committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    setup(&path).await;
+
+    let db = Database::open(&path).await.unwrap();
+    let tx1 = db.begin().await.unwrap();
+    db.execute_in_tx("INSERT INTO t VALUES (2)", &tx1)
+        .await
+        .unwrap();
+    db.execute_in_tx("DELETE FROM t WHERE id = 1", &tx1)
+        .await
+        .unwrap();
+    db.checkpoint().await.unwrap();
+    db.commit(tx1).await.unwrap();
+
+    let tx3 = db.begin().await.unwrap();
+    db.execute_in_tx("DELETE FROM t WHERE id = 2", &tx3)
+        .await
+        .unwrap();
+    db.rollback(tx3).await.unwrap();
+
+    let tx2 = db.begin().await.unwrap();
+    db.execute_in_tx("INSERT INTO t VALUES (3)", &tx2)
+        .await
+        .unwrap();
+    crash(db).await;
+
+    let db = Database::open(&path).await.unwrap();
+    assert_eq!(
+        rows(&db, "SELECT * FROM t").await,
+        vec![vec![Value::Int(2)]],
+        "only the committed insert may be scanned"
+    );
+    assert!(
+        rows(&db, "SELECT * FROM t WHERE id = 1").await.is_empty(),
+        "the committed delete must stay deleted"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 2").await,
+        vec![vec![Value::Int(2)]],
+        "the committed insert must be reachable by its primary key"
+    );
+    assert!(
+        rows(&db, "SELECT * FROM t WHERE id = 3").await.is_empty(),
+        "the uncommitted insert must stay absent"
+    );
+    ok(&db, "INSERT INTO t VALUES (3)").await;
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 3").await,
+        vec![vec![Value::Int(3)]],
+        "the uncommitted insert's primary key must be reusable"
+    );
+    db.close().await.unwrap();
+}

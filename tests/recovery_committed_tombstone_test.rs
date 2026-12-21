@@ -66,6 +66,16 @@ async fn close_and_drop(db: Database) {
     drop(db);
 }
 
+/// 页刷盘：WAL 先落盘，再刷脏页——不截断 WAL。
+async fn flush_pages(db: &Database) {
+    db.wal_buffer
+        .as_ref()
+        .expect("read-write session has a WAL buffer")
+        .do_flush()
+        .await;
+    db.buffer_pool.flush_all().await.expect("flush_all");
+}
+
 /// 触发一次重放：向另一张表自动提交插入一行后崩溃。
 async fn trigger_redo(path: &Path) {
     let db = Database::open(path).await.expect("open for redo");
@@ -685,6 +695,344 @@ async fn database_left_unopenable_by_old_recovery_opens() {
         rows(&db, "SELECT * FROM t_items").await,
         vec![vec![serde_json::json!(1), serde_json::json!("x")]],
         "the row written before the crash must be recovered"
+    );
+    db.close().await.unwrap();
+}
+
+/// S3.5 — 提交前未提交版本已随页刷盘（WAL 数据记录仍在，redo_count>0），
+/// 提交后崩溃丢脏页，重开后新插入行存活。
+#[tokio::test]
+async fn committed_insert_with_flushed_page_survives_crash_after_redo() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
+        ok(&db, "CREATE TABLE u (id INT PRIMARY KEY)").await;
+        ok(&db, "INSERT INTO t VALUES (1, 10)").await;
+        close_and_drop(db).await;
+    }
+    {
+        let db = Database::open(&path).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        db.execute_in_tx("INSERT INTO t VALUES (2, 20)", &tx)
+            .await
+            .unwrap();
+        flush_pages(&db).await;
+        db.commit(tx).await.unwrap();
+        crash(db).await;
+    }
+
+    let db = Database::open(&path).await.unwrap();
+    assert_eq!(
+        count(&db, "t").await,
+        2,
+        "both the pre-existing and the committed insert must be scanned"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 2").await,
+        vec![vec![serde_json::json!(2), serde_json::json!(20)]],
+        "the flushed-then-committed insert must be reachable by its primary key"
+    );
+    db.close().await.unwrap();
+}
+
+/// S3.6 — 事务内 checkpoint 后 UPDATE 与主键 rekey，提交后崩溃：新值新键可见、
+/// 旧键无残留。
+#[tokio::test]
+async fn update_and_rekey_after_midtx_checkpoint_survive_crash() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
+        ok(&db, "CREATE TABLE u (id INT PRIMARY KEY)").await;
+        ok(&db, "INSERT INTO t VALUES (1, 10)").await;
+        ok(&db, "INSERT INTO t VALUES (2, 20)").await;
+        close_and_drop(db).await;
+    }
+    {
+        let db = Database::open(&path).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        db.execute_in_tx("UPDATE t SET v = 11 WHERE id = 1", &tx)
+            .await
+            .unwrap();
+        db.execute_in_tx("UPDATE t SET id = 3 WHERE id = 2", &tx)
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+        db.commit(tx).await.unwrap();
+        crash(db).await;
+    }
+
+    let db = Database::open(&path).await.unwrap();
+    assert_eq!(count(&db, "t").await, 2, "both updated rows must be scanned");
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 1").await,
+        vec![vec![serde_json::json!(1), serde_json::json!(11)]],
+        "the updated value must be reachable by its primary key"
+    );
+    assert!(
+        rows(&db, "SELECT * FROM t WHERE id = 2").await.is_empty(),
+        "the old rekeyed key must be absent from the primary-key lookup"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 3").await,
+        vec![vec![serde_json::json!(3), serde_json::json!(20)]],
+        "the rekeyed row must be reachable by its new primary key"
+    );
+    db.close().await.unwrap();
+}
+
+/// S3.7 — checkpoint 前后各插一行，提交后崩溃：截断前的页槽回填与截断后的
+/// WAL 重放都可见。
+#[tokio::test]
+async fn mixed_redo_and_backfill_after_midtx_checkpoint_survive_crash() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
+        ok(&db, "CREATE TABLE u (id INT PRIMARY KEY)").await;
+        ok(&db, "INSERT INTO t VALUES (1, 10)").await;
+        close_and_drop(db).await;
+    }
+    {
+        let db = Database::open(&path).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        db.execute_in_tx("INSERT INTO t VALUES (2, 20)", &tx)
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+        db.execute_in_tx("INSERT INTO t VALUES (3, 30)", &tx)
+            .await
+            .unwrap();
+        db.commit(tx).await.unwrap();
+        crash(db).await;
+    }
+
+    let db = Database::open(&path).await.unwrap();
+    assert_eq!(
+        count(&db, "t").await,
+        3,
+        "rows from both sides of the mid-tx checkpoint must be scanned"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 2").await,
+        vec![vec![serde_json::json!(2), serde_json::json!(20)]],
+        "the pre-checkpoint insert must be reachable by its primary key"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 3").await,
+        vec![vec![serde_json::json!(3), serde_json::json!(30)]],
+        "the post-checkpoint insert must be reachable by its primary key"
+    );
+    db.close().await.unwrap();
+}
+
+/// S3.8 — 事务内 checkpoint 后同一事务多条版本链（UPDATE→DELETE→INSERT→
+/// UPDATE），提交后崩溃：最终只见到最新提交版本，旧版本不复活。
+#[tokio::test]
+async fn multi_version_chain_after_midtx_checkpoint_survives_crash() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
+        ok(&db, "CREATE TABLE u (id INT PRIMARY KEY)").await;
+        ok(&db, "INSERT INTO t VALUES (1, 10)").await;
+        ok(&db, "INSERT INTO t VALUES (2, 20)").await;
+        close_and_drop(db).await;
+    }
+    {
+        let db = Database::open(&path).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        db.execute_in_tx("UPDATE t SET v = 30 WHERE id = 1", &tx)
+            .await
+            .unwrap();
+        db.execute_in_tx("DELETE FROM t WHERE id = 2", &tx)
+            .await
+            .unwrap();
+        db.execute_in_tx("INSERT INTO t VALUES (2, 40)", &tx)
+            .await
+            .unwrap();
+        db.execute_in_tx("UPDATE t SET v = 50 WHERE id = 2", &tx)
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+        db.commit(tx).await.unwrap();
+        crash(db).await;
+    }
+
+    let db = Database::open(&path).await.unwrap();
+    assert_eq!(
+        count(&db, "t").await,
+        2,
+        "only the latest committed versions may be scanned"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 1").await,
+        vec![vec![serde_json::json!(1), serde_json::json!(30)]],
+        "the updated row must expose only its latest committed value"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 2").await,
+        vec![vec![serde_json::json!(2), serde_json::json!(50)]],
+        "the deleted-and-reinserted row must expose only its latest committed value"
+    );
+    db.close().await.unwrap();
+}
+
+/// S3.9 — 恢复回填后未刷盘再次崩溃，再恢复结果一致；正常关闭再开仍一致。
+#[tokio::test]
+async fn repeated_crash_recovery_after_midtx_checkpoint_is_idempotent() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
+        ok(&db, "CREATE TABLE u (id INT PRIMARY KEY)").await;
+        ok(&db, "INSERT INTO t VALUES (1, 10)").await;
+        close_and_drop(db).await;
+    }
+    {
+        let db = Database::open(&path).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        db.execute_in_tx("INSERT INTO t VALUES (2, 20)", &tx)
+            .await
+            .unwrap();
+        db.execute_in_tx("DELETE FROM t WHERE id = 1", &tx)
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+        db.commit(tx).await.unwrap();
+        crash(db).await;
+    }
+
+    let db = Database::open(&path).await.unwrap();
+    assert_eq!(count(&db, "t").await, 1, "first recovery must expose the row");
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 2").await,
+        vec![vec![serde_json::json!(2), serde_json::json!(20)]],
+        "the row must be reachable after the first recovery"
+    );
+    crash(db).await;
+
+    let db = Database::open(&path).await.unwrap();
+    assert_eq!(
+        count(&db, "t").await,
+        1,
+        "second recovery must repeat the backfill identically"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 2").await,
+        vec![vec![serde_json::json!(2), serde_json::json!(20)]],
+        "the row must be reachable after the second recovery"
+    );
+    close_and_drop(db).await;
+
+    let db = Database::open(&path).await.unwrap();
+    assert_eq!(
+        count(&db, "t").await,
+        1,
+        "clean reopen after recovery must keep the committed state"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 2").await,
+        vec![vec![serde_json::json!(2), serde_json::json!(20)]],
+        "the row must stay reachable after the clean reopen"
+    );
+    db.close().await.unwrap();
+}
+
+/// S3.10 — 加密库同一崩溃序列：事务内 checkpoint 后提交崩溃，重开后行存活。
+#[cfg(feature = "crypto")]
+#[tokio::test]
+async fn encrypted_commit_after_midtx_checkpoint_survives_crash() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY))
+            .await
+            .unwrap();
+        ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
+        ok(&db, "CREATE TABLE u (id INT PRIMARY KEY)").await;
+        ok(&db, "INSERT INTO t VALUES (1, 10)").await;
+        close_and_drop(db).await;
+    }
+    {
+        let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY))
+            .await
+            .unwrap();
+        let tx = db.begin().await.unwrap();
+        db.execute_in_tx("INSERT INTO t VALUES (2, 20)", &tx)
+            .await
+            .unwrap();
+        db.execute_in_tx("DELETE FROM t WHERE id = 1", &tx)
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+        db.commit(tx).await.unwrap();
+        crash(db).await;
+    }
+
+    let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some(KEY))
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&db, "t").await,
+        1,
+        "only the committed insert may be scanned in the encrypted database"
+    );
+    assert!(
+        rows(&db, "SELECT * FROM t WHERE id = 1").await.is_empty(),
+        "the committed delete must stay deleted in the encrypted database"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t WHERE id = 2").await,
+        vec![vec![serde_json::json!(2), serde_json::json!(20)]],
+        "the committed insert must be reachable in the encrypted database"
+    );
+    db.close().await.unwrap();
+}
+
+/// S3.11 — 多表事务 checkpoint 后提交崩溃：每张表都回填提交标记并可见。
+#[tokio::test]
+async fn multi_table_commit_after_midtx_checkpoint_survives_crash() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        ok(&db, "CREATE TABLE t1 (id INT PRIMARY KEY, v INT)").await;
+        ok(&db, "CREATE TABLE t2 (id INT PRIMARY KEY, v INT)").await;
+        close_and_drop(db).await;
+    }
+    {
+        let db = Database::open(&path).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        db.execute_in_tx("INSERT INTO t1 VALUES (1, 10)", &tx)
+            .await
+            .unwrap();
+        db.execute_in_tx("INSERT INTO t2 VALUES (1, 20)", &tx)
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+        db.commit(tx).await.unwrap();
+        crash(db).await;
+    }
+
+    let db = Database::open(&path).await.unwrap();
+    assert_eq!(count(&db, "t1").await, 1, "t1's committed insert must be scanned");
+    assert_eq!(count(&db, "t2").await, 1, "t2's committed insert must be scanned");
+    assert_eq!(
+        rows(&db, "SELECT * FROM t1 WHERE id = 1").await,
+        vec![vec![serde_json::json!(1), serde_json::json!(10)]],
+        "t1's inserted row must be reachable"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t2 WHERE id = 1").await,
+        vec![vec![serde_json::json!(1), serde_json::json!(20)]],
+        "t2's inserted row must be reachable"
     );
     db.close().await.unwrap();
 }

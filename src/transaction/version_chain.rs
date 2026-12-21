@@ -98,6 +98,22 @@ impl VersionHeader {
         self.commit_tx_id == DELETED_TX_ID
     }
 
+    /// ISS112：恢复期提交标记回填候选——仅当槽尚未带提交编码
+    /// （`commit_tx_id == UNSET_TX_ID`，因此排除已提交与墓碑哨兵）且
+    /// creator 是真实事务号（排除 `0` 中止标记与 `UNSET_TX_ID` /
+    /// `DELETED_TX_ID` 哨兵）时返回 creator；调用方再核对它是否属于
+    /// WAL 已判提交集合。
+    pub fn committed_backfill_tx_id(&self) -> Option<u64> {
+        if self.commit_tx_id().is_some() {
+            return None;
+        }
+        let creator = self.create_tx_id;
+        if creator == 0 || creator == UNSET_TX_ID || creator == DELETED_TX_ID {
+            return None;
+        }
+        Some(creator)
+    }
+
     /// ISS110：打开期数据页水位扫描对该版本头可贡献的最大事务 id。
     ///
     /// 纳入 `create_tx_id`（旧版本链、墓碑 deleter、未提交槽；中止槽的 0
@@ -278,6 +294,43 @@ mod tests {
             VersionHeader::new(6, Some(DELETED_TX_ID)).watermark_tx_id(),
             6,
             "DELETED commit must not enter the watermark"
+        );
+    }
+
+    /// ISS112：恢复回填候选仅接受未带提交编码的真实 creator 非墓碑槽。
+    #[test]
+    fn test_committed_backfill_tx_id_candidates() {
+        assert_eq!(
+            VersionHeader::new(7, None).committed_backfill_tx_id(),
+            Some(7)
+        );
+        assert_eq!(
+            VersionHeader::new(7, Some(9)).committed_backfill_tx_id(),
+            None
+        );
+        assert_eq!(
+            VersionHeader::new(7, None)
+                .mark_deleted()
+                .committed_backfill_tx_id(),
+            None
+        );
+        assert_eq!(
+            VersionHeader::new(7, None)
+                .mark_aborted()
+                .committed_backfill_tx_id(),
+            None
+        );
+        assert_eq!(
+            VersionHeader::new(0, None).committed_backfill_tx_id(),
+            None
+        );
+        assert_eq!(
+            VersionHeader::new(UNSET_TX_ID, None).committed_backfill_tx_id(),
+            None
+        );
+        assert_eq!(
+            VersionHeader::new(DELETED_TX_ID, None).committed_backfill_tx_id(),
+            None
         );
     }
 }
