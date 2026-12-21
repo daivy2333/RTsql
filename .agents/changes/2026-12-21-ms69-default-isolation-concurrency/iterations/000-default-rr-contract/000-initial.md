@@ -278,4 +278,38 @@ None（本轮无新增候选；验证命中的既有偶发失败对应已登记 
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: rework-required
+
+**Findings**
+
+- F1（阻塞，Acceptance Gap A4/A6；偏差原因：Plan 遗漏 + Act 实现缺口）——跨文件路由显式事务的参与库过期写冲突只毒化参与库事务，未毒化逻辑主事务：
+  - 静态路径：`src/pipeline.rs:1820` 先经 `open_or_reuse_participant`（`:3155-3166`）在附加库 `begin` 参与事务，`:1827-1832` 才取得参与库独占闸门；并发写者持闸门期间参与事务 begin 快照已固定，闸门释放后的写可命中过期 begin 快照。in-tx 通用臂 `:2003-2028` 以参与 `tx_id`/参与库快照构造 DML 执行器（执行器持有参与库 `TransactionManager`）；`src/executor/insert.rs:232-257` 的 `resolve_row_lookup` 对 `Stale` 调 `tx_manager.poison(tx_id)`，只毒化参与库事务。主库入口检查 `src/pipeline.rs:1765-1771`、`:2519-2527` 与 `src/database.rs:1178-1189` 只查主库 manager/主 tx id；`commit_by_id`/`abort_by_id`（`src/transaction/manager.rs:405-424` 等）清除参与毒化且不检查，组提交不消费该标志。
+  - 动态复现（Plan Review 临时集成测试，运行后已删除未提交；主库与附加库均默认 RR：tx2 在附加库持独占闸门写 `u(1,0)→5` 未提交；主库 tx1 发起路由 `UPDATE o.u ...` 在等待参与闸门期间开启参与事务并快照旧值；提交 tx2 释放闸门后路由语句返回 `40001`）：观测到 `participant_poisoned=true main_poisoned=false subsequent_select_ok=true commit_ok=true commit_result=Ok(())`。即语句虽返回 40001，后续主库语句/游标仍可用、`Database::commit` 成功组提交（同一逻辑事务先前写会被提交），R3/A4/A6 的“毒化整笔事务、后续语句/游标/COMMIT 拒绝 40001、COMMIT 回滚整笔”在参与库路由组合路径未成立。
+  - 分类依据：父 Task Definition/Test 清单只定义主库毒化检查点与单文件场景，闭合该缺口需要新增参与库毒化→逻辑主事务传播的 Current-State Evidence、repair item T2-R1、跨文件用例与 Gate 2 维度复核；故按 rework-required 建立后继 Cycle。
+- F2（声明一致，已核对）——Act 提交 `966a071` 改动面与 Act Response 清单一致：修改 `src/database.rs`、`src/pipeline.rs`、`src/executor/{data_scan,insert,update,delete,upsert}.rs`、`src/storage/buffer_pool.rs`、`src/transaction/{manager,group,mod,snapshot}.rs`；新增 `tests/default_isolation_test.rs`，改写 6 个既有测试文件；未改 README、模块条目、里程碑、全局 tasks、SNAPSHOT、M/I/R、Issue，未创建 Evidence 目录。静态计数与自述一致：新增 13 用例、`--lib` 626、B01 合计 716、B02 合计 126、总计 842 passed / 0 failed / 1 ignored 算术自洽。Plan Review 独立复跑：`default_isolation_test` 13 passed / 0 failed；`group_tx_session_test` 9 passed / 0 failed；`--lib commit_by_id_clears_tx_versions` 1 passed / 0 failed（626 filtered out）。父 Cycle 其余回归沿用 Act Response（覆盖范围未失效）；未运行全量。
+- F3（偏差记录，非阻塞）——Act Response「与计划的偏差」6 项均有实际代码/测试证据且技术成立：`all_visible` 跨快照摘要泄漏修复（`data_scan.rs`/`buffer_pool.rs`，A1 必要条件）、`participant_scan_snapshot` 路由表统一目标库自身快照（修复跨 id 空间误判，保留 MS20 只读边界）、`Snapshot::statement_view` 标志（RC 无 40001）、`SerializationFailure` 固定前缀（T2 文案合同）、边界测试补充与既有可见性断言基线改写、Upsert 悬空条目容忍。无未声明修改；未引入身份证明机制、判定层或专用校验脚本；未发现 M13/M22 违反。
+- F4（ISS109 判定核对，非阻塞）——B02 首跑失败 `explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 与既有 open ISS109 的 `abort_cleanup_versions` 按 `HashSet` 顺序重复还原索引条目根因一致；`966a071` 未改 `abort_cleanup_versions`/`restore_tombstone_index_entries` 及 `explicit_tx_test` 断言（仅改注释），非本 change 引入的判定成立；无需登记新 Issue。
+- F5（非阻塞 Minor，无本轮动作）——`default_queued_write_after_rollback_reads_committed_state` 的 50ms sleep/try_recv 排队证明沿用既有 `single_writer_guard_test::queue_round` 形态（ISS106 既有范围）；`Snapshot::is_statement_view` 为 re-export 类型的公开方法（可收窄为 `pub(crate)`）；`default_tx_lost_update_stale_write_aborts_40001` 约束失败后立即 rollback，未继续同事务语句。均不阻塞 Acceptance。
+
+**Acceptance Gaps**
+
+- A4、A6（R3/S4、S6、S8 的跨文件路由组合路径）：路由参与库过期写冲突的语句返回 `40001`，但逻辑主事务（主库 `transaction_manager.is_poisoned(main_tx_id)`）未毒化，后续主库语句与 `open_rows_in_tx` 仍成功，`Database::commit` 仍成功组提交并可能提交先前语句写；需要整笔毒化、后续语句/游标/提交 40001 拒绝、COMMIT 中止主库与全部参与者并返回 40001 分类。
+
+**Evidence**
+
+- 静态证据：`src/pipeline.rs:1818-1832,2003-2028,3155-3166`；`src/executor/insert.rs:160-257`；`src/pipeline.rs:1765-1771,2519-2527`；`src/database.rs:1173-1189,1442-1476`；`src/transaction/manager.rs:315-322,399-424`。
+- 动态复现：临时集成测试（`tests/zz_review_probe_test.rs`，运行后删除、未提交）`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test zz_review_probe_test -- --test-threads=1` 输出 `PROBE: participant_poisoned=true main_poisoned=false subsequent_select_ok=true commit_ok=true commit_result=Ok(())`。
+- 定向复跑（Act 提交 `966a071` 工作区干净）：`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test default_isolation_test -- --test-threads=1` → 13 passed / 0 failed；`cargo test --test group_tx_session_test -- --test-threads=1` → 9 passed / 0 failed；`cargo test --lib commit_by_id_clears_tx_versions -- --test-threads=1` → 1 passed / 0 failed（626 filtered out）。编译无新增 Rust 警告（仅有 cargo 配置弃用提示）。
+- 沿用：Act Response 的 RED/GREEN 与受影响回归 2 批（B01 716/0/1、B02 126/0/0，总计 842/0/1）及偏差记录（覆盖范围未变化，未重复全量）；Act Response 的 ISS109 记录与既有 Issue 文档一致。
+
+**Follow-up Decision**
+
+判 `rework-required`：既有 Acceptance A4/A6 在跨文件路由组合路径未满足，且补齐缺口需要新的 Current-State Evidence、repair item T2-R1、跨文件用例和 Gate 2 复核，超出“当前 Cycle 有限修复”范围（父 Plan Context/T2 Task Definition 的毒化检查点只覆盖主库 manager 与单文件场景）。Iteration Plan、design、proposal 与 Acceptance 不变；按 rework 协议在同一 Iteration 目录创建 `001-rework.md`，由其自包含地给出参与库毒化传播的修复契约与验证。
+
+**Next Cycle**
+
+`.agents/changes/2026-12-21-ms69-default-isolation-concurrency/iterations/000-default-rr-contract/001-rework.md`
+
+**Next Iteration**
+
+None
