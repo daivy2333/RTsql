@@ -24,7 +24,7 @@ use crate::parser::{parse_sql, PlanBuilder, PlanError};
 use crate::result::{ColumnMeta, RowCursor, SqlError, SqlOutcome};
 use crate::storage::page_format::ColumnType as StorageColumnType;
 use crate::storage::{Result, StorageError};
-use crate::transaction::Snapshot;
+use crate::transaction::{IsolationLevel, Snapshot};
 use sqlparser::ast::{Expr, ObjectType, Query, SetExpr, Statement, TableFactor, TableWithJoins};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -618,6 +618,35 @@ enum WriteGatePolicy {
     Held,
 }
 
+/// MS68（T3/D7）：auto-commit 写形状语句的语句级写闸门。默认级别沿用共享
+/// 类（MS62 Iteration 004 D15：语句之间不互斥）；Serializable 取独占类，
+/// 并发同行写语句串行执行（否则版本链 / 索引维护会互相踩踏）。
+enum AutoCommitWriteGate {
+    Shared {
+        _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    },
+    Exclusive {
+        _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    },
+}
+
+impl AutoCommitWriteGate {
+    /// 按**会话主库**的隔离级别取闸门类别（附加目标闸门与主库叶同判）。
+    async fn acquire(
+        db: &Database,
+        isolation: IsolationLevel,
+    ) -> std::result::Result<Self, SqlError> {
+        match isolation {
+            IsolationLevel::Serializable => Ok(Self::Exclusive {
+                _guard: db.acquire_write_gate().await?,
+            }),
+            IsolationLevel::RepeatableRead | IsolationLevel::ReadCommitted => Ok(Self::Shared {
+                _guard: db.acquire_write_gate_shared().await?,
+            }),
+        }
+    }
+}
+
 /// `execute_stage_routed` 的闸门感知实现体（公开签名不变）。
 async fn execute_stage_routed_gated(
     database: &Database,
@@ -647,8 +676,10 @@ async fn execute_stage_routed_gated(
     // MS62 Iteration 004（T12-R4/design D15）：语句级持有为共享类——语句
     // 之间不互斥（并发 auto-commit 写语句并发执行，MS33/34 进程内形状），
     // 对登记独占持有与备份停写窗口按同一预算通道排队/超时。
+    // MS68（T3/D7）：闸门类别按会话主库的隔离级别分派——Serializable 取
+    // 独占类（并发 auto-commit 写语句串行等价），默认级别仍取共享类。
     let _write_gate = if policy == WriteGatePolicy::Acquire && write_plan_kind(&plan).is_some() {
-        Some(database.acquire_write_gate_shared().await?)
+        Some(AutoCommitWriteGate::acquire(database, database.isolation).await?)
     } else {
         None
     };
@@ -931,8 +962,10 @@ async fn execute_stage_routed_gated(
             // 命中路由即原样返回 `database` 引用），地址相等 ⇔ 主库回落分支，
             // 与 `Arc::ptr_eq` 语义逐点等价（附带目标经 `Arc` 解引用取
             // `&Database`，同一堆分配同址）。
+            // MS68（T3）：类别与主库叶同判（会话主库的 isolation）——Serializable
+            // 下附加目标的并发写同样串行化。
             let _target_write_gate = if !std::ptr::eq(target_db, database) {
-                Some(target_db.acquire_write_gate_shared().await?)
+                Some(AutoCommitWriteGate::acquire(target_db, database.isolation).await?)
             } else {
                 None
             };
@@ -1114,6 +1147,34 @@ fn write_plan_kind(plan: &PhysicalPlan) -> Option<&'static str> {
 
 /// 只读写拒绝的 SQLSTATE 分类（PG `read_only_sql_transaction`，MS19 R2 通道）。
 const READ_ONLY_SQLSTATE: &str = "25006";
+
+/// 串行化冲突的 SQLSTATE 分类（MS68 Iter000 D4，PG
+/// `serialization_failure`）——单点常量，语句面与提交面共用。
+const SERIALIZATION_FAILURE_SQLSTATE: &str = "40001";
+
+/// MS68（D2/D4）：首写校验失败——begin 之后有写者提交，事务的 begin 快照
+/// 已过期。语句零写入，事务毒化，调用方整笔重试。
+fn serialization_conflict_error(tx_id: u64) -> SqlError {
+    SqlError {
+        message: format!(
+            "serialization failure: transaction {tx_id} conflicts with a transaction \
+             committed after it began; retry the transaction"
+        ),
+        sqlstate: Some(SERIALIZATION_FAILURE_SQLSTATE.to_string()),
+    }
+}
+
+/// MS68（D3/R4）：毒化事务的任何语句——事务已被串行化冲突中止，回滚后
+/// 整笔重试。
+fn serialization_poisoned_error(tx_id: u64) -> SqlError {
+    SqlError {
+        message: format!(
+            "serialization failure: transaction {tx_id} was aborted by a serialization \
+             conflict; roll back and retry the transaction"
+        ),
+        sqlstate: Some(SERIALIZATION_FAILURE_SQLSTATE.to_string()),
+    }
+}
 
 const STREAMING_REQUIRES_ROWS: &str = "streaming consumption requires a row-producing statement";
 
@@ -1693,6 +1754,13 @@ async fn execute_stage_in_tx_routed_gated(
     routed: &RoutedTables,
     policy: WriteGatePolicy,
 ) -> std::result::Result<SqlOutcome, SqlError> {
+    // MS68（T2/D3/R4）：串行化冲突毒化的事务不排队、不产生任何副作用——
+    // 任何语句（含读）在本叶第一行即返回 40001，先于只读拒绝与写闸门。
+    if database.isolation == IsolationLevel::Serializable
+        && database.transaction_manager.is_poisoned(tx_id).await
+    {
+        return Err(serialization_poisoned_error(tx_id));
+    }
     // MS26 T2：只读拒绝面（与 `execute_stage_routed` 同点，理由见该处）。
     // 优先级高于既有的「显式事务内不支持」0A000 拒绝——只读会话的写语句
     // 先按只读状态点名，事务保持活跃（沿既有语句级失败语义）。
@@ -1712,6 +1780,17 @@ async fn execute_stage_in_tx_routed_gated(
         && !database.tx_write_gate_held(tx_id)
     {
         let guard = database.acquire_write_gate().await?;
+        // MS68（T2/D1/D2）：Serializable 首写校验——取得独占闸门之后、登记
+        // 之前。begin 之后有任何写者提交 ⇒ begin 快照已过期：guard 直接
+        // drop（不登记、不留残闸），事务毒化，语句零写入。校验通过即意味
+        // 着 begin 以来没有提交，事务持闸门至提交期间也不会有提交。
+        if database.isolation == IsolationLevel::Serializable
+            && !database.transaction_manager.first_write_permitted(tx_id).await
+        {
+            drop(guard);
+            database.transaction_manager.poison(tx_id).await;
+            return Err(serialization_conflict_error(tx_id));
+        }
         database.register_tx_write_gate(tx_id, guard);
     }
     // MS60 Iter003（T8）：附加写目标 → 参与事务开启点（原 0A000 拒绝面随
@@ -2316,6 +2395,10 @@ fn storage_error_sqlstate(e: &StorageError) -> Option<String> {
         // 绝）→ 2BP01（dependent_objects_still_exist，单点新增映射）。
         StorageError::ForeignKeyViolation { .. } => Some("23503".to_string()),
         StorageError::DependentObjectsExist { .. } => Some("2BP01".to_string()),
+        // MS68 Iter000（D4）：串行化冲突 → 40001（serialization_failure）。
+        StorageError::SerializationFailure(_) => {
+            Some(SERIALIZATION_FAILURE_SQLSTATE.to_string())
+        }
         _ => None,
     }
 }
@@ -2418,6 +2501,15 @@ pub(crate) async fn open_rows(
     tx_id: Option<u64>,
 ) -> std::result::Result<RowCursor, SqlError> {
     let plan = prepare_cursor_plan(database, sql, params).await?;
+    // MS68（T2-R1/D3/R4）：毒化的 Serializable 事务在游标打开入口同样
+    // 返回 40001——先于只读拒绝与行产判定，解析/计划错误优先级不变。
+    if let Some(tx_id) = tx_id {
+        if database.isolation == IsolationLevel::Serializable
+            && database.transaction_manager.is_poisoned(tx_id).await
+        {
+            return Err(serialization_poisoned_error(tx_id));
+        }
+    }
     if let Some(rejection) = readonly_rejection(database, &plan) {
         return Err(rejection);
     }

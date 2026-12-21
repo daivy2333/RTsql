@@ -544,6 +544,14 @@ async fn wait_group_members_resolved(roster: &[GroupMember]) {
     .await;
 }
 
+/// MS68（T2/D7）：Serializable 组提交的写闸门延迟释放——roster 全员（主库
+/// 首成员 + 参与库）在收敛等待 / 中止之后各释放自身注册表内的 guard。
+fn release_group_write_gates(roster: &[GroupMember]) {
+    for member in roster {
+        member.db.release_tx_write_gate(member.tx_id);
+    }
+}
+
 impl Database {
     pub async fn open(path: &Path) -> Result<Self> {
         Self::open_with_isolation(path, IsolationLevel::RepeatableRead).await
@@ -1012,18 +1020,32 @@ impl Database {
     /// one, otherwise 0 (an auto-commit statement owns no in-flight
     /// versions, and id 0 is the aborted marker so `is_visible_self` never
     /// matches a real version).
+    ///
+    /// `Serializable` (MS68 Iter000, D6): an explicit transaction reads its
+    /// begin snapshot (MS68 D1 — the ledger entry `TransactionManager::begin`
+    /// records), so no repeatable read and self writes stay visible through
+    /// `is_visible_self`; auto-commit statements take the same statement
+    /// view as `ReadCommitted`.
     pub(crate) async fn statement_snapshot(&self, reader_tx_id: Option<u64>) -> Option<Snapshot> {
         match self.isolation {
             IsolationLevel::RepeatableRead => None,
-            IsolationLevel::ReadCommitted => {
-                let active = self.transaction_manager.active_transactions().await;
-                Some(Snapshot::statement_view(
-                    self.transaction_manager.current_tx_id(),
-                    reader_tx_id.unwrap_or(0),
-                    active,
-                ))
-            }
+            IsolationLevel::ReadCommitted => Some(self.statement_view(reader_tx_id).await),
+            IsolationLevel::Serializable => match reader_tx_id {
+                Some(tx_id) => self.transaction_manager.tx_snapshot(tx_id).await,
+                None => Some(self.statement_view(None).await),
+            },
         }
+    }
+
+    /// 语句视图（MS09 Iter000 001-replan D10）：高水位取分配器当前值，
+    /// `reader_tx_id` 只承载自身身份（显式事务 id；auto-commit 语句为 0）。
+    async fn statement_view(&self, reader_tx_id: Option<u64>) -> Snapshot {
+        let active = self.transaction_manager.active_transactions().await;
+        Snapshot::statement_view(
+            self.transaction_manager.current_tx_id(),
+            reader_tx_id.unwrap_or(0),
+            active,
+        )
     }
 
     pub async fn create_table(
@@ -1149,15 +1171,39 @@ impl Database {
     /// 路径同施（释放先于任何可失败操作）。无守卫事务（只读显式事务）
     /// 查找即空、零行为差异。
     async fn commit_dispatch(&self, tx: Transaction) -> Result<()> {
-        let participants = self.take_in_tx_participants(tx.id());
-        self.release_tx_write_guards_for(tx.id(), &participants);
+        let tx_id = tx.id();
+        // MS68（T2/R4）：毒化事务的 COMMIT 不写提交记录——走既有回滚路径
+        // 整笔收尾（主库 + 参与清单，含写闸门释放），提交面返回 40001 分类。
+        if self.isolation == IsolationLevel::Serializable
+            && self.transaction_manager.is_poisoned(tx_id).await
+        {
+            return match self.rollback(tx).await {
+                Ok(()) => Err(StorageError::SerializationFailure(format!(
+                    "transaction {tx_id} was aborted by a serialization conflict"
+                ))),
+                Err(e) => Err(e),
+            };
+        }
+        let participants = self.take_in_tx_participants(tx_id);
+        // MS68（T2/D7）：Serializable 的写闸门释放推迟到提交可见性更新
+        // （版本标记 + 移出活跃集 + epoch 递增）之后——等待中的写者读到的
+        // 是已递增的账面。RR/RC 维持既有「释放先于提交」顺序逐字节不变。
+        let defer_release = self.isolation == IsolationLevel::Serializable;
+        if !defer_release {
+            self.release_tx_write_guards_for(tx_id, &participants);
+        }
         if participants.is_empty() {
-            return match self.transaction_manager.commit(tx, &self.buffer_pool).await {
+            let outcome = self.transaction_manager.commit(tx, &self.buffer_pool).await;
+            if defer_release {
+                self.release_tx_write_gate(tx_id);
+            }
+            return match outcome {
                 Ok(()) => self.maybe_auto_checkpoint().await,
                 Err(e) => Err(e),
             };
         }
-        self.commit_with_participants(tx, participants).await
+        self.commit_with_participants(tx, participants, defer_release)
+            .await
     }
 
     /// 组提交路径（MS60 Iter003，T9）：两阶段沿用 T7 原语（决议前段 / 决议 /
@@ -1171,6 +1217,7 @@ impl Database {
         &self,
         tx: Transaction,
         participants: Vec<InTxParticipant>,
+        defer_release: bool,
     ) -> Result<()> {
         let primary = GroupMember {
             db: Arc::new(self.clone()),
@@ -1193,6 +1240,11 @@ impl Database {
                 roster.push(primary);
                 roster.extend(members);
                 wait_group_members_resolved(&roster).await;
+                // MS68（T2/D7）：Serializable 延迟到收敛等待之后释放——
+                // 等待中的写者必须观察到已递增的 epoch。
+                if defer_release {
+                    release_group_write_gates(&roster);
+                }
                 self.maybe_auto_checkpoint().await
             }
             Err(e) => {
@@ -1201,6 +1253,9 @@ impl Database {
                 roster.extend(members);
                 for member in &roster {
                     abort_member(member).await;
+                }
+                if defer_release {
+                    release_group_write_gates(&roster);
                 }
                 Err(StorageError::ExecutionError(e.to_string()))
             }

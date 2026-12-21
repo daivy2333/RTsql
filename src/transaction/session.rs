@@ -3,10 +3,12 @@
 //! The CLI one-shot call creates one `TransactionSession` per `run_sql`
 //! invocation; transaction statements (BEGIN/COMMIT/ROLLBACK) drive it and
 //! ordinary statements execute through [`Database::execute_in_tx`] with the
-//! session's transaction. Errors are plain messages carrying the design D3
-//! contract text — the message string is the contract.
+//! session's transaction. Errors are [`SqlError`] values: the message keeps
+//! the design D3 contract text byte for byte, and `sqlstate` is `Some("40001")`
+//! only for serialization failures (MS68 design D11).
 
 use crate::database::Database;
+use crate::result::SqlError;
 use crate::transaction::Transaction;
 
 /// Session-scoped explicit transaction state (MS11-T02 design D1).
@@ -14,10 +16,28 @@ use crate::transaction::Transaction;
 /// One instance per statement loop (CLI `run_sql` in Iteration 001);
 /// transaction statements drive it and ordinary statements execute through
 /// [`Database::execute_in_tx`] with [`TransactionSession::tx`]. Methods
-/// return plain messages carrying the design D3 contract text — the message
-/// string is the contract, not a typed error.
+/// return [`SqlError`] carrying the design D3 contract text as the message —
+/// the message string is the contract; `sqlstate` classifies serialization
+/// failures only.
 pub struct TransactionSession {
     tx: Option<Transaction>,
+}
+
+/// Fixed session contract messages (design D3): text unchanged, no SQLSTATE.
+fn session_contract_error(message: &str) -> SqlError {
+    SqlError {
+        message: message.to_string(),
+        sqlstate: None,
+    }
+}
+
+/// Database transaction errors keep their Display text and forward the
+/// `StorageError::sqlstate` classification (40001 for serialization failures).
+fn session_storage_error(error: crate::storage::StorageError) -> SqlError {
+    SqlError {
+        message: error.to_string(),
+        sqlstate: error.sqlstate().map(str::to_string),
+    }
 }
 
 impl TransactionSession {
@@ -45,36 +65,36 @@ impl TransactionSession {
     ///
     /// Errors with `transaction already active` when a transaction is already
     /// open (no nesting); the open transaction is left untouched.
-    pub async fn begin(&mut self, db: &Database) -> Result<(), String> {
+    pub async fn begin(&mut self, db: &Database) -> Result<(), SqlError> {
         if self.tx.is_some() {
-            return Err("transaction already active".to_string());
+            return Err(session_contract_error("transaction already active"));
         }
         match db.begin().await {
             Ok(tx) => {
                 self.tx = Some(tx);
                 Ok(())
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(session_storage_error(e)),
         }
     }
 
     /// Commit and close the session transaction.
     ///
     /// Errors with `no active transaction` when idle.
-    pub async fn commit(&mut self, db: &Database) -> Result<(), String> {
+    pub async fn commit(&mut self, db: &Database) -> Result<(), SqlError> {
         match self.tx.take() {
-            None => Err("no active transaction".to_string()),
-            Some(tx) => db.commit(tx).await.map_err(|e| e.to_string()),
+            None => Err(session_contract_error("no active transaction")),
+            Some(tx) => db.commit(tx).await.map_err(session_storage_error),
         }
     }
 
     /// Roll back and close the session transaction.
     ///
     /// Errors with `no active transaction` when idle.
-    pub async fn rollback(&mut self, db: &Database) -> Result<(), String> {
+    pub async fn rollback(&mut self, db: &Database) -> Result<(), SqlError> {
         match self.tx.take() {
-            None => Err("no active transaction".to_string()),
-            Some(tx) => db.rollback(tx).await.map_err(|e| e.to_string()),
+            None => Err(session_contract_error("no active transaction")),
+            Some(tx) => db.rollback(tx).await.map_err(session_storage_error),
         }
     }
 }
@@ -170,7 +190,8 @@ mod tests {
         let tx_id = session.tx_id().unwrap();
 
         let err = session.begin(&db).await.unwrap_err();
-        assert_eq!(err, "transaction already active");
+        assert_eq!(err.message, "transaction already active");
+        assert_eq!(err.sqlstate, None);
         assert!(session.is_active(), "original transaction must stay open");
         assert_eq!(session.tx_id(), Some(tx_id));
     }
@@ -181,9 +202,82 @@ mod tests {
         let mut session = TransactionSession::new();
 
         let err = session.commit(&db).await.unwrap_err();
-        assert_eq!(err, "no active transaction");
+        assert_eq!(err.message, "no active transaction");
+        assert_eq!(err.sqlstate, None);
         let err = session.rollback(&db).await.unwrap_err();
-        assert_eq!(err, "no active transaction");
+        assert_eq!(err.message, "no active transaction");
+        assert_eq!(err.sqlstate, None);
+    }
+
+    #[tokio::test]
+    async fn session_errors_keep_existing_messages() {
+        let (db, _dir) = open_db().await;
+        let mut session = TransactionSession::new();
+        session.begin(&db).await.unwrap();
+
+        let err = session.begin(&db).await.unwrap_err();
+        assert_eq!(err.message, "transaction already active");
+        assert_eq!(err.sqlstate, None);
+        assert!(session.is_active(), "original transaction must stay open");
+        session.rollback(&db).await.unwrap();
+
+        let err = session.commit(&db).await.unwrap_err();
+        assert_eq!(err.message, "no active transaction");
+        assert_eq!(err.sqlstate, None);
+        let err = session.rollback(&db).await.unwrap_err();
+        assert_eq!(err.message, "no active transaction");
+        assert_eq!(err.sqlstate, None);
+    }
+
+    #[tokio::test]
+    async fn commit_of_conflicted_tx_reports_sqlstate_40001() {
+        use crate::transaction::IsolationLevel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_isolation(
+            &dir.path().join("session_serializable_test.db"),
+            IsolationLevel::Serializable,
+        )
+        .await
+        .unwrap();
+        expect_ok(
+            &db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, n INT)")
+                .await,
+            "create t",
+        );
+        expect_ok(
+            &db.execute_sql("INSERT INTO t VALUES (1, 0)").await,
+            "seed",
+        );
+
+        let mut session = TransactionSession::new();
+        session.begin(&db).await.unwrap();
+        expect_ok(
+            &db.execute_sql("UPDATE t SET n = 1 WHERE id = 1").await,
+            "concurrent commit",
+        );
+
+        let write_err = db
+            .execute_in_tx("UPDATE t SET n = 2 WHERE id = 1", session.tx().unwrap())
+            .await
+            .expect_err("conflicted write must fail with 40001");
+        assert_eq!(write_err.sqlstate.as_deref(), Some("40001"));
+
+        let commit_err = session
+            .commit(&db)
+            .await
+            .expect_err("COMMIT of a poisoned session transaction must fail");
+        assert_eq!(commit_err.sqlstate.as_deref(), Some("40001"));
+        assert!(
+            commit_err.message.starts_with("serialization failure: "),
+            "commit message must be the StorageError Display text, got {:?}",
+            commit_err.message
+        );
+        assert!(
+            !session.is_active(),
+            "the failed COMMIT must close the session transaction"
+        );
+        assert!(db.transaction_manager.active_transactions().await.is_empty());
     }
 
     #[tokio::test]
