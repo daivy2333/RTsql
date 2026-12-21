@@ -206,6 +206,53 @@ R8 的 Test 列指向下一 Iteration 的用例名（已在 tasks.md 的 T5 与 
 
 ## Act Response
 
+- Status: reported
+
+### 实际改动
+
+- T1：`src/transaction/mod.rs` 的 `IsolationLevel` 新增 `Serializable`（非默认）并补充枚举文档；`src/transaction/manager.rs` 以 `TxRegistry { active, write_epoch, contexts, poisoned }` 替换 `active_tx_ids`，新增 `SerialContext { snapshot, begin_write_epoch }`，`begin` 在单次写锁内读取活跃集与写者 epoch、插入自身并登记账面，新增 `tx_snapshot` / `write_epoch` / `first_write_permitted` / `poison` / `is_poisoned`，`commit` / `commit_by_id` / `abort_by_id` 清理账面（`write_epoch` 仅在事务记录过版本且成功移出活跃集时 +1，组路径同规则）；`src/database.rs::statement_snapshot` 在 Serializable 下为显式事务返回 begin 快照、为 auto-commit 返回语句视图（抽出 `statement_view` 复用），RR/RC 分支不变。
+- T2：`src/storage/error.rs` 新增 `StorageError::SerializationFailure(String)` 与 `sqlstate()`（40001）；`src/pipeline.rs` 新增 `SERIALIZATION_FAILURE_SQLSTATE`、`serialization_conflict_error`、`serialization_poisoned_error`，`execute_stage_in_tx_routed_gated` 入口增加毒化检查、取得独占闸门后登记前做首写 epoch 校验（失败 drop guard、毒化事务、语句零写入），`storage_error_sqlstate` 映射 40001；`src/database.rs::commit_dispatch` / `commit_with_participants` 让毒化事务 COMMIT 走既有 `rollback` 并返回 `SerializationFailure`，Serializable 写闸门延迟到提交可见性更新 / 组收敛后、`maybe_auto_checkpoint` 前释放（成功与失败路径），新增 `release_group_write_gates`，RR/RC 释放顺序不变。
+- T3：`src/pipeline.rs` 新增 `AutoCommitWriteGate`，auto-commit 写形状语句按 `database.isolation` 分派闸门类别（Serializable 独占，RR/RC 共享），附加目标闸门同判；`_guard` 具名字段消除未读取字段警告并保持 RAII 持有。
+- T4：`src/transaction/session.rs` 的 `TransactionSession::{begin,commit,rollback}` 改为返回 `Result<(), SqlError>`，固定文案保持 `sqlstate: None`，`StorageError` 经 `session_storage_error` 保留 Display 文本并透传 `sqlstate()`；`src/cli/mod.rs` 事务语句错误臂改为 `StatementFailure::Sql(error.message, error.sqlstate)`；`README.md` 与 `README.zh-CN.md` 的 MVCC 特性行及 Known limitations 两处同步 Serializable 合同；`tests/serializable_isolation_test.rs` 新增 16 个集成用例，`src/transaction/manager.rs` 新增 2 个单测，`src/transaction/session.rs` 新增 2 个单测并更新既有断言。
+
+### 与计划的偏差
+
+无实质偏差。T1–T3 代码与 `tests/serializable_isolation_test.rs` 为上一轮留在 worktree 的本 Cycle 既有产物，本轮逐项核对后沿用，仅修复 `AutoCommitWriteGate` 的新增 `dead_code` 警告并补齐 `IsolationLevel` 文档；T4 按 Task Definition 补齐。README 在 T4 列出的四点外补充“DDL 不在可串行化保证内”，对应 design D10 与 R10 的描述一致性。
+
+### 自检
+
+- 按 Gate 3 任务级清单逐项核对 T1–T4：需求符合、先行测试与 GREEN 证据、计划内改动、错误/边界/状态与生命周期正确、无新增警告、无身份证明机制或判定层。
+- 已修复：`AutoCommitWriteGate` 的 `dead_code` 警告（具名 `_guard` 字段）；`IsolationLevel` 枚举文档补齐 Serializable；T4 既有 session 单测断言随返回类型改为 `.message` 与 `sqlstate: None`。
+- 遗留 Minor：无。
+
+### 验证
+
+- TDD RED：新增 T4 用例后执行 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --lib -- --test-threads=1`，编译失败（`Result<(), String>` 无 `message` / `sqlstate` 字段，15 errors），符合 T4 预期 RED；实现后 GREEN。
+- 受影响回归集（默认档，非全量，不取 `full-test.lock`；每批独立调用、`--test-threads=1`、批间串行）：
+  - `--lib`：625 passed; 0 failed; 1 ignored
+  - `--bins`：0 passed; 0 failed
+  - `--test serializable_isolation_test`：16 passed; 0 failed
+  - `--test isolation_level_test`：9 passed; 0 failed
+  - `--test explicit_tx_test`：首跑 20 passed; 1 failed（既有用例 `rollback_of_update_then_delete_restores_pre_update_version`，回滚后点查返回两行同主键）；按不稳定验证规则复核该用例单跑通过（1 passed; 0 failed），按复核通过处理并注明首跑失败
+  - `--test single_writer_guard_test`：18 passed; 0 failed
+  - `--test concurrent_test`：10 passed; 0 failed
+  - `--test tx_statement_test`：21 passed; 0 failed
+  - `--test cli_session_test`：47 passed; 0 failed
+  - `--test statement_cancellation_test`：9 passed; 0 failed
+- README 人工核对：中英文两版的 MVCC 特性行与 Known limitations 行均与实际合同一致（保守判据、SQLSTATE 40001、整笔重试、默认 RepeatableRead 不变、并行多写者与跨进程多写不提供、DDL 不保证）。
+- Acceptance 覆盖：A1–A8、A10 由 `serializable_isolation_test` 与 `--lib` 用例直接覆盖；A9 由上述人工核对确认。
+
+### Experience Candidates
+
+- Issue：默认 RepeatableRead 下 auto-commit 并发同行写缺陷（新库 `tokio::join!` 两条自增出现 `Key not found`，同库出现同一主键重复可见行；证据见本 Cycle Plan Context `Investigation Facts`）。当前 change 范围外，未修复。
+- Issue：组提交成员路径 `TransactionManager::commit_by_id` 只移出活跃集、不清 `tx_versions`，组提交后版本条目残留（既有行为，`src/transaction/manager.rs`；证据见本 Cycle Plan Context `Risks and Notes`）。当前 change 范围外，未修复。
+- Issue（疑似非确定性缺陷）：`tests/explicit_tx_test.rs::rollback_of_update_then_delete_restores_pre_update_version` 首跑在 RepeatableRead 回滚 update+delete 后点查返回两行 `(1,"a")`，单用例复核通过；根因未确认，证据为本 Cycle 验证记录。当前 change 范围外，未修复。
+
+### 未解决问题
+
+- `explicit_tx_test` 首跑失败现象未定位根因（复核通过）；如后续复现需按缺陷流程排查。
+- 无本 Cycle 范围内的阻塞或未完成项。
+
 ## Plan Review
 
 - Review Result: pending

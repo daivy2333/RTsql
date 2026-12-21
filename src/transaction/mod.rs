@@ -24,11 +24,15 @@ mod version_chain;
 ///   statement start, so only transactions already committed at that point
 ///   are visible (dirty reads excluded); a transaction still sees its own
 ///   uncommitted writes.
+/// - `Serializable`: explicit transactions read their begin snapshot; a
+///   transaction whose begin snapshot is stale at its first write aborts
+///   with SQLSTATE `40001` and must be retried as a whole (MS68).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IsolationLevel {
     #[default]
     RepeatableRead,
     ReadCommitted,
+    Serializable,
 }
 
 pub use error::{Result, TransactionError};

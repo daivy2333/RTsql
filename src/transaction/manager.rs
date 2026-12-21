@@ -51,6 +51,29 @@ impl Transaction {
     }
 }
 
+/// 每事务账面（MS68 Iteration 000，design D1/D8）：begin 快照与 begin 时的
+/// 写者 epoch。Serializable 显式事务据此让每条语句读同一份快照，并在首写
+/// 校验 `begin_write_epoch == TxRegistry::write_epoch`。
+struct SerialContext {
+    snapshot: Snapshot,
+    begin_write_epoch: u64,
+}
+
+/// 事务账面关键区（MS68 Iteration 000，design D8）：活跃集合与写者 epoch
+/// 同锁，`begin` 一次读到两者；每事务账面随活跃集合同锁登记与清理。
+///
+/// `write_epoch` 是「已提交的写事务计数」——仅当事务记录过版本且成功移出
+/// 活跃集时 +1；所有隔离级别共用同一计数，Serializable 首写校验消费它。
+#[derive(Default)]
+struct TxRegistry {
+    active: HashSet<u64>,
+    write_epoch: u64,
+    contexts: HashMap<u64, SerialContext>,
+    /// MS68 T2：被串行化冲突中止（毒化）的事务——首写校验失败时登记，事务
+    /// 终结时清理；毒化事务的后续语句与 COMMIT 均返回 40001。
+    poisoned: HashSet<u64>,
+}
+
 /// TransactionManager manages transaction lifecycle
 ///
 /// - begin: allocate TxId, create snapshot, record in active list
@@ -58,7 +81,7 @@ impl Transaction {
 /// - abort: remove from active list, mark aborted
 pub struct TransactionManager {
     tx_id_allocator: TransactionId,
-    active_tx_ids: RwLock<HashSet<u64>>,
+    registry: RwLock<TxRegistry>,
     // M10: 跟踪每个事务的未提交版本，按表聚合以支持多表事务回滚（MS07-T04）
     tx_versions: RwLock<HashMap<u64, HashMap<String, HashSet<RowId>>>>,
     // WAL buffer for writing transaction lifecycle records
@@ -69,7 +92,7 @@ impl TransactionManager {
     pub fn new() -> Self {
         Self {
             tx_id_allocator: TransactionId::new(),
-            active_tx_ids: RwLock::new(HashSet::new()),
+            registry: RwLock::new(TxRegistry::default()),
             tx_versions: RwLock::new(HashMap::new()),
             wal_buffer: RwLock::new(None),
         }
@@ -82,8 +105,8 @@ impl TransactionManager {
     /// Begin a new transaction
     ///
     /// - Allocates unique TxId
-    /// - Records active transactions for snapshot
-    /// - Creates snapshot
+    /// - Records active transactions and the writer epoch atomically, then
+    ///   creates the snapshot and the per-transaction ledger entry
     pub async fn begin(&self) -> Transaction {
         let tx_id = self.tx_id_allocator.allocate();
 
@@ -92,13 +115,23 @@ impl TransactionManager {
             wal.append(WalRecord::BeginTxn { tx_id }).await;
         }
 
-        // Get current active transactions for snapshot
-        let active_ids: Vec<u64> = self.active_tx_ids.read().await.iter().copied().collect();
-
-        // Add this transaction to active list
-        self.active_tx_ids.write().await.insert(tx_id);
-
-        let snapshot = Snapshot::new(tx_id, active_ids);
+        // MS68（D8）：活跃集、写者 epoch、自身登记与每事务账面在同一写锁内
+        // 完成——快照与 begin epoch 必然一致。
+        let snapshot = {
+            let mut registry = self.registry.write().await;
+            let active_ids: Vec<u64> = registry.active.iter().copied().collect();
+            let begin_write_epoch = registry.write_epoch;
+            let snapshot = Snapshot::new(tx_id, active_ids);
+            registry.active.insert(tx_id);
+            registry.contexts.insert(
+                tx_id,
+                SerialContext {
+                    snapshot: snapshot.clone(),
+                    begin_write_epoch,
+                },
+            );
+            snapshot
+        };
         Transaction::new(tx_id, snapshot)
     }
 
@@ -136,11 +169,21 @@ impl TransactionManager {
 
         // M10: Mark all versions as committed
         self.commit_mark_versions(tx_id, buffer_pool).await?;
+        let recorded_versions = self.tx_has_versions(tx_id).await;
 
-        // Remove from active list
-        let mut active = self.active_tx_ids.write().await;
-        if !active.remove(&tx_id) {
-            return Err(TransactionError::AlreadyCommitted(tx_id).into());
+        // Remove from active list (and drop the per-transaction ledger entry);
+        // a versioned commit advances the writer epoch in the same critical
+        // section so waiters observe the new epoch with the removal.
+        {
+            let mut registry = self.registry.write().await;
+            if !registry.active.remove(&tx_id) {
+                return Err(TransactionError::AlreadyCommitted(tx_id).into());
+            }
+            if recorded_versions {
+                registry.write_epoch += 1;
+            }
+            registry.contexts.remove(&tx_id);
+            registry.poisoned.remove(&tx_id);
         }
 
         // Clear tx_versions
@@ -188,10 +231,15 @@ impl TransactionManager {
         self.abort_cleanup_versions(tx_id, buffer_pool, tables)
             .await?;
 
-        // Remove from active list
-        let mut active = self.active_tx_ids.write().await;
-        if !active.remove(&tx_id) {
-            return Err(TransactionError::AlreadyAborted(tx_id).into());
+        // Remove from active list (and drop the per-transaction ledger entry;
+        // an abort never advances the writer epoch)
+        {
+            let mut registry = self.registry.write().await;
+            if !registry.active.remove(&tx_id) {
+                return Err(TransactionError::AlreadyAborted(tx_id).into());
+            }
+            registry.contexts.remove(&tx_id);
+            registry.poisoned.remove(&tx_id);
         }
 
         // Clear tx_versions
@@ -225,7 +273,62 @@ impl TransactionManager {
 
     /// Get current active transactions
     pub async fn active_transactions(&self) -> Vec<u64> {
-        self.active_tx_ids.read().await.iter().copied().collect()
+        self.registry
+            .read()
+            .await
+            .active
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// MS68 T1：Serializable 显式事务的 begin 快照（克隆）——每条语句读同一
+    /// 份快照；事务终结后返回 `None`。
+    pub async fn tx_snapshot(&self, tx_id: u64) -> Option<Snapshot> {
+        self.registry
+            .read()
+            .await
+            .contexts
+            .get(&tx_id)
+            .map(|context| context.snapshot.clone())
+    }
+
+    /// MS68 T1：当前写者 epoch（已提交的写事务计数）——Serializable 首写
+    /// 校验的判据（T2 消费），也供账面单测观察递增点。
+    pub async fn write_epoch(&self) -> u64 {
+        self.registry.read().await.write_epoch
+    }
+
+    /// MS68 T2（design D2/D3）：Serializable 首写校验——事务的 begin write
+    /// epoch 必须等于当前写者 epoch（begin 之后没有任何写者提交）。账面缺失
+    /// 时返回 `false`：没有 begin epoch 就无法证明可串行化。
+    pub async fn first_write_permitted(&self, tx_id: u64) -> bool {
+        let registry = self.registry.read().await;
+        registry
+            .contexts
+            .get(&tx_id)
+            .is_some_and(|context| context.begin_write_epoch == registry.write_epoch)
+    }
+
+    /// MS68 T2（design D3/R4）：首写冲突——毒化事务，后续语句与 COMMIT 都
+    /// 返回 40001，ROLLBACK 成功收尾。
+    pub async fn poison(&self, tx_id: u64) {
+        self.registry.write().await.poisoned.insert(tx_id);
+    }
+
+    /// MS68 T2：事务是否已被串行化冲突毒化。
+    pub async fn is_poisoned(&self, tx_id: u64) -> bool {
+        self.registry.read().await.poisoned.contains(&tx_id)
+    }
+
+    /// 该事务是否记录过版本条目（`record_version` 的消费面）。提交时据此
+    /// 决定是否递增写者 epoch；空条目表示只读事务。
+    async fn tx_has_versions(&self, tx_id: u64) -> bool {
+        self.tx_versions
+            .read()
+            .await
+            .get(&tx_id)
+            .is_some_and(|tables| tables.values().any(|rows| !rows.is_empty()))
     }
 
     /// Record a version created by this transaction (M10)
@@ -295,11 +398,17 @@ impl TransactionManager {
 
     /// Commit by ID (for testing error cases)
     pub async fn commit_by_id(&self, tx_id: u64) -> Result<()> {
-        let mut active = self.active_tx_ids.write().await;
+        let recorded_versions = self.tx_has_versions(tx_id).await;
+        let mut registry = self.registry.write().await;
 
-        if !active.remove(&tx_id) {
+        if !registry.active.remove(&tx_id) {
             return Err(TransactionError::NotFound(tx_id).into());
         }
+        if recorded_versions {
+            registry.write_epoch += 1;
+        }
+        registry.contexts.remove(&tx_id);
+        registry.poisoned.remove(&tx_id);
 
         Ok(())
     }
@@ -1071,5 +1180,115 @@ mod tests {
 
         let tx = manager.begin().await;
         assert_eq!(tx.id(), 43);
+    }
+
+    // MS68 Iteration 000（T1）：每事务账面（begin 快照 + begin write epoch）
+    // 在全部事务终结路径上移除——commit / commit_by_id / abort_by_id。
+
+    #[tokio::test]
+    async fn tx_serial_context_removed_on_commit_and_abort() {
+        let manager = TransactionManager::new();
+        let buffer_pool = create_test_buffer_pool();
+        let table_meta = create_test_table(buffer_pool.clone()).await;
+        let tables = HashMap::from([("test_table".to_string(), table_meta)]);
+
+        let tx = manager.begin().await;
+        let tx_id = tx.id();
+        assert!(
+            manager.tx_snapshot(tx_id).await.is_some(),
+            "begin must record the transaction's snapshot"
+        );
+        manager.commit(tx, &buffer_pool).await.unwrap();
+        assert!(
+            manager.tx_snapshot(tx_id).await.is_none(),
+            "commit must drop the transaction ledger entry"
+        );
+
+        let tx = manager.begin().await;
+        let tx_id = tx.id();
+        assert!(manager.tx_snapshot(tx_id).await.is_some());
+        manager.abort(tx, &buffer_pool, &tables).await.unwrap();
+        assert!(
+            manager.tx_snapshot(tx_id).await.is_none(),
+            "abort must drop the transaction ledger entry"
+        );
+
+        let tx = manager.begin().await;
+        let tx_id = tx.id();
+        assert!(manager.tx_snapshot(tx_id).await.is_some());
+        manager.commit_by_id(tx_id).await.unwrap();
+        assert!(
+            manager.tx_snapshot(tx_id).await.is_none(),
+            "commit_by_id must drop the transaction ledger entry"
+        );
+    }
+
+    /// write epoch 只在该事务记录过版本且成功移出活跃集时 +1：只读提交、
+    /// 中止与未记录版本的离开都不递增；组路径的 `commit_by_id` 同规则。
+    #[tokio::test]
+    async fn write_epoch_advances_only_for_versioned_commits() {
+        use crate::transaction::VersionHeader;
+
+        let manager = TransactionManager::new();
+        let buffer_pool = create_test_buffer_pool();
+        let table_meta = create_test_table(buffer_pool.clone()).await;
+        let tables = HashMap::from([("test_table".to_string(), table_meta.clone())]);
+        let tuple = vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+        assert_eq!(manager.write_epoch().await, 0);
+
+        // Read-only commit: nothing recorded, epoch stays.
+        let tx = manager.begin().await;
+        manager.commit(tx, &buffer_pool).await.unwrap();
+        assert_eq!(manager.write_epoch().await, 0);
+
+        // Abort with a recorded version: abort is not a commit.
+        let tx = manager.begin().await;
+        let tx_id = tx.id();
+        let rid = write_tuple_to_data_page(
+            &buffer_pool,
+            &table_meta,
+            &VersionHeader::new(tx_id, None),
+            &tuple,
+        )
+        .await
+        .unwrap();
+        manager.record_version(tx_id, "test_table", rid).await;
+        manager.abort(tx, &buffer_pool, &tables).await.unwrap();
+        assert_eq!(manager.write_epoch().await, 0);
+
+        // Versioned commit: epoch advances.
+        let tx = manager.begin().await;
+        let tx_id = tx.id();
+        let rid = write_tuple_to_data_page(
+            &buffer_pool,
+            &table_meta,
+            &VersionHeader::new(tx_id, None),
+            &tuple,
+        )
+        .await
+        .unwrap();
+        manager.record_version(tx_id, "test_table", rid).await;
+        manager.commit(tx, &buffer_pool).await.unwrap();
+        assert_eq!(manager.write_epoch().await, 1);
+
+        // Group-member path (`commit_by_id`) advances under the same rule.
+        let tx = manager.begin().await;
+        let tx_id = tx.id();
+        let rid = write_tuple_to_data_page(
+            &buffer_pool,
+            &table_meta,
+            &VersionHeader::new(tx_id, None),
+            &tuple,
+        )
+        .await
+        .unwrap();
+        manager.record_version(tx_id, "test_table", rid).await;
+        manager
+            .commit_mark_versions(tx_id, &buffer_pool)
+            .await
+            .unwrap();
+        manager.commit_by_id(tx_id).await.unwrap();
+        assert_eq!(manager.write_epoch().await, 2);
     }
 }

@@ -12,6 +12,14 @@ pub enum StorageError {
     #[error("database is locked: {0}")]
     DatabaseLocked(String),
 
+    /// MS68 Iteration 000（design D4）：可串行化冲突——事务的 begin 快照在
+    /// 首写前已过期（begin 之后有写者提交），或事务已因冲突毒化。SQLSTATE
+    /// 40001（serialization_failure）经 [`StorageError::sqlstate`] 与 pipeline
+    /// `storage_error_sqlstate` 单点映射；与 `DatabaseLocked`（排队超时，无
+    /// 分类）是不同的失败面。
+    #[error("serialization failure: {0}")]
+    SerializationFailure(String),
+
     /// MS26 T1：只读打开的 WAL 未决拒绝（`readonly-open-mode` R2）——
     /// `.wal` 存在非 `Checkpoint` 标记记录，须先以读写模式打开完成恢复。
     #[error("database has pending WAL, open read-write once to recover: {0}")]
@@ -218,5 +226,17 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 impl From<crate::wal::WalError> for StorageError {
     fn from(e: crate::wal::WalError) -> Self {
         StorageError::WalError(e.to_string())
+    }
+}
+
+impl StorageError {
+    /// MS68 Iteration 000（design D4）：错误携带的 SQLSTATE 分类——目前只有
+    /// 串行化冲突（40001）；其余错误经 pipeline `storage_error_sqlstate` 的
+    /// 既有分类面处理，本方法不重复其映射。
+    pub fn sqlstate(&self) -> Option<&'static str> {
+        match self {
+            StorageError::SerializationFailure(_) => Some("40001"),
+            _ => None,
+        }
     }
 }

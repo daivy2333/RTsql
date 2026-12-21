@@ -1318,8 +1318,9 @@ async fn execute_statement(
                         .map_err(StatementFailure::Output)?;
                     Ok(false)
                 }
-                // 会话事务操作失败为纯文本，无 SQLSTATE 分类。
-                Err(message) => Err(StatementFailure::Sql(message, None)),
+                // 会话事务操作失败经 SqlError 透传 SQLSTATE（串行化失败 40001，
+                // 其余无分类）；既有错误文案逐字节不变。
+                Err(error) => Err(StatementFailure::Sql(error.message, error.sqlstate)),
             };
         }
         Ok(None) => {}
