@@ -119,3 +119,82 @@ PASS（无 BLOCKED，无 SKIPPED）。用户批准来源：本次派发 goal 注
 - T5 的 WAL 断言复用既有 `rtsql::wal::WalReader` 直读（先例 `tests/group_statement_matrix_test.rs::wal_records`）；不新增判定脚本。
 - T6 全量耗时长：按 Runbook 等分批次，批间严格串行；循环调用 stdin 重定向 `< /dev/null`；Runbook 未声明专用加锁命令/等待策略，使用平台原生排他锁并等待至锁释放或用户取消；锁文件存在不代表被持有。失败时不重复跑整轮全量，只按 Runbook 复核并回报。
 - 非实质未知项：T6 实际目标总数与用例总数随执行时 `tests/` 文件集合确定，按实际结果记录，不以旧基线作通过判据。
+
+## Act Response
+
+- Status: reported
+- 完成的 task：T5、T6
+
+### 实际改动
+
+- T5：`tests/serializable_isolation_test.rs` 新增 `serializable_multifile_conflict_aborts_whole_group`（`:865`）及局部 helper：`wal_records`（`:28`）、`open_serializable_at`（`:37`）、`routed_plan`（`:43`）、`execute_routed_in_tx`（`:57`）、`routed_exec_ok_in_tx`（`:67`）。用例经 lib 真实文件与路由入口覆盖 R8/S7：主库 Serializable + 附加库（默认 RR）；tx1/tx2 均在 tx1 提交前 `begin`；tx1 经路由写主库与附加库并 `Database::commit` 组提交成功（主库 WAL 有 `GroupDecision(Commit)`，两文件行可见）；tx2 首写附加表返回 `SqlError`（SQLSTATE `40001`、`serialization failure: ` 前缀、点名 tx2 id）、主库毒化、附加库无活跃事务且 WAL 长度不变（未触碰附加文件）；tx2 `COMMIT` 返回 `StorageError::SerializationFailure`（SQLSTATE `40001`、前缀一致）并沿组回滚清理毒化与两库活跃集；两文件 WAL 均无 `GroupDecision` 且 `verdict == GroupVerdict::Abort` 的记录；关闭重开只见 tx1 行；新事务整笔重试写两文件提交成功；终态重开同时含 tx1 与重试行。
+- 未修改任何产品代码（`src/**` 零 diff）；测试首次运行直接通过，按计划沿用 Iteration 000 继承实现满足 R8 的结论，未为制造 RED 修改产品代码。
+
+### 与计划的偏差
+
+- T5 首次运行即 GREEN（`1 passed; 0 failed; 17 filtered out`），按 Task Definition 记录为 Iteration 000 继承实现已满足 R8，未在 design D9 责任路径做修正。
+- 全量批次顺序按实际执行为 B01–B17 文件批次后在 B18 执行 `--lib --bins`（Runbook 操作步骤示例把 lib/bins 列为第 1 批；Cycle 任务定义只要求其单独成批、未强制顺序）；两者结论等价，事实按执行记录。
+- 其他无偏差：改动仅在 `tests/serializable_isolation_test.rs`，未触及设计 D9 责任路径、WAL/组协议、默认隔离级别、CLI、README 或范围外 Issue。
+
+### 自检
+
+- T5 任务级短表：需求符合（R8/S7、D9/D3/D8：组提交 epoch 递增、首写校验先于参与开启、毒化 COMMIT 复用 `Database::rollback`/`abort_member` 清理，两文件无部分写）；先行测试为真实 lib 入口（`open_with_isolation(Serializable)` + `plan_stage_routed`/`execute_stage_in_tx_routed` + `Database::{begin,commit}` + 关闭重开 + `WalReader` 直读），断言返回值、SQLSTATE、错误前缀、活跃集/毒化、WAL 记录与重开行集；无身份证明机制或判定层；无新增编译警告。
+- T6 自检：仅执行验证并记录结果，未修改产品/测试代码，未新增判定脚本或 Evidence；每批独立调用、`--test-threads=1`、批间严格串行；全量全程持仓库级排他锁，未重复运行已通过批次。
+- Gate 3/Gate 4：无 Critical/Important 发现，无已修复项；本 Cycle 未引入 Minor。遗留 Minor 仅为既有范围外项（`StorageError::sqlstate()` 40001 字面量与 `pipeline::SERIALIZATION_FAILURE_SQLSTATE` 重复，excluded scope 未处理）。
+- 结构自检：tasks 中 T5/T6 与实际完成一致；design 与实现一致（无新增行为变更）；Iteration 001 / Cycle 000 文件齐全；`Plan Context: ready`、`Review Result: pending`、`Act Response: reported` 状态一致；未填写 Plan Review。
+
+### 验证
+
+- T5 先行测试（直接 GREEN，继承实现）：`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test serializable_isolation_test serializable_multifile_conflict_aborts_whole_group -- --test-threads=1` → `test result: ok. 1 passed; 0 failed; 0 ignored; ... 17 filtered out`。
+- T5 整目标：`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test serializable_isolation_test -- --test-threads=1` → `18 passed; 0 failed; 0 ignored`。
+- T6 受影响跨文件回归集（默认档，非全量，不取 `full-test.lock`；每批独立调用 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test <target> -- --test-threads=1`、批间严格串行）：
+
+| 目标 | 退出码 | passed | failed | ignored |
+|---|---|---|---|---|
+| `group_tx_session_test` | 0 | 8 | 0 | 0 |
+| `group_statement_matrix_test` | 0 | 7 | 0 | 0 |
+| `cross_db_dml_test` | 0 | 19 | 0 | 0 |
+| `cross_db_query_test` | 0 | 21 | 0 | 0 |
+| `caller_operation_tx_test` | 0 | 7 | 0 | 0 |
+| `insert_select_test` | 0 | 12 | 0 | 0 |
+| `attach_session_test` | 0 | 11 | 0 | 0 |
+| `serializable_isolation_test` | 0 | 18 | 0 | 0 |
+
+  `serializable_isolation_test` 批次沿用上方 T5 整目标同命令通过结果（代码与覆盖未变化，按通过一次即为通过不重复运行）。
+- T6 M19 分批全量（目标清单 = 执行时实际 `ls tests/*.rs | sort` 的 202 个文件 + `--lib --bins` 单独一批；`N=202`，`B=ceil(202/12)=17`，`B×12−N=2` ⇒ B01–B02 各 11 个目标、B03–B17 各 12 个目标、B18 `--lib --bins`；每批一次独立调用 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test <f1> ... -- --test-threads=1 < /dev/null`，批间严格串行）：
+
+| 批次 | 目标列表 | 退出码 | passed | failed | ignored |
+|---|---|---|---|---|---|
+| B01 | add_column_constraint_test, aggregate_extension_test, aggregate_output_shape_test, aggregate_test, alter_constraint_evolution_test, alter_table_test, attach_session_test, auto_increment_test, backup_cli_test, backup_test, btree_merge_test | 0 | 144 | 0 | 0 |
+| B02 | btree_scale_test, btree_split_test, btree_test, busy_timeout_test, cache_perf_test, caller_operation_test, caller_operation_tx_test, catalog_bounded_read_test, catalog_durability_test, chain_join_test, check_command_test | 0 | 97 | 0 | 0 |
+| B03 | checkpoint_command_test, checkpoint_redo_reduction_test, checkpoint_skip_test, checkpoint_test, cli_main_profiling_test, cli_session_test, cli_test, composite_index_lifecycle_test, composite_index_runtime_test, concurrent_test, connection_limit_test, constraint_enforcement_test | 0 | 296 | 0 | 2 |
+| B04 | cross_db_dml_test, cross_db_query_test, crypto_off_build_test, ctas_test, cte_test, data_page_bounded_read_test, database_file_lock_test, datetime_function_test, datetime_type_test, ddl_catalog_transactional_test, ddl_crash_recovery_test, ddl_layout_publication_test | 0 | 150 | 0 | 0 |
+| B05 | ddl_rewrite_consistency_test, decimal_blob_test, default_declaration_test, default_precheck_test, derived_scan_alias_test, diagnostics_comparison_test, diagnostics_facade_test, diagnostics_statement_test, diagnostics_wait_test, dml_tombstone_abandon_window_test, dml_tx_id_test, drop_persistence_test | 0 | 120 | 0 | 0 |
+| B06 | drop_table_free_test, e2e_test, encryption_test, executor_test, explain_test, explicit_tx_test, expression_e2e_test, file_header_test, file_storage_io_test, foreign_key_test, free_page_lifecycle_test, full_table_dml_test | 0 | 195 | 0 | 0 |
+| B07 | gc_test, group_by_expr_test, group_commit_protocol_test, group_recovery_test, group_statement_matrix_test, group_tx_session_test, hash_join_build_side_test, import_input_surface_test, index_key_encoding_evaluation_test, index_manager_test, index_page_ownership_stack_overflow_test, index_page_ownership_test | 0 | 87 | 0 | 0 |
+| B08 | index_range_routing_test, index_read_bounded_read_test, index_write_atomicity_test, insert_column_list_test, insert_select_test, isolation_level_test, join_output_resolution_test, join_reorder_test, join_test, key_type_conformance_test, keyless_eq_routing_test, keyless_row_test | 0 | 109 | 0 | 0 |
+| B09 | legacy_compat_test, library_dump_restore_test, limit_test, memory_db_test, ms53_allocator_measure, ms53_copy_measure, mvcc_abort_test, mvcc_commit_test, mvcc_record_test, mvcc_tombstone_visibility_test, nested_loop_join_test, network_protocol_test | 0 | 82 | 0 | 0 |
+| B10 | network_server_test, no_from_select_test, non_int_pk_persistence_test, non_int_pk_recovery_test, non_int_primary_key_test, non_int_secondary_index_test, non_int_unique_constraint_test, order_by_alias_sort_test, outer_join_test, overflow_page_test, param_binding_test, parser_test | 0 | 134 | 0 | 0 |
+| B11 | pg_extended_test, pg_integration_test, pg_messages_test, pg_protocol_test, pipeline_test, plan_cache_test, plan_exec_test, planner_test, predicate_test, prefetch_test, prepared_statement_test, projection_expression_test | 0 | 248 | 0 | 0 |
+| B12 | projection_test, pushdown_test, query_memory_test, readonly_session_test, recovery_bounded_read_test, recovery_committed_tombstone_test, recovery_e2e_test, recovery_error_surface_test, recovery_replay_convergence_test, recovery_tail_persistence_test, recovery_test, recovery_unfinished_transaction_test | 0 | 103 | 0 | 0 |
+| B13 | recovery_wal_convergence_test, recursive_differential_test, recursive_query_test, release_durability_precondition_test, release_path_bounded_read_test, rename_table_test, result_consumption_test, runtime_test, scalar_function_test, scalar_subquery_comparison_test, schema_persistence_test, secondary_index_equality_test | 0 | 135 | 0 | 0 |
+| B14 | secondary_index_test, select_distinct_test, self_join_test, serializable_isolation_test, serve_test, session_lifecycle_test, set_operations_test, single_writer_guard_test, sort_merge_join_test, sort_test, sql_differential_test, statement_cancellation_test | 0 | 173 | 0 | 0 |
+| B15 | storage_test, string_index_runtime_test, string_index_sql_test, string_secondary_index_test, structural_property_test, subquery_alias_binding_test, subquery_test, subset_insert_test, sync_loader_test, system_table_test, table_alias_resolution_test, table_manager_test | 0 | 163 | 0 | 0 |
+| B16 | table_statistics_test, truncate_test, tx_statement_test, typed_api_test, typed_batch_write_test, update_expression_test, update_index_maintenance_test, upsert_test, value_test, version_chain_test, view_test, visibility_test | 0 | 168 | 0 | 0 |
+| B17 | wal_auto_checkpoint_test, wal_buffer_test, wal_handle_test, wal_integration_test, wal_pair_integrity_test, wal_record_test, wal_recovery_large_test, wal_writer_test, window_function_test, write_failure_state_test, write_path_slot_bounds_test, write_type_conformance_test | 0 | 108 | 0 | 0 |
+| B18 | `--lib --bins`（产出 2 条 `test result:` 行：lib 625/0/1、bin 0/0/0） | 0 | 625 | 0 | 1 |
+
+  - 全量验证：直接获得锁；结果 18 批各退出码 0，合计 203 目标 / 3137 passed / 0 failed / 3 ignored。
+  - 锁：`flock` 直接取得 `/home/daivy/projects/RTsql/.git/full-test.lock`（未等待），持锁进程从 B01 启动前持续持有至 B18 结束后释放，批间未释放；未启动第二个全量。
+  - 覆盖对账：实际 `ls tests/*.rs | sort` = 202 个文件，批次表文件目标 202 项、唯一 202 项 ⇒ missing 0 / extra 0 / duplicate 0。
+  - 两口径：目标数 203 = 202 个 `tests/*.rs` + `--lib --bins` 单批；`test result:` 摘要行 204 条 = 202 个文件各 1 条 + lib 1 条 + bin 1 条；差额 1 源于 `--lib --bins` 批内 lib 与 bin 各产出一条结果行，不是缺漏或重复。
+  - 计数合计：3137 passed / 0 failed / 3 ignored（`cli_test` 2 个既有 ignored + lib 1 个既有 ignored）。
+  - 差额归因：Iteration 000 未运行全量，无当前工作区有效全量基线，不以旧基线作通过判据；相对 T5 前 `serializable_isolation_test` 17 个用例，本次新增 1 个用例（`serializable_multifile_conflict_aborts_whole_group`）后为 18。
+
+### Experience Candidates
+
+None
+
+### 未解决问题
+
+无本 Cycle 范围内的阻塞或未完成项。范围外既有项（ISS85、ISS86、ISS109 与父 Review 的 40001 字面量重复 Minor）保持未处理，本 Cycle 无新增 Issue 候选。

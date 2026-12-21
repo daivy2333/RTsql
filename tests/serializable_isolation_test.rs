@@ -6,23 +6,68 @@
 //! SQLSTATE）、行集与 `DatabaseLocked` 文案。默认级别（RepeatableRead）的
 //! 行为不变由同一文件的反向用例锁定。
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tempfile::TempDir;
 
 use rtsql::database::Database;
+use rtsql::parser::parse_sql;
+use rtsql::pipeline::{execute_stage_in_tx_routed, plan_stage_routed, AttachRoute, RoutedTables};
 use rtsql::result::{SqlError, SqlOutcome};
+use rtsql::storage::StorageError;
 use rtsql::transaction::{IsolationLevel, Transaction};
-use rtsql::Value;
+use rtsql::wal::{GroupVerdict, WalReader, WalRecord};
+use rtsql::{PhysicalPlan, Value};
 
 fn db_path(dir: &TempDir) -> PathBuf {
     dir.path().join("serializable.db")
 }
 
+fn wal_records(db_path: &Path) -> Vec<WalRecord> {
+    let mut reader = WalReader::open(&db_path.with_extension("wal")).unwrap();
+    reader.read_all().unwrap()
+}
+
 async fn open_serializable(dir: &TempDir) -> Database {
-    Database::open_with_isolation(&db_path(dir), IsolationLevel::Serializable)
+    open_serializable_at(&db_path(dir)).await
+}
+
+async fn open_serializable_at(path: &Path) -> Database {
+    Database::open_with_isolation(path, IsolationLevel::Serializable)
         .await
         .unwrap()
+}
+
+async fn routed_plan(
+    main: &Database,
+    route: &AttachRoute,
+    sql: &str,
+) -> (PhysicalPlan, RoutedTables) {
+    let stmts = parse_sql(sql).expect("parse routed sql");
+    let stmt = stmts.first().expect("one statement");
+    let mut routed = RoutedTables::new();
+    let plan = plan_stage_routed(main, sql, stmt, Some(route), &mut routed)
+        .await
+        .unwrap_or_else(|e| panic!("plan {sql}: {e}"));
+    (plan, routed)
+}
+
+async fn execute_routed_in_tx(
+    main: &Database,
+    route: &AttachRoute,
+    tx_id: u64,
+    sql: &str,
+) -> std::result::Result<SqlOutcome, SqlError> {
+    let (plan, routed) = routed_plan(main, route, sql).await;
+    execute_stage_in_tx_routed(main, plan, tx_id, &routed).await
+}
+
+async fn routed_exec_ok_in_tx(main: &Database, route: &AttachRoute, tx: &Transaction, sql: &str) {
+    execute_routed_in_tx(main, route, tx.id(), sql)
+        .await
+        .unwrap_or_else(|e| panic!("in-tx routed statement failed: {sql:?} -> {e}"));
 }
 
 async fn exec_ok(db: &Database, sql: &str) {
@@ -806,4 +851,207 @@ async fn serializable_auto_commit_write_times_out_to_database_locked() {
     db.commit(tx1).await.expect("tx1 must commit");
     exec_ok(&db, "UPDATE t SET n = 2 WHERE id = 1").await;
     assert_eq!(scalar_int(&db, "SELECT n FROM t WHERE id = 1").await, 2);
+}
+
+// ---------------------------------------------------------------------------
+// T5：多文件显式事务中止沿 MS60 组合同
+// ---------------------------------------------------------------------------
+
+/// R8/S7：多文件显式事务冲突沿 MS60 组中止合同——tx1 写主库与附加库组提交
+/// 成功；tx2 首写附加表返回 40001 并毒化且不触碰附加文件；tx2 COMMIT 返回
+/// 40001 并回滚清理，两文件无 GroupDecision(abort)；关闭重开只有 tx1 行；
+/// 整笔重试成功。
+#[tokio::test]
+async fn serializable_multifile_conflict_aborts_whole_group() {
+    let dir = TempDir::new().unwrap();
+    let main_path = dir.path().join("main.db");
+    let other_path = dir.path().join("other.db");
+
+    // 种子块：附加库建表并写入基线行，随后释放文件锁。
+    {
+        let other = Database::open(&other_path).await.unwrap();
+        exec_ok(&other, "CREATE TABLE u (id INT PRIMARY KEY, tag INT)").await;
+        exec_ok(&other, "INSERT INTO u VALUES (1, 10)").await;
+        other.checkpoint().await.unwrap();
+        other.close().await.unwrap();
+    }
+
+    // tx1/tx2 均在 tx1 提交前 begin；tx1 写两文件并组提交，tx2 首写附加表
+    // 被 40001 毒化，COMMIT 走既有组回滚路径。
+    {
+        let main = open_serializable_at(&main_path).await;
+        exec_ok(&main, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await;
+        exec_ok(&main, "INSERT INTO t VALUES (1, 0)").await;
+        let other = Arc::new(Database::open(&other_path).await.unwrap());
+        let mut dbs = HashMap::new();
+        dbs.insert("o".to_string(), other.clone());
+        let route = AttachRoute::new(dbs);
+
+        let tx1 = main.begin().await.unwrap();
+        let tx2 = main.begin().await.unwrap();
+        let tx2_id = tx2.id();
+
+        routed_exec_ok_in_tx(&main, &route, &tx1, "INSERT INTO t VALUES (2, 20)").await;
+        routed_exec_ok_in_tx(&main, &route, &tx1, "INSERT INTO o.u VALUES (2, 20)").await;
+        main.commit(tx1).await.expect("tx1 group commit must succeed");
+
+        assert!(
+            wal_records(&main_path).iter().any(|record| matches!(
+                record,
+                WalRecord::GroupDecision {
+                    verdict: GroupVerdict::Commit,
+                    ..
+                }
+            )),
+            "main WAL must carry the commit GroupDecision"
+        );
+        assert_eq!(
+            query_rows(&main, "SELECT id, n FROM t ORDER BY id").await,
+            vec![
+                vec![Value::Int(1), Value::Int(0)],
+                vec![Value::Int(2), Value::Int(20)],
+            ]
+        );
+        assert_eq!(
+            query_rows(&other, "SELECT id, tag FROM u ORDER BY id").await,
+            vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(2), Value::Int(20)],
+            ]
+        );
+        let other_wal_after_tx1 = wal_records(&other_path).len();
+
+        let err = expect_serialization_failure(
+            execute_routed_in_tx(
+                &main,
+                &route,
+                tx2_id,
+                "INSERT INTO o.u VALUES (3, 30)",
+            )
+            .await,
+            "tx2 first write to the attached table",
+        )
+        .await;
+        assert!(
+            err.message.contains(&format!("transaction {tx2_id}")),
+            "conflict error must name the transaction, got {:?}",
+            err.message
+        );
+        assert!(
+            main.transaction_manager.is_poisoned(tx2_id).await,
+            "the conflicted transaction must be poisoned"
+        );
+        assert!(
+            other.transaction_manager.active_transactions().await.is_empty(),
+            "the rejected first write must not open a participant transaction"
+        );
+        assert_eq!(
+            wal_records(&other_path).len(),
+            other_wal_after_tx1,
+            "the rejected first write must not touch the attached file"
+        );
+
+        let commit_err = main
+            .commit(tx2)
+            .await
+            .expect_err("COMMIT of a poisoned transaction must fail");
+        assert!(
+            matches!(commit_err, StorageError::SerializationFailure(_)),
+            "commit must report SerializationFailure, got {commit_err:?}"
+        );
+        assert_eq!(commit_err.sqlstate(), Some("40001"));
+        assert!(
+            commit_err.to_string().starts_with("serialization failure: "),
+            "commit failure keeps the fixed prefix, got {commit_err}"
+        );
+        assert!(
+            !main.transaction_manager.is_poisoned(tx2_id).await,
+            "COMMIT rollback clears the poison marker"
+        );
+        assert!(
+            main.transaction_manager
+                .active_transactions()
+                .await
+                .is_empty(),
+            "COMMIT rollback leaves no active transaction in the main database"
+        );
+        assert!(
+            other.transaction_manager.active_transactions().await.is_empty(),
+            "COMMIT rollback leaves no active transaction in the attached database"
+        );
+        for path in [&main_path, &other_path] {
+            assert!(
+                !wal_records(path).iter().any(|record| matches!(
+                    record,
+                    WalRecord::GroupDecision {
+                        verdict: GroupVerdict::Abort,
+                        ..
+                    }
+                )),
+                "{path:?} must have no GroupDecision(abort) record"
+            );
+        }
+
+        drop(route);
+        drop(other);
+        main.close().await.unwrap();
+    }
+
+    // 重开两文件：只有 tx1 的写入，无 tx2 部分写；随后整笔重试成功。
+    {
+        let main = open_serializable_at(&main_path).await;
+        let other = Arc::new(Database::open(&other_path).await.unwrap());
+        assert_eq!(
+            query_rows(&main, "SELECT id, n FROM t ORDER BY id").await,
+            vec![
+                vec![Value::Int(1), Value::Int(0)],
+                vec![Value::Int(2), Value::Int(20)],
+            ],
+            "reopened main must contain only tx1's row"
+        );
+        assert_eq!(
+            query_rows(&other, "SELECT id, tag FROM u ORDER BY id").await,
+            vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(2), Value::Int(20)],
+            ],
+            "reopened attached file must contain only tx1's row"
+        );
+
+        let mut dbs = HashMap::new();
+        dbs.insert("o".to_string(), other.clone());
+        let route = AttachRoute::new(dbs);
+        let retry = main.begin().await.unwrap();
+        routed_exec_ok_in_tx(&main, &route, &retry, "INSERT INTO t VALUES (3, 30)").await;
+        routed_exec_ok_in_tx(&main, &route, &retry, "INSERT INTO o.u VALUES (3, 30)").await;
+        main.commit(retry)
+            .await
+            .expect("whole-transaction retry must commit");
+
+        drop(route);
+        drop(other);
+        main.close().await.unwrap();
+    }
+
+    // 终态重开：tx1 与重试写入同时存在。
+    let main = open_serializable_at(&main_path).await;
+    assert_eq!(
+        query_rows(&main, "SELECT id, n FROM t ORDER BY id").await,
+        vec![
+            vec![Value::Int(1), Value::Int(0)],
+            vec![Value::Int(2), Value::Int(20)],
+            vec![Value::Int(3), Value::Int(30)],
+        ]
+    );
+    main.close().await.unwrap();
+    let other = Database::open(&other_path).await.unwrap();
+    assert_eq!(
+        query_rows(&other, "SELECT id, tag FROM u ORDER BY id").await,
+        vec![
+            vec![Value::Int(1), Value::Int(10)],
+            vec![Value::Int(2), Value::Int(20)],
+            vec![Value::Int(3), Value::Int(30)],
+        ]
+    );
+    other.close().await.unwrap();
 }
