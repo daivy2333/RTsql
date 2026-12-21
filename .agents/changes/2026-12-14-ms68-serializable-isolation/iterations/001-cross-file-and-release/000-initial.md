@@ -198,3 +198,38 @@ None
 ### 未解决问题
 
 无本 Cycle 范围内的阻塞或未完成项。范围外既有项（ISS85、ISS86、ISS109 与父 Review 的 40001 字面量重复 Minor）保持未处理，本 Cycle 无新增 Issue 候选。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+- 范围与声明一致（偏差原因：无）：本 Cycle 提交 `712da35` 的 diff 为 `0f187a0..712da35`，仅 `tests/serializable_isolation_test.rs`（+254/-3）与 Cycle 文件（Act Response +79）；`src/**` 零改动，与 Act Response「实际改动」逐项一致，无未声明修改。新增 `serializable_multifile_conflict_aborts_whole_group`（`tests/serializable_isolation_test.rs:865`）与 5 个局部 helper（`wal_records`、`open_serializable_at`、`routed_plan`、`execute_routed_in_tx`、`routed_exec_ok_in_tx`）均直接服务 T5，无任务外能力。
+- A11 / R8 / S7 闭合且测试有效：用例经 lib 真实文件与路由入口（主库 `open_with_isolation(Serializable)`、附加库 `open`、`plan_stage_routed`/`execute_stage_in_tx_routed`、`Database::{begin,commit}`、`close` 重开、`WalReader` 直读）覆盖合同全部要素——tx1 写两文件并组提交（主库 WAL 有 `GroupDecision(Commit)`，两库行可见）；tx2 在 tx1 提交前 begin，首写附加表返回 `SqlError`（SQLSTATE `40001`、固定前缀、点名 tx2 id），主库毒化，附加库活跃集为空且 WAL 长度不变（未开启参与事务、未触碰附加文件）；tx2 `COMMIT` 返回 `StorageError::SerializationFailure`（`sqlstate() == Some("40001")`、固定前缀），毒化与两库活跃集清理，两文件无 `GroupDecision(Abort)`；关闭重开两库仅有 tx1 行；整笔重试写两文件提交成功，终态重开同时含 tx1 与重试行。断言读返回值、SQLSTATE、WAL 与持久行集，无恒真或自证断言，无判定层或身份证明机制。
+- 首次即 GREEN 的判别力成立（只读评估，未改产品代码造 RED）：Iteration 000 继承实现按 design D9 已满足 R8——`execute_stage_in_tx_routed_gated` 在主库写闸门内、附加参与事务开启（`src/pipeline.rs:1809-1812`）之前执行 `first_write_permitted`（`:1788-1792`）；组提交 `commit_member` 逐成员 `commit_mark_versions` → `commit_by_id`（`src/transaction/group.rs:185-222`），后者在事务记录过版本时递增 `write_epoch`（`src/transaction/manager.rs:400-414`）；毒化 `COMMIT` 分流到 `rollback`（`src/database.rs:1177-1186`、`:1450-1483`），经 `abort_member`（`src/transaction/group.rs:145-169`）清理且不写 `GroupDecision(Abort)`。若其中任一环节缺失或错序，测试会在首写未返回 40001、附加库活跃集/WAL 变化、毒化或活跃集残留、`GroupDecision(Abort)` 出现、重开出现部分写或重试失败处失败；首次通过是继承实现满足 R8，非断言失效。
+- A12 / T6 记录自洽：受影响跨文件回归 8 批均退出码 0 / 0 failed（合计 103 passed）；M19 批次表 18 批（B01–B17 文件批次覆盖执行时实际 `ls tests/*.rs | sort` 的 202 个文件，B18 为 `--lib --bins`），每批退出码 0、failed 0，合计 3137 passed / 0 failed / 3 ignored。批次切分符合等分规则（B=ceil(202/12)=17，B01–B02 各 11、B03–B17 各 12），覆盖对账 missing/extra/duplicate 全 0；两口径自洽（203 目标 = 202 文件 + lib/bins 批；204 条 `test result:` = 202 文件 + lib + bin，差额 1 由 B18 的 lib/bin 两条结果行解释）；3 个 ignored 与既有标记一致（`cli_test` 2 + lib 1）。Act 记录「全量验证：直接获得锁」及持锁至 B18 结束、批间未释放、未启动第二个全量；无跳批、无未执行目标记通过、无并行多批迹象。批次顺序把 `--lib --bins` 放在末批而非 Runbook 示例的首批，已按「与计划的偏差」记录，与 Runbook 既有 2026-12-07 实例同型，结论等价，不阻塞。
+- 非阻塞 Minor（偏差原因：Act 偏离，既有；来源 Iteration 000 Cycle 000 Review）：`StorageError::sqlstate()`（`src/storage/error.rs:236-240`）直接返回 `Some("40001")`，与 `pipeline::SERIALIZATION_FAILURE_SQLSTATE`（`src/pipeline.rs:1153`，`storage_error_sqlstate` 在 `:2398-2401` 使用）重复，未完全落实 design D4 的 pipeline 单点常量；行为与测试一致，不阻塞 Acceptance。判断：无需另立后续 task——无消费者可见风险，属一致性清理，可在后续 storage error 统一整理时顺带处理。
+- 整体 Acceptance：A11（R8、S7）与 A12（T6 收尾）满足；父 Iteration 000 已 accepted 的 A1–A10 结论沿用成立——本 Cycle `src/**` 零改动，`src/` 自 `52aba27` 未变化，仅新增测试与 Cycle 记录，不改变已验收行为。范围外既有项 ISS85/ISS86/ISS109 与上述 Minor 保持未处理，无新增 Issue 候选。
+
+**Evidence**
+
+- 评审范围：`git diff --stat 0f187a0..712da35`（2 files：tests + cycle）；`git diff 0f187a0..712da35 -- tests/serializable_isolation_test.rs` 全文；`git diff --stat d73e848..712da35` 整体 change 边界；`git rev-parse HEAD` = `712da357da8741a09a8cf59135a702c0e25ce4d7`，`git status --porcelain` 空。
+- A11 代码与测试：`tests/serializable_isolation_test.rs:28,37,43,57,67`（helper）、`:865-1057`（用例）；`src/pipeline.rs:1750-1793`（毒化首检与首写 epoch 校验）、`:1809-1820`（参与开启在首写校验之后）；`src/transaction/group.rs:145-169,185-222`；`src/transaction/manager.rs:110-131,305-323,400-414`；`src/database.rs:1173-1186,1216-1264,1450-1483`。
+- A12 独立对账（Plan Review 只读核对）：执行时 `ls tests/*.rs | sort` = 202 文件；对批次表复算：文件目标 202 个、唯一 202、与排序文件清单逐项一致且顺序相同（missing 0 / extra 0 / duplicate 0），批次大小 11,11,12×15，计数合计 3137/0/3；`tests/cli_test.rs:907,928` 2 个 `#[ignore]`、`src/storage/file_storage.rs:2405` 1 个 `#[ignore]` 与 ignored 3 一致。
+- 验证沿用（来源：本 Cycle Act Response「验证」节，覆盖未变化，按 act › 验证规则不重复运行）：T5 定向 `serializable_multifile_conflict_aborts_whole_group` 首次直接 GREEN（`1 passed; 0 failed; 17 filtered out`）；`serializable_isolation_test` 整目标 18 passed / 0 failed / 0 ignored；受影响跨文件回归 8 批（`group_tx_session_test` 8、`group_statement_matrix_test` 7、`cross_db_dml_test` 19、`cross_db_query_test` 21、`caller_operation_tx_test` 7、`insert_select_test` 12、`attach_session_test` 11、`serializable_isolation_test` 18）；M19 分批全量 18 批每批退出码 0 / failed 0，合计 3137 passed / 0 failed / 3 ignored，全量验证：直接获得锁。覆盖范围未变化（HEAD `712da35`，`src/**` 零 diff）。
+- 父结论沿用：Iteration 000 / Cycle 000 Plan Review（A1–A3、A5–A10 满足）与 Iteration 000 / Cycle 001 Plan Review accepted（A4 闭合，父结论沿用）；`git log --oneline d73e848..HEAD -- src/` 仅 `3616f10`、`52aba27`，本 Cycle 未改 `src/`。
+- 身份证明机制检查：本 Cycle diff 无 Hash/指纹、revision pin、run-id、session/execution ID、peer/host pin、worktree freeze、artifact manifest、日志 Hash 链或专用判定层；测试只观察真实入口返回值、SQLSTATE、WAL 与行集。Persisted Evidence 为 `none`，无需 Evidence 目录。
+
+**Follow-up Decision**
+
+- `accepted`：A11、A12 满足且无阻塞项；A1–A10 沿用成立；不需要当前 Cycle 修复，不创建 rework 或 replan Cycle；Iteration Plan 保持不变。
+- tasks.md 的 T1–T6 已全部完成（Iteration 000 承载 T1–T4 且已 accepted；Iteration 001 承载 T5/T6 并在本 Review 接受），无剩余 Iteration，记录 `Next Cycle: None` 与 `Next Iteration: None`；不创建新 Iteration 或 Cycle。后续项目级同步（MS68 状态、SNAPSHOT、模块条目、收尾合并）由 docs-maintainer 收尾单元执行，本单元不调用。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None
