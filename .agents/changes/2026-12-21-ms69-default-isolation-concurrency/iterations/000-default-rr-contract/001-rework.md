@@ -158,3 +158,44 @@ None（本轮无新增候选；B02 首跑命中的既有偶发失败对应已登
 
 - 既有 open Issue `ISS109-update-delete-rollback-duplicate-index-entries`（`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 偶发重复索引条目）：本 change 范围外、非本 change 引入，本 Cycle 未修复；B02 首跑命中、整批复核通过，按 ISS109 文档与 M19 不稳定验证规则记录，留给既有承载流程。
 - Iteration 001 的 T4（默认/RC auto-commit 独占串行与 ISS85）、T5（并发写/冲突率基准）、T6（中英文 README、模块边界同步清单与 M19 分批全量）按计划未在本 Cycle 实施；README、模块条目、Issue 处置与全局状态同步留给后续单元。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+- F1（阻塞 Acceptance Gap A4/A6 已闭合）——路由参与库过期写冲突现在同步毒化逻辑主事务：
+  - 代码核对（commit `436b174`）：`src/pipeline.rs:2022-2040` 的 in-tx 通用臂在 `attached_participant.is_some()` 且 `execute_executor` 返回 `Err` 且 `sqlstate == Some("40001")` 时，于 `response?` 返回调用方之前调用 `database.transaction_manager.poison(tx_id).await`（`tx_id` 为逻辑主事务 id），保留原错误 `serialization failure: ` 前缀与 SQLSTATE `40001`；主库单文件路径（`attached_participant == None`）沿用执行器自身毒化，RC 语句视图（无 40001）、普通约束失败与 `DatabaseLocked` 不触发毒化。主库后续入口检查点 `src/pipeline.rs:1765-1771`（in-tx 叶）、`:2534-2540`（`open_rows`）与 `src/database.rs:1178-1189`（`commit_dispatch`）覆盖 RR/Serializable；`commit_dispatch` 毒化分支走 `rollback`（`src/database.rs:1440-1476`，参与者先、主库后中止并释放主库与参与者写闸门），返回 `StorageError::SerializationFailure`（40001 分类）；未改 `src/database.rs` 与执行器/组提交协议，与 Act 声明一致。
+  - 测试核对：`tests/default_isolation_test.rs:902-1115` 新增 `default_tx_participant_stale_write_poisons_transaction` 覆盖 A4/A6 全链——主库 tx1 先写主库 `t=9`；路由 `UPDATE o.u ...` 在附加库写闸门等待期间开启参与事务并以附加库 `active_transactions()` 出现参与事务作为确定性同步点（10s deadline 仅作挂起保护）；提交竞争写者后路由语句返回 40001/固定前缀；主库与参与库毒化均为真；后续主库 SELECT、路由 UPDATE 与 `open_rows_in_tx` 均 40001；`main.commit(tx1)` 返回 `SerializationFailure`（`sqlstate() == Some("40001")`/前缀），主库先前写回滚为 0、先提交者附加库值 5 保留，两库 `active_transactions()`/`tx_versions()` 为空、毒化清除；新事务重试读 5 并组提交为 6；同用例直接 `rollback` 路径成功清理并释放两库闸门后可继续写两库并组提交。测试为独立 TempDir、真实路由入口、`--test-threads=1`，不以墙钟 sleep 判定。
+  - 独立复跑（HEAD `436b174`，工作区干净；均 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、`--test-threads=1`、stdin `/dev/null`）：`cargo test --test default_isolation_test -- --test-threads=1` → 14 passed / 0 failed；`cargo test --test cross_db_dml_test -- --test-threads=1` → 19 passed / 0 failed；`cargo test --test group_tx_session_test -- --test-threads=1` → 9 passed / 0 failed；`cargo test --lib commit_by_id_clears_tx_versions -- --test-threads=1` → 1 passed / 0 failed（626 filtered out）。编译仅有既有 `~/.cargo/config` 弃用提示，无新增 Rust 警告。A4/A6 闭合判定成立。
+- F2（声明一致与范围）——commit `436b174` 仅修改 `src/pipeline.rs`（+15）、`tests/default_isolation_test.rs`（+331）与本 Cycle 文件的 Act Response（+51），与 Act Response 清单一致；未改 `src/database.rs`、执行器、组提交协议、README、模块条目、里程碑、全局 tasks、SNAPSHOT、M/I/R、Issue，未创建 Evidence 目录；无计划外修改。测试计数核实：`default_isolation_test` 14 用例（较父 Cycle 13 新增 1），`--lib` 626、`--bins` 0、B01 717、B02 126、总计 843 passed / 0 failed / 1 ignored 算术自洽；沿用 Act Response 的 B01/B02 结论（覆盖范围未变化，未重复全量、未取全量锁）。
+- F3（偏差与测试形态，非阻塞）——Act Response 偏差仅同用例追加直接 `rollback` 路径与文件头说明，属 Task Definition 允许的可选追加，无实质偏差；测试未删除或弱化既有用例；无身份证明机制、判定层或专用校验脚本；M13（无跨 await 持 std Mutex）、M19（`--test-threads=1`、独立 TempDir、确定性同步点）、M22（无新增 eprintln/println）遵守。
+- F4（ISS109 核对，非阻塞）——Act Response 记录的 B02 首跑失败 `explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version`（20 passed / 1 failed，点查返回 `[[1,"a"],[1,"a"]]`）与既有 open ISS109 根因（显式事务 UPDATE→DELETE 回滚按 HashSet 顺序重复还原索引条目）一致；本 Cycle 与 Iteration 000 均未改 `abort_cleanup_versions`/`restore_tombstone_index_entries` 或 `explicit_tx_test` 行为（`436b174` 仅改 `pipeline.rs` 与 `default_isolation_test.rs`），非本次引入；整批复核通过（126 passed / 0 failed）；不影响 A4/A6 判定，留给既有承载流程；Iteration 001 T6 全量若命中按 M19 Runbook 单批复核并记录首跑失败，不修复。
+- F5（非阻塞，Iteration 001 T5 旧语义基线残留）——定向审计发现 `tests/caller_operation_test.rs::abandoned_call_future_registers_guard_and_next_write_reclaims` 仍以 auto-commit SELECT 轮询 CALL handler 的未提交写（`:448-458` 注释“语句未提交版本对无快照读可见”）；MS69 默认 RR auto-commit 读为语句视图（`src/database.rs:1030-1048`，`src/transaction/snapshot.rs:46-58,71-91` `is_visible` 要求已提交），未提交行按合同不可见，导致当前测试失败：`cargo test --test caller_operation_test -- --test-threads=1` → 14 passed / 1 failed（`tests/caller_operation_test.rs:455` `handler write never became visible`，5.08s）。属 T1 已批准语义下的旧语义测试基线残留（非产品缺陷、非 A4/A6 缺口），tasks.md Iteration 001 T5“基线残留收口”已覆盖；不阻塞本 Cycle accepted，已写入 Iteration 001 T5 Task Definition（改用 handler Notify 确定性同步点并保留放弃/回收/重开断言）。
+- F6（非阻塞，Iteration 001 T4 预备事实）——静态核对 T4 将修改的写闸门语义：`tests/statement_cancellation_test.rs::concurrent_statement_does_not_abort_other_statement_tx` 断言两条 auto-commit 写重叠执行期间 A 事务保持活跃；T4 独占 auto-commit 写闸门会使 B 在写闸门排队到 A 提交后执行，该断言将随新合同失效；同文件 `:33-36` 注释仍称默认 RR `statement_snapshot` 返回 `None`。已写入 Iteration 001 T4 Task Definition 作为必要的旧基线改写（保留两条语句均成功、无中止/回收破坏的数据完整性断言）；`tests/ddl_rewrite_consistency_test.rs:723` 旧语义注释纳入 T5 静态审计。均不阻塞当前 Cycle。
+
+**Evidence**
+
+- 提交与 diff：`436b174`（`git show --stat 436b174`：3 files changed, 396 insertions(+), 1 deletion(-)）；工作区干净。
+- 代码：`src/pipeline.rs:2022-2040`（参与库 40001 传播毒化）、`:1765-1771`、`:2534-2540`；`src/database.rs:1178-1189`、`:1440-1476`；`tests/default_isolation_test.rs:802-1115`。
+- 命令与实际结果（Plan Review 独立运行，均 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、`--test-threads=1`）：
+  - `cargo test --test default_isolation_test -- --test-threads=1` → 14 passed / 0 failed / 0 ignored。
+  - `cargo test --test cross_db_dml_test -- --test-threads=1` → 19 passed / 0 failed。
+  - `cargo test --test group_tx_session_test -- --test-threads=1` → 9 passed / 0 failed。
+  - `cargo test --lib commit_by_id_clears_tx_versions -- --test-threads=1` → 1 passed / 0 failed（626 filtered out）。
+  - `cargo test --test caller_operation_test -- --test-threads=1` → 14 passed / 1 failed（`abandoned_call_future_registers_guard_and_next_write_reclaims`，`:455`；见 F5）。
+- 沿用（来源 Act Response，覆盖范围未变化）：RED/GREEN `default_tx_participant_stale_write_poisons_transaction`（RED 0.03s 失败于主库未毒化；GREEN 1 passed）与受影响回归 B01 717/0/1、B02 复核 126/0/0（首跑 ISS109 失败记录见 F4）；未运行仓库级全量，未取 `full-test.lock`。
+- 权威参考：`.agents/issues/ISS109-update-delete-rollback-duplicate-index-entries.md`（open，根因与现场一致）；`tasks.md` Iteration 001 Map（T4–T6）。
+
+**Follow-up Decision**
+
+判 `accepted`：Iteration 000 的 A4/A6 跨文件缺口已由 `default_tx_participant_stale_write_poisons_transaction` 与既有毒化/回滚检查点闭合，A1–A9 全部满足（A9 的基准、README、M19 全量收尾与旧语义基线残留按 tasks.md 归入 Iteration 001 T5–T6），无阻塞 finding；F3/F4/F5/F6 为非阻塞记录，F5/F6 已落入后继 Iteration 的 Task Definition。Iteration Plan 与 design/proposal 不变；按迭代推进协议展开下一个逻辑 Iteration 001（T4/T5/T6）的 `000-initial.md`，自包含 Plan Context 并通过 Gate 2（`ready`）。本 Cycle 无 Issue 候选；无需求用户拍板事项。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`.agents/changes/2026-12-21-ms69-default-isolation-concurrency/iterations/001-concurrent-write-and-delivery/000-initial.md`
