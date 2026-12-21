@@ -618,20 +618,37 @@ enum WriteGatePolicy {
     Held,
 }
 
-/// MS69（T4/D4）：auto-commit 写形状语句的语句级写闸门。所有隔离级别
-/// （RepeatableRead、ReadCommitted、Serializable）一律取独占类：写语句
-/// 之间互斥并串行执行（否则默认/RC 下并发同行写会踩踏版本链与索引，
-/// ISS85）；不再保留共享写获取路径。
-struct AutoCommitWriteGate {
-    _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+/// MS69（T4/D4；Iteration 003 T9/D9）：auto-commit 写形状语句的语句级写闸门。
+/// 持有类别按「写形状类别 + 会话隔离级别」分派：默认 RR/RC 的 6 个 DML/CALL
+/// 形状取独占（ISS85/R5 串行保持），9 个 DDL 形状取共享（DDL 之间按既有
+/// 按表窄化合同并发）；Serializable 全部 15 个写形状仍取独占。两类 guard
+/// 都持至语句事务提交/回滚完成、随本语句作用域释放。
+enum AutoCommitWriteGate {
+    Shared {
+        _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    },
+    Exclusive {
+        _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    },
 }
 
 impl AutoCommitWriteGate {
-    /// 取得目标库的独占写闸门（主库叶与路由附加目标同一构造点）。
-    async fn acquire(db: &Database) -> std::result::Result<Self, SqlError> {
-        Ok(Self {
-            _guard: db.acquire_write_gate().await?,
-        })
+    /// 按写形状类别与会话隔离级别取共享或独占 guard（共享/独占同一预算与
+    /// `DatabaseLocked` 错误面）。
+    async fn acquire(
+        db: &Database,
+        isolation: IsolationLevel,
+        kind: WritePlanKind,
+    ) -> std::result::Result<Self, SqlError> {
+        if kind.takes_exclusive_gate(isolation) {
+            Ok(Self::Exclusive {
+                _guard: db.acquire_write_gate().await?,
+            })
+        } else {
+            Ok(Self::Shared {
+                _guard: db.acquire_write_gate_shared().await?,
+            })
+        }
     }
 }
 
@@ -662,10 +679,17 @@ async fn execute_stage_routed_gated(
     // `DatabaseLocked` 族点名（既有语句错误漏斗，CLI 语句面 exit 3）。
     //
     // MS62 Iteration 004（T12-R4/design D15）：语句级持有曾为共享类（语句
-    // 之间不互斥）；MS69 T4（D4）起全部隔离级别统一取独占类——auto-commit
-    // 写语句之间互斥并串行执行，并发同行/同键写串行等价（ISS85）。
-    let _write_gate = if policy == WriteGatePolicy::Acquire && write_plan_kind(&plan).is_some() {
-        Some(AutoCommitWriteGate::acquire(database).await?)
+    // 之间不互斥）；MS69 T4（D4）曾全部隔离级别统一取独占类。MS69
+    // Iteration 003（T9/D9）：按写形状类别 + 会话隔离级别分派——默认 RR/RC
+    // 的 DML/CALL 独占（ISS85）、DDL 共享（既有按表窄化并发合同），
+    // Serializable 全部 15 写形状独占。
+    let _write_gate = if policy == WriteGatePolicy::Acquire {
+        match write_plan_kind(&plan) {
+            Some(kind) => Some(
+                AutoCommitWriteGate::acquire(database, database.isolation, kind).await?,
+            ),
+            None => None,
+        }
     } else {
         None
     };
@@ -949,9 +973,13 @@ async fn execute_stage_routed_gated(
             // 与 `Arc::ptr_eq` 语义逐点等价（附带目标经 `Arc` 解引用取
             // `&Database`，同一堆分配同址）。
             // MS69（T4/D4）：附加目标与主库叶同取独占写闸门（全部隔离级别）——
-            // 并发写同一附加表同样串行等价。
+            // 并发写同一附加表同样串行等价。MS69 Iteration 003（T9/D9）：本臂
+            // 只服务 DML 形状（始终独占）；按写形状类别 + 会话主库隔离级别经
+            // 同一构造点取 guard。
             let _target_write_gate = if !std::ptr::eq(target_db, database) {
-                Some(AutoCommitWriteGate::acquire(target_db).await?)
+                let kind = write_plan_kind(&plan)
+                    .expect("the DML arm plan must be classified as a write shape");
+                Some(AutoCommitWriteGate::acquire(target_db, database.isolation, kind).await?)
             } else {
                 None
             };
@@ -1102,42 +1130,72 @@ pub(crate) fn readonly_rejection(db: &Database, plan: &PhysicalPlan) -> Option<S
     }
     let kind = write_plan_kind(plan)?;
     Some(SqlError {
-        message: format!("cannot execute {kind} in a read-only session"),
+        message: format!("cannot execute {} in a read-only session", kind.name),
         sqlstate: Some(READ_ONLY_SQLSTATE.to_string()),
     })
+}
+
+/// MS69 Iteration 003（T9/D9）：写形状类别——6 个 DML/CALL 形状（`Data`）
+/// 与 9 个 DDL 形状（`Ddl`）。类别与名字同由 [`write_plan_kind`] 的 15 变体
+/// 清单派生，不另建第二份形状清单。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WritePlanClass {
+    /// 数据面写：全部隔离级别取独占写闸门（ISS85/R5）。
+    Data,
+    /// DDL 写：默认 RR/RC 取共享写闸门（既有按表窄化合同）；Serializable
+    /// 仍取独占写闸门。
+    Ddl,
+}
+
+/// 写形状描述符：名字服务只读 25006 拒绝文案，类别服务写闸门分派。
+#[derive(Clone, Copy)]
+struct WritePlanKind {
+    name: &'static str,
+    class: WritePlanClass,
+}
+
+impl WritePlanKind {
+    /// 是否取独占写闸门：数据面写全部隔离级别独占；DDL 仅 Serializable 独占，
+    /// 默认 RR 与 RC 取共享。
+    fn takes_exclusive_gate(self, isolation: IsolationLevel) -> bool {
+        match self.class {
+            WritePlanClass::Data => true,
+            WritePlanClass::Ddl => isolation == IsolationLevel::Serializable,
+        }
+    }
 }
 
 /// MS62 T5：写形状分类单源——15 写变体清单（实测以 `readonly_rejection`
 /// 现持臂为准）。`readonly_rejection`（25006 面）与两叶写闸门消费同一判定；
 /// 新增写变体必须加臂，读形状落 `None` 不误伤（契约测试在 Plan Review 侧
 /// 核对枚举完备性）。
-fn write_plan_kind(plan: &PhysicalPlan) -> Option<&'static str> {
-    let kind = match plan {
-        PhysicalPlan::Insert(_) => "INSERT",
-        PhysicalPlan::Upsert(_) => "UPSERT",
+fn write_plan_kind(plan: &PhysicalPlan) -> Option<WritePlanKind> {
+    let (name, class) = match plan {
+        PhysicalPlan::Insert(_) => ("INSERT", WritePlanClass::Data),
+        PhysicalPlan::Upsert(_) => ("UPSERT", WritePlanClass::Data),
         // MS20-T02 Iter001：INSERT SELECT 是 INSERT 形态，同一只读拒绝面
         //（新变体显式加臂——守卫先于源求值与目标写入）。
-        PhysicalPlan::InsertSelect(_) => "INSERT",
-        PhysicalPlan::Update(_) => "UPDATE",
-        PhysicalPlan::Delete(_) => "DELETE",
-        PhysicalPlan::CreateTable(_) => "CREATE TABLE",
-        PhysicalPlan::CreateTableAsSelect(_) => "CREATE TABLE AS SELECT",
-        PhysicalPlan::CreateIndex(_) => "CREATE INDEX",
-        PhysicalPlan::AlterTable(_) => "ALTER TABLE",
-        PhysicalPlan::DropIndex(_) => "DROP INDEX",
-        PhysicalPlan::Truncate(_) => "TRUNCATE",
-        PhysicalPlan::CreateView(_) => "CREATE VIEW",
-        PhysicalPlan::DropView(_) => "DROP VIEW",
+        PhysicalPlan::InsertSelect(_) => ("INSERT", WritePlanClass::Data),
+        PhysicalPlan::Update(_) => ("UPDATE", WritePlanClass::Data),
+        PhysicalPlan::Delete(_) => ("DELETE", WritePlanClass::Data),
+        PhysicalPlan::CreateTable(_) => ("CREATE TABLE", WritePlanClass::Ddl),
+        PhysicalPlan::CreateTableAsSelect(_) => ("CREATE TABLE AS SELECT", WritePlanClass::Ddl),
+        PhysicalPlan::CreateIndex(_) => ("CREATE INDEX", WritePlanClass::Ddl),
+        PhysicalPlan::AlterTable(_) => ("ALTER TABLE", WritePlanClass::Ddl),
+        PhysicalPlan::DropIndex(_) => ("DROP INDEX", WritePlanClass::Ddl),
+        PhysicalPlan::Truncate(_) => ("TRUNCATE", WritePlanClass::Ddl),
+        PhysicalPlan::CreateView(_) => ("CREATE VIEW", WritePlanClass::Ddl),
+        PhysicalPlan::DropView(_) => ("DROP VIEW", WritePlanClass::Ddl),
         // MS60 Iter004（T12）：CALL 写形状——可达面为 lib 调用方在只读打开的
         // `Database` 上注册操作后 CALL（CLI/serve 注册表恒空 → 计划期 42883
         // 先于本点）。
-        PhysicalPlan::Call(_) => "CALL",
-        PhysicalPlan::DropTable(_) => "DROP TABLE",
+        PhysicalPlan::Call(_) => ("CALL", WritePlanClass::Data),
+        PhysicalPlan::DropTable(_) => ("DROP TABLE", WritePlanClass::Ddl),
         // 防御臂：新增写变体未纳入枚举时不得误拒读形状（由契约测试在
         // Plan Review 侧核对枚举完备性）。
         _ => return None,
     };
-    Some(kind)
+    Some(WritePlanKind { name, class })
 }
 
 /// 只读写拒绝的 SQLSTATE 分类（PG `read_only_sql_transaction`，MS19 R2 通道）。

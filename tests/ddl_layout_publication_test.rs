@@ -48,6 +48,7 @@ use rtsql::storage::data_page_write_failpoint::arm_data_page_write_failpoint;
 use rtsql::storage::integrity::{check_integrity, FindingSeverity};
 use rtsql::storage::page_format::{Slot, SlottedPageRef};
 use rtsql::storage::{IoFailPoint, Page, PageId, TABLES_PAGE_ID};
+use rtsql::transaction::IsolationLevel;
 use rtsql::wal::WalRecord;
 use serde_json::json;
 use std::future::Future;
@@ -78,7 +79,18 @@ fn db_path(dir: &TempDir) -> PathBuf {
 /// `t(id INT PRIMARY KEY, v TEXT, w TEXT)` = 窄化对象（三列）。
 /// `u(id INT PRIMARY KEY, w TEXT)` = 跨表并发对照表。
 async fn setup(dir: &TempDir) -> Database {
-    let db = Database::open(&db_path(dir)).await.unwrap();
+    setup_with_lock_wait(dir, None).await
+}
+
+async fn setup_with_lock_wait(dir: &TempDir, lock_wait: Option<Duration>) -> Database {
+    let db = Database::open_with_lock_wait(
+        &db_path(dir),
+        IsolationLevel::RepeatableRead,
+        None,
+        lock_wait,
+    )
+    .await
+    .unwrap();
     db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, v TEXT, w TEXT)")
         .await
         .unwrap();
@@ -1008,6 +1020,205 @@ async fn add_column_waits_out_inflight_narrowing_and_reopen_matches() {
         sort_rows_by_id(restored.rows),
         "in-process rows and reopened rows must match"
     );
+}
+
+/// T9（ISS111 / D9）：默认 RR/RC 的 auto-commit DDL 取共享写闸门——在途 DDL
+/// 仍阻塞 auto-commit DML 与显式事务首写（零预算 `DatabaseLocked`，无
+/// SQLSTATE）；显式事务独占持有期间 auto-commit DDL 同样按预算等待，终结后
+/// 重试成功。
+#[tokio::test]
+async fn ddl_shared_gate_blocks_dml_explicit_tx() {
+    let dir = TempDir::new().unwrap();
+    let db = setup_with_lock_wait(&dir, Some(Duration::ZERO)).await;
+
+    let gate = arm_ddl_commit_window(&db_path(&dir));
+    let mut ddl = Box::pin(db.execute_sql(DROP_SQL));
+    park_at_commit_window(&mut ddl, &gate).await;
+
+    let blocked_insert = db
+        .execute_sql("INSERT INTO u VALUES (2, 'uw2')")
+        .await
+        .expect_err("auto-commit DML must wait behind an in-flight DDL gate");
+    assert!(
+        blocked_insert.message.contains("database is locked"),
+        "gate timeout must keep the DatabaseLocked text, got {blocked_insert:?}"
+    );
+    assert_eq!(
+        blocked_insert.sqlstate, None,
+        "DatabaseLocked carries no SQLSTATE, got {blocked_insert:?}"
+    );
+
+    let tx = db.begin().await.unwrap();
+    let blocked_tx_write = db
+        .execute_in_tx("INSERT INTO u VALUES (2, 'uw2')", &tx)
+        .await
+        .expect_err("explicit-transaction first write must wait behind an in-flight DDL gate");
+    assert!(
+        blocked_tx_write.message.contains("database is locked"),
+        "explicit tx gate timeout must keep the DatabaseLocked text, got {blocked_tx_write:?}"
+    );
+    assert_eq!(
+        blocked_tx_write.sqlstate, None,
+        "DatabaseLocked carries no SQLSTATE, got {blocked_tx_write:?}"
+    );
+    db.rollback(tx).await.expect("rollback after gate timeout");
+
+    gate.release();
+    ddl.await
+        .expect("the in-flight DROP COLUMN must complete after release");
+
+    db.execute_sql("INSERT INTO u VALUES (2, 'uw2')")
+        .await
+        .expect("retry after the DDL gate releases must succeed");
+
+    let tx1 = db.begin().await.unwrap();
+    db.execute_in_tx("UPDATE u SET w = 'held' WHERE id = 1", &tx1)
+        .await
+        .expect("explicit transaction first write must acquire the exclusive gate");
+    let blocked_ddl = db
+        .execute_sql("ALTER TABLE u ADD COLUMN extra INT")
+        .await
+        .expect_err("auto-commit DDL must wait behind an exclusive gate holder");
+    assert!(
+        blocked_ddl.message.contains("database is locked"),
+        "gate timeout must keep the DatabaseLocked text, got {blocked_ddl:?}"
+    );
+    assert_eq!(
+        blocked_ddl.sqlstate, None,
+        "DatabaseLocked carries no SQLSTATE, got {blocked_ddl:?}"
+    );
+    db.rollback(tx1)
+        .await
+        .expect("rollback must release the gate");
+    db.execute_sql("ALTER TABLE u ADD COLUMN extra INT")
+        .await
+        .expect("retry after the explicit transaction releases must succeed");
+}
+
+/// T9（ISS111 / D9 同源）：在途窄化期间 `CREATE INDEX` 回填命中
+/// `ensure_readable` 点名拒绝，而不是被全局写闸门 `DatabaseLocked` 提前拦截。
+#[tokio::test]
+async fn create_index_during_inflight_narrowing_is_refused_by_narrowing() {
+    let dir = TempDir::new().unwrap();
+    let db = setup_with_lock_wait(&dir, Some(Duration::ZERO)).await;
+
+    let gate = arm_ddl_commit_window(&db_path(&dir));
+    let mut drop_statement = Box::pin(db.execute_sql(DROP_SQL));
+    park_at_commit_window(&mut drop_statement, &gate).await;
+
+    match db.execute_sql("CREATE INDEX idx_t_v ON t (v)").await {
+        Err(err) => {
+            let message = err.to_string();
+            assert!(
+                message.contains("'t'")
+                    && message.contains("in-flight")
+                    && message.contains("read refused"),
+                "CREATE INDEX during in-flight narrowing must be refused by the narrowing reader guard, got: {message}"
+            );
+        }
+        Ok(other) => panic!(
+            "CREATE INDEX during in-flight narrowing must be refused, got {other:?}"
+        ),
+    }
+
+    gate.release();
+    drop_statement
+        .await
+        .expect("the in-flight DROP COLUMN must complete after release");
+    db.execute_sql("CREATE INDEX idx_t_v ON t (v)")
+        .await
+        .expect("CREATE INDEX must succeed once the narrowing completes");
+}
+
+/// T9（ISS111 / D9 同源）：在途窄化期间 `ALTER TABLE ADD CONSTRAINT` 的存量
+/// 校验命中 `ensure_readable` 点名拒绝；放行后重试成功。
+#[tokio::test]
+async fn add_constraint_during_inflight_narrowing_is_refused_by_narrowing() {
+    let dir = TempDir::new().unwrap();
+    let db = setup_with_lock_wait(&dir, Some(Duration::ZERO)).await;
+
+    let gate = arm_ddl_commit_window(&db_path(&dir));
+    let mut drop_statement = Box::pin(db.execute_sql(DROP_SQL));
+    park_at_commit_window(&mut drop_statement, &gate).await;
+
+    match db
+        .execute_sql("ALTER TABLE t ADD CONSTRAINT id_positive CHECK (id > 0)")
+        .await
+    {
+        Err(err) => {
+            let message = err.to_string();
+            assert!(
+                message.contains("'t'")
+                    && message.contains("in-flight")
+                    && message.contains("read refused"),
+                "ADD CONSTRAINT during in-flight narrowing must be refused by the narrowing reader guard, got: {message}"
+            );
+        }
+        Ok(other) => panic!("ADD CONSTRAINT during in-flight narrowing must be refused, got {other:?}"),
+    }
+
+    gate.release();
+    drop_statement
+        .await
+        .expect("the in-flight DROP COLUMN must complete after release");
+    db.execute_sql("ALTER TABLE t ADD CONSTRAINT id_positive CHECK (id > 0)")
+        .await
+        .expect("ADD CONSTRAINT must succeed once the narrowing completes");
+}
+
+/// T9（ISS111 / D9 同源）：在途窄化期间 `DROP CONSTRAINT` 停在同表窄化等待
+/// 锚点、目录不变；放行后两条 DDL 均成功且约束已移除。
+#[tokio::test]
+async fn drop_constraint_waits_out_inflight_narrowing() {
+    let dir = TempDir::new().unwrap();
+    let db = setup_with_lock_wait(&dir, Some(Duration::ZERO)).await;
+    db.execute_sql("ALTER TABLE t ADD CONSTRAINT id_positive CHECK (id > 0)")
+        .await
+        .expect("fixture CHECK must be added before the narrowing");
+
+    let drop_gate = arm_ddl_commit_window(&db_path(&dir));
+    let mut drop_statement = Box::pin(db.execute_sql(DROP_SQL));
+    park_at_commit_window(&mut drop_statement, &drop_gate).await;
+    let before = catalog_shape(&db, "t").await;
+
+    let wait_gate = arm_add_column_narrowing_wait(&db_path(&dir));
+    let mut constraint_statement =
+        Box::pin(db.execute_sql("ALTER TABLE t DROP CONSTRAINT id_positive"));
+    park_until_add_column_narrowing_wait(&mut constraint_statement, &wait_gate).await;
+
+    let during = catalog_shape(&db, "t").await;
+    assert_eq!(
+        during.column_count, before.column_count,
+        "catalog column count changed while DROP CONSTRAINT waits: {during:?}"
+    );
+    assert_eq!(
+        during.columns, before.columns,
+        "catalog columns changed while DROP CONSTRAINT waits: {during:?}"
+    );
+
+    disarm_add_column_narrowing_wait(&db_path(&dir));
+    drop_gate.release();
+    wait_gate.release();
+    drop_statement
+        .await
+        .expect("the in-flight DROP COLUMN must complete after release");
+    constraint_statement
+        .await
+        .expect("DROP CONSTRAINT must complete once the narrowing clears");
+
+    let after = catalog_shape(&db, "t").await;
+    assert_eq!(
+        after.column_count, COLUMNS_AFTER,
+        "the narrowed column count must hold after both DDLs complete: {after:?}"
+    );
+    assert_eq!(
+        after.columns,
+        vec!["id".to_string(), "v".to_string()],
+        "the narrowed columns must be id, v: {after:?}"
+    );
+    db.execute_sql("INSERT INTO t VALUES (0, 'v0')")
+        .await
+        .expect("the dropped constraint must no longer reject id = 0");
 }
 
 // ---------------------------------------------------------------------------

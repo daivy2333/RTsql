@@ -8,12 +8,15 @@
 //! `default_isolation_test.rs` 的用例锁定。
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use tempfile::TempDir;
 
 use rtsql::database::Database;
+use rtsql::executor::ddl_commit_window::{arm_ddl_commit_window, CommitWindowGate};
 use rtsql::parser::parse_sql;
 use rtsql::pipeline::{execute_stage_in_tx_routed, plan_stage_routed, AttachRoute, RoutedTables};
 use rtsql::result::{SqlError, SqlOutcome};
@@ -114,6 +117,36 @@ fn assert_sqlstate(err: &SqlError, expected: &str, what: &str) {
         Some(expected),
         "{what}: expected SQLSTATE {expected}, got {err:?}"
     );
+}
+
+const ANCHOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 把一条 DDL 停在「提交完成 → 目录应用」窗口内（夹具失效即失败）。
+async fn park_at_commit_window<F>(statement: &mut Pin<Box<F>>, gate: &CommitWindowGate)
+where
+    F: Future<Output = Result<SqlOutcome, SqlError>>,
+{
+    let mut anchor = Box::pin(async {
+        tokio::time::timeout(ANCHOR_TIMEOUT, async {
+            loop {
+                if gate.reached() {
+                    return true;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(
+            "the commit-window anchor must be reachable: the fixture statement did not reach it in time",
+        )
+    });
+    tokio::select! {
+        biased;
+        _ = &mut anchor => {}
+        outcome = &mut *statement => panic!(
+            "statement finished before the commit window was reached: {outcome:?}"
+        ),
+    }
 }
 
 async fn create_counter_table(db: &Database) {
@@ -911,6 +944,51 @@ async fn serializable_auto_commit_write_times_out_to_database_locked() {
     db.commit(tx1).await.expect("tx1 must commit");
     exec_ok(&db, "UPDATE t SET n = 2 WHERE id = 1").await;
     assert_eq!(scalar_int(&db, "SELECT n FROM t WHERE id = 1").await, 2);
+}
+
+/// R7/S6（MS69 Iteration 003 T9 / D9）：Serializable 下全部 15 个写形状（含
+/// DDL）保持独占写闸门——在途 auto-commit DDL 暂停时跨表 auto-commit DDL
+/// 零预算返回 `DatabaseLocked`（无 SQLSTATE）；放行后原 DDL 完成且重试成功。
+#[tokio::test]
+async fn serializable_auto_commit_ddl_stays_exclusive() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let db = Database::open_with_lock_wait(
+        &path,
+        IsolationLevel::Serializable,
+        None,
+        Some(std::time::Duration::ZERO),
+    )
+    .await
+    .unwrap();
+    exec_ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT)").await;
+    exec_ok(&db, "CREATE TABLE u (id INT PRIMARY KEY, w INT)").await;
+    exec_ok(&db, "INSERT INTO t VALUES (1, 10, 100)").await;
+
+    let gate = arm_ddl_commit_window(&path);
+    let mut drop_statement = Box::pin(db.execute_sql("ALTER TABLE t DROP COLUMN w"));
+    park_at_commit_window(&mut drop_statement, &gate).await;
+
+    let blocked = db
+        .execute_sql("ALTER TABLE u ADD COLUMN extra INT")
+        .await
+        .expect_err("Serializable cross-table DDL must wait behind an exclusive DDL holder");
+    assert!(
+        blocked.message.contains("database is locked"),
+        "Serializable gate timeout must keep the DatabaseLocked text, got {blocked:?}"
+    );
+    assert_eq!(
+        blocked.sqlstate, None,
+        "DatabaseLocked carries no SQLSTATE, got {blocked:?}"
+    );
+
+    gate.release();
+    drop_statement
+        .await
+        .expect("the in-flight DROP COLUMN must complete after release");
+    db.execute_sql("ALTER TABLE u ADD COLUMN extra INT")
+        .await
+        .expect("the retried DDL must succeed once the exclusive holder releases");
 }
 
 // ---------------------------------------------------------------------------
