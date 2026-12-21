@@ -132,4 +132,31 @@ None
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
+
+**Findings**
+
+- 修复一致（偏差原因：无；父 Cycle 缺口为 Plan 遗漏）：本 Cycle 提交 `52aba27` 的 diff 为 `00cdf45..52aba27`，仅 3 个文件——`src/pipeline.rs` +9、`tests/serializable_isolation_test.rs` +115、Cycle 文件 +35；与 Act Response 声明一致，无计划外修改。`src/pipeline.rs::open_rows`（`:2504-2511`）在 `prepare_cursor_plan`（`:2440`）之后、`readonly_rejection` / `is_row_producing` / `statement_snapshot` / `create_executor_from_plan` 之前，对 `tx_id: Some(id)` 且 `database.isolation == IsolationLevel::Serializable` 且 `is_poisoned(id)` 返回既有 `serialization_poisoned_error(id)`；不构造执行器、不取写闸门、不新增错误文案/常量/锁/字段。auto-commit（`tx_id: None`）与 RR/RC 路径不进入该分支。
+- 优先级次序与执行叶一致：`execute_in_tx_with_params`（`src/pipeline.rs:1665-1718`）亦在解析/计划/参数物化后进入 `execute_stage_in_tx_routed_gated`，后者先毒化检查（`:1756-1763`）再只读拒绝；`open_rows` 同为解析/计划后毒化、再只读拒绝/行产判定。非法 SQL 与计划错误保持既有优先级。
+- A4 / R4（S8）/ design D3 闭合：`Database::open_rows_in_tx`（`src/database.rs:1104-1110`）与 `open_rows_in_tx_with_params`（`:1113-1120`）均委托 `pipeline::open_rows`；新用例 `serializable_conflicted_tx_poisoned_open_rows_returns_40001`（`tests/serializable_isolation_test.rs:524`）经 Serializable 真实文件入口：tx1/tx2 begin → tx1 写并提交 → tx2 首写 40001 毒化 → 两个公开游标入口均 `Err`（SQLSTATE `40001`、`serialization failure: ` 前缀、点名 tx2 id，`Ok(_) => panic` 杜绝返回游标、无行/副作用）→ `rollback` 成功且毒化清理 → 整笔重试成功；另验证非毒化 Serializable 事务在并发 auto-commit 提交后经游标仍读 begin 快照（2）而提交后 visible 值为 5，tx3 只读提交成功。父 Cycle A1–A3、A5–A10 涉及代码未改动（diff 只在 `open_rows` 新增分支并新增测试），结论沿用成立。
+- 验证沿用（来源：Act Response 提交 `52aba27` 的验证节；HEAD `52aba27`，`git status` 干净，覆盖代码未变化，按规划评审规则不重复运行）：RED `cargo test --test serializable_isolation_test serializable_conflicted_tx_poisoned_open_rows_returns_40001 -- --test-threads=1` 首跑 0 passed / 1 failed / 16 filtered out（`expected SQLSTATE 40001, got Ok(cursor)`）；GREEN 同命令 1 passed / 0 failed；受影响回归 `serializable_isolation_test` 17 passed / 0 failed / 0 ignored、`result_consumption_test` 16 passed / 0 failed / 0 ignored（各批独立调用、`--test-threads=1`、批间串行，未取全量锁）。Act 未追加 `--lib` 的理由成立（未改共享助手或 `src/database.rs`）。Plan 独立阅读 diff、调用链与测试后未发现需要补跑的覆盖疑点。
+- 非阻塞 Minor（偏差原因：Act 偏离，既有）——父 Review 记录的 `src/storage/error.rs::sqlstate()` 40001 字面量与 `pipeline::SERIALIZATION_FAILURE_SQLSTATE` 重复，按 Excluded scope 未处理，行为与测试一致，不阻塞 Acceptance；本 Cycle 未新增 Minor、无新增 Issue 候选。身份证明机制检查：diff 无 Hash/指纹、revision pin、run-id、session/execution ID、peer/host pin、worktree freeze、artifact manifest、日志链或专用判定层；测试只读真实入口返回值、行集与 SQLSTATE。证据省略（`none`），无需 Evidence 目录。
+
+**Evidence**
+
+- 评审范围：`git diff 00cdf45..52aba27 --stat`（3 files, +159/-0）与完整 diff；`src/pipeline.rs:2497-2540`（`open_rows`）、`:2440-2492`（`prepare_cursor_plan`）、`:1652-1763`（`execute_in_tx_with_params` + 执行叶毒化检查）、`:1776-1792`（首写校验）、`:1160-1177`（错误 helper）、`src/database.rs:1090-1120`（四个游标入口）、`src/transaction/manager.rs:315-323`（`is_poisoned`/`poison`）。
+- 测试与验证：`tests/serializable_isolation_test.rs:260-276`（`expect_cursor_serialization_failure`）、`:524-617`（新用例 3 个场景段）；Act Response 验证节记录的 RED/GREEN 与两批受影响回归实际计数（如上沿用）。
+- 父 Cycle 结论沿用：Iteration 000 / Cycle 000 Plan Review 的 A1–A3、A5–A10 结论与 `3616f10` 核对记录；本 Cycle 代码未触及相应路径。
+
+**Follow-up Decision**
+
+- `accepted`：唯一缺口 A4 的公开游标入口已闭合且不影响其他 Acceptance；无阻塞项，无未声明的范围扩张，无需当前 Cycle 修复或后继 rework/replan Cycle。
+- 按 tasks.md 既有 Iteration Plan 展开下一 Iteration `001-cross-file-and-release`（T5/T6）；Iteration Plan 保持不变。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`.agents/changes/2026-12-14-ms68-serializable-isolation/iterations/001-cross-file-and-release/000-initial.md`
