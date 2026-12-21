@@ -39,6 +39,7 @@ pub use data_page::{
     short_data_page_slot_error, update_version_header_in_data_page, write_tuple_to_data_page,
 };
 pub use error::{Result, StorageError};
+pub(crate) use error::SERIALIZATION_FAILURE_SQLSTATE;
 pub use file_header::{FileHeader, FLAG_ENCRYPTED, FORMAT_VERSION, HEADER_SIZE, KNOWN_FLAGS_MASK};
 #[cfg(feature = "crypto")]
 pub(crate) use file_storage::DerivedOpenError;

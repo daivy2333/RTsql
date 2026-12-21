@@ -23,7 +23,7 @@ use crate::parser::planner::ViewDef;
 use crate::parser::{parse_sql, PlanBuilder, PlanError};
 use crate::result::{ColumnMeta, RowCursor, SqlError, SqlOutcome};
 use crate::storage::page_format::ColumnType as StorageColumnType;
-use crate::storage::{Result, StorageError};
+use crate::storage::{Result, StorageError, SERIALIZATION_FAILURE_SQLSTATE};
 use crate::transaction::{IsolationLevel, Snapshot};
 use sqlparser::ast::{Expr, ObjectType, Query, SetExpr, Statement, TableFactor, TableWithJoins};
 use std::collections::{HashMap, HashSet};
@@ -1147,10 +1147,6 @@ fn write_plan_kind(plan: &PhysicalPlan) -> Option<&'static str> {
 
 /// 只读写拒绝的 SQLSTATE 分类（PG `read_only_sql_transaction`，MS19 R2 通道）。
 const READ_ONLY_SQLSTATE: &str = "25006";
-
-/// 串行化冲突的 SQLSTATE 分类（MS68 Iter000 D4，PG
-/// `serialization_failure`）——单点常量，语句面与提交面共用。
-const SERIALIZATION_FAILURE_SQLSTATE: &str = "40001";
 
 /// MS68（D2/D4）：首写校验失败——begin 之后有写者提交，事务的 begin 快照
 /// 已过期。语句零写入，事务毒化，调用方整笔重试。

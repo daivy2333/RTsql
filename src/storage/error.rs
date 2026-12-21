@@ -229,13 +229,19 @@ impl From<crate::wal::WalError> for StorageError {
     }
 }
 
+/// 串行化冲突的 SQLSTATE 分类（PG `serialization_failure`）——MS68 design D4
+/// 的单点常量。定义在拥有该错误类型的本模块：pipeline 的语句面与提交面需要
+/// 同一份取值，而 storage 是 pipeline 的下层，引用方向只能是 pipeline →
+/// storage，因此常量落在这一侧，不在多处散写字符串。
+pub(crate) const SERIALIZATION_FAILURE_SQLSTATE: &str = "40001";
+
 impl StorageError {
     /// MS68 Iteration 000（design D4）：错误携带的 SQLSTATE 分类——目前只有
     /// 串行化冲突（40001）；其余错误经 pipeline `storage_error_sqlstate` 的
     /// 既有分类面处理，本方法不重复其映射。
     pub fn sqlstate(&self) -> Option<&'static str> {
         match self {
-            StorageError::SerializationFailure(_) => Some("40001"),
+            StorageError::SerializationFailure(_) => Some(SERIALIZATION_FAILURE_SQLSTATE),
             _ => None,
         }
     }
