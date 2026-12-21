@@ -166,3 +166,80 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入第 1 条
 - M24：本 Iteration 的设计分叉已在规划期咨询 `code-review` 只读专家并记录（D8），实施中沿用；若执行发现前提失效或需要改变可见性规则/接口/页或 WAL 格式/备份产物/验收边界，停止并返回 Plan（replan）。
 - ISS110 的 Issue 文件与状态由 Recorder 维护（本 change 不修改）；Act Response 记录修复文件、根因与验证证据供合入 master 后关闭；README/模块同步清单由 Iteration 001 T6 交付并保持，T8 核对一致性（如发现不一致按停止条件返回 Plan，不擅自修改项目级文档）。
 - 停止条件：同一验证点连续失败 3 次或同一问题连续修复 3 次未解决按公共规则停止并回报；锁被占用按 Runbook 等待至释放或用户取消，无法加锁或用户取消按停止条件停止，不启动第二个全量。
+
+## Act Response
+
+- Status: blocked
+
+### 实际改动
+
+**T7（已完成，Gate 3 / Gate 4 通过）**
+
+- `src/database.rs::assemble`：只读分支在 `validate_wal_pair`、`assert_no_pending_wal`、`table_manager.open_or_init` 之后按打开文件的 cipher 读取 `.checkpoint` 站点水位（crypto 走 `read_site_file_anchored_with_cipher`，no-crypto 走 `read_site_file_anchored`，错误映射为 `StorageError::WalError`），`observed = site.tx_watermark.unwrap_or(0)`，仅当 `observed == 0` 时调用 `table_manager.max_data_page_tx_id().await?`，再 `transaction_manager.advance_past(observed)`；读写分支保持既有恢复来源 `observed = max(wal_observed_max, site_watermark)`，仅当 `observed == 0` 时回退 `max_data_page_tx_id` 后 `advance_past`；`OpenMode::Memory` 不变。未改 `statement_snapshot`/`statement_view`/`is_visible`/`backup_to`/恢复与 checkpoint 协议。
+- `src/storage/data/table_manager.rs`：新增 `TableManager::max_data_page_tx_id`（`pub(crate)`）——复制当前活基表 `data_page_head` 后释放表映射锁（M13：页读取 await 不持锁），沿数据页链逐页 `BufferPool::with_page_data` 只读读取（不改页/不写盘）；`visited` 环保护；槽数越界页按不贡献 id 停止该链；非法/短槽（< `VersionHeader::SIZE` 或越界负载）跳过；有效槽用 `VersionHeader::watermark_tx_id()` 汇总最大有效 id；页 I/O 与 crypto 认证错误照常传播。
+- `src/transaction/version_chain.rs`：新增 `VersionHeader::watermark_tx_id` 与 `watermark_candidate`——纳入 `create_tx_id`（旧版本链、墓碑 deleter、未提交槽；中止槽 0 自然忽略），非删除槽纳入 `commit_tx_id`，`DELETED_TX_ID` / `UNSET_TX_ID` 哨兵永不进入水位。
+- 测试新增（既有文件内，`tests/*.rs` 保持 N=204）：
+  - `tests/readonly_session_test.rs` 5 用例：`r4_readonly_explicit_tx_and_cursor_read_committed_rows`、`r1_readonly_missing_site_copy_sees_rows_without_writes`、`r3_readonly_sentinel_site_falls_back_to_pages`、`r4_readonly_tombstone_not_resurrected_without_site`、`missing_wal_uses_site_watermark_ro_and_rw`（另加 `cursor_rows`、`stamp_sentinel_site` 辅助）；
+  - `tests/backup_test.rs`：`backup_copy_reopens_read_write_with_watermark`；
+  - `tests/legacy_compat_test.rs`：`legacy_open_advances_watermark_without_site`；
+  - `src/transaction/version_chain.rs`：`test_version_header_watermark_tx_id_excludes_sentinels`；
+  - `src/storage/data/table_manager.rs`：`data_page_tx_watermark_scans_headers_and_skips_corrupt_slots`、`data_page_tx_watermark_handles_cycle_and_slot_count_overflow`；
+  - `src/storage/file_storage.rs`（`#[cfg(feature = "crypto")]`）：`derived_readonly_open_sees_committed_rows`。
+- 未修改或弱化任何既有产品合同断言；未改页格式/文件头/WAL 记录/恢复/checkpoint/`Database::backup_to` 产物形态/项目级文档；未新增依赖、身份证明机制、判定层、专用脚本或 `evidence/`。T8 未产生代码/测试改动（在 B04 失败处停止并交付阻塞记录）。
+
+### 与计划的偏差
+
+- `legacy_open_advances_watermark_without_site`：Plan 的 Current-State 文字记 `legacy_g1.db`/`legacy_g2.db` 版本头最大 id 为 3；实测固定样本 `legacy_g2.db` 的活基表数据页（`people`=1、`notes`=2）最大 create/commit id 为 2（`legacy_g1.db` 为 3）。测试按 fixture 参数断言 `opened >= max_existing`（g1=3、g2=2）与 `after_insert > opened && > max_existing`；这保持 Required behavior「watermark > 全部可观察版本 id、后续 tx id 不复用」与固定样本字节不变，不改变 Acceptance；样本文件本身未改动。
+- T8 在 B04 命中与本 Cycle 范围外相关的失败后按 M19/Task Definition 停止：只完成全量 B01–B03 与 B04 首跑/复核，B05–B18 未执行；全量门未达成。该失败源于已交付的 Iteration 001 T4 与既有 DDL 在途窄化并发测试的交互，不在本 Cycle 内修复或改写既有断言，按 M20/M23 记为 Issue 候选。
+
+### 阻塞交接
+
+- Discovered at: T8 / M19 分批全量 B04（目标 `ddl_layout_publication_test`）/ Gate 4（触发 Gate 5）。
+- Expected vs Actual: Plan 预期持锁执行 18 批（N=204，B=17，short=0 ⇒ B01–B17 各 12 文件 + B18 `--lib --bins`）全部退出码 0 且 failed 0。实际 `tests/*.rs` N=204、B=17、short=0；直接获得 `<git-common-dir>/full-test.lock` 后，B01–B03 通过（各 12 目标，passed/failed/ignored = 150/0/0、107/0/0、321/0/2）；B04 退出 101：`crypto_off_build_test`…`ddl_crash_recovery_test` 9 个目标通过，随后 `ddl_layout_publication_test` 17 passed / 2 failed / 0 ignored，cargo 在首个失败目标后中止本批，`ddl_rewrite_consistency_test` 与 `decimal_blob_test` 未执行；B04 已执行 10 个测试目标，汇总 108 passed / 2 failed / 0 ignored（10 条 `^test result: ` 摘要行）。失败用例：`concurrent_same_table_ddl_is_refused`（`tests/ddl_layout_publication_test.rs:647`）和 `add_column_waits_out_inflight_narrowing_and_reopen_matches`（`:812`），均收到 `SqlError { message: "database is locked: write gate held by another writer: ...", sqlstate: None }` 而非期望的同表在途窄化拒绝/等待锚点。
+- 失败处理（按 M19）：单用例复核 `concurrent_same_table_ddl_is_refused` → 0 passed / 1 failed（退出 101，5.09s）；单用例复核 `add_column_waits_out_inflight_narrowing_and_reopen_matches` → 0 passed / 1 failed（退出 101，5.10s）；B04 整批 12 目标复核一次 → 同样 108 passed / 2 failed / 0 ignored（10 条摘要行，退出 101，`ddl_layout_publication_test` 同两例失败；后两个目标仍因失败中止未执行）。首跑与复核均失败，非偶发。
+- 根因定位（直接可定位，非 T7 改动）：MS69 Iteration 001 T4 提交 `97d45ad` 令 `AutoCommitWriteGate` 在所有隔离级别取独占写闸门（`src/pipeline.rs:625-635,667-669`），且 `write_plan_kind` 包含 DDL 形态（`ALTER TABLE` 等，`src/pipeline.rs:1123-1126`）。上述两用例在 `arm_ddl_commit_window` / `arm_add_column_narrowing_wait` 处暂停第一条 auto-commit `ALTER TABLE`，此时第一条语句持独占写闸门；第二条同表 `ALTER TABLE` 先等待写闸门 5s 超时返回 `DatabaseLocked`，到不了 DDL 在途窄化拒绝/窄化等待锚点。两用例都在 `Database::open` 后直接执行 DDL，不涉及重新打开；T7 仅改打开期水位与数据页扫描/哨兵 helper，不改写闸门、DDL 或事务提交路径。需由 `plan` 决定：T4 独占写闸门是否应覆盖 auto-commit DDL，或既有 DDL 提交窗口测试合同如何随 T4 调整（属实质行为/测试合同范围，超出 Iteration 002 的 T7/T8 执行依据，不在本 Cycle 自行改 T4 或弱化测试）。
+- Impact: T8 全量门未达成；B04 的 2 个既有 DDL 合同用例失败，B05–B18 未开始；T7 的 ISS110 修复与定向验证已完成并通过；B01–B04 全量实际执行合计 686 passed / 2 failed / 2 ignored（46 条摘要行）；工作区改动随本 Act Response 提交到 `changes/2026-12-21-ms69-default-isolation-concurrency` 分支。
+- 已完成/部分完成/未开始：T7 全部完成（实现、RED/GREEN、T7-B01–B03、最终树复跑）；T8 部分完成（锁获取与 B01–B03 通过、B04 首跑与复核失败记录、覆盖对账），B05–B18 未开始；T8 的收尾记录（批次表、对账、失败记录）已写入本 Response，README/模块同步清单核对已完成（README 只读/备份描述与修复后行为一致，无需改；D8 收尾同步清单已由 Plan 记录）。
+- Resume condition: 调度器按 M20/M23 派 `experience-recorder` 登记本 Issue 候选；由 `plan` 处理 T4 独占写闸门与 DDL 在途窄化并发测试的合同冲突（可能需 replan/在当前 change 追加 Iteration 或调整设计/测试范围），完成后从 B04 起重跑受影响目标并重新完整执行 M19 分批全量（B01–B18 全部批次 0 failed、覆盖对账全 0，持锁到末批）再交 `plan` Review 当前 Cycle。
+
+### 自检
+
+- Gate 3 任务级短表（T7）：需求符合 R1/R2/R7 与 design D8（只读/读写缺水位统一打开期水位、哨兵排除、只读零写入与有站点不预扫、错误面顺序保持）；先行测试覆盖缺陷与边界（只读显式 begin/游标、缺站点副本、零水位哨兵站点、墓碑不复活、缺 `.wal` 站点水位、派生只读 SELECT、`VersionHeader` 哨兵与扫描损坏槽/环保护、副本与 legacy 读写打开）；diff 仅列于实际改动范围；无身份证明机制、判定层、专用脚本或新增依赖；M13 表映射锁不跨 await、M19 所有调用 `--test-threads=1`/独立 TempDir、M22 无新增直写输出；未发现 Critical/Important 问题，无遗留 Minor 未记录。
+- T8 结构自检：最终 `git diff` 未触及页格式/文件头/WAL 记录/恢复重放/`CheckpointManager::checkpoint` 九步/`Database::backup_to` 产物形态/项目级文档；`tests/*.rs` 实际清单 N=204 未变；无 `evidence/` 目录（Persisted Evidence 省略 none）；未改 README（核对结论：README/README.zh-CN 只读会话、备份验证与隔离合同描述与修复后行为一致，无需修改）；无新增编译警告（仅既有 `~/.cargo/config` 弃用提示）；未做全仓格式化（既有 open ISS36 的 fmt/clippy 基线问题，不属本 Cycle 范围）。
+
+### 验证
+
+环境：Linux x86_64 WSL2，cargo/rustc 1.99.1；所有测试调用 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、`--test-threads=1`、stdin `/dev/null`，批间串行；定向低开销不强锁，全量按 M19 持仓库级锁。
+
+- T7 既有失败目标 RED（实现前）：`cargo test --test readonly_session_test -- --test-threads=1` → 退出 101，7 passed / 8 failed / 0 ignored；`cargo test --test backup_cli_test -- --test-threads=1` → 退出 101，3 passed / 3 failed / 0 ignored；单用例 `backup_test backup_after_crash_tail_matches_reopened_truth`、`table_statistics_test analyze_readonly_does_not_create_or_grow_files`、`legacy_compat_test legacy_db_opens_queries_and_writes` 各 0 passed / 1 failed（退出 101，分别 `left: 0` 期望 15、统计行全 0、`left: []` 期望 users 3 行）。
+- T7 新增先行测试 RED（实现前）：`readonly_session_test` 的 5 个新用例各 0 passed / 1 failed（退出 101：auto-commit 游标 `left: []`、缺站点副本全表 `left: []`、哨兵站点 `left: []`、墓碑 `left: []` 期望 `[2,20]`、缺 `.wal` 站点 `left: []`）；`backup_test backup_copy_reopens_read_write_with_watermark` 0/1 failed（`left: 0` 期望 3）；`legacy_compat_test legacy_open_advances_watermark_without_site` 0/1 failed（`legacy_g1.db` 计数 `left: [[0]]` 期望 `[[3]]`）；`cargo test --lib watermark -- --test-threads=1` 因 `VersionHeader::watermark_tx_id` 与 `TableManager::max_data_page_tx_id` 未实现编译失败（E0599，退出 101）；helpers 实现但 database 装配前 `cargo test --lib derived_readonly_open_sees_committed_rows -- --test-threads=1` → 0 passed / 1 failed（`left: []` 期望两行，退出 101）。
+- T7 GREEN（同命令/定向）：`readonly_session_test` 20 passed / 0 failed / 0 ignored（退出 0，含 5 新用例）；`backup_cli_test` 6/0/0；`backup_test` 新用例 1/0/0、`backup_after_crash_tail_matches_reopened_truth` 1/0/0；`table_statistics_test analyze_readonly_does_not_create_or_grow_files` 1/0/0；`legacy_compat_test` 新用例 1/0/0、`legacy_db_opens_queries_and_writes` 1/0/0；`cargo test --lib watermark -- --test-threads=1` → 6 passed / 0 failed / 0 ignored（含 2 个新 table_manager 扫描用例与 1 个新 version_chain 哨兵用例）；`cargo test --lib derived_readonly_open_sees_committed_rows -- --test-threads=1` → 1/0/0。测试后仅做格式化缩进修正，最终树复跑 `readonly_session_test` 20/0/0、`legacy_compat_test` 17/0/0（退出 0）。
+- T7 受影响回归（M19 三批，每批一次独立 cargo 调用、批间串行、`--test-threads=1`、未取全量锁）：
+  - T7-B01：`cargo test --lib --bins --test readonly_session_test --test backup_test --test backup_cli_test --test legacy_compat_test --test table_statistics_test --test diagnostics_wait_test -- --test-threads=1` → 退出 0；`--lib` 630/0/1、`--bins` 0/0/0、`backup_cli_test` 6/0/0、`backup_test` 6/0/0、`diagnostics_wait_test` 6/0/0、`legacy_compat_test` 17/0/0、`readonly_session_test` 20/0/0、`table_statistics_test` 12/0/0；合计 **697 passed / 0 failed / 1 ignored**。
+  - T7-B02：`cargo test --test encryption_test --test cli_test --test wal_pair_integrity_test --test checkpoint_skip_test --test free_page_lifecycle_test --test overflow_page_test --test composite_index_runtime_test --test string_index_runtime_test --test string_index_sql_test -- --test-threads=1` → 退出 0；各目标 passed/ignored：encryption 15/0、cli 162/2、wal_pair_integrity 7/0、checkpoint_skip 6/0、free_page_lifecycle 12/0、overflow_page 27/0、composite_index_runtime 6/0、string_index_runtime 12/0、string_index_sql 8/0；合计 **255 passed / 0 failed / 2 ignored**。
+  - T7-B03：`cargo test --test default_isolation_test --test default_concurrency_test --test serializable_isolation_test --test single_writer_guard_test --test isolation_level_test --test explicit_tx_test --test statement_cancellation_test --test group_tx_session_test --test caller_operation_test --test concurrent_test -- --test-threads=1` → 退出 0；default_isolation 14、default_concurrency 6、serializable_isolation 18、single_writer_guard 18、isolation_level 9、explicit_tx 21、statement_cancellation 9、group_tx_session 9、caller_operation 15、concurrent 10；合计 **129 passed / 0 failed / 0 ignored**。
+- T8 M19 分批全量（实际 `ls tests/*.rs | sort` N=204，B=ceil(204/12)=17，short=0；18 批 = 17×12 文件 + B18 `--lib --bins` 末批）：
+  - 全量验证：直接获得锁（`exec 9>"$(git rev-parse --git-common-dir)/full-test.lock"; flock -n 9` 成功；锁路径 `/home/daivy/projects/RTsql/.git/full-test.lock`）；结果：B01–B03 通过，B04 退出 101 且 2 failed，按失败处理单用例与整批复核仍失败后停止，B05–B18 未启动；脚本结束 `flock -u 9`/关闭 fd 释放锁。
+  - 全量批次表（已执行部分）：
+    | 批号 | 目标清单 | 退出码 | passed/failed/ignored | 摘要行数 |
+    |---|---|---|---|---|
+    | B01 | add_column_constraint_test, aggregate_extension_test, aggregate_output_shape_test, aggregate_test, alter_constraint_evolution_test, alter_table_test, attach_session_test, auto_increment_test, backup_cli_test, backup_test, btree_merge_test, btree_scale_test | 0 | 150/0/0 | 12 |
+    | B02 | btree_split_test, btree_test, busy_timeout_test, cache_perf_test, caller_operation_test, caller_operation_tx_test, catalog_bounded_read_test, catalog_durability_test, chain_join_test, check_command_test, checkpoint_command_test, checkpoint_redo_reduction_test | 0 | 107/0/0 | 12 |
+    | B03 | checkpoint_skip_test, checkpoint_test, cli_main_profiling_test, cli_session_test, cli_test, composite_index_lifecycle_test, composite_index_runtime_test, concurrent_test, connection_limit_test, constraint_enforcement_test, cross_db_dml_test, cross_db_query_test | 0 | 321/0/2 | 12 |
+    | B04 | crypto_off_build_test, ctas_test, cte_test, data_page_bounded_read_test, database_file_lock_test, datetime_function_test, datetime_type_test, ddl_catalog_transactional_test, ddl_crash_recovery_test, ddl_layout_publication_test, ddl_rewrite_consistency_test, decimal_blob_test | 101 | 108/2/0 | 10（后 2 目标因失败中止未执行） |
+    | B05–B18 | 未执行（按失败处理停止；B05–B17 为余下 156 个文件，B18 为 `--lib --bins`） | — | — | — |
+  - B04 首跑与复核明细：首跑 `ddl_layout_publication_test` 17 passed / 2 failed；单用例复核两例各 0/1 failed；整批 12 目标复核同 108/2/0（10 条摘要行、退出 101）；后两目标在两次运行中均未执行。
+  - 覆盖对账（执行时实际文件集合 N=204 为基准）：B01–B04 实际生成的批次清单 48 个文件目标，无重复；extra 0、duplicate 0；missing 156（未启动的 B05–B18 文件；另 B04 清单内的 `ddl_rewrite_consistency_test`、`decimal_blob_test` 因 cargo 失败中止未运行）。
+  - 口径：计划完整全量 = 204 个文件目标 + `--lib --bins` 批 = 205 个目标 / 206 条 `test result:` 摘要行（lib 与 bin 各一条）；实际执行 46 个文件目标 / 46 条摘要行（B01 12 + B02 12 + B03 12 + B04 10），B18 未运行；执行部分合计 686 passed / 2 failed / 2 ignored。已知 open ISS109 在已执行批次中未命中。
+- Lean：None（未触 `formal/` 或 Lean 契约）；未与 Lean 路线并发 cargo（执行前检查 `pgrep -fa 'cargo (test|build)'` 为空）。Persisted Evidence 省略（none），未创建 `evidence/`。
+
+### Experience Candidates
+
+- Issue（当前 change 范围外/需 Plan 处理的实质回归，按 M20/M23 交 `experience-recorder` 登记，编号由 Recorder 分配）：MS69 Iteration 001 T4（`97d45ad`）将 auto-commit 写闸门统一为独占（`src/pipeline.rs:625-635,667-669`）且 `write_plan_kind` 包含 DDL（`:1123-1126`），导致 `tests/ddl_layout_publication_test.rs::concurrent_same_table_ddl_is_refused`（`:647`）与 `add_column_waits_out_inflight_narrowing_and_reopen_matches`（`:812`）在第一条 `ALTER TABLE` 停在 DDL 提交窗口/窄化等待时，第二条同表 DDL 先等独占写闸门 5s 超时返回 `DatabaseLocked`，到不了既有「同表在途窄化显式拒绝/等待锚点」合同；B04 整批及单用例复核稳定失败（108 passed/2 failed，退出 101），B05–B18 被停止。证据见本 Act Response 阻塞交接与验证；需 `plan` 裁定 T4 写闸门是否排除 DDL 或更新 DDL 并发合同/测试范围，当前 Cycle 不修。
+- Runbook：None（M19 分批与持锁操作按既有 Runbook 正常执行，无新增候选）。
+
+### 未解决问题
+
+- 上述 `ddl_layout_publication_test` 两用例与 T4 独占 auto-commit 写闸门的冲突阻塞 T8 M19 全量门：B04 失败、B05–B18 未执行，当前 Cycle 不能声明 T8 完成；需 `experience-recorder` 登记 Issue 候选并由 `plan` 处理后续承载（按 M23 视情况追加 Iteration/Cycle 或调整 design/测试范围），之后从 B04 起重跑受影响目标并完整重跑 M19 18 批全量（全部退出码 0、failed 0、覆盖对账全 0、持锁至末批）。
+- 既有 open `ISS109`（`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 偶发重复索引条目）：已执行批次未命中；后续全量如命中按既有处置（整批复核一次、不修复、不登记新 Issue）。
+- 需用户/Plan 决定事项：T4 独占写闸门对 auto-commit DDL 的适用范围与 DDL 提交窗口并发测试合同的取舍（本 Cycle 按 Constraints 不返工 T4、不弱化既有测试，停止并回报）。

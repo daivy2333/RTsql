@@ -17,6 +17,7 @@ use rtsql::database::Database;
 use rtsql::network::protocol::{to_response, Response};
 use rtsql::storage::StorageError;
 use rtsql::transaction::IsolationLevel;
+use rtsql::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
@@ -678,6 +679,42 @@ async fn cli_readonly_rejected_with_lifecycle_subcommands() {
 // T2 helpers
 // ---------------------------------------------------------------------------
 
+/// 收齐游标全部批次。
+async fn cursor_rows(cursor: &mut rtsql::RowCursor, what: &str) -> Vec<Vec<Value>> {
+    let mut rows = Vec::new();
+    loop {
+        let batch = cursor
+            .next_batch(10)
+            .await
+            .unwrap_or_else(|e| panic!("{what} cursor batch failed: {e}"));
+        if batch.is_empty() {
+            break;
+        }
+        rows.extend(batch);
+    }
+    rows
+}
+
+/// 用产品 API 把 v2 库的站点改成「零水位哨兵」（lsn=0, timestamp=1, watermark=0），
+/// 保持头盐配对锚不变。
+fn stamp_sentinel_site(db_path: &Path) {
+    let header = std::fs::read(db_path).unwrap();
+    assert!(
+        header.len() >= 64,
+        "database file must carry the 64B header"
+    );
+    let mut anchor = [0u8; 32];
+    anchor.copy_from_slice(&header[20..52]);
+    let wal_writer = std::sync::Arc::new(rtsql::wal::WalWriter::open(db_path).unwrap());
+    let storage = rtsql::storage::FileStorage::open(db_path).unwrap();
+    let buffer_pool = std::sync::Arc::new(
+        rtsql::storage::BufferPool::new(10, std::sync::Arc::new(storage)).unwrap(),
+    );
+    rtsql::wal::CheckpointManager::new(db_path, wal_writer, buffer_pool, false, Some(anchor))
+        .write_checkpoint_site(0, 1, 0)
+        .unwrap();
+}
+
 /// 含二级索引与视图的种子库（只为让 DROP INDEX / DROP VIEW 走到计划期）。
 async fn seed_with_index_and_view(dir: &TempDir) -> PathBuf {
     let path = db_path(dir);
@@ -857,4 +894,423 @@ async fn cli_error_output_carries_sqlstate() {
         "error must not enter stdout: {}",
         out.stdout
     );
+}
+
+// ---------------------------------------------------------------------------
+// ISS110：只读/缺水位打开期 tx-id 水位
+// ---------------------------------------------------------------------------
+
+/// 只读会话的显式事务 begin 快照、事务内 SELECT 与游标、auto-commit 游标都
+/// 看到全部存量已提交行；rollback/commit 终结成功。
+#[tokio::test]
+async fn r4_readonly_explicit_tx_and_cursor_read_committed_rows() {
+    let dir = tempdir().unwrap();
+    let path = db_path(&dir);
+    {
+        let db = Database::open(&path).await.unwrap();
+        assert_ok(
+            to_response(
+                db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, n INT)")
+                    .await,
+            ),
+            "create t",
+        );
+        // 每行独立事务，使存量版本 id 大于只读打开前的首次分配值。
+        assert_ok(
+            to_response(db.execute_sql("INSERT INTO t VALUES (1, 10)").await),
+            "insert row 1",
+        );
+        assert_ok(
+            to_response(db.execute_sql("INSERT INTO t VALUES (2, 20)").await),
+            "insert row 2",
+        );
+        db.close().await.unwrap();
+    }
+
+    let db = Database::open_readonly(&path).await.unwrap();
+    let expected_values = vec![
+        vec![Value::Int(1), Value::Int(10)],
+        vec![Value::Int(2), Value::Int(20)],
+    ];
+    let expected_json = vec![
+        vec![serde_json::json!(1), serde_json::json!(10)],
+        vec![serde_json::json!(2), serde_json::json!(20)],
+    ];
+
+    let mut cursor = db
+        .open_rows("SELECT id, n FROM t ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        cursor_rows(&mut cursor, "auto-commit").await,
+        expected_values,
+        "auto-commit statement-view cursor must see committed rows"
+    );
+
+    let tx = db.begin().await.unwrap();
+    assert_eq!(
+        rows(
+            to_response(
+                db.execute_in_tx("SELECT id, n FROM t ORDER BY id", &tx)
+                    .await
+            ),
+            "in-tx select",
+        ),
+        expected_json,
+        "explicit tx begin snapshot must see committed rows"
+    );
+    let mut cursor = db
+        .open_rows_in_tx("SELECT id, n FROM t ORDER BY id", &tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        cursor_rows(&mut cursor, "in-tx").await,
+        expected_values,
+        "in-tx cursor must see committed rows under the begin snapshot"
+    );
+    db.rollback(tx).await.unwrap();
+
+    let tx = db.begin().await.unwrap();
+    assert_eq!(
+        rows(
+            to_response(
+                db.execute_in_tx("SELECT id, n FROM t ORDER BY id", &tx)
+                    .await
+            ),
+            "second in-tx select",
+        ),
+        expected_json,
+        "explicit tx commit path must also see committed rows"
+    );
+    db.commit(tx).await.unwrap();
+    db.close().await.unwrap();
+}
+
+/// 缺站点/WAL 的 `.db` 副本只读打开：全表、主键、二级索引、视图、ANALYZE、
+/// 显式 begin 看到完整行集，且打开/查询/关闭零字节写入、零伴生文件新增。
+#[tokio::test]
+async fn r1_readonly_missing_site_copy_sees_rows_without_writes() {
+    let dir = tempdir().unwrap();
+    let source = seed_with_index_and_view(&dir).await;
+    let copy_dir = dir.path().join("copy");
+    std::fs::create_dir(&copy_dir).unwrap();
+    let copy = copy_dir.join("copy.db");
+    std::fs::copy(&source, &copy).unwrap();
+    assert!(
+        !copy.with_extension("wal").exists() && !copy.with_extension("checkpoint").exists(),
+        "the copy must start without companion files"
+    );
+    let before_db = std::fs::read(&copy).unwrap();
+    let before_entries = dir_entry_names(&copy_dir);
+
+    {
+        let db = Database::open_readonly(&copy).await.unwrap();
+        let expected = vec![
+            vec![serde_json::json!(1), serde_json::json!(10)],
+            vec![serde_json::json!(2), serde_json::json!(20)],
+        ];
+        assert_eq!(
+            rows(
+                to_response(db.execute_sql("SELECT id, n FROM t ORDER BY id").await),
+                "full scan",
+            ),
+            expected,
+            "full table scan must see both committed rows"
+        );
+        assert_eq!(
+            rows(
+                to_response(db.execute_sql("SELECT n FROM t WHERE id = 1").await),
+                "primary key point query",
+            ),
+            vec![vec![serde_json::json!(10)]],
+        );
+        assert_eq!(
+            rows(
+                to_response(db.execute_sql("SELECT id FROM t WHERE n = 20").await),
+                "secondary index query",
+            ),
+            vec![vec![serde_json::json!(2)]],
+        );
+        assert_eq!(
+            rows(
+                to_response(db.execute_sql("SELECT id, n FROM v_seed ORDER BY id").await),
+                "view query",
+            ),
+            expected,
+        );
+        let stats = rows(
+            to_response(db.execute_sql("ANALYZE TABLE t").await),
+            "analyze",
+        );
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0][0], serde_json::json!("id"));
+        assert_eq!(
+            stats[0][1],
+            serde_json::json!(2),
+            "ANALYZE row_count must see both committed rows"
+        );
+
+        let tx = db.begin().await.unwrap();
+        assert_eq!(
+            rows(
+                to_response(
+                    db.execute_in_tx("SELECT id, n FROM t ORDER BY id", &tx)
+                        .await
+                ),
+                "explicit begin query",
+            ),
+            expected,
+            "explicit begin snapshot must see committed rows without a site"
+        );
+        db.rollback(tx).await.unwrap();
+        db.close().await.unwrap();
+    }
+
+    assert_eq!(
+        std::fs::read(&copy).unwrap(),
+        before_db,
+        "readonly open/query must not modify the database file"
+    );
+    assert_eq!(
+        dir_entry_names(&copy_dir),
+        before_entries,
+        "readonly open must not create companion files"
+    );
+}
+
+/// 既有 v2 站点被写为零水位哨兵时，只读打开回退扫描数据页版本头：仍见存量行，
+/// 且 `.db`/`.wal`/`.checkpoint` 字节与目录项保持不变。
+#[tokio::test]
+async fn r3_readonly_sentinel_site_falls_back_to_pages() {
+    let dir = tempdir().unwrap();
+    let path = seed(&dir).await;
+    stamp_sentinel_site(&path);
+    let files = [path.clone(), wal_path(&path), site_path(&path)];
+    let before: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let before_entries = dir_entry_names(dir.path());
+
+    {
+        let db = Database::open_readonly(&path).await.unwrap();
+        let got = rows(
+            to_response(db.execute_sql("SELECT id, n FROM t ORDER BY id").await),
+            "sentinel site readonly scan",
+        );
+        assert_eq!(
+            got,
+            vec![
+                vec![serde_json::json!(1), serde_json::json!(10)],
+                vec![serde_json::json!(2), serde_json::json!(20)],
+            ],
+            "zero-watermark site must fall back to data page version headers"
+        );
+        db.close().await.unwrap();
+    }
+
+    for (p, bytes) in files.iter().zip(before.iter()) {
+        assert_eq!(
+            &std::fs::read(p).unwrap(),
+            bytes,
+            "readonly fallback open must not modify {}",
+            p.display()
+        );
+    }
+    assert_eq!(
+        dir_entry_names(dir.path()),
+        before_entries,
+        "readonly fallback open must not create or remove files"
+    );
+}
+
+/// 删除墓碑在缺站点/WAL 的副本上不复活：只读与读写打开都只剩未删除行，
+/// 读写打开的新事务 id 高于可观察水位且远离哨兵，写入后重开可见。
+#[tokio::test]
+async fn r4_readonly_tombstone_not_resurrected_without_site() {
+    let dir = tempdir().unwrap();
+    let source = db_path(&dir);
+    {
+        let db = Database::open(&source).await.unwrap();
+        assert_ok(
+            to_response(
+                db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, n INT)")
+                    .await,
+            ),
+            "create t",
+        );
+        assert_ok(
+            to_response(
+                db.execute_sql("INSERT INTO t VALUES (1, 10), (2, 20)")
+                    .await,
+            ),
+            "insert rows",
+        );
+        assert_ok(
+            to_response(db.execute_sql("DELETE FROM t WHERE id = 1").await),
+            "delete row 1",
+        );
+        db.close().await.unwrap();
+    }
+
+    let ro_dir = dir.path().join("ro");
+    std::fs::create_dir(&ro_dir).unwrap();
+    let ro_path = ro_dir.join("tomb.db");
+    std::fs::copy(&source, &ro_path).unwrap();
+    assert!(!ro_path.with_extension("wal").exists());
+    assert!(!ro_path.with_extension("checkpoint").exists());
+    {
+        let db = Database::open_readonly(&ro_path).await.unwrap();
+        assert_eq!(
+            rows(
+                to_response(db.execute_sql("SELECT id, n FROM t ORDER BY id").await),
+                "tombstone readonly scan",
+            ),
+            vec![vec![serde_json::json!(2), serde_json::json!(20)]],
+            "deleted row must stay deleted after readonly open without a site"
+        );
+        let tx_id = db.transaction_manager.current_tx_id();
+        assert!(tx_id > 0, "readonly watermark must advance on page scan");
+        assert!(
+            tx_id < u64::MAX - 1,
+            "deleted sentinel must not enter the watermark: {tx_id}"
+        );
+        db.close().await.unwrap();
+    }
+
+    let rw_dir = dir.path().join("rw");
+    std::fs::create_dir(&rw_dir).unwrap();
+    let rw_path = rw_dir.join("tomb.db");
+    std::fs::copy(&source, &rw_path).unwrap();
+    {
+        let db = Database::open(&rw_path).await.unwrap();
+        assert_eq!(
+            rows(
+                to_response(db.execute_sql("SELECT id, n FROM t ORDER BY id").await),
+                "tombstone rw scan",
+            ),
+            vec![vec![serde_json::json!(2), serde_json::json!(20)]],
+            "deleted row must stay deleted after read-write open without a site"
+        );
+        let opened = db.transaction_manager.current_tx_id();
+        assert!(
+            opened < u64::MAX - 1,
+            "deleted sentinel must not enter the watermark: {opened}"
+        );
+        assert_ok(
+            to_response(db.execute_sql("INSERT INTO t VALUES (3, 30)").await),
+            "insert after tombstone reopen",
+        );
+        let after = db.transaction_manager.current_tx_id();
+        assert!(
+            after > opened,
+            "new tx id must be strictly above the observed watermark"
+        );
+        db.close().await.unwrap();
+    }
+    {
+        let db = Database::open_readonly(&rw_path).await.unwrap();
+        assert_eq!(
+            rows(
+                to_response(db.execute_sql("SELECT id, n FROM t ORDER BY id").await),
+                "tombstone reopened scan",
+            ),
+            vec![
+                vec![serde_json::json!(2), serde_json::json!(20)],
+                vec![serde_json::json!(3), serde_json::json!(30)],
+            ],
+            "reopen must see the surviving row plus the new row"
+        );
+        db.close().await.unwrap();
+    }
+}
+
+/// 关闭后删除 `.wal` 仅留有效站点水位：只读与读写打开均见存量行；
+/// 只读不创建 `.wal` 或改写站点；读写在站点水位之上分配新 id 并落盘。
+#[tokio::test]
+async fn missing_wal_uses_site_watermark_ro_and_rw() {
+    let dir = tempdir().unwrap();
+    let path = seed(&dir).await;
+    let wal = wal_path(&path);
+    let site = site_path(&path);
+    assert!(site.exists(), "clean close must leave a checkpoint site");
+    std::fs::remove_file(&wal).unwrap();
+    assert!(!wal.exists());
+
+    let before_site = std::fs::read(&site).unwrap();
+    let before_db = std::fs::read(&path).unwrap();
+    let before_entries = dir_entry_names(dir.path());
+    {
+        let db = Database::open_readonly(&path).await.unwrap();
+        assert_eq!(
+            rows(
+                to_response(db.execute_sql("SELECT id, n FROM t ORDER BY id").await),
+                "missing wal readonly scan",
+            ),
+            vec![
+                vec![serde_json::json!(1), serde_json::json!(10)],
+                vec![serde_json::json!(2), serde_json::json!(20)],
+            ],
+            "site watermark must make committed rows visible without .wal"
+        );
+        db.close().await.unwrap();
+    }
+    assert_eq!(
+        std::fs::read(&site).unwrap(),
+        before_site,
+        "readonly open must not rewrite the checkpoint site"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before_db,
+        "readonly open must not modify the database file"
+    );
+    assert!(
+        !wal.exists(),
+        "readonly open must not create a missing .wal"
+    );
+    assert_eq!(
+        dir_entry_names(dir.path()),
+        before_entries,
+        "readonly open must not create or remove files"
+    );
+
+    {
+        let db = Database::open(&path).await.unwrap();
+        assert_eq!(
+            rows(
+                to_response(db.execute_sql("SELECT id, n FROM t ORDER BY id").await),
+                "missing wal rw scan",
+            ),
+            vec![
+                vec![serde_json::json!(1), serde_json::json!(10)],
+                vec![serde_json::json!(2), serde_json::json!(20)],
+            ],
+            "read-write open must see rows from the site watermark"
+        );
+        let before = db.transaction_manager.current_tx_id();
+        assert!(before > 0, "site watermark must advance the rw allocator");
+        assert_ok(
+            to_response(db.execute_sql("INSERT INTO t VALUES (3, 30)").await),
+            "insert after missing wal reopen",
+        );
+        let after = db.transaction_manager.current_tx_id();
+        assert!(
+            after > before,
+            "new tx id must be strictly above the site watermark"
+        );
+        db.close().await.unwrap();
+    }
+
+    let db = Database::open_readonly(&path).await.unwrap();
+    assert_eq!(
+        rows(
+            to_response(db.execute_sql("SELECT id, n FROM t ORDER BY id").await),
+            "reopen after rw insert",
+        ),
+        vec![
+            vec![serde_json::json!(1), serde_json::json!(10)],
+            vec![serde_json::json!(2), serde_json::json!(20)],
+            vec![serde_json::json!(3), serde_json::json!(30)],
+        ],
+        "reopen must see stored rows plus the new row"
+    );
+    db.close().await.unwrap();
 }

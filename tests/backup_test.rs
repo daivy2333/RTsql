@@ -341,3 +341,69 @@ async fn backup_yields_to_inflight_autocommit_dml_without_deadlock() {
         close_and_release(db).await;
     }
 }
+
+/// ISS110：`backup_to` 产出仅单 `.db` 副本（无站点/WAL 伴生）；副本以读写
+/// 打开看到存量行并建立水位，插入的新事务 id 高于存量最大 id，关闭重开后
+/// 存量与新行都在。
+#[tokio::test]
+async fn backup_copy_reopens_read_write_with_watermark() {
+    let dir = TempDir::new().unwrap();
+    let src = db_path(&dir);
+    let backup_dir = dir.path().join("backup");
+    std::fs::create_dir(&backup_dir).unwrap();
+    let dest = backup_dir.join("copy.db");
+
+    let db = Database::open(&src).await.unwrap();
+    seed_baseline(&db, 3).await;
+    let summary = db.backup_to(&dest).await.expect("backup_to");
+    assert_eq!(summary.table_rows.get("t"), Some(&3));
+
+    let mut entries: Vec<String> = std::fs::read_dir(&backup_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["copy.db".to_string()],
+        "backup output must be a single .db file"
+    );
+    assert!(!dest.with_extension("checkpoint").exists());
+    assert!(!dest.with_extension("wal").exists());
+    close_and_release(db).await;
+
+    {
+        let copy = Database::open(&dest).await.expect("copy opens read-write");
+        assert_eq!(
+            count_rows(&copy, "t").await,
+            3,
+            "existing rows must be visible after read-write open"
+        );
+        let opened = copy.transaction_manager.current_tx_id();
+        assert!(
+            opened > 0,
+            "page scan must establish a watermark on read-write open"
+        );
+        exec_ok(&copy, "INSERT INTO t VALUES (99, 99)").await;
+        let after = copy.transaction_manager.current_tx_id();
+        assert!(
+            after > opened,
+            "new tx id must be strictly above the observed watermark"
+        );
+        close_and_release(copy).await;
+    }
+
+    let copy = Database::open_readonly(&dest)
+        .await
+        .expect("reopen copy read-only");
+    assert_eq!(
+        count_rows(&copy, "t").await,
+        4,
+        "reopen must see existing and newly inserted rows"
+    );
+    assert!(
+        copy_has_id(&copy, 99).await,
+        "the inserted row must survive reopen"
+    );
+    close_and_release(copy).await;
+}

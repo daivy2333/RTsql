@@ -822,6 +822,27 @@ impl Database {
         // 同一单次扫描、更晚读点——扫描内容之外的打开行为零变化。
         let transaction_manager = Arc::new(TransactionManager::new());
 
+        // ISS110（design D8）：只读打开不运行恢复，须在配对校验、未决 WAL
+        // 检查与 catalog 加载之后自行从站点/活基表数据页版本头建立分配器
+        // 水位；错钥、未决 WAL、外来/陈旧站点的既有错误优先级均先于此。
+        if mode == OpenMode::ReadOnly {
+            let site_path = path.with_extension("checkpoint");
+            #[cfg(feature = "crypto")]
+            let site =
+                crate::wal::read_site_file_anchored_with_cipher(&site_path, wal_cipher.clone())
+                    .map_err(|e| StorageError::WalError(e.to_string()))?;
+            #[cfg(not(feature = "crypto"))]
+            let site = crate::wal::read_site_file_anchored(&site_path)
+                .map_err(|e| StorageError::WalError(e.to_string()))?;
+            let mut observed = site
+                .and_then(|anchored| anchored.site.tx_watermark)
+                .unwrap_or(0);
+            if observed == 0 {
+                observed = table_manager.max_data_page_tx_id().await?;
+            }
+            transaction_manager.advance_past(observed);
+        }
+
         // 2. Initialize WAL（只读模式不持有 WAL 句柄——R3 零写入）
         let (wal_writer, wal_buffer) = if mode == OpenMode::ReadWrite {
             #[cfg(feature = "crypto")]
@@ -899,7 +920,13 @@ impl Database {
                 .copied()
                 .unwrap_or(0);
             let site_watermark = recovery_result.checkpoint_tx_watermark.unwrap_or(0);
-            transaction_manager.advance_past(std::cmp::max(wal_observed_max, site_watermark));
+            let mut observed = std::cmp::max(wal_observed_max, site_watermark);
+            // ISS110（design D8）：无站点/无 WAL 的副本与 legacy 样本等缺水位
+            // 形态，站点/WAL 观测为 0 时回退扫描活基表数据页版本头。
+            if observed == 0 {
+                observed = table_manager.max_data_page_tx_id().await?;
+            }
+            transaction_manager.advance_past(observed);
 
             // R-T0b-R5: attach catalog root-sync contexts only AFTER recovery —
             // replay-time root changes must not be persisted (the recovery load

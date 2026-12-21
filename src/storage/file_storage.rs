@@ -1868,6 +1868,60 @@ mod tests {
         assert_eq!(read_back.data.as_ref(), page.data.as_ref());
     }
 
+    /// ISS110：派生密钥只读打开也建立打开期水位，SELECT 看到全部存量已提交行。
+    #[cfg(feature = "crypto")]
+    #[tokio::test]
+    async fn derived_readonly_open_sees_committed_rows() {
+        use crate::database::Database;
+        use crate::result::SqlOutcome;
+        use crate::transaction::IsolationLevel;
+        use crate::Value;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("enc.db");
+        {
+            let db = Database::open_with_key(&path, IsolationLevel::RepeatableRead, Some("pw"))
+                .await
+                .unwrap();
+            db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY, n INT)")
+                .await
+                .unwrap();
+            db.execute_sql("INSERT INTO t VALUES (1, 10)")
+                .await
+                .unwrap();
+            db.execute_sql("INSERT INTO t VALUES (2, 20)")
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        }
+        let key = {
+            let storage = FileStorage::open_with_key(&path, Some("pw")).unwrap();
+            let key = storage.page_cipher().unwrap().key_bytes();
+            drop(storage);
+            key
+        };
+        let salt = header_salt(&path);
+        let db = Database::open_readonly_with_derived_key(&path, key, salt, None)
+            .await
+            .unwrap();
+        match db
+            .execute_sql("SELECT id, n FROM t ORDER BY id")
+            .await
+            .unwrap()
+        {
+            SqlOutcome::Rows { rows, .. } => assert_eq!(
+                rows,
+                vec![
+                    vec![Value::Int(1), Value::Int(10)],
+                    vec![Value::Int(2), Value::Int(20)],
+                ],
+                "derived readonly open must see committed rows"
+            ),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        drop(db);
+    }
+
     /// (5) 密文单字节篡改：首读认证失败
     #[cfg(feature = "crypto")]
     #[tokio::test]

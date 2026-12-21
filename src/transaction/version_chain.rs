@@ -7,6 +7,15 @@ const UNSET_TX_ID: u64 = 0xFFFFFFFFFFFFFFFF;
 const DELETED_TX_ID: u64 = 0xFFFFFFFFFFFFFFFE;
 const UNSET_ROW_ID: [u8; 6] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 
+/// ISS110：哨兵 id（UNSET/DELETED）不能进入打开期水位。
+fn watermark_candidate(tx_id: u64) -> u64 {
+    if tx_id == UNSET_TX_ID || tx_id == DELETED_TX_ID {
+        0
+    } else {
+        tx_id
+    }
+}
+
 /// VersionHeader stores metadata for MVCC version chain
 ///
 /// Layout (22 bytes):
@@ -87,6 +96,21 @@ impl VersionHeader {
     /// Check if this version is marked as deleted.
     pub fn is_deleted(&self) -> bool {
         self.commit_tx_id == DELETED_TX_ID
+    }
+
+    /// ISS110：打开期数据页水位扫描对该版本头可贡献的最大事务 id。
+    ///
+    /// 纳入 `create_tx_id`（旧版本链、墓碑 deleter、未提交槽；中止槽的 0
+    /// 自然不抬升），非删除槽的已提交 `commit_tx_id`；`DELETED_TX_ID` /
+    /// `UNSET_TX_ID` 哨兵永不进入水位。
+    pub fn watermark_tx_id(&self) -> u64 {
+        let mut max = watermark_candidate(self.create_tx_id);
+        if !self.is_deleted() {
+            if let Some(commit) = self.commit_tx_id() {
+                max = max.max(watermark_candidate(commit));
+            }
+        }
+        max
     }
 
     /// Serialize to bytes (22 bytes)
@@ -210,5 +234,50 @@ mod tests {
         let deleted = VersionHeader::new(1, None).mark_deleted();
         assert!(deleted.is_deleted());
         assert_eq!(deleted.commit_tx_id(), Some(DELETED_TX_ID));
+    }
+
+    /// ISS110：打开期水位取值排除哨兵——普通已提交取 create/commit 最大，
+    /// 未提交取创建者，墓碑纳入 deleter/creator id 但排除 DELETED_TX_ID，
+    /// 中止返回 0。
+    #[test]
+    fn test_version_header_watermark_tx_id_excludes_sentinels() {
+        assert_eq!(VersionHeader::new(3, Some(7)).watermark_tx_id(), 7);
+        assert_eq!(VersionHeader::new(9, Some(5)).watermark_tx_id(), 9);
+        assert_eq!(VersionHeader::new(4, None).watermark_tx_id(), 4);
+
+        let tombstone = VersionHeader::new(11, None).mark_deleted();
+        assert_eq!(
+            tombstone.watermark_tx_id(),
+            11,
+            "tombstone must contribute its deleter/creator id"
+        );
+
+        let aborted = VersionHeader::new(13, None).mark_aborted();
+        assert_eq!(
+            aborted.watermark_tx_id(),
+            0,
+            "aborted slot must contribute no tx id"
+        );
+
+        assert_eq!(
+            VersionHeader::new(UNSET_TX_ID, None).watermark_tx_id(),
+            0,
+            "UNSET_TX_ID sentinel must never enter the watermark"
+        );
+        assert_eq!(
+            VersionHeader::new(DELETED_TX_ID, Some(4)).watermark_tx_id(),
+            4,
+            "DELETED_TX_ID sentinel must never enter the watermark"
+        );
+        assert_eq!(
+            VersionHeader::new(5, Some(UNSET_TX_ID)).watermark_tx_id(),
+            5,
+            "UNSET commit must not enter the watermark"
+        );
+        assert_eq!(
+            VersionHeader::new(6, Some(DELETED_TX_ID)).watermark_tx_id(),
+            6,
+            "DELETED commit must not enter the watermark"
+        );
     }
 }
