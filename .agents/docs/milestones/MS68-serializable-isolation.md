@@ -8,6 +8,6 @@
 - Non-goals: 进程内并行多写者（I103 的并行写部分）；跨进程多写；默认隔离级别变更；分布式事务。
 - Stable result: 单句柄上的并发事务有可串行化的结果保证，依赖方的状态迁移可以交给存储层；进程内多写者（I103 余项）以此为落点。
 - Exit criteria: 逐条达成（Iteration 000/001 交付并经 Review 验证）——并发复现测试覆盖显式事务（丢失更新、写偏斜）与 auto-commit 并发写两种形态，并据此裁定 begin 快照 + 首写写者 epoch 校验、先提交者胜、SQLSTATE `40001` 中止并毒化整笔重试（`tests/serializable_isolation_test.rs` 18 用例）；`Database::open_with_isolation` 可请求 Serializable，默认 RepeatableRead 行为不变（`serializable_level_opens_and_commits`、`repeatable_read_never_reports_serialization_failure`，受影响回归与 M19 全量）；该级别下并发事务结果串行等价，显式事务读 begin 快照、首写冲突与毒化后语句/COMMIT/游标入口返回 SQLSTATE `40001`、ROLLBACK 成功、重试串行等价，auto-commit 写语句独占串行、只读事务不中止，SQLSTATE 与重试合同明确（`serializable_lost_update_aborts_later_writer`、`serializable_write_skew_aborts_later_writer`、`serializable_conflicted_tx_poisoned_open_rows_returns_40001`、`serializable_auto_commit_increments_are_serial` 等，中英文 README 同步）；多文件显式事务冲突中止沿 MS60 组合同（两文件一起中止、无部分写、WAL 无 `GroupDecision(Abort)`，`serializable_multifile_conflict_aborts_whole_group`），闸门排队超时仍为 `DatabaseLocked`（无 SQLSTATE）、数据冲突为 `40001`（`serializable_gate_timeout_stays_database_locked_then_conflict`）
-- Related changes: `2026-12-14-ms68-serializable-isolation`（已完成收尾，全文在 git 历史中）
+- Related changes: `2026-12-14-ms68-serializable-isolation`（已完成收尾，全文在 git 历史中，收尾合并 6896eba）
 - Consumes: ISS70、I103（L3 的冲突检测部分）
 - Split signals: 复现表明现行闸门下依赖方场景不存在写偏斜时，停止并回报；冲突检测需要放开写闸门进入并行多写者时拆分；多文件显式事务下的中止语义需要独立设计时拆出。
