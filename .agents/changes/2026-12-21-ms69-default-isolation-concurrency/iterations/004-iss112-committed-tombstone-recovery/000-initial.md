@@ -161,7 +161,7 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入第 1 条
   - 覆盖 `redo_count == 0` 与 `redo_count > 0` 两条路径（位于 redo 之后统一回填）；未提交/已中止事务不在 `committed_tx_ids` 内，不触碰，由既有 `mark_uncommitted_aborted` 中和；墓碑（`DELETED_TX_ID`）跳过不改写；不改 `rebuild_pk_indexes` 门控、`redo_tuple_at_row_id` 短路、`Snapshot::is_visible`/`is_visible_self`/`statement_view`/`statement_snapshot`、页/WAL/文件/站点格式或 DDL/写闸门/隔离级别/显式事务语义。
 - 测试（全部落既有文件，保持 `tests/*.rs` N=204；既有测试断言未改、未删、未弱化）：
   - `tests/recovery_committed_tombstone_test.rs`：新增 `flush_pages` 夹具 helper（WAL `do_flush()` + `buffer_pool.flush_all()`，不截断 WAL）与 7 个用例——`committed_insert_with_flushed_page_survives_crash_after_redo`（非墓碑 INSERT 提交前页刷盘/`redo_count>0` 路径）、`update_and_rekey_after_midtx_checkpoint_survive_crash`、`mixed_redo_and_backfill_after_midtx_checkpoint_survive_crash`、`multi_version_chain_after_midtx_checkpoint_survives_crash`、`repeated_crash_recovery_after_midtx_checkpoint_is_idempotent`、`encrypted_commit_after_midtx_checkpoint_survives_crash`（`#[cfg(feature = "crypto")]`，沿用 `KEY`/`open_with_key` 模式）、`multi_table_commit_after_midtx_checkpoint_survives_crash`；既有 18 用例（含失败用例 `commit_after_midtx_checkpoint_survives_crash`）原样保留。
-  - `tests/recovery_unfinished_transaction_test.rs`：新增 `committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs`（committed tx1 回填时，aborted tx3 回滚删除与 uncommitted tx2 插入不生效、行仍可见、PK 可复用、点查/扫描一致）；既有 7 用例断言不变。
+  - `tests/recovery_unfinished_transaction_test.rs`：新增 `committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs`（committed tx1 回填时，aborted tx3 回滚删除与 uncommitted tx2 插入不生效、行仍可见、PK 可复用、点查/扫描一致）；既有 7 用例断言不变。当前 Cycle 已按 Review F1 强化该用例夹具（未提交插入落独立表页 `u`、回滚墓碑落独立表页 `v`、保持 `t` 页未刷出），见下「F1 当前 Cycle 修复」。
   - `tests/group_recovery_test.rs`：新增 helper `make_prepared_participant_after_midtx_checkpoint` 与用例 `promoted_prepared_txn_after_midtx_checkpoint_backfills_commit_headers`（参与者事务内 checkpoint 后崩溃、手写 `GroupPrepare`、主库 `GroupDecision(commit)` promoted）；既有 5 用例断言不变。
 - 未修改项目级产物（milestones、全局 tasks、模块条目、M/I/R、SNAPSHOT、Issue、README）、未新增依赖/身份证明机制/判定层/专用脚本/`evidence/`；未改 `tests/*.rs` 数量（仍 204）；未修改 `Plan Context` / `Plan Review`。
 
@@ -169,10 +169,19 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入第 1 条
 
 - 在 T11 最终树（上述 5 个改动文件）上持仓库级排他锁完整重跑 18 批；T8 期间未修改产品代码、测试或配置，仅随后写入本 Act Response。
 
+**F1 当前 Cycle 修复（Review F1；仅测试夹具强化，产品代码与既有断言未改）**
+
+- `tests/recovery_unfinished_transaction_test.rs::committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs`：
+  - 崩溃前把 tx2 的未提交插入放到 `setup` 已建空表 `u`，经 `db.wal_buffer.do_flush()` + `db.buffer_pool.flush_pages(&[u_data_page])` 只刷 u 的数据页（`u_data_page = db.get_table("u").await.unwrap().data_page_head`），使磁盘保留 creator=tx2、`commit_tx_id=None` 的非删除槽；
+  - 新增表 `v` 并在 tx1 前自动提交一行承载 tx3 的回滚删除：tx3 `DELETE FROM v WHERE id = 1` 后在回滚前执行 `do_flush()` + `flush_pages(&[v_data_page])`，使磁盘保留 creator=tx3、墓碑哨兵 `DELETED_TX_ID` 的回滚墓碑，再 `rollback(tx3)`；
+  - 全程不刷 tx1 提交后的 `t` 数据页，保留 tx1 的待回填槽（`commit_tx_id=None`，维持修复前 RED 语义）；崩溃后断言 `t` 的 tx1 插入/删除语义不变、`u` 的未提交行扫描与主键点查均不可见且 PK 可复用、`v` 的已提交行在回滚删除后仍可见且可点查；
+  - 该文件仍 8 个用例，既有 7 个用例断言未改，`tests/*.rs` 仍 N=204。
+
 ### 与计划的偏差
 
 - T11 新增防误标用例（`tests/recovery_unfinished_transaction_test.rs::committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs`）初版按「同时保持 tx2 未提交与 tx3 显式写事务」构造时，第二写事务命中 MS69 单写者写闸门返回 `DatabaseLocked`（`tests/recovery_unfinished_transaction_test.rs:330`）；这是既有合同而非缺陷。调整为单写者顺序：tx1 提交 → tx3 `DELETE` + `rollback` → tx2 `INSERT` 后崩溃，保留 aborted 与 uncommitted 两类 WAL 记录并重新观察行为 RED → 修复后 GREEN，覆盖目标不变。
 - 提交-检查点并发窗口的定向探测使用临时测试用例（加在既有 `tests/recovery_unfinished_transaction_test.rs`，运行后立即移除；最终 diff 无该用例，`tests/*.rs` 仍 N=204），未新增测试文件或持久化产物；结果见「验证」T11 窗口核对。
+- F1 修复按 Plan Review 要求只强化既有防误标用例夹具（当前 Cycle 修复，不新建 Cycle/Iteration，不改 Plan Context、Plan Review、产品代码或既有断言）；敏感性验证曾临时移除 `src/wal/recovery.rs::backfill_committed_headers` 的 `committed_tx_ids.contains(&creator)` 守卫，验证后按原文本完全还原，`git diff -- src/wal/recovery.rs` 为空，最终代码 diff 仅 `tests/recovery_unfinished_transaction_test.rs`。
 - 其余实现与计划一致：修复方向、落点、调用顺序、门控/格式/可见性不变约束、测试落点与 T8 锁/分批策略均按 Plan Context 执行，无其他偏差。
 
 ### 自检
@@ -182,6 +191,7 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入第 1 条
   - 测试：先行测试全部来自真实 lib 入口（`Database::open`/`open_with_key`、`begin`/`execute_in_tx`/`execute_sql`、`checkpoint`、`commit`/`rollback`、`wal_buffer.shutdown()` 后 drop 的 `crash` 夹具、`close` 再开），独立 `TempDir`、确定性步骤（无墙钟 sleep/执行顺序依赖）；`--test-threads=1`、串行单目标/单批调用；M13（闭包无 await、无递归 BufferPool）、M19（批内串行、不默认并行）、M22（无新增 `println!`/`eprintln!` 直写出口，沿用既有 `report_recovery_skips`）；无新增身份证明机制/判定层/专用脚本/`evidence/`。
   - 计划内/代码：diff 仅允许的 5 个源码/测试文件；`git diff --stat` 不触及可见性/格式/项目级产物；`Snapshot`/`data_scan.rs`/`database.rs`/`checkpoint.rs`/`manager.rs` 等只读核对未修改；`VersionHeader::commit` 既有墓碑保护复用；helper 将哨兵判定集中在 `version_chain.rs`，未在 `recovery.rs` 复制哨兵常量；编译无新增警告（仅既有 `~/.cargo/config` 弃用提示）。
   - 遗留 Minor：无（性能取舍按 Plan：仅恢复且 `committed_tx_ids` 非空时多一遍轻量数据页链扫描，未做基准，不阻塞）。
+- F1 自检（当前 Cycle 修复）：强化后的夹具在崩溃前只刷 `u`/`v` 数据页而不刷 `t` 数据页，使 tx2 未提交槽与 tx3 回滚墓碑真实落盘并被恢复回填扫描；临时移除 `committed_tx_ids.contains(&creator)` 守卫时该用例退出 101、0 passed / 1 failed / 0 ignored（`tests/recovery_unfinished_transaction_test.rs:383:5` `the uncommitted insert must stay absent from the scan`），还原后目标 8 passed / 0 failed / 0 ignored；无产品代码/既有断言/共享 helper/项目级产物改动，无新增身份证明机制/判定层/专用脚本/`evidence/`。
 - T8 自检：18 批全部一次独立调用、批间严格串行、`--test-threads=1`、stdin `/dev/null`；每批退出码 0、逐批 `^test result: ` 摘要 failed 全 0；覆盖对账 missing/extra/duplicate 全 0；锁持至末批并已释放；无未解释失败、无新增 Issue 候选（除 T11 窗口待确认候选，见 Experience Candidates）；全量开始后未改代码。
 - 结构自检：T11/T8 实际状态与 `## Act Response` 一致；未创建 `evidence/`（none）；未编辑 Plan Review 或 Plan Context。
 
@@ -242,6 +252,12 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入第 1 条
   - 合计对账：18 批全部退出 0、failed 0；合计 **3186 passed / 0 failed / 3 ignored**、**206 条** `^test result: ` 摘要行；目标口径 = 204 个 `tests/*.rs` 文件目标 + `--lib --bins` 作为 1 个批次目标 = **205 个目标**（B18 的 lib/bin 各产 1 条摘要，故摘要行 = 204 + 2 = 206）。
   - 覆盖对账（以执行时实际 `ls tests/*.rs | sort` 的 204 个文件名为基准，对执行批次目标清单逐项比对）：**missing 0 / extra 0 / duplicate 0**；`--lib --bins` 在批次清单出现 1 次；覆盖无缺口。
   - 失败复核：T8 18 批无 failed，无单用例/整批复核需要；既有 open `ISS109` 未在 T8 命中；未发现未解释失败或新的测试不稳。
+- **F1 夹具强化与敏感性验证（当前 Cycle 修复）**：
+  - 命令统一 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test … -- --test-threads=1 < /dev/null`（单目标串行、不取全量锁、不与 Lean 路线并发 cargo）。
+  - 强化后 GREEN：`cargo test --test recovery_unfinished_transaction_test -- --test-threads=1 < /dev/null` → 退出 0，**8 passed / 0 failed / 0 ignored**（既有 7 + 防误标 1）。
+  - 敏感性 RED（临时移除守卫）：将 `src/wal/recovery.rs::backfill_committed_headers` 的 `if committed_tx_ids.contains(&creator)` 判定移除，使所有候选槽都写回提交标记（`git diff -- src/wal/recovery.rs` 显示该唯一改动）；运行 `cargo test --test recovery_unfinished_transaction_test committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs -- --test-threads=1 < /dev/null` → 退出 101，**0 passed / 1 failed / 0 ignored**（7 filtered out），panic `tests/recovery_unfinished_transaction_test.rs:383:5: the uncommitted insert must stay absent from the scan`——落盘在 `u` 页的未提交插入被误标为已提交后变为可见，证明夹具确实覆盖该守卫。
+  - 守卫还原与无残留：按原文恢复 `if committed_tx_ids.contains(&creator) { fixes.push(...); }`，`git diff -- src/wal/recovery.rs` 为空；`git status --short` 仅 `M tests/recovery_unfinished_transaction_test.rs`；`sed -n '2274,2282p' src/wal/recovery.rs` 可见守卫恢复原状；随后复跑全目标 `cargo test --test recovery_unfinished_transaction_test -- --test-threads=1 < /dev/null` → 退出 0，**8 passed / 0 failed / 0 ignored**。
+  - 受影响面与其余 17 批结论依据：本次仅修改 `tests/recovery_unfinished_transaction_test.rs` 一个测试文件（diff `54 insertions(+), 7 deletions(-)`，改动限于该用例夹具与断言，使用该文件本地 helper，未改共享 helper；该文件未被其他测试引用）；产品代码、其它测试文件、依赖与配置未改；`ls tests/*.rs | wc -l` = 204（目标集合不变）。因此 T8 的 M19 18 批全量对其它 17 批及其余目标结论继续有效；受影响的 `recovery_unfinished_transaction_test` 目标已单独复跑 8/0/0，与 T8 B12 基线中该目标的 8 个用例计数一致（B12 合计 116/0/0 不变）。未重跑全量，未取仓库级全量锁。
 - **ISS110 / ISS111 / ISS112 关闭证据（供 `experience-recorder` 合入 master 后关闭/更新，Issue 文件本分支未改）**：
   - ISS110：Iteration 002 T7（`1979fbe`）已交付打开期 tx-id 水位（`VersionHeader::watermark_tx_id`、`max_data_page_tx_id`/`advance_past`）与只读/缺水位可见性修复；前序结论 T7-B01 697/0/1、T7-B02 255/0/2、T7-B03 129/0/0 沿用；本最终树 T8 全量含 `readonly_session_test`（B12 通过）、`version_chain_test`（B16 通过）、`mvcc_*`（B09 通过）等受影响目标，最终树全量 0 failed。
   - ISS111：Iteration 003 T9/T10（`f7020f4`）已交付默认 RR/RC auto-commit DDL 共享写闸门（`src/database.rs::acquire_write_gate_shared`、`src/pipeline.rs::write_plan_kind`/`AutoCommitWriteGate` 共享/独占分派）与中英文 README 同步；前序 T9-B01 116/0/0、T9-B02 首跑命中 ISS109 后复核 138/0/0、T9-B03 101/0/0 沿用；本最终树 T8 全量含 `ddl_layout_publication_test`（B04 通过）、`ddl_crash_recovery_test`、`ddl_catalog_transactional_test`、`serializable_isolation_test`（B14 通过）、`backup_test`（B01 通过）、`single_writer_guard_test`（B14 通过）等受影响目标，最终树全量 0 failed。
@@ -255,7 +271,7 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入第 1 条
 
 ### 未解决问题
 
-- 当前 Cycle 阻塞项：无（T11、T8 均完成并通过验证）。
+- 当前 Cycle 阻塞项：无（Review F1 已在当前 Cycle 修复：加强后的防误标用例在临时移除守卫时 RED、还原后目标 8/0/0；T11、T8 结论保持有效）。
 - 提交-检查点并发窗口：按上述 Issue 候选交 `experience-recorder` 登记待确认，待后续 `plan` 按 M20/M23/M24 评估是否承载；不在本 Cycle 修复。
 - 既有 open `ISS109`（`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 偶发重复索引条目）：保持既有处置（不修复、不弱化断言）；本轮 T11-B02 首跑命中，单用例复核失败、整批复核通过；T8 全量未命中。
 - `ISS110`/`ISS111` 既有修复与 `ISS112` 本轮修复的 Issue 文件状态由 `experience-recorder` 按合入 master 后的结果维护；`MOD01`/`MOD02`/`MOD05` 等模块同步清单按 design D10 增补项交后续 `docs-maintainer`，本分支未编辑项目级产物。

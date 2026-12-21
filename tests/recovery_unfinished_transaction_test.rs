@@ -303,6 +303,11 @@ async fn inflight_transaction_with_flushed_pages_has_no_effect_and_index_matches
 /// S6.5 — 已提交事务（tx1）触发恢复回填时，未提交（tx2）与已回滚（tx3）
 /// 事务不得被误标为已提交：tx1 的新行与删除生效，tx2 插入不可见，tx3 的
 /// 回滚删除不生效，扫描与主键点查一致。
+///
+/// 夹具落盘要求：崩溃前把 tx2 的未提交插入槽（独立表页 u）与 tx3 的回滚
+/// 墓碑（独立表页 v，creator=tx3 且带墓碑哨兵）刷到磁盘，使恢复回填扫描
+/// 实际接触它们的版本头；同时不刷 tx1 提交后的 t 数据页，保留 tx1 的待
+/// 回填槽（commit_tx_id=None）。
 #[tokio::test]
 async fn committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs() {
     let dir = TempDir::new().unwrap();
@@ -310,6 +315,10 @@ async fn committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs() {
     setup(&path).await;
 
     let db = Database::open(&path).await.unwrap();
+    // v 承载 tx3 回滚删除的墓碑：先自动提交一行，使 tx3 的删除针对已提交行。
+    ok(&db, "CREATE TABLE v (id INT PRIMARY KEY)").await;
+    ok(&db, "INSERT INTO v VALUES (1)").await;
+
     let tx1 = db.begin().await.unwrap();
     db.execute_in_tx("INSERT INTO t VALUES (2)", &tx1)
         .await
@@ -320,16 +329,40 @@ async fn committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs() {
     db.checkpoint().await.unwrap();
     db.commit(tx1).await.unwrap();
 
+    // tx3：删除 v 中已提交行，在回滚改写内存版本头之前只刷 v 的数据页，
+    // 使磁盘保留 creator=tx3 的回滚墓碑。
     let tx3 = db.begin().await.unwrap();
-    db.execute_in_tx("DELETE FROM t WHERE id = 2", &tx3)
+    db.execute_in_tx("DELETE FROM v WHERE id = 1", &tx3)
         .await
         .unwrap();
+    db.wal_buffer
+        .as_ref()
+        .expect("read-write session has a WAL buffer")
+        .do_flush()
+        .await;
+    let v_data_page = db.get_table("v").await.unwrap().data_page_head;
+    db.buffer_pool
+        .flush_pages(&[v_data_page])
+        .await
+        .expect("flush v data page");
     db.rollback(tx3).await.unwrap();
 
+    // tx2：向空表 u 插入未提交行，只刷 u 的数据页，使磁盘保留 creator=tx2
+    // 且 commit_tx_id=None 的非删除槽；不刷 t 的数据页，保留 tx1 的待回填槽。
     let tx2 = db.begin().await.unwrap();
-    db.execute_in_tx("INSERT INTO t VALUES (3)", &tx2)
+    db.execute_in_tx("INSERT INTO u VALUES (1)", &tx2)
         .await
         .unwrap();
+    db.wal_buffer
+        .as_ref()
+        .expect("read-write session has a WAL buffer")
+        .do_flush()
+        .await;
+    let u_data_page = db.get_table("u").await.unwrap().data_page_head;
+    db.buffer_pool
+        .flush_pages(&[u_data_page])
+        .await
+        .expect("flush u data page");
     crash(db).await;
 
     let db = Database::open(&path).await.unwrap();
@@ -348,14 +381,28 @@ async fn committed_tx_backfill_does_not_mark_uncommitted_or_aborted_txs() {
         "the committed insert must be reachable by its primary key"
     );
     assert!(
-        rows(&db, "SELECT * FROM t WHERE id = 3").await.is_empty(),
-        "the uncommitted insert must stay absent"
+        rows(&db, "SELECT * FROM u").await.is_empty(),
+        "the uncommitted insert must stay absent from the scan"
     );
-    ok(&db, "INSERT INTO t VALUES (3)").await;
+    assert!(
+        rows(&db, "SELECT * FROM u WHERE id = 1").await.is_empty(),
+        "the uncommitted insert must stay absent from the primary-key lookup"
+    );
+    ok(&db, "INSERT INTO u VALUES (1)").await;
     assert_eq!(
-        rows(&db, "SELECT * FROM t WHERE id = 3").await,
-        vec![vec![Value::Int(3)]],
+        rows(&db, "SELECT * FROM u WHERE id = 1").await,
+        vec![vec![Value::Int(1)]],
         "the uncommitted insert's primary key must be reusable"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM v").await,
+        vec![vec![Value::Int(1)]],
+        "the aborted delete must not remove the committed row"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM v WHERE id = 1").await,
+        vec![vec![Value::Int(1)]],
+        "the committed row must be found by its primary key after the aborted delete"
     );
     db.close().await.unwrap();
 }
