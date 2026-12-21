@@ -255,4 +255,38 @@ R8 的 Test 列指向下一 Iteration 的用例名（已在 tasks.md 的 T5 与 
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: rework-required
+
+**Findings**
+
+- 阻断项（偏差原因：Plan 遗漏）——R4/A4/D3 的“毒化事务无处可用（含读）”未在公开游标入口成立。`Database::open_rows_in_tx`（`src/database.rs:1104-1110`）与 `Database::open_rows_in_tx_with_params`（`:1113-1120`）委托 `pipeline::open_rows`（`src/pipeline.rs:2497-2527`）；后者在 `prepare_cursor_plan`（`:2440`）后只做只读拒绝、行产出检查、`statement_snapshot(tx_id)`（`:2517`）与 `create_executor_from_plan`，没有 `is_poisoned` 检查。Serializable 下 `statement_snapshot(Some(tx_id))` 返回留存的 begin 快照（`src/database.rs:1029-1039`，`poison` 只登记毒化集合不移除账面，`src/transaction/manager.rs:315-323`），故毒化事务可打开游标读取旧行。T2 的毒化检查只落在 `execute_stage_in_tx_routed_gated` 首行（`src/pipeline.rs:1756-1763`）；`Database::execute_in_tx`、`execute_in_tx_with_params`、`PreparedStatement::execute_in_tx` 均经该叶，唯有游标入口绕过。Act 按 T2 Targets 实施，缺口来自 Plan 的 Targets 只列执行叶、未列 `open_rows`（Plan Context Investigation Facts 已记录游标是 `statement_snapshot` 消费点），因此需要新 repair item 与目标函数，不能留在当前 Cycle 作为无需新执行依据的修复。定向复现见 Evidence，实际输出 `Ok([[Int(0)]])`，期望 SQLSTATE `40001`。
+- 非阻塞 Minor（偏差原因：Act 偏离，局部重复）——`src/storage/error.rs:236-241` 的 `StorageError::sqlstate()` 直接返回 `Some("40001")`，而 `src/pipeline.rs:1153` 已定义 `SERIALIZATION_FAILURE_SQLSTATE = "40001"`；design D4 要求 SQLSTATE 常量在 pipeline 单点定义、不多处散写字符串。行为与现有测试一致，不阻塞 Acceptance，本 Cycle 不要求修复。
+- 声明一致与范围：Act 提交 `3616f10` 的 11 个文件与 Act Response 逐项一致（`src/transaction/{mod,manager,session}.rs`、`src/storage/error.rs`、`src/database.rs`、`src/pipeline.rs`、`src/cli/mod.rs`、`README.md`、`README.zh-CN.md`、新增 `tests/serializable_isolation_test.rs` 与 Cycle 记录）。T1–T3 实现与 T4 会话/CLI/README 同步经独立阅读核对：16 个集成用例与 manager 2 个、session 2 个单测均在对应位置；默认 RR/RC 分支未改动其快照、闸门类别与释放顺序；README 两版 `:326` 与 `:439` 的 Serializable 描述与实际合同一致（保守判据、40001、整笔重试、默认级别不变、DDL 不保证）。分支 diff 中 `AGENTS.md` 来自既有模板同步提交 `928feac`，规划产物来自 `e70731e`，均非 `3616f10` 的产品改动。未发现身份证明机制、判定层或任务之外的功能扩张。
+- 验证沿用：父 Act Response 的受影响回归集结论（`--lib` 625 passed / 0 failed / 1 ignored、`--bins` 0/0、`serializable_isolation_test` 16/0、`isolation_level_test` 9/0、`single_writer_guard_test` 18/0、`concurrent_test` 10/0、`tx_statement_test` 21/0、`cli_session_test` 47/0、`statement_cancellation_test` 9/0；`explicit_tx_test` 首跑 20/1 后按不稳定规则复核通过）覆盖的代码未变化，按验证规则沿用，不重复运行。Plan Review 只对 Act 未覆盖的新增疑点（毒化事务游标入口）补了一次定向实跑，并在完成后删除临时测试文件、恢复工作区干净。
+- Issue 候选去重（独立核对实际代码与主仓库 Issue 条目）：Act 报告的三项均与既有 Issue 同一根因，不产生新候选。候选 1（默认 RepeatableRead 下 auto-commit 并发同行写）对应 ISS85：同一 `tokio::join!` 自增复现与共享类写闸门机制，当前 T3 只对 Serializable 改独占，默认级别未变；候选 2（`commit_by_id` 不清 `tx_versions`）对应 ISS86：当前 `commit_by_id`（`src/transaction/manager.rs:400-416`）仍只清活跃集/账面/毒化，不清 `tx_versions`，T1 账面清理独立于该字段；候选 3（`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 回滚后重复行）对应 ISS109：同一测试与同一现象，ISS109 已以 `HashSet` 迭代顺序导致 `restore_tombstone_index_entries` 重复还原索引条目定位根因，首跑偶发失败与复核通过吻合。三项均在当前 change 范围外，不登记项目级 Issue 文件。
+
+**Acceptance Gaps**
+
+- A4 / R4（S8）/ design D3 未满足：毒化 Serializable 事务经公开游标入口 `Database::open_rows_in_tx` / `Database::open_rows_in_tx_with_params` 仍返回游标并读到 begin 快照行，而不是返回携带 SQLSTATE `40001` 的毒化错误；与 `Database::execute_in_tx` 的语句面行为不一致。
+- A1–A3、A5–A10 已满足；A9 由两版 README 独立核对确认。
+
+**Evidence**
+
+- 评审范围：`git diff d73e848..3616f10`，Act 提交 `3616f10`；逐文件核对 `src/transaction/mod.rs`、`src/transaction/manager.rs`、`src/transaction/session.rs`、`src/storage/error.rs`、`src/database.rs`、`src/pipeline.rs`、`src/cli/mod.rs`、`README.md`、`README.zh-CN.md`、`tests/serializable_isolation_test.rs`。
+- 缺口代码路径：`src/database.rs:1104-1120`（游标入口委托 `open_rows`）、`src/pipeline.rs:2440-2492`（`prepare_cursor_plan` 无检查）、`src/pipeline.rs:2497-2527`（`open_rows` 无 `is_poisoned`，`statement_snapshot` 在 `:2517`）、`src/database.rs:1029-1039`（Serializable in-tx 快照取账面）、`src/transaction/manager.rs:315-323`（毒化集合）、`:236-247`（中止路径清理毒化）、`src/pipeline.rs:1756-1763`（执行叶毒化检查）、`src/pipeline.rs:1169-1176`（毒化错误 helper）、`src/database.rs:1450-1483`（`rollback`）、`tests/result_consumption_test.rs:290,314,337,362`（既有游标用例，无 Serializable 毒化覆盖）。
+- 定向实跑（Plan Review）：临时测试 `tests/zz_plan_review_tmp.rs` 复现 Serializable 毒化（tx1 写并提交 → tx2 首写 40001 毒化）后调用 `db.open_rows_in_tx("SELECT n FROM t WHERE id = 1", &tx2)`。命令 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test zz_plan_review_tmp -- --test-threads=1 --nocapture`，结果 FAILED：`poisoned tx opened a cursor and read: Ok([[Int(0)]])`（期望 `Err` 且 `sqlstate == Some("40001")`）。临时文件已在运行后删除，`git status --short` 为空。
+- 沿用验证来源：父 Act Response「验证」节（受影响回归集、每批 `--test-threads=1`、批间串行、未取全量锁）；`git show --stat 3616f10` 核对改动文件；README 两版 `:326`、`:439` 实读。
+- 身份证明机制检查：diff 中无 Hash/指纹、revision pin、run-id、session/execution ID、peer/host pin、artifact manifest 或日志链；测试使用真实入口返回值和行集。
+
+**Follow-up Decision**
+
+- `rework-required`：A4 的公开语句面未闭合，属于 Plan 遗漏（T2 Targets 未包含 `pipeline::open_rows`）；修复需要建立 repair item `T2-R1` 并补充目标、当前代码状态与验证边界，不能在当前 Cycle 以既有 Task Definition 直接修补。
+- 需求、设计、范围与 Iteration Plan 均不变，不触发 replan；在当前 Iteration 目录创建下一 Cycle 承载 T2-R1，父 Cycle 由此冻结。新 Cycle 复用父 Cycle 未变化的已验证结论，只补游标入口的毒化检查与新用例/受影响游标回归。
+
+**Next Cycle**
+
+`.agents/changes/2026-12-14-ms68-serializable-isolation/iterations/000-serializable-core/001-rework.md`
+
+**Next Iteration**
+
+None
