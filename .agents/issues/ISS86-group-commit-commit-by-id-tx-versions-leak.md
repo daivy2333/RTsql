@@ -1,6 +1,6 @@
 # 组提交成员路径 `commit_by_id` 移出活跃集后不清 `tx_versions`，每笔多文件事务提交永久残留版本账目
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-14
 - Source: MS68 change worktree `/home/daivy/orca/workspaces/RTsql/2026-12-14-ms68-serializable-isolation` 的 `.agents/changes/2026-12-14-ms68-serializable-isolation/iterations/000-serializable-core/000-initial.md`「Investigation Facts」（`:41-42`：`commit_by_id` 只移出活跃集、不清 `tx_versions`；`commit_member` 调用链）与「Risks and Notes」（`:205`：「组提交路径：`commit_by_id` 当前不清 `tx_versions`（既有行为）……该既有泄漏作为 Issue 候选回报，不在本 Cycle 顺带修改」）；同 change `design.md:26`（组路径只移除活跃集）、`:112-113`（所有退出路径清理每事务账面）。证据 worktree 提交 `e70731e`（基点 master `d73e848`，源码面与主仓库一致）。登记依据：用户 goal 2026-12-14「以agent派发的模式规划实施ms68，要求遵守各种规范，处理中途发现的iss」按公共规则 › 路由 autopilot 例外构成 MS68 范围内阶段推进的授权，Issue 候选登记属 goal 完成的标准环节；本单元只登记，不修复。
 - Environment: Linux x86_64（WSL2），cargo 1.99.1（Plan Context 记录）。证据为源码实读；本条未运行动态复现。登记时主仓库 master `d73e848`，工作区干净；组提交生产路径为 `Database::commit_with_participants`（`src/database.rs:1170-1205`）。
@@ -43,7 +43,15 @@ None。2026-12-14 MS68 规划期源码调查发现，未引发故障。
 
 2026-12-18 用户批准新路线：scheduled → MS69（待实施）。
 
+2026-12-21 关闭：已修复 → change `2026-12-21-ms69-default-isolation-concurrency`，合并提交 `1bcb203`。
+
+- 修复提交与改动面：`966a071`（Iteration 000 T3）修改 `src/transaction/manager.rs::commit_by_id`（master `:405-424`）：在 `registry.active.remove` 等登记清理并释放 registry 写锁后执行 `self.tx_versions.write().await.remove(&tx_id)`（与 `commit`/`abort_by_id` 同序；`NotFound` 分支不触碰账目），并更新函数 doc；新增库内单测 `transaction::manager::tests::commit_by_id_clears_tx_versions`（`:1309`）；`tests/group_tx_session_test.rs` 新增端到端用例 `group_commit_cleans_member_tx_versions`（`:794`）。
+- 复现/回归用例与结果：T3 RED：`cargo test --lib -- --test-threads=1` 624 passed / 2 failed（`commit_by_id_clears_tx_versions` 断言 `tx_versions` 非空）、`tests/group_tx_session_test.rs` 8 passed / 1 failed（组提交后主库 `tx_versions` 非空）；修复后 GREEN：`--lib` 626/0/1、`group_tx_session_test` 9/0/0；Plan Review 在 `436b174` 独立复跑 `cargo test --lib commit_by_id_clears_tx_versions` 1 passed / 0 failed（626 filtered out）。
+- 相关验证记录：T3 受影响回归 B01 716/0/1；T2-R1 后 B01 717/0/1、B02 126/0/0；最终树 T8 M19 18 批全量 3186 passed / 0 failed / 3 ignored、覆盖对账 0/0/0；相关批次 B07（含 `group_tx_session_test`/`group_commit_protocol_test`/`group_recovery_test`）89/0/0、B18（`--lib --bins`，含 `commit_by_id_clears_tx_versions`）631/0/1。
+
 ## 证据
+
+- 合入后关闭证据（master `1bcb203`，代码/测试/README/benches 树与 Review accepted 的 `79db1c8` 无差异）：`src/transaction/manager.rs:405-424,1309-1335`；`tests/group_tx_session_test.rs:794`；change 产物（合并提交第二父的父提交）：`git show 1bcb203^2^:.agents/changes/2026-12-21-ms69-default-isolation-concurrency/iterations/000-default-rr-contract/000-initial.md`「Act Response」「验证」「Plan Review」与 `iterations/000-default-rr-contract/001-rework.md`「Plan Review」、`iterations/004-iss112-committed-tombstone-recovery/000-initial.md`「验证」。
 
 - 泄漏事实：`src/transaction/manager.rs:297-305`（`commit_by_id` 全文，无 `tx_versions` 清理；doc 注释 `:296`）、`:147`（`commit` 清理）、`:198`（`abort_by_id` 清理）、`:308-325`（`commit_mark_versions` 定向读）、`:292-294`（`advance_past`，id 不复用）、`:212-246`（`discard_tx_version_tables`）、`:337`（`abort_cleanup_versions`）。
 - 生产调用点：`src/transaction/group.rs:185-229`（`commit_member`，`:215` 调 `commit_by_id`）；`src/database.rs:1151-1168`（`commit_dispatch` 分流）、`:1170-1205`（`commit_with_participants` 组路径与收敛等待）。
