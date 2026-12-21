@@ -2501,6 +2501,15 @@ pub(crate) async fn open_rows(
     tx_id: Option<u64>,
 ) -> std::result::Result<RowCursor, SqlError> {
     let plan = prepare_cursor_plan(database, sql, params).await?;
+    // MS68（T2-R1/D3/R4）：毒化的 Serializable 事务在游标打开入口同样
+    // 返回 40001——先于只读拒绝与行产判定，解析/计划错误优先级不变。
+    if let Some(tx_id) = tx_id {
+        if database.isolation == IsolationLevel::Serializable
+            && database.transaction_manager.is_poisoned(tx_id).await
+        {
+            return Err(serialization_poisoned_error(tx_id));
+        }
+    }
     if let Some(rejection) = readonly_rejection(database, &plan) {
         return Err(rejection);
     }

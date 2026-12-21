@@ -257,6 +257,23 @@ async fn expect_serialization_failure(
     err
 }
 
+fn expect_cursor_serialization_failure(
+    result: std::result::Result<rtsql::RowCursor, SqlError>,
+    what: &str,
+) -> SqlError {
+    let err = match result {
+        Ok(_) => panic!("{what}: expected SQLSTATE 40001, got Ok(cursor)"),
+        Err(e) => e,
+    };
+    assert_sqlstate(&err, SERIALIZATION_FAILURE, what);
+    assert!(
+        err.message.starts_with("serialization failure: "),
+        "{what}: message must carry the fixed prefix, got {:?}",
+        err.message
+    );
+    err
+}
+
 /// R3/S2：丢失更新——tx1 提交后，tx2 的首写以 40001 中止；tx1 的效果保留
 /// （终值 2），tx2 回滚后整笔重试得到串行等价终值 3。
 #[tokio::test]
@@ -497,6 +514,104 @@ async fn serializable_conflicted_tx_poisons_until_rollback() {
         .await
         .expect("ROLLBACK of a poisoned transaction must succeed");
     assert!(!db.transaction_manager.is_poisoned(tx3_id).await);
+    assert_eq!(scalar_int(&db, "SELECT n FROM t WHERE id = 1").await, 5);
+}
+
+/// R4/S8：毒化事务的游标打开入口闭合——`open_rows_in_tx` 与
+/// `open_rows_in_tx_with_params` 均返回 40001，不返回游标或行；ROLLBACK
+/// 清理毒化后整笔重试成功，非毒化 Serializable 事务游标仍读 begin 快照。
+#[tokio::test]
+async fn serializable_conflicted_tx_poisoned_open_rows_returns_40001() {
+    let dir = TempDir::new().unwrap();
+    let db = open_serializable(&dir).await;
+    create_counter_table(&db).await;
+
+    let tx1 = db.begin().await.unwrap();
+    let tx2 = db.begin().await.unwrap();
+    let tx2_id = tx2.id();
+    exec_ok_in_tx(&db, &tx1, "UPDATE t SET n = 1 WHERE id = 1").await;
+    db.commit(tx1).await.expect("tx1 must commit");
+
+    expect_serialization_failure(
+        db.execute_in_tx("UPDATE t SET n = 2 WHERE id = 1", &tx2)
+            .await,
+        "poisoning first write",
+    )
+    .await;
+    assert!(db.transaction_manager.is_poisoned(tx2_id).await);
+
+    let err = expect_cursor_serialization_failure(
+        db.open_rows_in_tx("SELECT n FROM t WHERE id = 1", &tx2)
+            .await,
+        "poisoned open_rows_in_tx",
+    );
+    assert!(
+        err.message.contains(&format!("transaction {tx2_id}")),
+        "cursor error must name the poisoned transaction, got {:?}",
+        err.message
+    );
+
+    let err = expect_cursor_serialization_failure(
+        db.open_rows_in_tx_with_params(
+            "SELECT n FROM t WHERE id = ?",
+            &[Value::Int(1)],
+            &tx2,
+        )
+        .await,
+        "poisoned open_rows_in_tx_with_params",
+    );
+    assert!(
+        err.message.contains(&format!("transaction {tx2_id}")),
+        "parameterized cursor error must name the poisoned transaction, got {:?}",
+        err.message
+    );
+    assert_eq!(
+        scalar_int(&db, "SELECT n FROM t WHERE id = 1").await,
+        1,
+        "poisoned cursor attempts leave no side effects"
+    );
+
+    db.rollback(tx2)
+        .await
+        .expect("ROLLBACK of a poisoned transaction must succeed");
+    assert!(
+        !db.transaction_manager.is_poisoned(tx2_id).await,
+        "ROLLBACK clears the poison marker"
+    );
+
+    // Whole-transaction retry after ROLLBACK succeeds.
+    let retry = db.begin().await.unwrap();
+    exec_ok_in_tx(&db, &retry, "UPDATE t SET n = 2 WHERE id = 1").await;
+    db.commit(retry).await.expect("retry must commit");
+    assert_eq!(scalar_int(&db, "SELECT n FROM t WHERE id = 1").await, 2);
+
+    // A non-poisoned Serializable transaction still reads its begin snapshot
+    // through the cursor entry after a concurrent auto-commit write.
+    let tx3 = db.begin().await.unwrap();
+    let mut cursor = db
+        .open_rows_in_tx("SELECT n FROM t WHERE id = 1", &tx3)
+        .await
+        .expect("non-poisoned transaction must open a cursor");
+    assert_eq!(
+        cursor.next_batch(10).await.unwrap(),
+        vec![vec![Value::Int(2)]]
+    );
+    drop(cursor);
+
+    exec_ok(&db, "UPDATE t SET n = 5 WHERE id = 1").await;
+    let mut cursor = db
+        .open_rows_in_tx("SELECT n FROM t WHERE id = 1", &tx3)
+        .await
+        .expect("non-poisoned transaction must still open a cursor after a concurrent commit");
+    assert_eq!(
+        cursor.next_batch(10).await.unwrap(),
+        vec![vec![Value::Int(2)]],
+        "cursor reads the transaction's begin snapshot"
+    );
+    drop(cursor);
+    db.commit(tx3)
+        .await
+        .expect("read-only commit must succeed");
     assert_eq!(scalar_int(&db, "SELECT n FROM t WHERE id = 1").await, 5);
 }
 

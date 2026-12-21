@@ -95,6 +95,41 @@ PASS（无 BLOCKED，无 SKIPPED）。父 Cycle 000 已 PASS 且未变化的维�
 
 ## Act Response
 
+- Status: reported
+- 完成的 repair item：T2-R1
+
+### 实际改动
+
+- T2-R1：`src/pipeline.rs::open_rows` 在 `prepare_cursor_plan` 成功后、`readonly_rejection` / `is_row_producing` / `statement_snapshot` / `create_executor_from_plan` 之前，对 `tx_id: Some(id)` 且 `database.isolation == IsolationLevel::Serializable` 且 `transaction_manager.is_poisoned(id).await` 返回既有 `serialization_poisoned_error(id)`；不构造执行器、不取写闸门，auto-commit（`None`）与 RR/RC 路径无新增分支。`tests/serializable_isolation_test.rs` 新增 `expect_cursor_serialization_failure` 与 `serializable_conflicted_tx_poisoned_open_rows_returns_40001`：毒化事务经 `open_rows_in_tx` 与 `open_rows_in_tx_with_params` 均返回 `Err`（SQLSTATE `40001`、消息以 `serialization failure: ` 开头并点名事务 id），不留副作用；`rollback` 清理毒化并整笔重试成功；非毒化 Serializable 事务经游标仍读 begin 快照。
+
+### 与计划的偏差
+
+无。改动限定在 Targets 两文件，复用既有 `is_poisoned` 与 `serialization_poisoned_error`；未触及执行器树、Snapshot、WAL、组提交、CLI 或 README。
+
+### 自检
+
+- 按 review › 清单任务级短表逐项核对 T2-R1：需求符合（R4/S8、A4、design D3，两个公开游标入口均经 `open_rows` 覆盖，检查次序与执行叶一致）、先行测试与 GREEN 证据、diff 全在计划内、错误/边界/状态与资源生命周期正确、无新增警告、无身份证明机制或判定层。
+- 已修复：无，本轮首次实现即通过自检。
+- 遗留 Minor：无本 Cycle 引入项；父 Review 记录的 `StorageError::sqlstate()` 40001 字面量重复 Minor 按 Excluded scope 未处理。
+
+### 验证
+
+- TDD RED：实现前执行 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test serializable_isolation_test serializable_conflicted_tx_poisoned_open_rows_returns_40001 -- --test-threads=1`，结果 FAILED（`0 passed; 1 failed; 16 filtered out`，`poisoned open_rows_in_tx: expected SQLSTATE 40001, got Ok(cursor)`）。
+- TDD GREEN：实现后同命令通过（`1 passed; 0 failed; 16 filtered out`）。
+- 受影响回归集（默认档，非全量，不取 `full-test.lock`；每批独立调用、`--test-threads=1`、批间串行）：
+  - `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test serializable_isolation_test -- --test-threads=1`：17 passed; 0 failed; 0 ignored
+  - `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test result_consumption_test -- --test-threads=1`：16 passed; 0 failed; 0 ignored
+- 未追加 `--lib`：代码落点仅 `pipeline::open_rows`，未修改共享助手或 `src/database.rs`。
+- Acceptance 覆盖：A4 的游标入口由新用例直接覆盖；非毒化 Serializable begin 快照与自动提交/RR/RC 不变由同一用例与既有 `serializable_isolation_test` 用例覆盖。父 Cycle A1–A3、A5–A10 结论沿用（未变化范围不重验）。
+
+### Experience Candidates
+
+None
+
+### 未解决问题
+
+无本 Cycle 范围内的阻塞或未完成项；ISS85、ISS86、ISS109 与父 Review 的 40001 字面量重复 Minor 在范围外，保持未处理。
+
 ## Plan Review
 
 - Review Result: pending
