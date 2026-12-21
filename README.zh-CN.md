@@ -323,7 +323,7 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 - **窗口函数：** `ROW_NUMBER`/`RANK`/`DENSE_RANK`、`LAG`/`LEAD`，以及 `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`GROUP_CONCAT` 带 `OVER`，支持 `PARTITION BY` 与 `ORDER BY`；默认帧在无 `ORDER BY` 时为整个分区，有 `ORDER BY` 时为 `RANGE UNBOUNDED PRECEDING..CURRENT ROW` 的运行累加，另接受 `ROWS BETWEEN` 各边界形态。窗口算子计入每语句查询内存上限并出现在 `EXPLAIN` 输出中。`QUALIFY`、命名 `WINDOW` 子句、`GROUPS` 帧、带偏移 `RANGE` 帧、排名函数的显式帧以及 `NULLS FIRST`/`NULLS LAST` 排序限定词在计划期点名拒绝。
 - **常量查询：** 支持 `SELECT 1 + 1` 等无 `FROM` 表达式。
 - **事务：** 显式库 API 事务，以及 CLI `BEGIN` / `COMMIT` / `ROLLBACK` 会话。
-- **MVCC：** 默认 Repeatable Read，也可通过 `Database::open_with_isolation` 选择 Read Committed 或 Serializable。
+- **MVCC：** 默认 Repeatable Read，也可通过 `Database::open_with_isolation` 选择 Read Committed 或 Serializable。默认 Repeatable Read 的显式事务读取 begin 快照（不读未提交写、可读己之写、跨语句不读 begin 之后的新提交、同事务内同一行只返回自身版本）；auto-commit 查询读语句开始时点的视图。Repeatable Read 事务基于过期 begin 快照写入其他事务已提交修改的行时返回 SQLSTATE `40001` 并毒化整笔事务（后续语句、游标打开与 `COMMIT` 均返回 `40001`，`COMMIT` 整笔回滚，`ROLLBACK` 成功后可整笔重试）；互不相交写与写偏斜形态不因其他提交中止（Repeatable Read 不承诺防写偏斜）。所有隔离级别（Repeatable Read、Read Committed、Serializable）的 auto-commit 写语句均取独占写闸门串行（并发同行自增串行等价，同主键并发插入恰一成功一 `Duplicate key`），锁等待预算耗尽仍为 `DatabaseLocked`。Read Committed 保持语句视图与无 `40001` 分流；Serializable 保持保守全局首写判据、`40001` 毒化与跨文件组中止。不提供并行多写者与跨进程写，DDL 不在 Repeatable Read/Serializable 保证内。
 - **存储：** 持久化 schema、B-Tree 主键索引、带帧校验和的 WAL、checkpoint、崩溃恢复和页复用。`CREATE INDEX` 可在全部可键控类型——`INTEGER`、`FLOAT`、`TEXT`、`BOOLEAN`、`DATE`、`TIMESTAMP`、`DECIMAL`、`BLOB`——上建非唯一二级索引，单列或多列组合，并回填存量行。索引列上的等值谓词命中的行集与「存储值逐值比对」严格一致——引擎按存储值核验候选行——且与全表扫描严格一致：同行集、不重复、不漏行，任意表规模成立，重启与崩溃恢复两态一致。键为 32 字节且无值长度上限：超过键宽的值完整入树，不截断，不给列加长度上限。键列全为 `INTEGER` 的索引还按有符号数值序服务范围谓词，范围结果还包含未入树且谓词成立的行，与全表扫描相同。含非 `INTEGER` 键列的索引使用哈希派生键，只做等值——范围谓词回退为带同一过滤条件的扫描，结果相同（`EXPLAIN` 中读索引显示 `IndexScan`/`IndexScanAll`，回退显示 `DataScan`）。本版本之前建的单列 `INTEGER` 索引保持原字节：等值不变，范围仍扫描。
 - **长值存储：** 超过单页内联容量（约 4KB）的行值自动经溢出页链存取，无人为长度上限。溢出对 SQL 层透明：`INSERT`/`UPDATE`/`SELECT`、`dump`/`restore`/`import`、崩溃恢复、GC 与 `DROP TABLE`/`TRUNCATE` 释放、加密库、`:memory:` 与只读会话同等可用（此前超过页容量的行以 `No enough space in page` 失败，该失败形态已终止）。
 - **运行形态：** 共享锁上的只读会话（多个并发读者、零写入），以及全程驻留内存的 `:memory:` 数据库。
@@ -370,7 +370,7 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 主要入口如下：
 
 - `Database::open(path)`：以 Repeatable Read 打开或创建数据库。
-- `Database::open_with_isolation(path, level)`：选择 Repeatable Read 或 Read Committed。
+- `Database::open_with_isolation(path, level)`：选择 Repeatable Read、Read Committed 或 Serializable。
 - `Database::open_with_key(path, isolation, key)`：打开明文或加密存储。
 - `Database::open_with_lock_wait(path, isolation, key, lock_wait)`：以可配置锁等待预算打开（`None` = 默认 5000 ms）。
 - `Database::open_readonly_with_lock_wait(path, key, lock_wait)`：同一预算的只读打开。
@@ -436,7 +436,7 @@ CLI 级资源占用（一次性进程，加载 2,000 行后执行 `SELECT COUNT(
 - 不支持原地切换明文/加密状态；请使用 `dump` 和 `restore`。
 - 不包含密钥轮换和加密性能基线。页格式和伴生文件格式不变。
 - 打开加密数据库时会执行 Argon2id。2026-09-24 记录的一次小库 dev profile 样本约为 0.35–0.39 秒，明文打开低于 1 毫秒；该数字仅是现场观察，不是基准保证。
-- Serializable 隔离级别可经库 API `Database::open_with_isolation` 请求；默认 Repeatable Read 不变。其冲突判据是保守的：事务 begin 之后只要有写者提交，该事务的首条写语句即以 SQLSTATE `40001` 中止，需要整笔重试。不提供并行多写者与跨进程多写，DDL 不在可串行化保证内。
+- 默认隔离级别 Repeatable Read 是真实的快照合同：显式事务读取 begin 快照（不读未提交写、可读己之写、跨语句不读 begin 之后的新提交、同事务内同一行只返回自身版本）；auto-commit 查询读语句开始时点的视图。基于过期 begin 快照写入其他事务已提交修改的行时返回 SQLSTATE `40001` 并毒化整笔事务（后续语句、游标打开与 `COMMIT` 均返回 `40001`，`COMMIT` 整笔回滚，`ROLLBACK` 成功后可整笔重试）；互不相交写与写偏斜形态不因其他提交中止（Repeatable Read 不承诺防写偏斜）。所有隔离级别的 auto-commit 写语句取独占写闸门串行（并发同行自增串行等价，同主键并发插入恰一成功一 `Duplicate key`），锁等待预算耗尽仍为 `DatabaseLocked`，读语句不取闸门。Read Committed 经同一 API 选择，保持语句视图与无 `40001`；Serializable 经 `Database::open_with_isolation` 选择，保持保守全局首写判据（`40001`、整笔毒化与跨文件组中止）。不提供并行多写者与跨进程写，DDL 不在 Repeatable Read 或 Serializable 保证内。页、WAL 与文件格式不变，无需迁移。
 - 不包含自定义函数、时区类型、`TIMESTAMPTZ` 和 `INTERVAL` 存储列。
 - 不提供多用户角色模型或远程访问控制。
 - 当前交付面不包含 CI、预编译 Release、`cargo install` 发布和生成的 man page。

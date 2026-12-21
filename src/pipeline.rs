@@ -618,32 +618,20 @@ enum WriteGatePolicy {
     Held,
 }
 
-/// MS68（T3/D7）：auto-commit 写形状语句的语句级写闸门。默认级别沿用共享
-/// 类（MS62 Iteration 004 D15：语句之间不互斥）；Serializable 取独占类，
-/// 并发同行写语句串行执行（否则版本链 / 索引维护会互相踩踏）。
-enum AutoCommitWriteGate {
-    Shared {
-        _guard: tokio::sync::OwnedRwLockReadGuard<()>,
-    },
-    Exclusive {
-        _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
-    },
+/// MS69（T4/D4）：auto-commit 写形状语句的语句级写闸门。所有隔离级别
+/// （RepeatableRead、ReadCommitted、Serializable）一律取独占类：写语句
+/// 之间互斥并串行执行（否则默认/RC 下并发同行写会踩踏版本链与索引，
+/// ISS85）；不再保留共享写获取路径。
+struct AutoCommitWriteGate {
+    _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
 }
 
 impl AutoCommitWriteGate {
-    /// 按**会话主库**的隔离级别取闸门类别（附加目标闸门与主库叶同判）。
-    async fn acquire(
-        db: &Database,
-        isolation: IsolationLevel,
-    ) -> std::result::Result<Self, SqlError> {
-        match isolation {
-            IsolationLevel::Serializable => Ok(Self::Exclusive {
-                _guard: db.acquire_write_gate().await?,
-            }),
-            IsolationLevel::RepeatableRead | IsolationLevel::ReadCommitted => Ok(Self::Shared {
-                _guard: db.acquire_write_gate_shared().await?,
-            }),
-        }
+    /// 取得目标库的独占写闸门（主库叶与路由附加目标同一构造点）。
+    async fn acquire(db: &Database) -> std::result::Result<Self, SqlError> {
+        Ok(Self {
+            _guard: db.acquire_write_gate().await?,
+        })
     }
 }
 
@@ -673,13 +661,11 @@ async fn execute_stage_routed_gated(
     // auto-commit 每语句即完整事务，持至语句完成（语义同型）；超预算
     // `DatabaseLocked` 族点名（既有语句错误漏斗，CLI 语句面 exit 3）。
     //
-    // MS62 Iteration 004（T12-R4/design D15）：语句级持有为共享类——语句
-    // 之间不互斥（并发 auto-commit 写语句并发执行，MS33/34 进程内形状），
-    // 对登记独占持有与备份停写窗口按同一预算通道排队/超时。
-    // MS68（T3/D7）：闸门类别按会话主库的隔离级别分派——Serializable 取
-    // 独占类（并发 auto-commit 写语句串行等价），默认级别仍取共享类。
+    // MS62 Iteration 004（T12-R4/design D15）：语句级持有曾为共享类（语句
+    // 之间不互斥）；MS69 T4（D4）起全部隔离级别统一取独占类——auto-commit
+    // 写语句之间互斥并串行执行，并发同行/同键写串行等价（ISS85）。
     let _write_gate = if policy == WriteGatePolicy::Acquire && write_plan_kind(&plan).is_some() {
-        Some(AutoCommitWriteGate::acquire(database, database.isolation).await?)
+        Some(AutoCommitWriteGate::acquire(database).await?)
     } else {
         None
     };
@@ -949,7 +935,7 @@ async fn execute_stage_routed_gated(
             // 用域持至本语句事务终结（auto-commit 语句即完整事务，与叶主库
             // 闸门纪律同源；叶 `:504` 持有的是主库闸门，本点持有目标库闸门，
             // 锁序「自身主库闸门 → 参与库闸门」单向不变）。主库目标零改动：
-            // 回落分支即同一 `Database`，叶已持其共享类闸门（T12-R4/D15），
+            // 回落分支即同一 `Database`，叶已持其独占闸门（MS69 T4/D4），
             // 无条件再取将自锁——写优先 RwLock 下待决写者卡死后续读者，而
             // 写者等本语句先放的读持有。不进持有注册表（D14 裁定）：注册表
             // 服务跨语句事务，本路径事务生灭于单语句且两条 abort 直连路径不
@@ -962,10 +948,10 @@ async fn execute_stage_routed_gated(
             // 命中路由即原样返回 `database` 引用），地址相等 ⇔ 主库回落分支，
             // 与 `Arc::ptr_eq` 语义逐点等价（附带目标经 `Arc` 解引用取
             // `&Database`，同一堆分配同址）。
-            // MS68（T3）：类别与主库叶同判（会话主库的 isolation）——Serializable
-            // 下附加目标的并发写同样串行化。
+            // MS69（T4/D4）：附加目标与主库叶同取独占写闸门（全部隔离级别）——
+            // 并发写同一附加表同样串行等价。
             let _target_write_gate = if !std::ptr::eq(target_db, database) {
-                Some(AutoCommitWriteGate::acquire(target_db, database.isolation).await?)
+                Some(AutoCommitWriteGate::acquire(target_db).await?)
             } else {
                 None
             };

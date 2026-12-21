@@ -355,11 +355,10 @@ pub struct Database {
     /// 同一 `Arc`（`schema_version` 先例——同一次打开）。
     ///
     /// MS62 Iteration 004（T12-R4/design D15）：持有类别精化——原语
-    /// `Mutex` → `RwLock` 双类分派。独占类 = `backup_to` 停写窗口与一切
-    /// 登记（显式事务）持有：与一切其他持有互斥（与现行 Mutex 行为一致）
-    /// ；共享类 = 语句级持有（两叶 auto-commit/DML 臂）：语句之间不互斥
-    /// ，对独占持有与备份窗口按既有预算通道排队/超时。tokio `RwLock`
-    /// 写优先公平（待决写阻塞新读）支撑备份窗口排序语义（S5/S6）。
+    /// `Mutex` → `RwLock`。MS69 T4（D4）：全部写持有统一为独占类——备份
+    /// 停写窗口、登记（显式事务）持有与两叶 auto-commit 写语句级持有均取
+    /// 写 guard，彼此互斥；不再存在共享类持有（`acquire_write_gate_shared`
+    /// 已删除）。tokio `RwLock` 写优先公平支撑备份窗口排序语义（S5/S6）。
     pub(crate) write_gate: Arc<tokio::sync::RwLock<()>>,
     /// MS62 T9（Iteration 002）：写闸门等待预算——打开时从 `lock_wait`
     /// 解析（`None` → `DEFAULT_LOCK_WAIT` 5000ms；`Some(0)` = 进程内即时
@@ -1912,44 +1911,19 @@ impl Database {
     // MS62 Iteration 002（T9）：写闸门守卫——预算等待 / 显式事务持有注册表
     // ------------------------------------------------------------------
 
-    /// 写闸门独占预算等待（MS62 T9 原语；T12-R4/D15 起为独占类）：预算内
-    /// 取得返回写 guard（`OwnedRwLockWriteGuard`——可存入持有注册表，随取
-    /// 出释放）；超预算 → `DatabaseLocked` 族点名（`database is locked:
-    /// <点名义>`，sqlstate None——经既有语句错误漏斗面，CLI 语句面
-    /// exit 3，退出码矩阵零新增）。`Some(0)` 语义 = 进程内即时判定
-    /// （timeout 0 包裹下，无竞争锁首次 poll 即就绪；有竞争即 Elapsed——
-    /// 不适用文件锁 8ms 可见性下限）。消费面 = 一切登记持有（显式事务
-    /// 写语句在两登记点取得，持至事务终结）与 `backup_to` 停写窗口。
+    /// 写闸门独占预算等待：预算内取得返回写 guard（`OwnedRwLockWriteGuard`
+    /// ——可存入持有注册表，随取出释放）；超预算 → `DatabaseLocked` 族
+    /// 点名（`database is locked: <点名义>`，sqlstate None——经既有语句
+    /// 错误漏斗面，CLI 语句面 exit 3，退出码矩阵零新增）。`Some(0)` 语义 =
+    /// 进程内即时判定（timeout 0 包裹下，无竞争锁首次 poll 即就绪；有竞争
+    /// 即 Elapsed——不适用文件锁 8ms 可见性下限）。消费面 = 一切登记持有
+    /// （显式事务写语句在两登记点取得，持至事务终结）、两叶 auto-commit
+    /// 写语句级持有（MS69 T4：全部隔离级别，持至语句事务提交/回滚完成）
+    /// 与 `backup_to` 停写窗口。
     pub(crate) async fn acquire_write_gate(
         &self,
     ) -> std::result::Result<tokio::sync::OwnedRwLockWriteGuard<()>, SqlError> {
         match tokio::time::timeout(self.lock_wait_budget, self.write_gate.clone().write_owned())
-            .await
-        {
-            Ok(guard) => Ok(guard),
-            Err(_) => {
-                let e = StorageError::DatabaseLocked(format!(
-                    "write gate held by another writer: {}",
-                    self.path.display()
-                ));
-                Err(SqlError {
-                    message: e.to_string(),
-                    sqlstate: None,
-                })
-            }
-        }
-    }
-
-    /// 写闸门共享预算等待（MS62 Iteration 004 T12-R4/design D15）：语句级
-    /// 持有的共享类获取（`OwnedRwLockReadGuard`——语句间不互斥，多个
-    /// auto-commit 写语句并发执行；对独占持有与备份窗口按同一预算通道
-    /// 排队/超时——读获取在写优先公平下对待决写者排队）。超预算文案、
-    /// sqlstate 与漏斗面同独占类逐字节一致；`Some(0)` 语义同上。消费面 =
-    /// 两叶 auto-commit 语句级获取（`pipeline.rs` 叶与 DML 臂目标库）。
-    pub(crate) async fn acquire_write_gate_shared(
-        &self,
-    ) -> std::result::Result<tokio::sync::OwnedRwLockReadGuard<()>, SqlError> {
-        match tokio::time::timeout(self.lock_wait_budget, self.write_gate.clone().read_owned())
             .await
         {
             Ok(guard) => Ok(guard),

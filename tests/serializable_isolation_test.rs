@@ -3,8 +3,9 @@
 //!
 //! 判定一律读 lib 真实入口的返回值：`Database::open_with_isolation` 打开、
 //! `execute_sql` / `execute_in_tx` 的 `SqlOutcome` / `SqlError`（含
-//! SQLSTATE）、行集与 `DatabaseLocked` 文案。默认级别（RepeatableRead）的
-//! 行为不变由同一文件的反向用例锁定。
+//! SQLSTATE）、行集与 `DatabaseLocked` 文案。Serializable 合同保持 MS68
+//! 行为；默认级别（RepeatableRead）的独立合同自 MS69 起由同一文件与
+//! `default_isolation_test.rs` 的用例锁定。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

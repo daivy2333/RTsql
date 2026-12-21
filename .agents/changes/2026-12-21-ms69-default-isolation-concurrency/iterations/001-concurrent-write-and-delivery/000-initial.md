@@ -178,3 +178,91 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入第 1 条
 - README 与模块同步清单：README 不得把 RR 写成 Serializable 或声称防写偏斜/并行多写；`open_with_isolation` 明确三级别；模块同步清单必须与最终 diff/测试一致（尤其 `acquire_write_gate_shared` 删除、statement 视图/毒化范围、commit_by_id 清理、路由毒化传播），MOD05 若无外部边界变化要写明；不越权编辑项目级文件。
 - M24：本 Iteration 的设计选择（D4/D6/D7）已在既有 design/proposal 确定且经批准，无新增领域判断分叉；若执行中出现新的语义/契约/验证策略分叉，按 M24 咨询专家并记录，超出 goal 范围或修改已批准 Acceptance 时停止回报。
 - 停机条件：发现范围外实质缺陷按 M20/M23 报告 Issue 候选并停止扩范围；同一验证点连续失败 3 次或同一问题连续修复 3 次未解决按公共规则停止并回报。
+
+## Act Response
+
+- Status: blocked
+
+### 实际改动
+
+**T4（已完成并通过受影响回归）**
+
+- `src/pipeline.rs`：`AutoCommitWriteGate` 由 `Shared`/`Exclusive` 枚举收敛为仅持 `OwnedRwLockWriteGuard<()>` 的独占结构，`acquire(db)` 统一调用 `db.acquire_write_gate()`；主库叶 `execute_stage_routed_gated` 与路由 DML 附加目标臂共用同一构造点（不再按隔离级别分派），删除 `acquire_write_gate_shared` 调用与过时共享类注释；读路径仍不取闸门、`WriteGatePolicy::Held` 的 `INSERT...SELECT` 归一递归不重取、`std::ptr::eq` 主库回落不双取。
+- `src/database.rs`：删除 `acquire_write_gate_shared`；更新 `write_gate` 字段与 `acquire_write_gate` 文档注释（全部写持有统一为独占类；`DatabaseLocked` 文案与 `sqlstate: None` 不变）。
+- `tests/default_concurrency_test.rs`（新增，6 用例）：`default_auto_commit_increments_are_serial`、`default_auto_commit_duplicate_insert_keeps_one_row`、`read_committed_auto_commit_writes_are_serial`、`routed_auto_commit_writes_are_serial`、`default_auto_commit_writes_exclude_each_other`、`default_auto_commit_write_times_out_behind_explicit_tx`；覆盖默认 RR/RC 10 轮并发自增、并发同主键插入（恰一成功一 `Duplicate key`/无 SQLSTATE）、RC 语句视图、双主库共享附加库路由并发写、CALL 持闸门时零预算 `DatabaseLocked`（Notify 确定性控制点）、显式事务持闸门时零预算 `DatabaseLocked` 与提交后重试。
+- `tests/statement_cancellation_test.rs`：`concurrent_statement_does_not_abort_other_statement_tx` 按新合同改写为两条并发 auto-commit 写串行完成（A 写 `SOURCE_ROWS` 行、B 写 1 行、两写都成功、活跃集清空），移除旧「B 运行期间 A 事务活跃」重叠断言；更新文件头、`setup_with_isolation` 与显式事务用例的旧 RR 注释。
+
+**T5（已完成并验证）**
+
+- `tests/caller_operation_test.rs`：`abandoned_call_future_registers_guard_and_next_write_reclaims` 改用 handler 侧 `Notify` 确定性控制点（`tokio::time::timeout` 仅作挂起保护），`handle.abort()` 并等待取消完成后由下一写语句触发回收；保留回收后仅 `(2,'after')`、关闭重开仍仅 `(2,'after')` 的断言。
+- `benches/concurrent_bench.rs`：保留 `concurrent_read`/`concurrent_write`/`concurrent_mixed`/`update_same_rows` 与公共夹具；`concurrent_write`/`concurrent_mixed` 注释同步默认 RR auto-commit 独占串行语义；`concurrent_conflict` 新增 `explicit_rr_retry`（concurrency 4/8/16，真实 `Database::begin()` → `execute_in_tx` → `commit`/`rollback`；仅 `sqlstate == Some("40001")` 回滚/重试，其他错误 panic；每 worker 固定 10 次成功提交；`AtomicU64` 统计成功提交数与 40001 重试数，吞吐元素为成功提交数，不新增输出通道）。
+- 旧默认语义残留静态审计（grep `tests/` 并逐文件阅读；仅改注释、未弱化断言）：
+  - `tests/caller_operation_test.rs:448-459`：旧「未提交版本对无快照读可见」轮询等待 → 改为 handler `Notify` 控制点说明（T5 主体改写）。
+  - `tests/ddl_rewrite_consistency_test.rs:723`：旧「无快照的扫描仍会把它当作可见行」→ 改为「MS69 起默认 RR 扫描读语句快照，带版本链锚点定位」。
+  - `tests/serializable_isolation_test.rs:5-7`：旧「默认级别行为不变由反向用例锁定」→ 改为 Serializable 保持 MS68、默认 RR 合同由本文件与 `default_isolation_test` 锁定。
+  - `tests/isolation_level_test.rs:8-12`：旧「默认路径逐字节不变」→ 改为默认 RR 自 MS69 有独立 begin 快照合同，本文件锁定 RC 合同与共享 auto-commit 结果形状。
+  - `tests/mvcc_tombstone_visibility_test.rs:132-134`：旧「default-path (no snapshot) scan」→ 改为「MS69 statement view excludes the active deleter」。
+  - `tests/statement_cancellation_test.rs` 文件头、`setup_with_isolation` 与显式事务用例注释：旧 RR 无快照/共享闸门描述 → 改为独占 auto-commit 写闸门与 RC 用例说明。
+  - 其余 grep 命中为既有正确合同（默认 RR 快照/未提交不可见/RC 自见未提交写/40001 等）或与默认语义无关的测试支撑，未改动。
+
+**T6（README 与模块同步清单完成；M19 分批全量被阻塞）**
+
+- `README.md` 与 `README.zh-CN.md`：同步 MVCC 特性行、Library API `Database::open_with_isolation` 行与 Known limitations 段，描述默认 RR begin 快照/语句视图/过期写 40001 毒化/不承诺防写偏斜、所有隔离级别 auto-commit 独占串行与 `DatabaseLocked`、RC 与 Serializable 既有分流、不提供并行多写者/跨进程写、DDL 不在 RR/Serializable 保证内、页/WAL/文件格式无需迁移；两种语言语义一致。
+- 模块边界同步清单（交付后续 `docs-maintainer` / `experience-recorder`，本分支未编辑项目级文件）：
+  - `MOD01-database.md`：默认 RR/Serializable 的 `Database::statement_snapshot` 映射（显式事务取 begin 快照、auto-commit 读取语句视图）；RR/Serializable 毒化事务 `COMMIT` 走回滚并返回 40001 分类；写闸门释放移至提交/中止终态可见性更新之后（单文件/组/rollback/reclaim）；所有隔离级别 auto-commit 写取独占写闸门，`acquire_write_gate_shared` 已删除；`DatabaseLocked` 文案与无 SQLSTATE 保持。
+  - `MOD02-pipeline.md`：所有隔离级别 auto-commit 写（含路由附加目标与 `CALL`）取独占写闸门串行；`WriteGatePolicy::Held` 归一递归不重取、读不取闸门；RR/Serializable 毒化检查覆盖语句/游标/提交；路由参与库 40001 毒化传播主逻辑事务；DML 执行器接入语句快照；普通约束错误与 `DatabaseLocked` 分流不变。
+  - `MOD04-executor.md`：扫描/索引/DML 读路径按语句快照解析版本链（同事务单版本、墓碑快照语义、跳过中止版本）；DML 过期快照写 40001/毒化；INSERT 约束检查保持最新已提交状态。
+  - `MOD06-transaction.md`：`IsolationLevel` 默认 RR 合同（begin 快照、行级过期写判据、不全局防写偏斜）；全部终结路径清理 `tx_versions`（含 `commit_by_id`）；RR/Serializable 毒化生命周期；组提交成员账目与写闸门交接不变量。
+  - `MOD05-storage.md`：无外部边界变化（页缓存仍管理脏页与页面级可见性摘要；T1 移除 `all_visible` 快路径跳过、保留 all-invisible 快路径属内部实现变化）。
+  - `ISS85`/`ISS86`/`ISS87` 处置证据：ISS85 见 `src/pipeline.rs` 独占 auto-commit 闸门与 `tests/default_concurrency_test.rs` 6 用例（T4 B01/B02、`statement_cancellation_test` 9/0、基准冒烟）；ISS86 见 `src/transaction/manager.rs::commit_by_id` 清理 `tx_versions`、`cargo test --lib commit_by_id_clears_tx_versions` 1/0 与 `group_tx_session_test` 9/0；ISS87 见 T1/T2 的 `statement_snapshot`、`src/executor/data_scan.rs` 压制/墓碑、DML 快照穿线与 `tests/default_isolation_test.rs` 14/0、`serializable_isolation_test` 18/0；全量收尾受下面的只读会话缺陷阻塞。
+
+### 与计划的偏差
+
+- T4 的 `AutoCommitWriteGate::acquire` 在所有隔离级别统一取独占后不再需要 `isolation` 参数，主库叶与路由目标臂简化为只传目标库；属等价控制流，不改变行为。
+- T5 静态审计额外更新了 `tests/serializable_isolation_test.rs`、`tests/isolation_level_test.rs`、`tests/mvcc_tombstone_visibility_test.rs` 三处被 MS69 取代的旧默认语义注释（仅注释，断言未变）。
+- T6 的 M19 分批全量未完成：按失败处理在 B01 命中既有产品缺陷后停止（未启动 B02–B18），见阻塞交接。
+
+### 阻塞交接
+
+- Discovered at: T6 / M19 分批全量 B01（步骤 T6-全量）/ Gate 4（触发 Gate 5）
+- Expected vs Actual: Plan 预期 204 个 `tests/*.rs` + `--lib --bins` 按 M19 分 18 批（B01–B17 各 12 个文件 + B18 lib/bins）全部 0 failed。实际 B01 首跑退出 101：`add_column_constraint_test`…`auto_increment_test` 8 个目标通过后，`backup_cli_test` 3 passed / 3 failed（失败用例 `backup_dest_exists_exits_1_and_rerun_is_refused`、`backup_encrypted_source_and_wrong_key_matrix`、`backup_verifies_integrity_and_row_counts`，均报 `backup verification failed: table ... row count mismatch: backup 3/4, copy 0`）；cargo 在失败目标后中止本批，`backup_test`、`btree_merge_test`、`btree_scale_test` 未执行。单用例复核 `backup_cli_test backup_verifies_integrity_and_row_counts` 仍 0 passed / 1 failed（5 filtered，stderr 同上）；B01 整批复核仍 126 passed / 3 failed / 0 ignored（`backup_cli_test` 同 3 failed，退出 101）。定向排查 `readonly_session_test` 7 passed / 8 failed（只读查询返回空行集，`backup_cli_test` 的备份副本校验 `SELECT COUNT(*)` 得 0）。根因：MS69 Iteration 000 T1 将默认 RR auto-commit 读改为 `statement_snapshot(None) = Snapshot::statement_view(current_tx_id, 0, active)`，而 `Database::open_internal` 只在 `OpenMode::ReadWrite` 分支调用 `transaction_manager.advance_past(...)`；`OpenMode::ReadOnly` 跳过恢复与分配器推进，`current_tx_id()==0`，`Snapshot::is_visible` 的 `create_tx_id <= high_water` 过滤掉所有存量行。该回归由已 accepted 的 Iteration 000 T1 引入，非 T4/T5 改动，也不是可改写的旧默认语义断言。
+- Impact: 已有只读会话/备份验证回归无法通过，M19 全量无法达到全部批次 0 failed；修复需改只读会话的事务水位/默认 RR 语句视图（产品代码、已 accepted 的 Iteration 000 行为），当前 Cycle 的 Excluded scope 与 T5/T6 Forbidden 均禁止在本次执行依据内修复；按公共规则 › 停止条件与 M20/M23 停止并登记 Issue 候选，不弱化测试、不掩盖失败。
+- Remaining work: T4、T5 已完成并通过受影响回归与基准冒烟；T6 的 README 人工核对与模块同步清单已交付；T6 的 M19 分批全量仅执行到 B01（首跑与复核失败），B02–B18 未开始；工作区改动随本 Act Response 提交到 `changes/2026-12-21-ms69-default-isolation-concurrency` 分支（提交后干净）。
+- Resume condition: 由调度器按 M23 派 `experience-recorder` 登记该只读会话/备份验证缺陷，并由 `plan` 决定在当前 change 追加承载修复的 Iteration/Cycle（或用户指定后续处理）；修复后需重跑 `readonly_session_test`、`backup_cli_test` 及未完成的 B01 剩余/后续批次直至 M19 全量批次表完整 0 failed，再以 `plan` Review 决定当前 Cycle 的恢复或后继 Cycle。
+
+### 自检
+
+- Gate 3 任务级检查：T4/T5 的需求/场景（R4/R5/S9–S12、R7/S16 基准与基线）已由新增/改写测试与真实入口覆盖；T4/T5 未修改公共 API、WAL/页格式或项目级文档；无身份证明机制、判定层、专用脚本或绕过入口；M13（无跨 `.await` 持 `std::sync::Mutex`）、M19（所有测试 `--test-threads=1`、独立 TempDir、固定 10 轮/确定性 Notify 与活跃集控制点）、M22（无新增 `eprintln!`/`println!`）遵守；`rustfmt --check` 仅对本次新增文件与 bench 做格式化，改动文件无新增 Rust 编译警告（仅既有 `~/.cargo/config` 弃用提示）。
+- 自检发现与修复：新增 `default_concurrency_test.rs` 与 bench 在格式化后重跑确认仍 6 passed / 0 failed 与冒烟退出 0；T4 受影响回归 B01/B02 全部 0 failed；`statement_cancellation_test` 改写后 9 passed / 0 failed；`caller_operation_test` 改写后 15 passed / 0 failed；无遗留 Minor。
+- T6 结构自检：T4/T5/T6 文件改动与声明一致；未编辑 `.agents/docs/modules/`、milestones、全局 tasks、SNAPSHOT、M/I/R、Issue 或 Lean worktree；`evidence/` 未创建（Persisted Evidence 省略，Plan 未设 required 且阻塞证据已足够在 Act Response 复现）；README 三处逐条人工核对（见验证节）。
+
+### 验证
+
+环境：Linux x86_64 WSL2，cargo/rustc 1.99.1；所有调用 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、`--test-threads=1`、stdin `/dev/null`；定向测试低开销不强锁，全量批次按 M19 持锁。
+
+- T4 RED（实现前）：`cargo test --test default_concurrency_test -- --test-threads=1` → 退出 101，1 passed / 5 failed；`default_auto_commit_increments_are_serial` 与 `read_committed_auto_commit_writes_are_serial` 及路由用例出现 `Execution error: Key not found`，`default_auto_commit_duplicate_insert_keeps_one_row` 第 9 轮出现两写均 `AffectedRows(1)`，`default_auto_commit_writes_exclude_each_other` 第二条写返回 `AffectedRows(1)` 而非 `DatabaseLocked`；`default_auto_commit_write_times_out_behind_explicit_tx` 通过（既有独占约束）。
+- T4 GREEN（实现后）：同命令 → 退出 0，6 passed / 0 failed / 0 ignored；格式化后复跑同命令仍 6 passed / 0 failed / 0 ignored。`cargo test --test statement_cancellation_test -- --test-threads=1` → 退出 0，9 passed / 0 failed / 0 ignored。
+- T4 受影响回归（M19 两批、每批一次独立调用、批间串行）：
+  - B01：`cargo test --lib --bins --test default_concurrency_test --test default_isolation_test --test serializable_isolation_test --test single_writer_guard_test --test isolation_level_test --test statement_cancellation_test -- --test-threads=1` → 退出 0；`--lib` 626 passed/1 ignored、`--bins` 0、default_concurrency 6、default_isolation 14、isolation_level 9、serializable 18、single_writer 18、statement_cancellation 9；合计 **700 passed / 0 failed / 1 ignored**。
+  - B02：`cargo test --test cross_db_dml_test --test caller_operation_tx_test --test group_tx_session_test --test group_commit_protocol_test --test explicit_tx_test --test concurrent_test --test full_table_dml_test --test upsert_test -- --test-threads=1` → 退出 0；caller_operation_tx 7、concurrent 10、cross_db_dml 19、explicit_tx 21、full_table_dml 12、group_commit_protocol 10、group_tx_session 9、upsert 36；合计 **124 passed / 0 failed / 0 ignored**（本轮未命中 ISS109）。
+- T5 `caller_operation_test`：改写前 `cargo test --test caller_operation_test -- --test-threads=1` → 退出 101，14 passed / 1 failed（`abandoned_call_future_registers_guard_and_next_write_reclaims` `:455 handler write never became visible`，5.07s）；改写后同命令 → 退出 0，15 passed / 0 failed / 0 ignored（0.12s）。
+- T5 基准冒烟：`cargo bench --bench concurrent_bench -- --test` → 退出 0（编译 bench profile 3m39s 首次，格式化后增量复跑仍退出 0）；Criterion `Testing` 全部 `Success`：concurrent_read/select 1,4,8,16,32；concurrent_write/insert 1,4,8,16；concurrent_mixed/80r_20w 1,4,8,16；concurrent_conflict/update_same_rows 4,8,16 与 explicit_rr_retry 4,8,16，无 panic/挂起。
+- T6 README 人工核对：逐条对照 `README.md` 与 `README.zh-CN.md` 的 MVCC 行、`Database::open_with_isolation` 行、Known limitations 段与行为规格及测试——RR 快照/40001/毒化/ROLLBACK 见 `default_isolation_test.rs`（14/0）与 `serializable_isolation_test.rs`（18/0）；auto-commit 写独占串行/并发同主键/`DatabaseLocked` 见 `default_concurrency_test.rs`（6/0）与 `single_writer_guard_test.rs`（18/0）；RC 语句视图见 `isolation_level_test.rs`（9/0）与 `read_committed_auto_commit_writes_are_serial`；`open_with_isolation` 三级别见 `transaction::IsolationLevel`；不声称 RR 防写偏斜/并行多写者/跨进程/DDL 可串行化；页/WAL/文件格式未改。核对结论：两语言三处一致且无夸大。
+- T6 M19 分批全量（实际 `ls tests/*.rs | sort` N=204，B=ceil(204/12)=17，short=0；计划 B01–B17 各 12 文件 + B18 `--lib --bins`，共 18 批）：
+  - 全量验证：直接获得锁（`exec 9>"$(git rev-parse --git-common-dir)/full-test.lock"; flock 9`，B01 首跑）；结果：B01 退出 101，`backup_cli_test` 3 passed / 3 failed，B01 中其后 3 目标未执行；失败停止后锁随 shell 退出释放，未启动 B02–B18。
+  - B01 首跑实际汇总（按日志顺序）：add_column_constraint 3/0/0、aggregate_extension 41/0/0、aggregate_output_shape 8/0/0、aggregate_test 21/0/0、alter_constraint_evolution 11/0/0、alter_table 21/0/0、attach_session 11/0/0、auto_increment 7/0/0、backup_cli **3 passed / 3 failed / 0 ignored**；已执行部分合计 **126 passed / 3 failed / 0 ignored**，退出 101。
+  - B01 复核（单用例与整批，按 M19 失败处理）：单用例 `backup_cli_test backup_verifies_integrity_and_row_counts` → 0 passed / 1 failed / 0 ignored（5 filtered out）；B01 整批复核（重新取锁：直接获得锁）→ 同上 126 passed / 3 failed / 0 ignored、退出 101，锁随失败退出释放；首跑与复核均失败，非偶发。
+  - 覆盖对账（按实际文件集合）：missing 192（未启动的 B02–B18 及 B01 未执行 3 目标，非分组遗漏）、extra 0、duplicate 0；计划分组本身为 17×12=204 文件 + lib/bins，无重复无遗漏；实际执行覆盖仅 B01 已运行 9 个目标（加未跑 3 个）。
+  - 定向根因证据：`cargo test --test readonly_session_test -- --test-threads=1` → 退出 101，7 passed / 8 failed / 0 ignored；失败含 `r1_two_readonly_sessions_open_and_query`（期望 `[[1,10]]` 得 `[]`）、`r1_encrypted_database_readonly`、`r2_checkpoint_clean_database_opens_readonly`、`r2_readonly_available_after_read_write_recovery`、`r4_readonly_session_rejects_every_write_plan_shape`、`r4_readonly_statements_are_not_restricted`、`r5_readonly_session_attaches_readonly`、`cli_readonly_open_modes`。代码定位：`src/database.rs` 的 `open_internal` 只在 `OpenMode::ReadWrite` 分支执行 `transaction_manager.advance_past(...)`；`OpenMode::ReadOnly` 下 `current_tx_id()==0`，而 `src/database.rs::statement_snapshot` 对默认 RR auto-commit（`None`）返回 `Snapshot::statement_view(current_tx_id, 0, active)`，`src/transaction/snapshot.rs::is_visible` 以 `create_tx_id > high_water` 过滤所有已有行。
+- Lean：None（未触 `formal/` 或 Lean 契约）。Persisted Evidence 省略（none），未创建 Evidence 目录。
+
+### Experience Candidates
+
+- Issue（范围外实质缺陷，需 `experience-recorder` 按 M20/M23 登记，编号由 Recorder 分配）：只读会话默认 RepeatableRead 的 auto-commit 读在 MS69 T1 后全部不可见，导致 `tests/readonly_session_test.rs` 8 用例失败、`tests/backup_cli_test.rs` 3 用例失败（备份验证副本 `SELECT COUNT(*)` 返回 0）。根因与证据见本 Act Response「阻塞交接」「验证」；影响只读会话查询、备份验证与全量回归，修复需改只读打开的事务水位/默认 RR 语句视图（超出当前 Cycle 允许范围）。
+- Runbook：None（本轮无新增可复用的已验证操作流程候选）。
+
+### 未解决问题
+
+- 上述只读会话默认 RR 语句视图回归（Issue 候选）阻塞 T6 M19 分批全量：B02–B18 未运行、全量批次表不完整，当前 Cycle 不能声明 T6 完成；需调度器派 `experience-recorder` 登记后由 `plan` 决定修复承载（按 M23 追加 Iteration/Cycle）并恢复全量验证。
+- 既有 open Issue `ISS109`（`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 偶发重复索引条目）：本轮 T4 B02 中 `explicit_tx_test` 21 passed / 0 failed 未命中；全量未跑完，后续全量如命中按既有处置（不修复、整批复核一次并记录）。
+- 无需求用户拍板事项；恢复当前路径需先处理上述范围外缺陷并返回 `plan` Review。

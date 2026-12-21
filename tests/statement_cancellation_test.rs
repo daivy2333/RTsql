@@ -15,8 +15,9 @@
 //! 的顺序插入，`t2` 的第一个键恒为 1 → 回收前 `INSERT INTO t2 VALUES (1)`
 //! 必然撞上残留索引条目，回收后必然成功。
 //!
-//! 并发用例复用同一夹具：A 在克隆出的同一句柄上并发执行，B 在同一句柄上
-//! 执行到完成——B 的回收不得中止 A 仍在执行的隐式事务。
+//! 并发用例复用同一夹具（MS69 T4 独占 auto-commit 写闸门）：A 在克隆出的
+//! 同一句柄上并发执行，B 在同一句柄上等待独占写闸门，A 提交后 B 继续完成——
+//! 两条 auto-commit 写语句串行完成，互不中止、不丢行。
 //!
 //! Iteration 001（T02.1–T02.4）追加调用方可见的三种结果与收尾回归：
 //! `committed_statement_survives_undelivered_result`（提交已完成但结果未送达）、
@@ -59,10 +60,9 @@ async fn setup(dir: &TempDir) -> Database {
 
 /// 与 [`setup`] 同构的夹具，但以指定隔离级别打开。
 ///
-/// 显式事务的「事务内读得到自己的未提交写、事务外读不到未提交的写」只在
-/// `ReadCommitted` 下可观察：`RepeatableRead` 的 `statement_snapshot` 返回
-/// `None`（`src/database.rs:477`），扫描路径不做可见性过滤——未提交的行在
-/// 事务内外都读得到。
+/// 显式事务的「事务内读得到自己的未提交写、事务外读不到未提交的写」在
+/// `ReadCommitted` 下可观察；MS69 起默认 `RepeatableRead` 的语句快照同样
+/// 不读未提交写，本文件显式事务用例沿用 `ReadCommitted` 打开以保持用例形状。
 async fn setup_with_isolation(dir: &TempDir, isolation: IsolationLevel) -> Database {
     let db = Database::open_with_isolation(&db_path(dir), isolation)
         .await
@@ -276,14 +276,15 @@ async fn abandoned_statement_does_not_survive_reopen() {
     expect_affected(&db, "INSERT INTO t2 VALUES (2)").await;
 }
 
-/// T01 / 并发回归：同一句柄上的并发语句互不干扰。
+/// T01 / 并发回归（MS69 T4 新合同）：同一句柄上的并发 auto-commit 写语句
+/// 在独占写闸门下串行完成，互不中止。
 ///
 /// A = `INSERT INTO t2 SELECT id FROM t`（2000 行）在克隆出的同一句柄上
 /// 并发执行（与服务器「多连接共享一个 `Arc<Database>`」同形）；B =
-/// `INSERT INTO t3 VALUES (1)` 在同一句柄上执行到完成。
+/// `INSERT INTO t3 VALUES (1)` 在同一句柄上排队到 A 提交后执行。
 ///
-/// 断言：B 的回收不得中止 A 仍在执行的隐式事务——A 的事务在 B 之后仍然
-/// 活跃，且 A 照常提交成功（未被取消的语句行为不变）。
+/// 断言：两条语句都成功（A 写入 `SOURCE_ROWS` 行、B 写 1 行），无中止/回收
+/// 破坏与行丢失，终态活跃集清空。
 #[tokio::test]
 async fn concurrent_statement_does_not_abort_other_statement_tx() {
     let dir = tempfile::tempdir().unwrap();
@@ -311,16 +312,20 @@ async fn concurrent_statement_does_not_abort_other_statement_tx() {
     .expect(
         "the concurrent statement's anchor must be reachable: the statement did not reach it in time",
     );
-
-    // B：同一句柄上的另一条写语句（其回收不得误伤 A）。
-    expect_affected(&db, "INSERT INTO t3 VALUES (1)").await;
-
-    // A 的事务在 B 之后仍然活跃。
-    let active = db.transaction_manager.active_transactions().await;
     assert!(
-        active.contains(&a_tx),
-        "the concurrently running statement's transaction must stay active while the other \
-         statement runs, active transactions are {active:?}"
+        db.transaction_manager
+            .active_transactions()
+            .await
+            .contains(&a_tx),
+        "the first auto-commit write must hold its transaction while it runs"
+    );
+
+    // B：同一句柄上的另一条写语句——在独占写闸门上排队到 A 提交后执行，
+    // 不得中止/误回收 A。
+    assert_eq!(
+        expect_affected(&db, "INSERT INTO t3 VALUES (1)").await,
+        1,
+        "the queued auto-commit write must write its one row"
     );
 
     // A 照常提交成功。
@@ -334,6 +339,24 @@ async fn concurrent_statement_does_not_abort_other_statement_tx() {
         ),
         other => panic!("the concurrently running statement must succeed, got {other:?}"),
     }
+
+    // 两条写语句的行都落地，终态无活跃事务。
+    let t2_rows = expect_rows(&db, "SELECT id FROM t2 ORDER BY id").await;
+    assert_eq!(
+        t2_rows.len(),
+        SOURCE_ROWS as usize,
+        "A must commit every source row into t2"
+    );
+    assert_eq!(
+        expect_rows(&db, "SELECT id FROM t3").await,
+        vec![vec![serde_json::json!(1)]],
+        "B must write its one row into t3"
+    );
+    let active = db.transaction_manager.active_transactions().await;
+    assert!(
+        active.is_empty(),
+        "both serial auto-commit writes must leave no active transaction, got {active:?}"
+    );
 }
 
 /// T01 / 第三处库属隐式事务站点（ALTER TABLE DROP COLUMN）的回收契约。
@@ -526,9 +549,9 @@ async fn committed_statement_survives_undelivered_result() {
 /// future 被放弃时事务状态不变，已写入的部分留在事务内。库在任何取消路径上
 /// 都不代替调用方提交或回滚：继续还是回滚由调用方决定。
 ///
-/// 夹具以 `ReadCommitted` 打开：「事务内读得到自己的未提交写、事务外读不到
-/// 未提交的写」只在 RC 下可观察（`RepeatableRead` 的 `statement_snapshot` 返回
-/// `None`，扫描路径不做可见性过滤）。
+/// 夹具以 `ReadCommitted` 打开（保持本用例既有形状）；MS69 起默认
+/// `RepeatableRead` 快照同样不读未提交写，显式事务用例继续用 RC 见证
+/// 事务内读己之写与事务外不可见。
 #[tokio::test]
 async fn abandoned_statement_in_explicit_tx_keeps_tx_open() {
     let dir = tempfile::tempdir().unwrap();

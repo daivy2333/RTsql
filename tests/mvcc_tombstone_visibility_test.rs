@@ -129,8 +129,9 @@ async fn i033_update_delete_scan_empty_after_restart() {
     );
 }
 
-/// R1-S1: while a delete is uncommitted, a concurrent default-path (no
-/// snapshot) scan sees the pre-delete committed version.
+/// R1-S1: while a delete is uncommitted, a concurrent default-path scan
+/// (MS69 statement view excludes the active deleter) sees the pre-delete
+/// committed version.
 #[tokio::test]
 async fn uncommitted_delete_scan_sees_pre_delete_version() {
     let dir = tempdir().unwrap();
