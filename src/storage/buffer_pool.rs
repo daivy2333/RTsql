@@ -453,75 +453,14 @@ impl BufferPool {
 
         // M21: Page-level visibility fast-path.
         // Check the visibility map before entering per-row version chain traversal.
-        // If the page is all-visible (every row committed), skip per-row checks entirely.
         // If the page is all-invisible for this snapshot, return None immediately.
+        //
+        // MS69（T1）：`all_visible` 摘要由某个快照扫描时建立（只记录页上全部
+        // 版本已提交，不记录快照的 high_water 与活跃集）；不同快照的可见性
+        // 可能不同，因此这里不得用 `all_visible` 跳过本快照的逐行/版本链可见性
+        // 判断。`set_all_visible` 仍由 DataScan 惰性登记（供 min_create 摘要与
+        // all-invisible 快路径消费）。
         if let Some(vis_info) = self.get_visibility(PageId(row_id.page_id as u64)) {
-            if vis_info.all_visible {
-                // All rows on this page are committed — skip per-row visibility checks.
-                // MS27 T4: overflow slots exit the page lock with their locator
-                // and are assembled afterwards (same as the main loop below).
-                enum FastPath<R> {
-                    Done(Option<R>),
-                    Overflow { total_len: u32, first_page: u32 },
-                }
-                let fast = self
-                    .with_page_data(PageId(row_id.page_id as u64), |data| {
-                        let page_id = PageId(row_id.page_id as u64);
-                        let slotted = SlottedPageRef::new(data);
-                        // MS37 T17: 页头槽数越界 ⇒ 明确错误（取槽**之前**判；
-                        // 否则槽目录定位下溢 ⇒ 越界切片 panic ⇒ 进程 abort）。
-                        if slotted.slot_count_exceeds_capacity() {
-                            return Err(corrupted_data_page_slot_count_error(
-                                page_id.0,
-                                slotted.slot_count(),
-                            ));
-                        }
-                        let (slot, slot_index) =
-                            match slotted.get_slot_by_logical_id(row_id.slot_id) {
-                                Some(s) => s,
-                                None => return Ok(FastPath::Done(None)),
-                            };
-                        // MS37 T3: 越界槽 / 过短负载 ⇒ 明确错误。快慢两支语义
-                        // 一致——不得「查不到」而慢路径报错。
-                        let slot_data = slotted.get_slot_data_checked(&slot).ok_or_else(|| {
-                            corrupted_data_page_slot_error(page_id.0, slot_index, &slot)
-                        })?;
-                        if slot_data.len() < VersionHeader::SIZE {
-                            return Err(short_data_page_slot_error(page_id.0, slot_index, &slot));
-                        }
-                        let tuple_bytes = &slot_data[VersionHeader::SIZE..];
-                        if overflow::is_overflow_ref(tuple_bytes) {
-                            let (total_len, first_page) = overflow::decode_locator(tuple_bytes)
-                                .ok_or_else(|| {
-                                    StorageError::Io(std::io::Error::new(
-                                        std::io::ErrorKind::InvalidData,
-                                        "malformed overflow locator",
-                                    ))
-                                })?;
-                            return Ok(FastPath::Overflow {
-                                total_len,
-                                first_page,
-                            });
-                        }
-                        let f = f_opt.take().expect("closure should be available");
-                        let result = f(tuple_bytes)?;
-                        Ok(FastPath::Done(Some(result)))
-                    })
-                    .await?;
-                return match fast {
-                    FastPath::Done(result) => Ok(result),
-                    FastPath::Overflow {
-                        total_len,
-                        first_page,
-                    } => {
-                        let bytes =
-                            overflow::read_overflow_chain(self, first_page, total_len).await?;
-                        let f = f_opt.take().expect("closure should be available");
-                        Ok(Some(f(&bytes)?))
-                    }
-                };
-            }
-
             if vis_info.all_invisible_for(snapshot.high_water()) {
                 return Ok(None);
             }

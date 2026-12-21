@@ -232,10 +232,10 @@ async fn serializable_commits_before_begin_are_visible() {
     db.commit(tx).await.unwrap();
 }
 
-/// R9/S9：默认 RepeatableRead 的跨语句可见性逐字节不变（不是新增的 40001
-/// 合同的一部分，但锁定默认级别未被改动）。
+/// R9/S9：默认 RepeatableRead 显式事务读取 begin 快照——交错提交后第二次
+/// 读仍是 begin 时的值（MS69 真实 RR 合同）。
 #[tokio::test]
-async fn repeatable_read_keeps_latest_commit_visibility() {
+async fn repeatable_read_keeps_begin_snapshot() {
     let dir = TempDir::new().unwrap();
     let db = Database::open(&db_path(&dir)).await.unwrap();
     assert_eq!(db.isolation, IsolationLevel::RepeatableRead);
@@ -246,8 +246,8 @@ async fn repeatable_read_keeps_latest_commit_visibility() {
     exec_ok(&db, "UPDATE t SET n = 5 WHERE id = 1").await;
     assert_eq!(
         scalar_int_in_tx(&db, &tx, "SELECT n FROM t WHERE id = 1").await,
-        5,
-        "RepeatableRead keeps the historical no-snapshot scan behavior"
+        0,
+        "RepeatableRead keeps the transaction's begin snapshot across commits"
     );
     db.rollback(tx).await.unwrap();
 }
@@ -714,9 +714,13 @@ async fn serializable_gate_timeout_stays_database_locked_then_conflict() {
     assert_eq!(scalar_int(&db, "SELECT n FROM t WHERE id = 1").await, 2);
 }
 
-/// R9/S9：RepeatableRead 下同一丢失更新脚本两笔都提交、无 40001。
+/// R9/S9（MS69 真实 RR 合同）：RepeatableRead 下同一丢失更新脚本后写者基于
+/// 过期 begin 快照写入已提交变化 → 写语句 40001 并毒化；COMMIT 走回滚返回
+/// 40001；先提交者效果保留；ROLLBACK 路径与整笔重试得到串行等价终值 3。
 #[tokio::test]
-async fn repeatable_read_never_reports_serialization_failure() {
+async fn repeatable_read_reports_serialization_failure_for_stale_write() {
+    use rtsql::storage::StorageError;
+
     let dir = TempDir::new().unwrap();
     let db = Database::open(&db_path(&dir)).await.unwrap();
     exec_ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await;
@@ -724,6 +728,7 @@ async fn repeatable_read_never_reports_serialization_failure() {
 
     let tx1 = db.begin().await.unwrap();
     let tx2 = db.begin().await.unwrap();
+    let tx2_id = tx2.id();
     assert_eq!(
         scalar_int_in_tx(&db, &tx1, "SELECT n FROM t WHERE id = 1").await,
         1
@@ -736,17 +741,71 @@ async fn repeatable_read_never_reports_serialization_failure() {
     exec_ok_in_tx(&db, &tx1, "UPDATE t SET n = 2 WHERE id = 1").await;
     db.commit(tx1).await.unwrap();
 
-    let update = db
-        .execute_in_tx("UPDATE t SET n = 2 WHERE id = 1", &tx2)
-        .await;
+    expect_serialization_failure(
+        db.execute_in_tx("UPDATE t SET n = 2 WHERE id = 1", &tx2)
+            .await,
+        "RepeatableRead stale write",
+    )
+    .await;
     assert!(
-        update.is_ok(),
-        "RepeatableRead keeps the historical permissive path, got {update:?}"
+        db.transaction_manager.is_poisoned(tx2_id).await,
+        "the stale-write transaction must be poisoned"
     );
-    db.commit(tx2)
+
+    // COMMIT of the poisoned transaction rolls back and returns 40001; the
+    // first committer's effect is preserved.
+    let commit_err = db
+        .commit(tx2)
         .await
-        .expect("RepeatableRead commit must not report a serialization failure");
+        .expect_err("COMMIT of a poisoned RR transaction must fail");
+    assert!(
+        matches!(commit_err, StorageError::SerializationFailure(_)),
+        "commit must report SerializationFailure, got {commit_err:?}"
+    );
+    assert_eq!(commit_err.sqlstate(), Some("40001"));
+    assert!(
+        commit_err.to_string().starts_with("serialization failure: "),
+        "commit failure keeps the fixed prefix, got {commit_err}"
+    );
+    assert!(!db.transaction_manager.is_poisoned(tx2_id).await);
+    assert!(db.transaction_manager.active_transactions().await.is_empty());
     assert_eq!(scalar_int(&db, "SELECT n FROM t WHERE id = 1").await, 2);
+
+    // Whole-transaction retry after the commit sees 2 and writes 3 (retry
+    // final value 3).
+    let retry = db.begin().await.unwrap();
+    assert_eq!(
+        scalar_int_in_tx(&db, &retry, "SELECT n FROM t WHERE id = 1").await,
+        2
+    );
+    exec_ok_in_tx(&db, &retry, "UPDATE t SET n = n + 1 WHERE id = 1").await;
+    db.commit(retry).await.expect("retry commit");
+    assert_eq!(scalar_int(&db, "SELECT n FROM t WHERE id = 1").await, 3);
+
+    // ROLLBACK path of a poisoned transaction also succeeds and allows a
+    // fresh serial-equivalent retry.
+    let tx4 = db.begin().await.unwrap();
+    let tx5 = db.begin().await.unwrap();
+    let tx5_id = tx5.id();
+    assert_eq!(
+        scalar_int_in_tx(&db, &tx4, "SELECT n FROM t WHERE id = 1").await,
+        3
+    );
+    assert_eq!(
+        scalar_int_in_tx(&db, &tx5, "SELECT n FROM t WHERE id = 1").await,
+        3
+    );
+    exec_ok_in_tx(&db, &tx4, "UPDATE t SET n = 4 WHERE id = 1").await;
+    db.commit(tx4).await.unwrap();
+    expect_serialization_failure(
+        db.execute_in_tx("UPDATE t SET n = 5 WHERE id = 1", &tx5)
+            .await,
+        "second RepeatableRead stale write",
+    )
+    .await;
+    db.rollback(tx5).await.expect("rollback after conflict");
+    assert!(!db.transaction_manager.is_poisoned(tx5_id).await);
+    assert_eq!(scalar_int(&db, "SELECT n FROM t WHERE id = 1").await, 4);
 }
 
 /// S11：Serializable 事务内的普通语句失败（重复键）保持既有错误面（无

@@ -205,6 +205,77 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入第 1 条
 
 ## Act Response
 
+- Status: reported
+
+### 实际改动
+
+完成 T1、T2、T3（Iteration 000 / Cycle 000 全部任务），代码与测试改动如下：
+
+- `src/database.rs`：`statement_snapshot` 在 `RepeatableRead` 下显式事务返回 begin 快照（`tx_snapshot`）、auto-commit 返回语句视图；`commit_dispatch` 毒化回滚分支扩至 RR 与 Serializable，单文件提交在 `transaction_manager.commit` 返回后释放主库写闸门；`commit_with_participants` 所有隔离级别均在收敛/中止后释放 roster 全员写闸门；`rollback` 与 `reclaim_implicit_tx` 在参与者/主库 abort 尝试后释放写闸门（含错误路径，幂等）；`open_with_isolation` 与 `isolation` 文档同步。
+- `src/transaction/snapshot.rs`：`Snapshot` 增加私有 `statement_view` 标志与 `is_statement_view()`，区分 RC 语句视图与事务 begin 快照（可见性公式 `is_visible`/`is_visible_self`/`contains_active_tx` 不变）。
+- `src/transaction/manager.rs`：`commit_by_id` 在释放 `registry` 写锁后清理 `tx_versions`（与 `commit`/`abort_by_id` 同序；`NotFound` 分支不触碰账目），更新过期 doc 注释；新增单测 `commit_by_id_clears_tx_versions`。
+- `src/transaction/group.rs`：`abort_member` 将写闸门释放移到 `abort_by_id` 尝试之后。
+- `src/transaction/mod.rs`：`IsolationLevel::RepeatableRead` 文档更新为真实 RR 合同。
+- `src/executor/insert.rs`：新增共享快照行解析辅助 `RowLookup`、`lookup_row_for_write`、`resolve_row_lookup`（版本链回溯、中止版本跳过、墓碑删除语义、`Stale` 判定、begin 快照毒化 40001、RC 语句视图回退链头）；`read_visible_row_values` 保持 Insert 约束与 FK 检查的最新已提交态语义。
+- `src/executor/update.rs`、`src/executor/delete.rs`、`src/executor/upsert.rs`：新增 `snapshot` 字段与 `.with_snapshot()` 注入点；单行定位/探测核验、整表 `scan_all`、FK 消费者路径与写前读值按快照解析候选行（快照外行按不存在处理；过期写抛 40001/毒化；自身写可见）；Upsert 冲突仲裁保持既有悬空 `SlotNotFound` 条目容忍臂；Insert 执行器不改约束检查。
+- `src/executor/data_scan.rs`：`superseder_suppresses` 按 D1 实现快照压制（已提交可见新版本压制；未提交新版本仅自身写压制；中止版本不压制；墓碑仅自身删除或删除者提交于快照前压制）；快照读不再使用页级 `all_visible` 跳过逐行可见性判断。
+- `src/storage/buffer_pool.rs`：`find_visible_version` 移除 `all_visible` 快速跳过（该摘要只记录页版本已提交，不携带快照 high_water/活跃集，不能证明另一快照可见）；保留 `all_invisible_for` 快路径与 `set_all_visible` 惰性登记。
+- `src/pipeline.rs`：in-tx 叶与 `open_rows` 的毒化检查扩至 RR/Serializable；auto-commit DML 臂与 in-tx 通用臂（含附加参与者）按有效事务所属库取 `statement_snapshot` 并传给 `create_executor_from_plan`；DML 构造臂（Insert/Upsert/Update/Delete）穿线快照；`participant_scan_snapshot` 对路由表统一取目标库自身快照（已登记参与事务取参与 tx 快照；未登记/auto-commit 读取目标库语句视图）；`execute_executor`/`RowCursor::next_batch` 对 `SerializationFailure` 保留 `serialization failure: ` 固定前缀并映射 SQLSTATE 40001；旧 RR `None` 注释同步。
+- 测试：新增 `tests/default_isolation_test.rs`（13 个用例：T1 六项读/可见性/整表 DML 跳过、T2 七项过期写/毒化/游标/会话/写偏斜/缺行/回滚后排队）；改写既有基线 `tests/mvcc_tombstone_visibility_test.rs::default_path_uncommitted_insert_is_invisible`、`tests/tx_statement_test.rs::in_tx_select_after_update_yields_new_version_only`、`tests/serializable_isolation_test.rs::repeatable_read_keeps_begin_snapshot` 与 `repeatable_read_reports_serialization_failure_for_stale_write`；改写 `tests/single_writer_guard_test.rs::concurrent_begin_write_observation`、`second_write_tx_times_out_to_database_locked`、`second_write_tx_queues_until_first_commits`（保留排队/超时证明），并同步该文件两处旧默认无快照可见性断言（`attached_read_unaffected_while_participant_gate_held`、`attached_reads_unaffected_while_call_holds_gate`）；新增 `tests/group_tx_session_test.rs::group_commit_cleans_member_tx_versions`；`tests/explicit_tx_test.rs` 仅更新注释中的旧 `snapshot-less` 描述。
+
+未修改 README、模块条目、里程碑、全局 tasks、SNAPSHOT、M/I/R、Issue 与 `.agents/` 下其他文档（按派发边界留给 Iteration 001 T6 / 收尾单元）；未创建 Evidence 目录（Plan 默认 none）。
+
+### 与计划的偏差
+
+- T1/T2 额外修复页级可见性快路径：`DataScanExecutor::next` 对快照读不再采用 `all_visible` 跳过，`BufferPool::find_visible_version` 移除同一跳过路径。原因：`all_visible` 摘要由另一快照扫描时建立，不携带当前快照的 high_water 与活跃集；启用 RR begin 快照后，`default_tx_reads_begin_snapshot_across_commits` 暴露旧快照经该快路径读到提交后新值（实际 5，期望 0）。修复后快照读始终按逐行/版本链可见性判断，`set_all_visible` 惰性登记与 `all_invisible_for` 保留。
+- T1/T2 路由表扫描快照扩展：`participant_scan_snapshot` 对未登记参与事务（auto-commit 读或显式事务只读附加表）改为取目标库自身 `statement_snapshot(None)`。原因：各文件事务 id 空间独立，主库 high_water/活跃集会把附加表已提交行误判不可见；`--lib` 中 `cli::session::tests::detach_close_failure_keeps_alias` 首跑失败暴露（附加表 count 为 0 而非 2），修复后通过。跨文件快照一致性仍沿用 MS20 边界。
+- T2 RC 区分：`Snapshot` 增加 `statement_view` 标志（`Snapshot::statement_view` 构造置真，`Snapshot::new` 置假）。过期写 `Stale` 解析对 begin 快照执行毒化并返回 `StorageError::SerializationFailure`（40001），对 RC 语句视图保持无 40001 并回退到链头最新版本（保持 RC 既有 DML 最新槽行为与索引/版本链一致；RC 显式事务持独占闸门，正常路径不出现该回退）。所选方案依据任务 T2 Preserve「RC 不引入 40001 毒化」与 D2 行级判据；未改变 Snapshot 可见性公式。
+- T2 错误文案前缀：`execute_executor` 与 `RowCursor::next_batch` 对 `StorageError::SerializationFailure` 不套既有 `Execution error: ` 前缀，直接透传 `serialization failure: ...` 与 SQLSTATE 40001，以满足 T2 固定文案前缀合同；其他执行错误保持既有前缀。既有 Serializable 冲突错误仍在执行器前产生，不受影响。
+- T1 边界测试补充：`default_tx_reads_begin_snapshot_across_commits` 增加一次新快照 auto-commit 读后再断言旧事务仍读 begin 快照，覆盖上述页级快路径隔离点。
+- T2 基线残留改写：除 Task Definition 点名的三个 `single_writer_guard_test` 用例外，同文件 `attached_read_unaffected_while_participant_gate_held` 与 `attached_reads_unaffected_while_call_holds_gate` 原断言「未提交写对并发默认路径读可见」不属于新合同，按 Risk 5 改写为未提交写不可见并保留「读不被写闸门阻塞」的证明。
+- T3 附带修正：`UpsertExecutor::match_conflict_candidate` 在快照分支保留悬空索引条目（起点 `SlotNotFound`）的既有冲突容忍语义，避免 REPLACE 悬空条目夹具被快照解析误判为「快照外不存在」而走到 PK 预检 `Duplicate key`（Batch 2 复核暴露）。属快照接入的必要兼容修复，不改变普通行行为。
+
+### 自检
+
+- 闸门顺序：单文件提交、组提交成功/失败、`rollback`、`abort_member`、`reclaim_implicit_tx` 的写闸门释放均在提交/中止可见性清理完成后执行，错误路径不遗留 guard；锁序 `write_gate → session_gate` 未变；无 `std::sync::Mutex` 跨 `.await`（M13）。
+- 快照语义：扫描、索引点查与 DML 写前读路径对同一 begin 快照一致；同事务 UPDATE 后仅产出新版本；墓碑删除者 begin 之后提交不压制旧版本；中止版本跳过；DDL 立即语义、页/WAL/VersionHeader 格式、组提交协议与事务 id 单调性未改。
+- 错误面：普通约束失败（Duplicate key 等）保持既有文案与无 SQLSTATE、不毒化；`DatabaseLocked` 文案与 `sqlstate: None` 不变；40001 只由 Serializable 全局冲突与 RR 过期快照写/毒化产生；`TransactionSession` 透传既有 SQLSTATE。
+- 已修复自检/回归发现：`--lib` 的 `cli::session::tests::detach_close_failure_keeps_alias` 因路由表快照跨 id 空间误判失败（见偏差，已修复）；`upsert_test::replace_dangling_slot_entry_removed_by_hit_key` 因快照仲裁丢失悬空条目容忍失败（见偏差，已修复）；页级 `all_visible` 跨快照泄漏（见偏差，已修复）。
+- 无新增编译警告；未引入身份证明机制、判定层、专用校验脚本或测试绕过入口；所有新增用例自带独立 `TempDir`，不依赖执行顺序/并行度。遗留 Minor：无。
+
+### 验证
+
+环境：Linux x86_64 WSL2，Rust 2021 / cargo；所有调用均 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、`--test-threads=1`，批次间严格串行；本 Cycle 为受影响回归集（默认档），按计划未运行无目标过滤的全量调用，未取仓库级全量锁（全量留 Iteration 001 T6）。RED/GREEN 与回归实际结果：
+
+- T1 RED（先行测试改写完成、实现前）：`cargo test --test default_isolation_test -- --test-threads=1` → 0 passed / 6 failed（跨提交读 5 非 0、同事务产出 `a/b` 两行、点查 100 非 10、整表 UPDATE affected 2 非 1、auto-commit 读未提交与未提交更新等）；`--test mvcc_tombstone_visibility_test` → 10 passed / 1 failed；`--test tx_statement_test` → 20 passed / 1 failed；`--test serializable_isolation_test` → 17 passed / 1 failed。
+- T1 GREEN：上述四目标分别 6 / 11 / 21 / 18 passed，0 failed。
+- T2 RED（新增 T2 测试与基线改写后、实现前）：`cargo test --test default_isolation_test -- --test-threads=1` → 8 passed / 5 failed（过期写返回 Ok 非 40001、会话/游标/毒化未拒绝、回滚排队任务 `Key not found`）；`--test serializable_isolation_test` → 17 passed / 1 failed；`--test single_writer_guard_test` → 13 passed / 5 failed（3 个改写用例 + 2 个旧可见性断言）。
+- T2 GREEN：`default_isolation_test` 13 passed / 0 failed；`serializable_isolation_test` 18 passed / 0 failed；`single_writer_guard_test` 18 passed / 0 failed。
+- T3 RED：`cargo test --lib -- --test-threads=1` → 624 passed / 2 failed（`commit_by_id_clears_tx_versions` 断言 `tx_versions` 非空；`cli::session::tests::detach_close_failure_keeps_alias` 暴露路由快照跨 id 空间问题）；`--test group_tx_session_test` → 8 passed / 1 failed（新用例 round 0 主库 `tx_versions` 非空）。
+- T3 GREEN：`cargo test --lib -- --test-threads=1` → 626 passed / 0 failed / 1 ignored；`cargo test --test group_tx_session_test -- --test-threads=1` → 9 passed / 0 failed / 0 ignored。
+
+受影响回归集（M19 分批，每批一次独立调用、`--test-threads=1`、批间串行；8 目标/批，共 2 批）：
+
+| 批次 | 目标 | 退出码 | passed | failed | ignored |
+|---|---|---|---|---|---|
+| B01 | `--lib`、`--bins`、`default_isolation_test`、`isolation_level_test`、`mvcc_tombstone_visibility_test`、`serializable_isolation_test`、`single_writer_guard_test`、`tx_statement_test` | 0 | 626+0+13+9+11+18+18+21 = **716** | **0** | 1（lib 长期 ignored） |
+| B02 | `concurrent_test`、`cross_db_dml_test`、`explicit_tx_test`、`full_table_dml_test`、`group_commit_protocol_test`、`group_tx_session_test`、`statement_cancellation_test`、`upsert_test` | 0（复核） | 10+19+21+12+10+9+9+36 = **126** | **0** | 0 |
+
+- B02 首跑（最终代码）在 `explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 失败（20 passed / 1 failed，点查返回两行 `[[1,"a"],[1,"a"]]`），后续目标未执行；该现象与仓库既有 open ISS109（显式事务 UPDATE→DELETE 回滚按 `HashSet` 顺序重复还原索引条目，非本 change 引入）一致。按 M19 不稳定验证规则复核一次整批：8 目标全部通过（上表 B02，退出码 0，126 passed / 0 failed），按复核通过记录首跑失败。
+- 开发过程中的中间回归失败记录：B02 首次复核曾在 `upsert_test::replace_dangling_slot_entry_removed_by_hit_key` 失败（35 passed / 1 failed，`Duplicate key`），已按偏差修复该快照仲裁兼容问题，单独复跑 `upsert_test` 36 passed / 0 failed，随后最终 B02 复核全部通过。
+- 验证后仅做注释/缩进清理（`src/pipeline.rs` 注释与匹配缩进、`tests/explicit_tx_test.rs` 注释），无行为变化，未重跑已通过覆盖。
+
+结论：受影响回归 2 批共 16 目标 / 842 passed / 0 failed / 1 ignored，支持 A1–A9（A9 的 Iteration 001 基准/README/全量部分按计划未在本 Cycle）；所有旧语义基线改写用例与新增用例通过。
+
+### Experience Candidates
+
+None（本轮无新增候选；验证命中的既有偶发失败对应已登记 open Issue ISS109，非本 change 引入，见未解决问题）。
+
+### 未解决问题
+
+- 既有 open Issue `ISS109-update-delete-rollback-duplicate-index-entries`（显式事务 UPDATE→DELETE 回滚按 `HashSet` 顺序重复还原索引条目，使 `explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 偶发失败）：本 change 范围外、非本 change 引入，本 Cycle 未修复；B02 首跑命中、整批复核通过，已按 ISS109 文档与 M19 不稳定验证规则记录，留给既有承载流程。
+- Iteration 001 的 T4（默认/RC auto-commit 独占串行与 ISS85 修复）、T5（基准）、T6（中英文 README、模块同步与 M19 分批全量）按计划未在本 Cycle 实施；README、模块条目、Issue 处置与全局状态同步留给后续单元。
+
 ## Plan Review
 
 - Review Result: pending

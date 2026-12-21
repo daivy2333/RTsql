@@ -781,3 +781,120 @@ async fn r12_single_file_commit_writes_no_group_records() {
         main.close().await.unwrap();
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// MS69 T3（ISS86）— 组提交成员账目清理
+// ---------------------------------------------------------------------------
+
+/// MS69 T3/R6/S13：主库 + 附加库显式事务各写一行并组提交，成员退出活跃集后
+/// 两库 `active_transactions()` 与 `tx_versions()` 均为空；连续两轮组提交后
+/// 仍为空（无增长）；重开两库行可见、数据一致。
+#[tokio::test]
+async fn group_commit_cleans_member_tx_versions() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.db");
+    let other_path = dir.path().join("other.db");
+
+    // 种子块：附加库建表 + 种子行后落盘，释放文件锁。
+    {
+        let other = Database::open(&other_path).await.unwrap();
+        ok(&other, "CREATE TABLE u (id INT PRIMARY KEY, tag VARCHAR)").await;
+        ok(&other, "INSERT INTO u VALUES (1, 'x')").await;
+        other.checkpoint().await.unwrap();
+        other.close().await.unwrap();
+    }
+
+    {
+        let main = Database::open(&main_path).await.unwrap();
+        ok(&main, "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR)").await;
+        let other = Arc::new(Database::open(&other_path).await.unwrap());
+        let mut dbs = HashMap::new();
+        dbs.insert("o".to_string(), other.clone());
+        let route = AttachRoute::new(dbs);
+
+        for round in 0..2 {
+            let tx = main.begin().await.unwrap();
+            let main_tx = tx.id();
+            let main_sql = format!("INSERT INTO t VALUES ({}, 'n{}')", 10 + round, round);
+            let (plan, routed) = routed_plan(&main, &route, &main_sql).await;
+            assert!(
+                execute_stage_in_tx_routed(&main, plan, tx.id(), &routed)
+                    .await
+                    .is_ok(),
+                "round {round}: main insert in tx"
+            );
+            let other_sql = format!("INSERT INTO o.u VALUES ({}, 'm{}')", 10 + round, round);
+            let (plan, routed) = routed_plan(&main, &route, &other_sql).await;
+            assert!(
+                execute_stage_in_tx_routed(&main, plan, tx.id(), &routed)
+                    .await
+                    .is_ok(),
+                "round {round}: attached insert in tx"
+            );
+            let part_tx = other
+                .transaction_manager
+                .active_transactions()
+                .await
+                .into_iter()
+                .next()
+                .expect("participant tx must be active before group commit");
+
+            main.commit(tx).await.expect("group commit");
+            wait_members_out_of_active_sets(&[(&main, main_tx), (other.as_ref(), part_tx)]).await;
+
+            assert!(
+                main.transaction_manager.active_transactions().await.is_empty(),
+                "round {round}: main active set must be empty"
+            );
+            assert!(
+                other.transaction_manager.active_transactions().await.is_empty(),
+                "round {round}: participant active set must be empty"
+            );
+            assert!(
+                main.transaction_manager.tx_versions().await.is_empty(),
+                "round {round}: main tx_versions must be empty after commit_by_id"
+            );
+            assert!(
+                other.transaction_manager.tx_versions().await.is_empty(),
+                "round {round}: participant tx_versions must be empty after commit_by_id"
+            );
+        }
+
+        drop(route);
+        drop(other);
+        main.close().await.unwrap();
+    }
+
+    // 重开两库：行可见、数据一致。
+    let reopened_main = Database::open(&main_path).await.unwrap();
+    assert_eq!(
+        rows(&reopened_main, "SELECT id FROM t ORDER BY id").await,
+        vec![
+            vec![rtsql::Value::Int(10)],
+            vec![rtsql::Value::Int(11)]
+        ],
+        "main rows visible after reopen"
+    );
+    reopened_main.close().await.unwrap();
+    let reopened_other = Database::open(&other_path).await.unwrap();
+    assert_eq!(
+        rows(&reopened_other, "SELECT id, tag FROM u ORDER BY id").await,
+        vec![
+            vec![
+                rtsql::Value::Int(1),
+                rtsql::Value::String("x".to_string())
+            ],
+            vec![
+                rtsql::Value::Int(10),
+                rtsql::Value::String("m0".to_string())
+            ],
+            vec![
+                rtsql::Value::Int(11),
+                rtsql::Value::String("m1".to_string())
+            ],
+        ],
+        "participant rows visible after reopen"
+    );
+    reopened_other.close().await.unwrap();
+}

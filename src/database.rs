@@ -294,8 +294,9 @@ pub struct Database {
     pub schema_version: Arc<AtomicU64>,
     /// MS26 T1/D1：同上，非 `ReadWrite` 模式为 `None`。
     pub checkpoint_manager: Option<Arc<CheckpointManager>>,
-    /// MS09 Iter000 (D4): isolation level fixed at open time. The default
-    /// `RepeatableRead` keeps every existing behavior byte for byte.
+    /// MS09 Iter000 (D4): isolation level fixed at open time. MS69 makes the
+    /// default `RepeatableRead` a real snapshot contract (explicit begin
+    /// snapshot, auto-commit statement view, stale-write 40001/poisoning).
     pub isolation: IsolationLevel,
     /// MS21 Iter005 (T5-a/D12): persisted view definitions by name.
     pub views: Arc<RwLock<HashMap<String, ViewMeta>>>,
@@ -559,11 +560,14 @@ impl Database {
 
     /// Open a database with an explicit isolation level (MS09 Iter000, D4).
     ///
-    /// `RepeatableRead` is equivalent to [`Database::open`]. Under
-    /// `ReadCommitted`, every query statement constructs a snapshot at
-    /// statement start (see [`Database::statement_snapshot`]) and threads it
-    /// through all scan constructions, so only transactions already
-    /// committed at that point are visible.
+    /// `RepeatableRead` is equivalent to [`Database::open`]: explicit
+    /// transactions read their begin snapshot across scans, indexes and DML
+    /// read paths, and a write based on a stale begin snapshot aborts with
+    /// SQLSTATE `40001` and poisons the transaction (MS69). Under
+    /// `ReadCommitted`, every statement constructs a statement view at
+    /// statement start; under `Serializable`, explicit transactions read
+    /// their begin snapshot with the global first-write epoch check (see
+    /// [`Database::statement_snapshot`]).
     pub async fn open_with_isolation(path: &Path, isolation: IsolationLevel) -> Result<Self> {
         Self::open_with_key(path, isolation, None).await
     }
@@ -1009,31 +1013,27 @@ impl Database {
     }
 
     /// Statement-start snapshot for the current isolation level (MS09
-    /// Iter000, D4; statement view per 001-replan D10).
+    /// Iter000, D4; statement view per 001-replan D10; default RR begin
+    /// snapshot per MS69 D1).
     ///
-    /// `RepeatableRead` returns `None` — the historical no-snapshot scan
-    /// semantics stay byte for byte. `ReadCommitted` returns a statement
-    /// view: the visibility high-water mark is the allocator's current
-    /// value (every transaction committed before this statement has an id
-    /// ≤ it; auto-commit reads need no WAL BeginTxn), and `reader_tx_id`
-    /// carries only self identity — the explicit transaction's id inside
-    /// one, otherwise 0 (an auto-commit statement owns no in-flight
-    /// versions, and id 0 is the aborted marker so `is_visible_self` never
-    /// matches a real version).
-    ///
-    /// `Serializable` (MS68 Iter000, D6): an explicit transaction reads its
-    /// begin snapshot (MS68 D1 — the ledger entry `TransactionManager::begin`
-    /// records), so no repeatable read and self writes stay visible through
-    /// `is_visible_self`; auto-commit statements take the same statement
-    /// view as `ReadCommitted`.
+    /// `RepeatableRead` and `Serializable`: an explicit transaction reads its
+    /// begin snapshot (the ledger entry `TransactionManager::begin` records),
+    /// so reads stay repeatable and self writes stay visible through
+    /// `is_visible_self`; auto-commit statements take a statement view.
+    /// `ReadCommitted` returns a statement view: the visibility high-water
+    /// mark is the allocator's current value (every transaction committed
+    /// before this statement has an id ≤ it; auto-commit reads need no WAL
+    /// BeginTxn), and `reader_tx_id` carries only self identity — the
+    /// explicit transaction's id inside one, otherwise 0 (an auto-commit
+    /// statement owns no in-flight versions, and id 0 is the aborted marker
+    /// so `is_visible_self` never matches a real version).
     pub(crate) async fn statement_snapshot(&self, reader_tx_id: Option<u64>) -> Option<Snapshot> {
         match self.isolation {
-            IsolationLevel::RepeatableRead => None,
-            IsolationLevel::ReadCommitted => Some(self.statement_view(reader_tx_id).await),
-            IsolationLevel::Serializable => match reader_tx_id {
+            IsolationLevel::RepeatableRead | IsolationLevel::Serializable => match reader_tx_id {
                 Some(tx_id) => self.transaction_manager.tx_snapshot(tx_id).await,
                 None => Some(self.statement_view(None).await),
             },
+            IsolationLevel::ReadCommitted => Some(self.statement_view(reader_tx_id).await),
         }
     }
 
@@ -1172,10 +1172,13 @@ impl Database {
     /// 查找即空、零行为差异。
     async fn commit_dispatch(&self, tx: Transaction) -> Result<()> {
         let tx_id = tx.id();
-        // MS68（T2/R4）：毒化事务的 COMMIT 不写提交记录——走既有回滚路径
-        // 整笔收尾（主库 + 参与清单，含写闸门释放），提交面返回 40001 分类。
-        if self.isolation == IsolationLevel::Serializable
-            && self.transaction_manager.is_poisoned(tx_id).await
+        // MS68（T2/R4）/ MS69（T2/D3）：毒化的 RR 与 Serializable 事务的
+        // COMMIT 不写提交记录——走既有回滚路径整笔收尾（主库 + 参与清单，
+        // 含写闸门终态后释放），提交面返回 40001 分类。
+        if matches!(
+            self.isolation,
+            IsolationLevel::RepeatableRead | IsolationLevel::Serializable
+        ) && self.transaction_manager.is_poisoned(tx_id).await
         {
             return match self.rollback(tx).await {
                 Ok(()) => Err(StorageError::SerializationFailure(format!(
@@ -1185,25 +1188,18 @@ impl Database {
             };
         }
         let participants = self.take_in_tx_participants(tx_id);
-        // MS68（T2/D7）：Serializable 的写闸门释放推迟到提交可见性更新
-        // （版本标记 + 移出活跃集 + epoch 递增）之后——等待中的写者读到的
-        // 是已递增的账面。RR/RC 维持既有「释放先于提交」顺序逐字节不变。
-        let defer_release = self.isolation == IsolationLevel::Serializable;
-        if !defer_release {
-            self.release_tx_write_guards_for(tx_id, &participants);
-        }
         if participants.is_empty() {
+            // MS69（T2/D3）：单文件提交的写闸门在可见性更新（版本提交标记 /
+            // 移出活跃集 / epoch 递增）完成之后释放；失败返回亦释放（无残闸），
+            // 释放先于 maybe_auto_checkpoint。
             let outcome = self.transaction_manager.commit(tx, &self.buffer_pool).await;
-            if defer_release {
-                self.release_tx_write_gate(tx_id);
-            }
+            self.release_tx_write_gate(tx_id);
             return match outcome {
                 Ok(()) => self.maybe_auto_checkpoint().await,
                 Err(e) => Err(e),
             };
         }
-        self.commit_with_participants(tx, participants, defer_release)
-            .await
+        self.commit_with_participants(tx, participants).await
     }
 
     /// 组提交路径（MS60 Iter003，T9）：两阶段沿用 T7 原语（决议前段 / 决议 /
@@ -1217,7 +1213,6 @@ impl Database {
         &self,
         tx: Transaction,
         participants: Vec<InTxParticipant>,
-        defer_release: bool,
     ) -> Result<()> {
         let primary = GroupMember {
             db: Arc::new(self.clone()),
@@ -1240,11 +1235,9 @@ impl Database {
                 roster.push(primary);
                 roster.extend(members);
                 wait_group_members_resolved(&roster).await;
-                // MS68（T2/D7）：Serializable 延迟到收敛等待之后释放——
-                // 等待中的写者必须观察到已递增的 epoch。
-                if defer_release {
-                    release_group_write_gates(&roster);
-                }
+                // MS68（T2/D7）/ MS69（T2/D3）：roster 全员写闸门在成员收敛
+                //（版本标记/活跃集移除完成）之后释放，覆盖所有隔离级别。
+                release_group_write_gates(&roster);
                 self.maybe_auto_checkpoint().await
             }
             Err(e) => {
@@ -1254,9 +1247,8 @@ impl Database {
                 for member in &roster {
                     abort_member(member).await;
                 }
-                if defer_release {
-                    release_group_write_gates(&roster);
-                }
+                // MS69（T2/D3）：组提交失败路径在 roster 中止之后释放全员。
+                release_group_write_gates(&roster);
                 Err(StorageError::ExecutionError(e.to_string()))
             }
         }
@@ -1321,12 +1313,6 @@ impl Database {
         {
             return Ok(());
         }
-        // MS62 Iteration 002（T9 补齐）：经 in_tx 叶登记的写闸门 guard 随
-        // 回收释放——回收中止是 commit/rollback 之外的第三条事务终结路径，
-        // 终结释放纪律同施（释放不阻塞、不取锁，先于中止执行；中止失败
-        // 保留登记项重试时释放幂等无害）。经 auto-commit 直达执行器的
-        // 隐式事务不登记守卫，查找即空、零行为差异。
-        self.release_tx_write_gate(tx_id);
         // 解析该事务触及的表（与 `Database::rollback` 同源）。
         let version_tables = self.transaction_manager.tx_version_tables(tx_id).await;
         let mut tables: HashMap<String, Arc<TableMeta>> = HashMap::new();
@@ -1345,15 +1331,19 @@ impl Database {
                 .discard_tx_version_tables(tx_id, &dropped_tables)
                 .await;
         }
-        self.transaction_manager
+        let outcome = self
+            .transaction_manager
             .abort_by_id(tx_id, &self.buffer_pool, &tables)
-            .await
-            .map_err(|e| {
-                StorageError::ExecutionError(format!(
-                    "abandoned implicit transaction {} reclaim failed: {}",
-                    tx_id, e
-                ))
-            })
+            .await;
+        // MS69（T2/D3）：回收是 commit/rollback 之外的第三条终结路径——写
+        // 闸门 guard 在 abort 尝试之后释放（失败重试时释放幂等无害）。
+        self.release_tx_write_gate(tx_id);
+        outcome.map_err(|e| {
+            StorageError::ExecutionError(format!(
+                "abandoned implicit transaction {} reclaim failed: {}",
+                tx_id, e
+            ))
+        })
     }
 
     /// 提交边界字节水位检查（MS26 T5，`wal-auto-checkpoint` R1/R3/R4）。
@@ -1452,9 +1442,6 @@ impl Database {
         // 组回滚：参与文件逐个走既有中止路径（清册由取出完成）。中止次序
         // 参与者先、主库后——主库 abort 是既有尾部，错误面不变。
         let participants = self.take_in_tx_participants(tx_id);
-        // MS62 Iteration 002（T9）：终结释放单点（成功与失败路径同施）——
-        // 主库与全员写闸门 guard 先于中止路径释放（释放不阻塞、不取锁）。
-        self.release_tx_write_guards_for(tx_id, &participants);
         for participant in &participants {
             abort_member(&GroupMember {
                 db: participant.db.clone(),
@@ -1477,9 +1464,15 @@ impl Database {
                 tables.insert(name.clone(), meta);
             }
         }
-        self.transaction_manager
+        let outcome = self
+            .transaction_manager
             .abort(tx, &self.buffer_pool, &tables)
-            .await
+            .await;
+        // MS69（T2/D3）：主库与参与者写闸门在参与者与主库 abort 清理完成
+        // 之后释放（含错误返回路径，不遗留 guard；参与库 guard 已由
+        // abort_member 释放，重复释放幂等）。
+        self.release_tx_write_guards_for(tx_id, &participants);
+        outcome
     }
 
     /// Execute one SQL statement inside an existing explicit transaction

@@ -396,19 +396,29 @@ impl TransactionManager {
         self.tx_id_allocator.advance_past(max_used);
     }
 
-    /// Commit by ID (for testing error cases)
+    /// Commit by ID (MS60 T9 group-member commit path / MS69 T3): remove from
+    /// the active set, advance the writer epoch when versions were recorded,
+    /// drop the per-transaction ledger entry, and clear `tx_versions` after
+    /// releasing the registry lock (same order rule as `commit`/`abort_by_id`).
+    /// A missing id keeps the existing `NotFound` error without touching any
+    /// ledger.
     pub async fn commit_by_id(&self, tx_id: u64) -> Result<()> {
         let recorded_versions = self.tx_has_versions(tx_id).await;
-        let mut registry = self.registry.write().await;
+        {
+            let mut registry = self.registry.write().await;
 
-        if !registry.active.remove(&tx_id) {
-            return Err(TransactionError::NotFound(tx_id).into());
+            if !registry.active.remove(&tx_id) {
+                return Err(TransactionError::NotFound(tx_id).into());
+            }
+            if recorded_versions {
+                registry.write_epoch += 1;
+            }
+            registry.contexts.remove(&tx_id);
+            registry.poisoned.remove(&tx_id);
         }
-        if recorded_versions {
-            registry.write_epoch += 1;
-        }
-        registry.contexts.remove(&tx_id);
-        registry.poisoned.remove(&tx_id);
+
+        // Clear tx_versions (same order rule as commit/abort_by_id).
+        self.tx_versions.write().await.remove(&tx_id);
 
         Ok(())
     }
@@ -1290,5 +1300,41 @@ mod tests {
             .unwrap();
         manager.commit_by_id(tx_id).await.unwrap();
         assert_eq!(manager.write_epoch().await, 2);
+    }
+
+    /// MS69 T3（ISS86）：组提交成员路径 `commit_by_id` 成功终结后清理
+    /// `tx_versions`（与 commit/abort_by_id 同序）；不存在 id 仍返回
+    /// NotFound 且不改动账目。
+    #[tokio::test]
+    async fn commit_by_id_clears_tx_versions() {
+        let manager = TransactionManager::new();
+        let tx = manager.begin().await;
+        let tx_id = tx.id();
+        manager
+            .record_version(tx_id, "test_table", RowId::new(1, 0))
+            .await;
+        assert!(manager.tx_versions().await.contains_key(&tx_id));
+        assert!(!manager.get_tx_versions(tx_id).await.is_empty());
+        assert!(manager.tx_snapshot(tx_id).await.is_some());
+
+        manager.commit_by_id(tx_id).await.unwrap();
+
+        assert!(manager.active_transactions().await.is_empty());
+        assert!(
+            manager.tx_versions().await.is_empty(),
+            "commit_by_id must clear the transaction's tx_versions entry"
+        );
+        assert!(manager.get_tx_versions(tx_id).await.is_empty());
+        assert!(manager.tx_snapshot(tx_id).await.is_none());
+
+        let err = manager.commit_by_id(tx_id).await.unwrap_err();
+        assert!(
+            matches!(err, StorageError::Transaction(TransactionError::NotFound(id)) if id == tx_id),
+            "missing id must keep the NotFound error, got {err:?}"
+        );
+        assert!(
+            manager.tx_versions().await.is_empty(),
+            "the NotFound path must not touch tx_versions"
+        );
     }
 }

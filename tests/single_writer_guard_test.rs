@@ -59,25 +59,41 @@ async fn scalar_int_in_tx(db: &Database, sql: &str, tx: &rtsql::transaction::Tra
     }
 }
 
-/// T8（A14）→ T9（A12）计划内更新（守卫按新合同承接观测序）：同句柄并发
-/// 显式写事务在守卫下的确定性合同——并发 begin 立即成功、首写持闸门至
-/// 终结、先提交者效果全量落地、后者在其终结后继续（串行等价）。
+fn assert_serialization_failure(err: &rtsql::SqlError, what: &str) {
+    assert_eq!(
+        err.sqlstate.as_deref(),
+        Some("40001"),
+        "{what}: expected SQLSTATE 40001, got {err:?}"
+    );
+    assert!(
+        err.message.starts_with("serialization failure: "),
+        "{what}: message must carry the fixed prefix, got {:?}",
+        err.message
+    );
+}
+
+async fn expect_serialization_failure(
+    result: std::result::Result<SqlOutcome, rtsql::SqlError>,
+    what: &str,
+) -> rtsql::SqlError {
+    match result {
+        Ok(outcome) => panic!("{what}: expected SQLSTATE 40001, got Ok({outcome:?})"),
+        Err(err) => {
+            assert_serialization_failure(&err, what);
+            err
+        }
+    }
+}
+
+/// MS69 更新（守卫 + 真实 RR 合同）：同句柄并发显式写事务在守卫下的确定性
+/// 合同——并发 begin 立即成功、首写持闸门至终结、终结可见性更新完成后
+/// 交接；先提交者效果全量落地，后者基于过期 begin 快照写同一已修改行得到
+/// 40001 并毒化，回滚后新事务整笔重试得到串行等价结果。
 ///
-/// 序（无时序断言，全 await 链）：tx1 begin → tx2 begin → tx1 同行 UPDATE
-/// （守卫登记，持至终结）→ commit tx1（终结释放）→ tx2 同行 UPDATE（闸门
-/// 已释、预算内直接取得）→ commit tx2 → 全新 auto-commit 读终值。
-///
-/// 原始见证（守卫落地前现状，全文记录于本 Cycle Act Response；接手执行
-/// 以临时克隆在 7c19f46 复测确认）：两个 begin / 两条 UPDATE / 两个 commit
-/// 全部成功、无任何闸门与冲突检测；tx2 的同行 UPDATE 读取了 tx1 **未提交**
-/// 版本（索引重指向的链头字节读，无提交态过滤）——终值 20 = 双增量（脏读
-/// 累积），非丢失更新（单增量 10）、亦非串行化拒绝。实测与 design D8 预判
-/// 形态不符（预判：终值 10），但「无互斥、需守卫」结论成立 → Branch A。
-/// 守卫后同一 scripted 序（tx2 UPDATE 先于 commit tx1 await）中 tx2 的
-/// UPDATE 会预算等待直至超时 `DatabaseLocked`——排队正面与超时面由守卫
-/// 测试组（`second_write_tx_queues_until_first_commits` /
-/// `second_write_tx_times_out_to_database_locked`）承接；本测试改为守卫
-/// 语义序（T9 Required behavior 5 声明的更新点）。
+/// 序（全 await 链）：tx1 begin → tx2 begin → tx1 同行 UPDATE（守卫登记，
+/// 持至终结）→ commit tx1（提交可见性完成后释放闸门）→ tx2 同行 UPDATE
+/// → 40001 毒化（tx2 的 begin 快照排除 tx1 的提交）→ rollback tx2 →
+/// 新事务 tx3 读已提交值并再 +10 → commit tx3 → 终值 20。
 #[tokio::test]
 async fn concurrent_begin_write_observation() {
     let dir = TempDir::new().unwrap();
@@ -87,6 +103,7 @@ async fn concurrent_begin_write_observation() {
 
     let tx1 = db.begin().await.unwrap();
     let tx2 = db.begin().await.unwrap();
+    let tx2_id = tx2.id();
 
     // 并发 begin：守卫不互斥 begin（只互斥写语句），两者立即成功。
     let tx1_update = db.execute_in_tx("UPDATE t SET n = n + 10", &tx1).await;
@@ -95,33 +112,36 @@ async fn concurrent_begin_write_observation() {
         "tx1 (first writer) update must succeed and take the gate: {tx1_update:?}"
     );
 
-    // tx1 终结释放闸门；tx2 的写语句此后预算内直接取得（排队正面的
-    // 无竞争形态）。
+    // tx1 终结释放闸门（提交可见性完成后）；tx2 基于 begin 快照首次写同一
+    // 已提交修改行 → 过期快照写 40001 毒化整笔。
     db.commit(tx1).await.expect("tx1 commit must succeed");
-    let tx2_update = db.execute_in_tx("UPDATE t SET n = n + 10", &tx2).await;
+    expect_serialization_failure(
+        db.execute_in_tx("UPDATE t SET n = n + 10", &tx2).await,
+        "tx2 stale write after tx1 commit",
+    )
+    .await;
     assert!(
-        tx2_update.is_ok(),
-        "tx2 update must succeed after tx1 commit released the gate: {tx2_update:?}"
+        db.transaction_manager.is_poisoned(tx2_id).await,
+        "tx2 must be poisoned by the stale write"
     );
-    // tx2 读回（读己之写）：tx2 的 UPDATE 在 tx1 终结释放后执行——读到
-    // 已提交链头 10 并写入 20；读回 = 自身写后值 20（串行等价；序差异
-    // 的等待见证由守卫测试组 oneshot 通道承载——顺序 await 下脏读与
-    // 串行读数值重合，可观测差异是「未终结前写语句不返回」）。
-    let tx2_read = scalar_int_in_tx(&db, "SELECT n FROM t WHERE id = 1", &tx2).await;
+    db.rollback(tx2).await.expect("tx2 rollback must succeed");
+    assert!(!db.transaction_manager.is_poisoned(tx2_id).await);
+
+    // 全新事务整笔重试：读已提交的 10，再累加 10 → 20（串行等价）。
+    let tx3 = db.begin().await.unwrap();
     assert_eq!(
-        tx2_read, 20,
-        "tx2 accumulates on tx1's committed effect (serial-equivalent)"
+        scalar_int_in_tx(&db, "SELECT n FROM t WHERE id = 1", &tx3).await,
+        10
     );
+    db.execute_in_tx("UPDATE t SET n = n + 10", &tx3)
+        .await
+        .expect("fresh retry write must succeed");
+    db.commit(tx3).await.expect("fresh retry commit must succeed");
 
-    // 两个 commit 都成功：先提交者更新不再被覆盖（S19 正面）。
-    let commit2 = db.commit(tx2).await;
-    assert!(commit2.is_ok(), "tx2 commit must succeed: {commit2:?}");
-
-    // 全新 auto-commit 读终值：两事务效果按序全量落地（10 + 10 串行等价）。
     let final_n = scalar_int(&db, "SELECT n FROM t WHERE id = 1").await;
     assert_eq!(
         final_n, 20,
-        "final value must carry both effects in order; tx2 in-tx read = {tx2_read}"
+        "first committer's effect is preserved and the fresh retry accumulates on it"
     );
 
     close_and_release(db).await;
@@ -153,10 +173,11 @@ async fn seed_one_row(db: &Database) {
     exec_ok(db, "INSERT INTO t VALUES (1, 0)").await;
 }
 
-/// T9 先行测试 1（A12 超时臂；RED：当前实现第二写事务首写语句返回 Ok）：
-/// 预算 `Some(0)` 下，tx1 首写持闸门至终结，tx2 首写语句即时判定 →
-/// `DatabaseLocked` 族点名（`database is locked: ` 文案；语句级失败不中止
-/// 事务）。tx1 commit 释放后 tx2 重试即成功——单文件提交臂释放面。
+/// MS69 更新（超时臂 + 真实 RR 合同）：预算 `Some(0)` 下 tx1 首写持闸门至
+/// 终结，tx2 首写语句即时判定 → `DatabaseLocked` 族点名（无 SQLSTATE、
+/// 不毒化、语句级失败不中止事务）。tx1 提交可见性完成后释放闸门；tx2 原
+/// 事务基于过期 begin 快照重试同一已修改行 → 40001 毒化；回滚后新事务整笔
+/// 重试与 tx1 串行等价（终值 30）。
 #[tokio::test]
 async fn second_write_tx_times_out_to_database_locked() {
     let dir = TempDir::new().unwrap();
@@ -169,35 +190,54 @@ async fn second_write_tx_times_out_to_database_locked() {
         .expect("tx1 first write must succeed (gate free)");
 
     let tx2 = db.begin().await.unwrap();
+    let tx2_id = tx2.id();
     let tx2_first = db.execute_in_tx("UPDATE t SET n = n + 20", &tx2).await;
     let err = tx2_first.expect_err("tx2 first write must time out to DatabaseLocked under Some(0)");
     assert!(
         err.message.contains("database is locked"),
         "timeout must name the DatabaseLocked family, got: {err:?}"
     );
+    assert_eq!(err.sqlstate, None, "a gate timeout carries no SQLSTATE");
+    assert!(
+        !db.transaction_manager.is_poisoned(tx2_id).await,
+        "a gate timeout is not a data conflict"
+    );
 
-    // 语句级失败不中止事务：tx1 commit 释放闸门后 tx2 原事务重试成功。
+    // 语句级失败不中止事务；tx1 提交后闸门在提交可见性完成之后释放——tx2
+    // 原事务重试同一已修改行得到过期快照写 40001 并毒化。
     db.commit(tx1).await.expect("tx1 commit");
-    db.execute_in_tx("UPDATE t SET n = n + 20", &tx2)
-        .await
-        .expect("tx2 retry must succeed after tx1 commit released the gate");
-    db.commit(tx2).await.expect("tx2 commit");
+    expect_serialization_failure(
+        db.execute_in_tx("UPDATE t SET n = n + 20", &tx2).await,
+        "tx2 stale retry after tx1 commit",
+    )
+    .await;
+    assert!(db.transaction_manager.is_poisoned(tx2_id).await);
+    db.rollback(tx2).await.expect("tx2 rollback");
 
-    // 排队语义（超时后重试形态）：tx2 的重试在 tx1 提交后执行——终值累积。
+    // 全新事务整笔重试：读已提交的 10，再累加 20 → 30（串行等价）。
+    let tx3 = db.begin().await.unwrap();
+    assert_eq!(
+        scalar_int_in_tx(&db, "SELECT n FROM t WHERE id = 1", &tx3).await,
+        10
+    );
+    db.execute_in_tx("UPDATE t SET n = n + 20", &tx3)
+        .await
+        .expect("fresh retry must succeed after tx1 commit released the gate");
+    db.commit(tx3).await.expect("fresh retry commit");
+
     assert_eq!(
         scalar_int(&db, "SELECT n FROM t WHERE id = 1").await,
         30,
-        "tx1 (+10) then tx2 (+20) must both land in order after retry"
+        "tx1 (+10) then a fresh retry (+20) must land in order"
     );
 
     close_and_release(db).await;
 }
 
-/// T9 先行测试 2（A12 排队臂，时序敏感类固定重复 20 次取结果；RED：当前
-/// 实现 tx2 写语句先于 commit 完成即返回）：默认预算（None → 5000ms）下，
-/// tx1 首写持闸门；tx2 首写在闸门排队——tx1 commit 前 tx2 的写语句不得
-/// 返回（oneshot 标记在 commit 前为空）；commit 后 tx2 完成、两事务效果按
-/// 序全量落地（终值 30）。
+/// MS69 更新（排队臂 + 真实 RR 合同，固定重复 20 轮）：默认预算
+///（None → 5000ms）下 tx1 首写持闸门；tx2 首写在闸门排队（commit 前写语句
+/// 不得返回）。tx1 提交可见性完成后交接闸门；tx2 基于过期 begin 快照写同一
+/// 已修改行 → 40001 毒化；回滚后新事务整笔重试与 tx1 串行等价（终值 30）。
 #[tokio::test]
 async fn second_write_tx_queues_until_first_commits() {
     for round in 0..20 {
@@ -220,13 +260,15 @@ async fn queue_round(round: usize) {
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let tx2 = db2.begin().await.unwrap();
+        let tx2_id = tx2.id();
         let update = db2.execute_in_tx("UPDATE t SET n = n + 20", &tx2).await;
-        let commit = db2.commit(tx2).await;
-        let _ = done_tx.send((update, commit));
+        let poisoned = db2.transaction_manager.is_poisoned(tx2_id).await;
+        let rollback = db2.rollback(tx2).await;
+        let _ = done_tx.send((update, poisoned, rollback));
     });
 
     // 给排队者到达闸门等待的窗口；此时 tx1 尚未 commit——标记必须为空
-    // （tx2 写语句未返回 = 排队证明；RED 态下该写语句立即完成，标记就绪）。
+    // （tx2 写语句未返回 = 排队证明）。
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         done_rx.try_recv().is_err(),
@@ -234,21 +276,35 @@ async fn queue_round(round: usize) {
     );
 
     db.commit(tx1).await.expect("tx1 commit releases the gate");
-    let (update2, commit2) = done_rx
+    let (update2, poisoned2, rollback2) = done_rx
         .await
         .expect("tx2 task must complete after tx1 commit");
+    expect_serialization_failure(update2, "tx2 queued stale write").await;
     assert!(
-        update2.is_ok(),
-        "tx2 queued write must succeed within default budget: {update2:?}"
+        poisoned2,
+        "round {round}: tx2 must be poisoned by the stale queued write"
     );
-    assert!(commit2.is_ok(), "tx2 commit must succeed: {commit2:?}");
+    assert!(
+        rollback2.is_ok(),
+        "round {round}: tx2 rollback must succeed: {rollback2:?}"
+    );
     task.await.expect("queue task");
 
-    // 两事务效果按序全量落地（S19 正面——先提交者的更新不再被覆盖）。
+    // 全新事务整笔重试：读已提交的 10，再累加 20 → 30（串行等价）。
+    let tx3 = db.begin().await.unwrap();
+    assert_eq!(
+        scalar_int_in_tx(&db, "SELECT n FROM t WHERE id = 1", &tx3).await,
+        10,
+        "round {round}: fresh retry must see tx1's committed value"
+    );
+    db.execute_in_tx("UPDATE t SET n = n + 20", &tx3)
+        .await
+        .expect("fresh retry write must succeed");
+    db.commit(tx3).await.expect("fresh retry commit must succeed");
     assert_eq!(
         scalar_int(&db, "SELECT n FROM t WHERE id = 1").await,
         30,
-        "round {round}: both effects must land in order"
+        "round {round}: tx1 (+10) and fresh retry (+20) must land in order"
     );
 
     close_and_release(db).await;
@@ -823,19 +879,28 @@ async fn attached_read_unaffected_while_participant_gate_held() {
         .await
         .expect("M2 routed write must hold the participant gate");
 
-    // 闸门持有期间读正常返回（未提交版本对无快照读可见——引擎现状口径）。
-    assert_eq!(
-        attached_rows(&other, "SELECT id, n FROM u ORDER BY id").await,
-        vec![(2, 20)],
-        "attached reads must not be blocked by the write gate"
+    // 闸门持有期间读正常返回（不阻塞、不报 DatabaseLocked）；MS69 默认 RR
+    // 合同下未提交版本对并发语句视图不可见。
+    assert!(
+        attached_rows(&other, "SELECT id, n FROM u ORDER BY id")
+            .await
+            .is_empty(),
+        "attached reads must run while the write gate is held and exclude uncommitted writes"
     );
     let (read_plan, read_routed) = routed_plan(&main1, &route1, "SELECT id FROM o.u").await;
     match execute_stage_routed(&main1, read_plan, &read_routed).await {
-        Ok(SqlOutcome::Rows { rows, .. }) => assert_eq!(rows.len(), 1),
+        Ok(SqlOutcome::Rows { rows, .. }) => {
+            assert!(rows.is_empty(), "routed read must exclude the uncommitted row");
+        }
         other_outcome => panic!("routed read must run while gate held: {other_outcome:?}"),
     }
 
     main2.commit(tx2).await.expect("M2 commit");
+    assert_eq!(
+        attached_rows(&other, "SELECT id, n FROM u ORDER BY id").await,
+        vec![(2, 20)],
+        "committed row must be visible to later reads"
+    );
     close_and_release(main1).await;
     close_and_release(main2).await;
     close_and_release_arc(other).await;
@@ -1046,15 +1111,19 @@ async fn attached_reads_unaffected_while_call_holds_gate() {
         tokio::spawn(async move { execute_stage_routed(&caller, call_plan, &call_routed).await });
     landed_for_test.notified().await;
 
-    // 闸门持有期间读正常返回。
-    assert_eq!(
-        attached_rows(&other, "SELECT id, n FROM u ORDER BY id").await,
-        vec![(1, 10)],
-        "attached direct reads must not be blocked by the write gate"
+    // 闸门持有期间读正常返回（不阻塞、不报 DatabaseLocked）；MS69 默认 RR
+    // 合同下 CALL 的未提交写对并发语句视图不可见。
+    assert!(
+        attached_rows(&other, "SELECT id, n FROM u ORDER BY id")
+            .await
+            .is_empty(),
+        "attached direct reads must run while the write gate is held and exclude uncommitted writes"
     );
     let (read_plan, read_routed) = routed_plan(&main2, &route2, "SELECT id FROM o.u").await;
     match execute_stage_routed(&main2, read_plan, &read_routed).await {
-        Ok(SqlOutcome::Rows { rows, .. }) => assert_eq!(rows.len(), 1),
+        Ok(SqlOutcome::Rows { rows, .. }) => {
+            assert!(rows.is_empty(), "routed read must exclude the uncommitted row");
+        }
         other_outcome => {
             panic!("routed read must run while CALL holds the gate: {other_outcome:?}")
         }
@@ -1065,6 +1134,11 @@ async fn attached_reads_unaffected_while_call_holds_gate() {
         .await
         .expect("call task must finish after release")
         .expect("CALL must commit after release");
+    assert_eq!(
+        attached_rows(&other, "SELECT id, n FROM u ORDER BY id").await,
+        vec![(1, 10)],
+        "CALL's committed row must be visible after release"
+    );
     close_and_release(main1).await;
     close_and_release(main2).await;
     close_and_release_arc(other).await;

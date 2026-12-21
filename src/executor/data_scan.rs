@@ -367,19 +367,25 @@ impl DataScanExecutor {
             return match snapshot {
                 None => !active_tx_ids.contains(&vh.create_tx_id()),
                 Some(s) => {
-                    // Own delete reads as deleted; a deleter still active in
-                    // the snapshot view does not suppress; otherwise (the
-                    // deleter committed before the statement) it does.
-                    vh.create_tx_id() == s.tx_id() || !s.contains_active_tx(vh.create_tx_id())
+                    // MS69 D1: own delete suppresses; a deleter committed
+                    // before the snapshot suppresses; a deleter started after
+                    // the snapshot (or still active in the snapshot view) does
+                    // not, so the pre-delete version stays visible to the
+                    // snapshot.
+                    vh.create_tx_id() == s.tx_id()
+                        || s.is_visible(vh.create_tx_id(), vh.commit_tx_id())
                 }
             };
         }
-        let Some(commit) = vh.commit_tx_id() else {
-            return false;
-        };
         match snapshot {
-            None => true,
-            Some(s) => s.is_visible(vh.create_tx_id(), Some(commit)),
+            None => vh.commit_tx_id().is_some(),
+            Some(s) => match vh.commit_tx_id() {
+                // MS69 D1: a committed newer version suppresses only when it
+                // is visible to the snapshot; an uncommitted newer version
+                // suppresses only its own creator's snapshot (self write).
+                Some(commit) => s.is_visible(vh.create_tx_id(), Some(commit)),
+                None => s.is_visible_self(vh.create_tx_id(), None),
+            },
         }
     }
 }
@@ -458,7 +464,11 @@ impl Executor for DataScanExecutor {
             // Query the visibility summary map before entering the page-data closure
             // (the closure is synchronous FnOnce so it cannot access self.buffer_pool).
             let page_vis = self.buffer_pool.get_visibility(page_id);
-            let page_all_visible = page_vis.map(|v| v.all_visible).unwrap_or(false);
+            // MS69（T1）：`all_visible` 只表示页上版本全部已提交（由某个快照
+            // 扫描时建立），不携带该快照的 high_water/活跃集；有快照的读必须
+            // 走逐行可见性判断，无快照旧路径才可跳过逐行检查。
+            let page_all_visible = self.snapshot.is_none()
+                && page_vis.map(|v| v.all_visible).unwrap_or(false);
             let page_all_invisible = self
                 .snapshot
                 .as_ref()

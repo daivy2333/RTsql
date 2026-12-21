@@ -10,7 +10,7 @@ use crate::storage::{
     read_tuple_from_data_page, write_tuple_to_data_page, BufferPool, PageId, Result, RowId,
     StorageError, TableMeta,
 };
-use crate::transaction::{TransactionManager, VersionHeader};
+use crate::transaction::{Snapshot, TransactionManager, VersionHeader};
 use crate::wal::{WALBuffer, WalRecord};
 use std::sync::Arc;
 
@@ -141,6 +141,120 @@ pub(crate) async fn read_visible_row_values(
         Err(e) => return Err(e),
     };
     deserialize_row(&deleted, schema, defaults).map(Some)
+}
+
+/// MS69 T1/T2：DML 写前行解析结局（Update/Delete/Upsert 共用）。
+///
+/// - `Visible`：快照可见版本及其行值（`row_id` 为该可见版本的 rid）。
+/// - `Absent`：快照中该行不存在（begin 之后插入、已删除或槽不可读）。
+/// - `Stale`：行链上存在较新的快照不可见版本，同时存在快照可见旧版本
+///   （过期 begin 快照写已提交变化；`head` 为索引指向的链头 rid）。
+pub(crate) enum RowLookup {
+    Visible { row_id: RowId, values: Vec<Value> },
+    Absent,
+    Stale { head: RowId, visible_row_id: RowId },
+}
+
+/// MS69 T1：按版本链解析 DML 写前候选行（`snapshot: None` 保持既有最新槽
+/// 语义；`Some` 沿 `next_version` 回溯并跳过中止版本）。
+pub(crate) async fn lookup_row_for_write(
+    buffer_pool: &BufferPool,
+    row_id: RowId,
+    schema: &[ColumnType],
+    defaults: &[Option<Value>],
+    snapshot: Option<&Snapshot>,
+) -> Result<RowLookup> {
+    let Some(snapshot) = snapshot else {
+        return Ok(
+            match read_visible_row_values(buffer_pool, row_id, schema, defaults).await? {
+                Some(values) => RowLookup::Visible { row_id, values },
+                None => RowLookup::Absent,
+            },
+        );
+    };
+    let mut current = Some(row_id);
+    let mut saw_invisible_newer = false;
+    while let Some(rid) = current {
+        let (vh, bytes) = match read_tuple_from_data_page(buffer_pool, rid, |vh, bytes| {
+            Ok((vh, bytes.to_vec()))
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(StorageError::SlotNotFound(_)) => return Ok(RowLookup::Absent),
+            Err(e) => return Err(e),
+        };
+        let create = vh.create_tx_id();
+        if create == 0 {
+            // 中止版本（MS09 中和标记）不压制也不可见——跳过。
+            current = vh.next_version();
+            continue;
+        }
+        if vh.is_deleted() {
+            if create == snapshot.tx_id() {
+                // 自身删除：对本事务视为行已删。
+                return Ok(RowLookup::Absent);
+            }
+            if snapshot.is_visible(create, vh.commit_tx_id()) {
+                // 删除者在快照前已提交——快照中该行已删。
+                return Ok(RowLookup::Absent);
+            }
+            saw_invisible_newer = true;
+            current = vh.next_version();
+            continue;
+        }
+        if snapshot.is_visible(create, vh.commit_tx_id())
+            || snapshot.is_visible_self(create, vh.commit_tx_id())
+        {
+            if saw_invisible_newer {
+                return Ok(RowLookup::Stale {
+                    head: row_id,
+                    visible_row_id: rid,
+                });
+            }
+            let values = deserialize_row(&bytes, schema, defaults)?;
+            return Ok(RowLookup::Visible {
+                row_id: rid,
+                values,
+            });
+        }
+        saw_invisible_newer = true;
+        current = vh.next_version();
+    }
+    Ok(RowLookup::Absent)
+}
+
+/// MS69 T1/T2：把行解析结局收敛为写路径的「(写基础 rid, 旧行值) 或不存在」。
+///
+/// 过期 begin 快照（`Stale`）：毒化事务并返回 `SerializationFailure`（pipeline
+/// 映射 SQLSTATE 40001，整笔零提交效果）；RC 语句视图（`is_statement_view`）
+/// 不引入 40001，回退链头最新版本以保持 RC 无 40001 与索引/版本链一致。
+pub(crate) async fn resolve_row_lookup(
+    lookup: RowLookup,
+    snapshot: Option<&Snapshot>,
+    buffer_pool: &BufferPool,
+    tx_manager: &TransactionManager,
+    tx_id: u64,
+    schema: &[ColumnType],
+    defaults: &[Option<Value>],
+) -> Result<Option<(RowId, Vec<Value>)>> {
+    match lookup {
+        RowLookup::Visible { row_id, values } => Ok(Some((row_id, values))),
+        RowLookup::Absent => Ok(None),
+        RowLookup::Stale {
+            head,
+            visible_row_id: _,
+        } => {
+            if snapshot.is_some_and(|s| s.is_statement_view()) {
+                let values = read_visible_row_values(buffer_pool, head, schema, defaults).await?;
+                return Ok(values.map(|values| (head, values)));
+            }
+            tx_manager.poison(tx_id).await;
+            Err(StorageError::SerializationFailure(format!(
+                "transaction {tx_id} conflicts with a transaction committed after it began; retry the transaction"
+            )))
+        }
+    }
 }
 
 /// MS66 Iter002（D4/D7/R8/S9）：唯一约束键位门——按条目键列清单逐列裁决：

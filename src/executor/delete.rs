@@ -8,7 +8,7 @@ use crate::storage::{
     read_tuple_from_data_page, update_version_header_in_data_page, write_tuple_to_data_page,
     BufferPool, PageId, Result, RowId, StorageError, TableMeta,
 };
-use crate::transaction::{TransactionManager, VersionHeader};
+use crate::transaction::{Snapshot, TransactionManager, VersionHeader};
 use crate::wal::{WALBuffer, WalRecord};
 use std::sync::Arc;
 
@@ -29,6 +29,9 @@ pub struct DeleteExecutor {
     tx_id: u64,
     executed: bool,
     wal_buffer: Option<Arc<WALBuffer>>,
+    /// MS69 T1：语句快照（pipeline 计划臂注入；直呼构造缺省 `None` 保持既有
+    /// 最新槽语义——`Some` 时按版本链解析快照可见版本）。
+    snapshot: Option<Snapshot>,
 }
 
 impl DeleteExecutor {
@@ -50,6 +53,7 @@ impl DeleteExecutor {
             tx_id,
             executed: false,
             wal_buffer,
+            snapshot: None,
         }
     }
 
@@ -65,6 +69,13 @@ impl DeleteExecutor {
     /// `None`——无 FK 消费者枚举面（有消费者的表只经 pipeline 路径删除）。
     pub fn with_table_manager(mut self, table_manager: Arc<TableManager>) -> Self {
         self.table_manager = Some(table_manager);
+        self
+    }
+
+    /// MS69 T1：装配语句快照（pipeline 计划臂注入；直呼构造缺省 `None`
+    /// 保持既有最新槽行为）。
+    pub fn with_snapshot(mut self, snapshot: Option<Snapshot>) -> Self {
+        self.snapshot = snapshot;
         self
     }
 
@@ -177,6 +188,16 @@ impl Executor for DeleteExecutor {
                         .delete_all_with_reference_check(entries, &consumers)
                         .await?;
                     Ok(Some(ExecResult::AffectedRows(affected)))
+                } else if self.snapshot.is_some() {
+                    let mut affected = 0u64;
+                    for (key, rid) in entries {
+                        let lookup = self.lookup_candidate(rid).await?;
+                        let Some((resolved_rid, _)) = self.resolve_candidate(lookup).await? else {
+                            continue;
+                        };
+                        affected += self.delete_row_at(Some(&key), Some(resolved_rid)).await?;
+                    }
+                    Ok(Some(ExecResult::AffectedRows(affected)))
                 } else {
                     let mut affected = 0u64;
                     for (key, rid) in entries {
@@ -269,17 +290,27 @@ impl DeleteExecutor {
         let mut processed: std::collections::HashSet<(String, RowId)> =
             std::collections::HashSet::new();
         for (key, rid) in entries {
-            deleted.push((key, rid));
-            processed.insert((self.table_meta.name.clone(), rid));
-            if let Some(values) = super::insert::read_visible_row_values(
-                &self.buffer_pool,
-                rid,
-                &schema,
-                &self.table_meta.defaults,
-            )
-            .await?
-            {
+            if self.snapshot.is_some() {
+                let lookup = self.lookup_candidate(rid).await?;
+                let Some((resolved_rid, values)) = self.resolve_candidate(lookup).await? else {
+                    continue;
+                };
+                deleted.push((key, resolved_rid));
+                processed.insert((self.table_meta.name.clone(), resolved_rid));
                 affected_rows.push(values);
+            } else {
+                deleted.push((key, rid));
+                processed.insert((self.table_meta.name.clone(), rid));
+                if let Some(values) = super::insert::read_visible_row_values(
+                    &self.buffer_pool,
+                    rid,
+                    &schema,
+                    &self.table_meta.defaults,
+                )
+                .await?
+                {
+                    affected_rows.push(values);
+                }
             }
         }
         let references = super::foreign_key::check_parent_mutation(
@@ -322,28 +353,83 @@ impl DeleteExecutor {
                 let schema = self.schema();
                 let mut located = None;
                 for row_id in self.table_meta.index_manager.search_all(key).await? {
-                    let Some(values) = super::insert::read_visible_row_values(
-                        &self.buffer_pool,
-                        row_id,
-                        &schema,
-                        &self.table_meta.defaults,
-                    )
-                    .await?
-                    else {
-                        continue; // 墓碑 / 不可读槽
+                    let lookup = self.lookup_candidate(row_id).await?;
+                    let values = match &lookup {
+                        super::insert::RowLookup::Visible { values, .. } => values.clone(),
+                        super::insert::RowLookup::Absent => continue,
+                        super::insert::RowLookup::Stale {
+                            visible_row_id, ..
+                        } => {
+                            match super::insert::read_visible_row_values(
+                                &self.buffer_pool,
+                                *visible_row_id,
+                                &schema,
+                                &self.table_meta.defaults,
+                            )
+                            .await?
+                            {
+                                Some(values) => values,
+                                None => continue,
+                            }
+                        }
                     };
                     let Some(stored) = values.get(self.table_meta.pk_index) else {
                         continue;
                     };
-                    if super::insert::pk_value_matches(stored, probe) {
-                        located = Some(row_id);
-                        break;
+                    if !super::insert::pk_value_matches(stored, probe) {
+                        continue;
                     }
+                    if let Some((resolved, _)) = self.resolve_candidate(lookup).await? {
+                        located = Some(resolved);
+                    }
+                    break;
                 }
                 Ok(located)
             }
-            None => Ok(self.table_meta.index_manager.search(key).await?),
+            None => {
+                let Some(id) = self.table_meta.index_manager.search(key).await? else {
+                    return Ok(None);
+                };
+                if self.snapshot.is_none() {
+                    Ok(Some(id))
+                } else {
+                    let lookup = self.lookup_candidate(id).await?;
+                    Ok(self
+                        .resolve_candidate(lookup)
+                        .await?
+                        .map(|(resolved, _)| resolved))
+                }
+            }
         }
+    }
+
+    async fn lookup_candidate(&self, rid: RowId) -> Result<super::insert::RowLookup> {
+        let schema = self.schema();
+        super::insert::lookup_row_for_write(
+            &self.buffer_pool,
+            rid,
+            &schema,
+            &self.table_meta.defaults,
+            self.snapshot.as_ref(),
+        )
+        .await
+    }
+
+    async fn resolve_candidate(
+        &self,
+        lookup: super::insert::RowLookup,
+    ) -> Result<Option<(RowId, Vec<Value>)>> {
+        let schema = self.schema();
+        super::insert::resolve_row_lookup(
+            lookup,
+            self.snapshot.as_ref(),
+            &self.buffer_pool,
+            &self.tx_manager,
+            self.tx_id,
+            &schema,
+            &self.table_meta.defaults,
+        )
+        .await
     }
 
     /// 单行定位 + 删除（MS66 T15）：探测值在位时定位核验只删值匹配行；
