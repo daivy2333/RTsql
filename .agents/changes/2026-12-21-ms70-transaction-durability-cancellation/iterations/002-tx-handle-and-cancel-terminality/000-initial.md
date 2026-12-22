@@ -219,6 +219,97 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入声明本
 
 ## Act Response
 
+- Status: reported
+
+### 实际改动
+
+完成 T4（ISS92 事务句柄不可伪造、Drop/RAII 回收与死状态清理）、T5（ISS102 提交点、取消与失败终局状态机）与 T6（ISS88 写闸门终局交接与零泄漏）：
+
+- `src/transaction/error.rs`：新增 `TransactionError::InvalidHandle` / `ForeignTransaction` / `NotActive`（明确拒绝且无 SQLSTATE）；既有 `NotFound` / `AlreadyCommitted` / `AlreadyAborted` 保留供内部/竞态防御。
+- `src/transaction/mod.rs`：移除 `TransactionState` 重导出；导出 `pub mod commit_window`；保留 `Transaction` / `TransactionManager` / `Snapshot` 等既有公开项。
+- `src/transaction/manager.rs`
+  - 句柄与死状态：删除公开 `TransactionState` 枚举与 `Transaction.state/state()`；`Transaction` 持有 `Arc<TxOwner>` 与 `armed`，`pub(crate) fn new` 取代公开构造；`Drop` 在 armed 时同步登记 owner abandoned 集合并 `notify_one`（无 I/O、无 spawn、不跨 await）。`TxOwner` 为每次打开唯一持有（`Database` 克隆共享同一 `TransactionManager` owner，ATTACH 各自独立）。`validate_handle` 校验 owner 与活动阶段（`InvalidHandle` / `ForeignTransaction` / `NotActive`）；`Snapshot::new` 与 `Transaction::id/snapshot` 保持公开。
+  - 私有阶段表：`TxPhase`（`Active` / `Committing` / `CommittedLocalPending` / `Indeterminate`）移入独立 `std::sync::Mutex<HashMap<u64, TxPhase>>` 短临界区，供提交点同步切换、回收跳过与句柄拒绝；`TransactionManager` 内部字段改 Arc 共享并提供 `pub(crate) fn shared()` 供终局任务持有同一账目。`begin`/`abort_by_id`/`abort_local_cleanup`/`commit_by_id`/`finish_committed_cleanup` 统一维护阶段与活跃集；`abort_by_id` 在 WAL/账目副作用前按阶段拒绝 Committing/Indeterminate/CommittedLocalPending/未知 id，不再对伪造/失效 id 写 `AbortTxn`。
+  - 提交终局：新增 `commit_terminal_owned`（生产统一入口）、`finish_commit_terminal`、`finish_committed_cleanup`；`commit_with_tables` 保留 manager-only 兼容与测试支撑。提交点与 `WALBuffer::enqueue_commit_checked` 原子入队对齐：入队前取消无 `CommitTxn`、句柄 Drop 登记 abandoned；入队后同步 `mark_committing` + `disarm` + `tokio::spawn` 独立终局任务，调用方 future 丢弃只放弃等待；终局按 T1 分类收尾（Ok → 标 committed/清账目；确定失败 → 本地中止清理，失败恢复 Active 并登记 abandoned；未知 → Indeterminate；已持久本地最终化失败 → CommittedLocalPending）。`handle_commit_wal_failure` 保持错误分类/文案；`finish_commit_terminal` 新增终局完成后的 `release_terminal_if_cleared` 回调（仅阶段清除时释放写闸门）。
+  - 回收辅助：`has_live_phase`、`take_abandoned`/`requeue_abandoned`/`register_abandoned`、`abandoned_notify`；`mark_committing` / `mark_group_committed_terminal` / `restore_active_after_commit_failure`。manager 单测 `test_transaction_begin` 改用 `active_transactions`/阶段断言，移除 `TransactionState` 引用。
+- `src/transaction/commit_window.rs`（新增）：沿用 `group_window.rs` 形态的路径限定一次性暂停点；`CommitWindowGate`（`reached()`/`release()`）、`arm_commit_before_durable`/`arm_commit_after_durable` 与 `pub(crate) pause_*`，按 WAL 路径键、未布防零行为、无身份/指纹/run-id 字段。
+- `src/wal/buffer.rs`：`commit_waiters` 改为 `std::sync::Mutex` 短临界区；拆分 `enqueue_commit_checked`（`flush_gate` 临界区内完成记录入队 + waiter 登记，入队后无 await 点，返回 `PreparedCommit`）与 `PreparedCommit::wait`（独立等待、诊断 Queue 记录与 shutdown 路径刷盘）；`append_and_wait_checked` 委托同一原子原语保持既有调用者语义；`session_gate` 改 `Arc<Mutex<()>>` 并新增 `session_gate_owned()` 供终局任务持有 owned guard（覆盖范围不变，仍只包住追加/持久等待）；新增 `wal_path()` 与 `#[cfg(test)] pending_commit_waiters_for_test()`。
+- `src/wal/writer.rs`：新增 `pub(crate) fn wal_path()`。
+- `src/transaction/group.rs`：`commit_group` 在 `GroupDecision(commit)` 持久后、解除取消守卫前对 roster 全员 `mark_group_committed_terminal`（不得被回收/中止）；`commit_member` 改用 `enqueue_commit_checked`/`PreparedCommit::wait`，提交点后 `mark_committing`，持久后走既有标记/移除/注销，未知/失败保留 pending group（不再可能被回收写 `AbortTxn`），终局成功后 `release_terminal_write_gates`；`abort_member` 仅在阶段清除（cleanup 完成）后释放成员闸门；`PreparePhaseGuard` 决议前取消/失败 unwind 语义保持。
+- `src/database.rs`
+  - 句柄入口校验：`execute_in_tx` / `execute_in_tx_with_params` / `open_rows_in_tx` / `open_rows_in_tx_with_params` / `commit` / `rollback` / `PreparedStatement::execute_in_tx` 入口先 `validate_handle`；失败返回 `StorageError::Transaction(...)`（SQL 面映射为无 SQLSTATE 的 `SqlError`）且不触达 WAL/账目/闸门；ATTACH 参与库 owner 独立。
+  - 回收：`reclaim_abandoned_implicit_transactions` 合并隐式登记与显式 Drop abandoned（去重排序）；失败放回 abandoned 重试；`reclaim_in_tx_participants` 回收主句柄登记的多文件参与事务（失败成员保留参与登记与闸门供重试）；`reclaim_implicit_tx` 仅对 Active 阶段执行，跳过 Indeterminate/CommittedLocalPending/Committing/终态，并按阶段清除决定是否释放写闸门；`begin`/`commit`/`rollback`/`checkpoint`/`close`/`maybe_auto_checkpoint` 均含回收触发点（写语句入口触发在取得写闸门之前）。
+  - 写闸门终局交接：新增 `AutoCommitGateEntry`（`gates: Vec<AutoCommitWriteGate>` + `statement_alive` + `terminal_done`）与 `StatementGateLease`；`register_auto_commit_write_gates` 按隐式事务 id 持有语句级闸门（主库/附加目标可多枚，取消 future 只结束语句作用域，不提前释放）；`release_terminal_write_gates` 在显式事务阶段清除时立即释放、在 auto-commit 终局清除且语句作用域结束后释放（`terminal_done && !statement_alive`），guard 全部在锁外 drop；`tx_write_gate_held` 同时查两张表。`commit_tx_terminal` 向 manager 传入释放回调；`commit_dispatch` 单文件取消旧提前释放/keep_gate 分支，统一由终局回调绑定释放；`commit_with_participants` 在进入组协议前 disarm 主句柄，`release_group_write_gates` 只释放阶段已清除成员（超时未收敛/失败/未知保留）；`rollback`、`reclaim_implicit_tx`、`reclaim_in_tx_participants` 均按阶段清除决定释放；移除不再使用的 `release_tx_write_gate`/`release_tx_write_guards_for`。`acquire_write_gate`/`acquire_write_gate_shared` 以 `abandoned_notify` select 等待，放弃句柄登记时即时触发回收重试再继续等待（保持预算与 `DatabaseLocked` 文案/无 SQLSTATE 不变）；`checkpoint_under_session_gate` 对无 checkpoint manager（内存/只读）也执行回收。`Database::begin`/`commit`/`rollback` 在入口校验/回收，`commit` 单文件分支调用 `commit_tx_terminal`。
+- `src/pipeline.rs`：所有接 `Transaction` 的公开入口经 Database 校验；`execute_stage_routed_gated` 与 `execute_stage_in_tx_routed_gated` 的最顶部回收触发点位于写闸门获取之前；`execute_stage_routed_gated` 写闸门改可变并增加 `carried_gate` 合并 InsertSelect 递归持有（外层闸门移交内层 DML 隐式事务）；auto-commit DML（主库 + 附加目标）、CALL、CTAS、ALTER TABLE 在 `begin()` 后把语句级闸门登记到隐式事务 id 并保留 `StatementGateLease` 到语句臂/函数返回；DML/CALL/CTAS/alter 的 abort 成功分支按阶段清除释放闸门登记录；`open_or_reuse_participant` 对内部参与事务句柄立即 `disarm`（归参与注册表所有，不因 Drop 误登记 abandoned）。InsertSelect 递归签名内部同步。
+- `src/executor/alter_table.rs`：`AlterTableExecutor` 持有 `statement_gate: Option<AutoCommitWriteGate>` 与 `with_statement_gate`；RENAME TABLE / DROP COLUMN 隐式事务 `begin()` 后登记闸门并保留 lease 至 `next` 结束（既有提交后目录应用/`ddl_commit_window` 窗口继续持锁），abort 成功分支释放闸门。
+- 测试与夹具：`tests/explicit_tx_test.rs` 将已消费句柄双提交测试更新为 `foreign_and_cross_db_handle_rejected_without_side_effects`（跨库句柄在借用/消费入口均被拒且零副作用，保留合法事务/可用性验证），新增 `dropped_explicit_tx_is_reclaimed_at_next_trigger`（文件库含零预算写闸门释放 + 崩溃重开）、`dropped_in_memory_explicit_tx_is_reclaimed_at_next_trigger`（`:memory:` checkpoint/close 触发）、`dropped_explicit_multi_file_tx_reclaims_participants`（ATTACH 参与事务/版本/闸门/重开）；`tests/commit_cancellation_test.rs`（新增）含 T5 5 个取消用例与 T6 3 个闸门用例；`src/database.rs` 内联新增 T4 失效句柄零 WAL 副作用、T5 入队后/持久确认前取消、以及 T6 组失败成员闸门、rollback/reclaim/commit 清理失败保留与重试释放共 6 个用例；更新 manager `test_transaction_begin`。
+- 本 Cycle 文件（Act Response）。未创建 `evidence/`（Persisted Evidence: none）；未改产品依赖/Cargo 配置/项目级产物（milestones、tasks、模块条目、M/I/R、SNAPSHOT、Issue、README、Runbook）、`formal/`、Lean worktree、主仓库工作区；未触碰 `tests` 之外其它既有测试文件（`tests/explicit_tx_test.rs` 仅更新测试契约并追加新用例；`tests/caller_operation_tx_test.rs` 未改）。
+
+### 与计划的偏差
+
+- 多文件显式 Drop 回收用例落在 `tests/explicit_tx_test.rs` 而非计划备选的 `tests/cross_db_dml_test.rs`（使用同一 lib 路由入口 `plan_stage_routed` + `execute_stage_in_tx_routed`，避免 CLI 二进制夹具；覆盖等价，`cross_db_dml_test` 仍由 B02 回归确认既有行为）。
+- T4/T5/T6 需要终局任务持有共享账目，`TransactionManager` 内部字段改 `Arc` 并在 manager 内部提供 `pub(crate) shared()`；公开构造/方法签名保持；`TransactionState` 按 D5 移除，新增 `TransactionError` 三个拒绝变体属 D5 明确批准。
+- T5 提交点/终局原子性：`WALBuffer` 新增内部 `enqueue_commit_checked`/`PreparedCommit`，`commit_waiters` 改 std Mutex，`session_gate` 改 `Arc<Mutex<()>>` + `session_gate_owned`；`append_and_wait_checked` 既有语义与所有调用者不变，WAL 帧/记录格式未变。
+- T6 auto-commit 闸门：为同时满足“取消不提前释放/终局绑定”与既有 ALTER TABLE/CTAS 提交后目录应用窗口持锁（如 `serializable_auto_commit_ddl_stays_exclusive` 的 `ddl_commit_window` 断言），采用 `AutoCommitGateEntry` + `StatementGateLease`（终局完成 + 语句作用域结束双条件释放）；比单一终局即释放多保留语句正常尾段持锁，未改变既有锁语义。InsertSelect 外层闸门通过内部 `carried_gate` 移交内层 DML，避免递归期间丢失取消保护。
+- `acquire_write_gate`/`acquire_write_gate_shared` 在等待暴露 `abandoned_notify`：等待中的写者在句柄被放弃登记时即时触发回收重试（解决既有 `abandoned_multifile_call_reclaims_all_files` 在 current_thread 下“回收发生在登记前、闸门被残持到超时”的竞态）；预算、错误文案与 `DatabaseLocked`/无 SQLSTATE 面保持。
+- 测试支撑：`commit_window` 暂停点按 WAL 路径键（arm 传数据库路径统一 `.with_extension("wal")`），两组窗口挂点覆盖单文件统一终局路径与组 `commit_member`；`pending_commit_waiters_for_test` 仅 `#[cfg(test)]` helper，不作为判定层或身份机制。
+- 未遇到新的领域判断分叉，未触发新的 M24 专家咨询；沿用 design D5/D6/D3 已记录的 backend/testing 结论，未修改 WAL/页/文件格式、恢复分类优先规则、隔离/快照/毒化语义、`session_gate` 覆盖范围或写闸门分派/错误面。
+
+### 自检
+
+- Gate 3 任务级 Review（T4/T5/T6 各自 GREEN 后执行）：需求符合 R4/S4/S13、R4/S2/S3/S12、R2/S11 与 R8；计划列出的目标文件、符号、调用者与错误路径逐项处理；Preserve/Forbidden 核对通过（`Snapshot::new`、公开 `id/snapshot`、`TransactionManager::new` 独立单测、ATTACH 独立 owner、隔离/毒化 40001、写闸门分派/`DatabaseLocked`、WAL 格式/恢复优先/未决组合同、`TransactionSession`/`CommitOutcome` 保留）；无 Critical/Important 遗留。
+  - T4：跨库/失效句柄在 `commit`/`rollback`/`execute_in_tx`/`execute_in_tx_with_params`/`open_rows_in_tx`/`open_rows_in_tx_with_params`/`PreparedStatement::execute_in_tx` 均入口拒绝且零 WAL/账目/闸门副作用；Drop 登记短同步临界区无 I/O/spawn/await；回收覆盖显式/隐式/参与库，跳过非 Active 阶段；`TransactionState` 已删除且全仓无引用（`cargo check` 确认）。
+  - T5：提交点前取消无 `CommitTxn`；入队后同步切阶段/disarm/spawn，终局不随调用方 future 取消；等待持久段与持久确认后取消均完成提交且无 `AbortTxn`，运行期与崩溃重开一致；组决议前取消 unwind 无 `GroupDecision`、决议后取消不被回收中止；T1 失败分类/`CommitOutcomeUnknown`/`CommittedLocalFinalizationFailed`/`CommittedLocalPending`/`CommittedLocalPending` 语义保持；`session_gate` 仍只覆盖原追加/等待段。
+  - T6：写闸门在成功/失败/超时/取消/回滚/回收路径仅在阶段清除且（auto-commit）语句作用域结束后释放；组超时未收敛成员与失败成员闸门保留、已收敛成员释放；rollback/reclaim/commit-cleanup 失败保留闸门与可重试登记、清理成功释放；auto-commit DML 取消后终局完成前阻塞零预算新写、完成后放行且无残闸；锁序 `write_gate → session_gate` 未反转，`acquire_write_gate*` 错误面与 `backup_to` 语义保持。
+- 代码：M13（std Mutex 均短同步临界区，无 `.await` 期间持有；`WALBuffer`/终局任务/闸门释放不在锁内阻塞或取锁；闭包内无 `.await`；`Transaction::drop`/`StatementGateLease::drop` 无 I/O/spawn）；M19（全部 cargo 调用 `--test-threads=1 < /dev/null`、逐目标独立调用、批间串行、无默认并行度、无无过滤全量、未取仓库级全量锁）；M22（无新增 `eprintln!`/`println!` 直写）；M24 无新分叉；无新依赖、身份证明机制（无 Hash/指纹/rev-id/run-id 等）、判定层、专用脚本、`evidence/`、全局文档或 Issue 修改；无新增编译告警。
+- 范围核对：未改 WAL/页/文件格式、checkpoint 位点、恢复协议/分类优先规则、隔离/快照/毒化语义、BufferPool、`session_gate` 覆盖；未触碰 Iteration 000/001/005 已交付实现核心行为（仅按 T4 接口接入回收/状态与 T6 闸门释放）；未做 ISS113 复现/修复或 `close` 锁文档。
+- 已知非阻塞 Minor（Iteration 001 遗留 3 项：写盘 task 取消后 panic 的理论在途残留、`finalize_evicted_page` 引用检查与 remove 窄竞态、候选写盘期间并发 `free_page` 边角返回差异）均未触及且与本 Cycle Required behavior 无冲突，未顺手扩范围修复。
+
+### 验证
+
+环境：Linux x86_64；全部 cargo 调用均 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2` 且 `-- --test-threads=1 < /dev/null`，每目标独立调用、批间严格串行；本 Cycle 未取仓库级全量锁（最终全量留 Iteration 004 / T10）。
+
+- T4 RED（基线 `40500a1` 源码 + 新测试，仅 `src/` 暂存还原观察；`cargo test --test explicit_tx_test -- --test-threads=1 < /dev/null` 退出 **101**，`35 passed; 4 failed; 0 ignored`）：
+  - `foreign_and_cross_db_handle_rejected_without_side_effects`：`called Result::unwrap_err() on an Ok value: AffectedRows(1)`（跨库句柄被当前实现接受并作用于 B）。
+  - `dropped_explicit_tx_is_reclaimed_at_next_trigger`：`next auto-commit write after dropped explicit tx: expected AffectedRows, got Error { message: "database is locked: write gate held by another writer: .../drop.db", sqlstate: None }`（Drop 后残活跃/残闸）。
+  - `dropped_in_memory_explicit_tx_is_reclaimed_at_next_trigger`：`assertion failed: !db.transaction_manager.active_transactions().await.contains(&tx_id)`。
+  - `dropped_explicit_multi_file_tx_reclaims_participants`：`assertion failed: !main.transaction_manager.active_transactions().await.contains(&main_tx_id)`。
+  - 内部 `invalid_or_stale_handle_rejected_without_wal_side_effects` 使用新 crate-private helper 构造失效句柄，不能单独在基线编译；其行为由跨库入口 RED 与修复后内部 GREEN 覆盖。
+- T4 GREEN：`cargo test --test explicit_tx_test -- --test-threads=1 < /dev/null` 退出 **0**（`39 passed; 0 failed; 0 ignored`，含 4 个新增/更新行为用例）；`cargo test --lib invalid_or_stale_handle_rejected_without_wal_side_effects -- --test-threads=1` 通过；`cargo test --lib transaction::manager::tests -- --test-threads=1` 18/0/0 通过；`default_isolation_test` 14/0/0、`serializable_isolation_test` 19/0/0 复跑确认毒化 40001 与隔离语义不变。
+- T5 RED（T4 已实现 + T5 测试支撑暂停点、终局尚未修复；`cargo test --test commit_cancellation_test -- --test-threads=1 < /dev/null` 退出 **101**，`1 passed; 4 failed; 0 ignored`；另 `cargo test --lib commit_cancel_after_enqueue_before_durable_completes_after_flush -- --test-threads=1` 退出 **101**）：
+  - `explicit_commit_cancel_after_durable_completes_and_survives_reopen`：`assertion left == right failed: post-commit-point cancellation must complete the committed visibility`（`left: []` / `right: [[Int(1)]]`）。
+  - `auto_commit_dml_cancel_after_durable_completes_and_survives_reopen`：`assertion left == right failed: auto-commit post-commit-point cancel must stay committed`（`left: []` / `right: [[Int(7)]]`）。
+  - `group_commit_cancel_after_decision_completes_without_abort`：`assertion left == right failed: group primary row must be visible after post-decision cancel`（`left: []` / `right: [[Int(1)]]`）。
+  - `commit_cancel_after_enqueue_before_durable_completes_after_flush`（lib）：`assertion left == right failed`（`left: []` / `right: [[Int(1)]]`，入队后刷盘前取消，旧实现丢终局）。
+  - 护栏：`explicit_commit_cancel_before_durable_does_not_commit` 与 `group_commit_cancel_before_decision_unwinds_without_decision` 在基线通过（提交点前取消/决议前 unwind 既有行为正确；后者首次运行曾因测试夹具 `routed` Arc 未 drop 造成 `other.db` 打开锁定，已修正夹具后基线通过，非产品缺陷）。
+- T5 GREEN：`commit_cancellation_test`（T5 5 用例）5/0/0 退出 0；`commit_cancel_after_enqueue_before_durable_completes_after_flush` lib 1/0/0；`commit_failure_test` 9/0/0、`group_commit_protocol_test` 10/0/0、`group_tx_session_test` 9/0/0、`explicit_tx_test` 39/0/0（随后由最终回归复跑覆盖）。
+- T6 RED（T5 已实现、T6 闸门释放尚未修复；`cargo test --test commit_cancellation_test -- --test-threads=1` 退出 **101**，`5 passed; 3 failed`；lib 定向退出 **101**）：
+  - `cancelled_auto_commit_dml_keeps_write_gate_until_terminal_completion`：`cancelled auto-commit DML must keep its statement write gate until terminal: expected DatabaseLocked, got AffectedRows(1)`（取消后局部 guard 立即释放）。
+  - `cancelled_explicit_commit_keeps_gate_until_terminal_and_leaves_no_residual_gate`：`INSERT INTO u VALUES (10) must succeed: database is locked: write gate held by another writer: .../explicit_gate.db`（终局完成后残闸；期间阻塞断言通过）。
+  - `group_commit_timeout_keeps_unresolved_member_gate_until_terminal`：`unresolved participant must keep its write gate after group timeout: expected DatabaseLocked, got AffectedRows(1)`（超时无条件释放未收敛成员闸门）。
+  - lib `group_commit_member_failure_keeps_failed_member_gate`：`failed participant member must keep its write gate`。
+  - lib `rollback_abort_failure_keeps_write_gate_until_retry_succeeds`：`failed rollback cleanup must keep the write gate`。
+  - lib `reclaim_abort_failure_keeps_write_gate_until_retry_succeeds`：`failed reclaim must keep the write gate`。
+  - 护栏：lib `commit_failure_cleanup_failure_keeps_write_gate_until_retry_succeeds` 在修复前通过（旧 `commit_dispatch` 已对 `ExecutionError` keep_gate，且旧 reclaim 无条件释放使重试路径通过；保留为回归护栏，断言未删弱）。
+- T6 GREEN：`commit_cancellation_test` 8/0/0 退出 0；lib 定向 4 用例（`group_commit_member_failure_keeps_failed_member_gate`、`rollback_abort_failure_keeps_write_gate_until_retry_succeeds`、`reclaim_abort_failure_keeps_write_gate_until_retry_succeeds`、`commit_failure_cleanup_failure_keeps_write_gate_until_retry_succeeds`）全部通过。
+- 修复中途回归与修正（保留记录）：首次 B01 发现 `default_concurrency_test::routed_auto_commit_writes_are_serial`（主/目标两枚闸门同 key 覆盖，改 `Vec` + lease）、`serializable_isolation_test::serializable_auto_commit_ddl_stays_exclusive`（终局回调过早释放 DDL 语句闸门，改双条件 lease 后恢复窗口持锁）与 `caller_operation_tx_test::abandoned_multifile_call_reclaims_all_files`（放弃登记与等待写闸门竞态，增加 `abandoned_notify` 唤醒回收重试）；修正后 B01/B02/B00/backup 全通过。
+- `cargo check --all-targets` 退出 **0**；仅既有告警（`.cargo/config` 弃用提示、未修改 `tests/caller_operation_test.rs` 的 `Write`/`Child` 未用导入、未修改 `tests/wal_pair_integrity_test.rs::open_ok` dead_code）；`src/` 零告警，无新增告警。
+- M19 受影响回归（最终代码；`ls tests/*.rs | wc -l` = **206**，新增 `tests/commit_cancellation_test.rs`；B01 12 目标与 B02 8 目标与 Cycle 清单逐一对应，无重复无遗漏；所有目标逐次独立调用、`--test-threads=1`）：
+  - B00（1 目标，最终代码）：`cargo test --lib --bins -- --test-threads=1 < /dev/null` 退出 **0**：lib **654 passed; 0 failed; 1 ignored**（基线 648 + 新增 6 用例：T4 1 + T5 1 + T6 4），bins **0 passed; 0 failed; 0 ignored**。
+  - B01（12 目标，最终代码，各目标独立调用退出 0）：`commit_cancellation_test` 8/0/0、`commit_failure_test` 9/0/0、`explicit_tx_test` 39/0/0、`statement_cancellation_test` 9/0/0、`default_isolation_test` 14/0/0、`default_concurrency_test` 6/0/0、`serializable_isolation_test` 19/0/0、`single_writer_guard_test` 18/0/0、`group_commit_protocol_test` 10/0/0、`group_statement_matrix_test` 7/0/0、`group_tx_session_test` 9/0/0、`caller_operation_tx_test` 7/0/0；合计 **155 passed; 0 failed; 0 ignored**。
+  - B02（8 目标，最终代码，各目标独立调用退出 0）：`cross_db_dml_test` 19/0/0、`ctas_test` 17/0/0、`alter_table_test` 21/0/0、`tx_statement_test` 21/0/0、`session_lifecycle_test` 7/0/0、`recovery_unfinished_transaction_test` 8/0/0、`recovery_committed_tombstone_test` 25/0/0、`wal_buffer_test` 5/0/0；合计 **123 passed; 0 failed; 0 ignored**。
+  - 追加（T6 触及写闸门取锁路径，按 Additional verification）：`backup_test` 7/0/0 退出 **0**。
+  - 覆盖对账：N=206 目标文件；B00 + B01(12) + B02(8) 全部退出 0 且 0 failed；新增测试文件计入 B01 首位目标；无无过滤全量调用、无默认并行度、未取仓库级全量锁。
+- Persisted Evidence：None required（未创建 `evidence/` 目录；命令、RED/GREEN 断言原文、修改文件与符号写入本 Act Response）。
+
+### Experience Candidates
+
+None（未发现新的可复用 Runbook 流程；未发现当前 change 范围外的实质缺陷候选）。
+
+### 未解决问题
+
+无阻塞项、无未决用户决定；未命中停止条件。既有 Iteration 001 三项非阻塞 Minor 未被触发/未扩范围；T5/T6 验证全部通过，等待 Plan Review。ISS92/ISS102/ISS88 的 Issue 条目由 Recorder 按用户指令在合入后关闭，本轮未改 Issue 条目。
+
 ## Plan Review
 
 - Review Result: pending

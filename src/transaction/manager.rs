@@ -14,27 +14,42 @@ use tokio::sync::RwLock;
 /// 损坏库的无环性；正常链长受版本链深度限制，远小于该值。
 const MAX_TOMBSTONE_CHAIN_WALK: usize = 64;
 
-/// Transaction state
-#[derive(Debug, Clone, PartialEq)]
-pub enum TransactionState {
-    Active,
-    Committed,
-    Aborted,
+/// 每次打开的事务归属 token 与显式句柄放弃登记集合。只做进程内句柄归属
+/// 校验与 Drop 同步登记（std::sync::Mutex 短临界区，无 I/O、无 spawn、
+/// 不跨 .await），不持久化、不跨重开、不作运行身份或审计身份。
+pub(crate) struct TxOwner {
+    abandoned: std::sync::Mutex<HashSet<u64>>,
+    /// 显式句柄 Drop 登记放弃时的同步唤醒（无 I/O、无 spawn）：等待写闸门
+    /// 的写者据此即时触发回收重试，避免被已放弃事务的残闸拖到超时。
+    abandoned_notify: Arc<tokio::sync::Notify>,
+}
+
+impl TxOwner {
+    fn new() -> Self {
+        Self {
+            abandoned: std::sync::Mutex::new(HashSet::new()),
+            abandoned_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
 }
 
 /// Transaction represents an active database transaction
 pub struct Transaction {
     id: u64,
     snapshot: Snapshot,
-    state: TransactionState,
+    owner: Arc<TxOwner>,
+    /// armed 时 Drop 把 tx id 登记到所属库的 abandoned 集合；成功提交/回滚、
+    /// 终态或数据库接管后先 disarm。
+    armed: bool,
 }
 
 impl Transaction {
-    pub fn new(id: u64, snapshot: Snapshot) -> Self {
+    pub(crate) fn new(id: u64, snapshot: Snapshot, owner: Arc<TxOwner>) -> Self {
         Self {
             id,
             snapshot,
-            state: TransactionState::Active,
+            owner,
+            armed: true,
         }
     }
 
@@ -46,9 +61,32 @@ impl Transaction {
         &self.snapshot
     }
 
-    pub fn state(&self) -> TransactionState {
-        self.state.clone()
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
     }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        if self.armed {
+            self.owner
+                .abandoned
+                .lock()
+                .unwrap()
+                .insert(self.id);
+            self.owner.abandoned_notify.notify_one();
+        }
+    }
+}
+
+/// 事务私有阶段（MS70 T4/T5）：替代公开 `TransactionState`，供提交终局、
+/// 回收跳过与句柄拒绝使用；终态完成后的条目移出表（重开/新事务不保留历史）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxPhase {
+    Active,
+    Committing,
+    CommittedLocalPending,
+    Indeterminate,
 }
 
 /// 每事务账面（MS68 Iteration 000，design D1/D8）：begin 快照与 begin 时的
@@ -66,18 +104,11 @@ struct SerialContext {
 /// 活跃集时 +1；所有隔离级别共用同一计数，Serializable 首写校验消费它。
 #[derive(Default)]
 struct TxRegistry {
-    active: HashSet<u64>,
     write_epoch: u64,
     contexts: HashMap<u64, SerialContext>,
     /// MS68 T2：被串行化冲突中止（毒化）的事务——首写校验失败时登记，事务
-    /// 终结时清理；毒化事务的后续语句与 COMMIT 均返回 40001。
+    /// 终结时清空；毒化事务的后续语句与 COMMIT 均返回 40001。
     poisoned: HashSet<u64>,
-    /// MS70 T1（ISS90）：提交写盘结果未知的事务——不可判定/fail-stop，
-    /// 回收与回滚拒绝处理。
-    indeterminate: HashSet<u64>,
-    /// MS70 T1（ISS90）：CommitTxn 已持久但本地最终化失败——fail-stop，
-    /// 阻止 checkpoint 截断 WAL。
-    committed_pending: HashSet<u64>,
 }
 
 /// TransactionManager manages transaction lifecycle
@@ -86,21 +117,67 @@ struct TxRegistry {
 /// - commit: remove from active list, mark committed
 /// - abort: remove from active list, mark aborted
 pub struct TransactionManager {
-    tx_id_allocator: TransactionId,
-    registry: RwLock<TxRegistry>,
+    tx_id_allocator: Arc<TransactionId>,
+    owner: Arc<TxOwner>,
+    /// 事务私有阶段表（std Mutex 短临界区：提交点切换阶段必须可同步完成，
+    /// 不引入额外 await 点；不跨 .await 持锁）。
+    phases: Arc<std::sync::Mutex<HashMap<u64, TxPhase>>>,
+    registry: Arc<RwLock<TxRegistry>>,
     // M10: 跟踪每个事务的未提交版本，按表聚合以支持多表事务回滚（MS07-T04）
-    tx_versions: RwLock<HashMap<u64, HashMap<String, HashSet<RowId>>>>,
+    tx_versions: Arc<RwLock<HashMap<u64, HashMap<String, HashSet<RowId>>>>>,
     // WAL buffer for writing transaction lifecycle records
-    wal_buffer: RwLock<Option<Arc<WALBuffer>>>,
+    wal_buffer: Arc<RwLock<Option<Arc<WALBuffer>>>>,
 }
 
 impl TransactionManager {
     pub fn new() -> Self {
         Self {
-            tx_id_allocator: TransactionId::new(),
-            registry: RwLock::new(TxRegistry::default()),
-            tx_versions: RwLock::new(HashMap::new()),
-            wal_buffer: RwLock::new(None),
+            tx_id_allocator: Arc::new(TransactionId::new()),
+            owner: Arc::new(TxOwner::new()),
+            phases: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            registry: Arc::new(RwLock::new(TxRegistry::default())),
+            tx_versions: Arc::new(RwLock::new(HashMap::new())),
+            wal_buffer: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// 终局任务持有一份共享句柄（字段全为 Arc 共享，不复制状态）。
+    pub(crate) fn shared(&self) -> Self {
+        Self {
+            tx_id_allocator: self.tx_id_allocator.clone(),
+            owner: self.owner.clone(),
+            phases: self.phases.clone(),
+            registry: self.registry.clone(),
+            tx_versions: self.tx_versions.clone(),
+            wal_buffer: self.wal_buffer.clone(),
+        }
+    }
+
+    fn phase_of(&self, tx_id: u64) -> Option<TxPhase> {
+        self.phases.lock().unwrap().get(&tx_id).copied()
+    }
+
+    /// 事务是否仍处于任何未清理阶段（Active/Committing/Indeterminate/
+    /// CommittedLocalPending）：为真时写闸门与回收登记必须保留。
+    pub(crate) fn has_live_phase(&self, tx_id: u64) -> bool {
+        self.phase_of(tx_id).is_some()
+    }
+
+    /// 提交点（`CommitTxn` 入队）后的同步阶段切换：不可撤销提交终局保护。
+    pub(crate) fn mark_committing(&self, tx_id: u64) {
+        self.phases.lock().unwrap().insert(tx_id, TxPhase::Committing);
+    }
+
+    /// 组提交决议持久后对全员标记提交终局保护（不得被回收/中止）。
+    pub(crate) fn mark_group_committed_terminal(&self, tx_id: u64) {
+        self.phases.lock().unwrap().insert(tx_id, TxPhase::Committing);
+    }
+
+    /// 提交确定失败且本地清理失败：阶段恢复可回收的 Active，供重试。
+    pub(crate) fn restore_active_after_commit_failure(&self, tx_id: u64) {
+        let mut phases = self.phases.lock().unwrap();
+        if matches!(phases.get(&tx_id), Some(TxPhase::Committing)) {
+            phases.insert(tx_id, TxPhase::Active);
         }
     }
 
@@ -125,10 +202,14 @@ impl TransactionManager {
         // 完成——快照与 begin epoch 必然一致。
         let snapshot = {
             let mut registry = self.registry.write().await;
-            let active_ids: Vec<u64> = registry.active.iter().copied().collect();
+            let active_ids: Vec<u64> = {
+                let mut phases = self.phases.lock().unwrap();
+                let ids: Vec<u64> = phases.keys().copied().collect();
+                phases.insert(tx_id, TxPhase::Active);
+                ids
+            };
             let begin_write_epoch = registry.write_epoch;
             let snapshot = Snapshot::new(tx_id, active_ids);
-            registry.active.insert(tx_id);
             registry.contexts.insert(
                 tx_id,
                 SerialContext {
@@ -138,7 +219,68 @@ impl TransactionManager {
             );
             snapshot
         };
-        Transaction::new(tx_id, snapshot)
+        Transaction::new(tx_id, snapshot, self.owner.clone())
+    }
+
+    /// 校验句柄归属当前库且对应活动事务（不产生任何副作用）。
+    pub(crate) async fn validate_handle(&self, tx: &Transaction) -> Result<()> {
+        if !Arc::ptr_eq(&tx.owner, &self.owner) {
+            return Err(TransactionError::ForeignTransaction(tx.id()).into());
+        }
+        match self.phase_of(tx.id()) {
+            Some(TxPhase::Active) => Ok(()),
+            Some(_) => Err(TransactionError::NotActive(tx.id()).into()),
+            None => {
+                if tx.id() == 0 || tx.id() > self.tx_id_allocator.current() {
+                    Err(TransactionError::InvalidHandle(tx.id()).into())
+                } else {
+                    Err(TransactionError::NotActive(tx.id()).into())
+                }
+            }
+        }
+    }
+
+    /// 事务当前是否处于可回收的活动阶段。
+    pub(crate) async fn is_active_transaction(&self, tx_id: u64) -> bool {
+        matches!(self.phase_of(tx_id), Some(TxPhase::Active))
+    }
+
+    /// 取出并清空本库 Drop 登记的显式句柄放弃集合。
+    pub(crate) fn take_abandoned(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .owner
+            .abandoned
+            .lock()
+            .unwrap()
+            .drain()
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// 回收失败时把登记项放回集合，供下一次触发点重试。
+    pub(crate) fn requeue_abandoned(&self, tx_ids: &[u64]) {
+        self.owner
+            .abandoned
+            .lock()
+            .unwrap()
+            .extend(tx_ids.iter().copied());
+    }
+
+    /// 句柄放弃通知（等待写闸门的写者用于即时触发回收重试）。
+    pub(crate) fn abandoned_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.owner.abandoned_notify.clone()
+    }
+
+    /// 测试用：构造带本库 owner 但未处于活动阶段的失效句柄。
+    #[cfg(test)]
+    pub(crate) fn new_stale_for_test(&self, id: u64, snapshot: Snapshot) -> Transaction {
+        Transaction::new(id, snapshot, self.owner.clone())
+    }
+
+    /// 终局任务/内部清理失败后登记可重试回收。
+    pub(crate) fn register_abandoned(&self, tx_id: u64) {
+        self.owner.abandoned.lock().unwrap().insert(tx_id);
     }
 
     /// Commit a transaction
@@ -166,10 +308,13 @@ impl TransactionManager {
     /// failure after durable persistence marks it committed-pending.
     pub(crate) async fn commit_with_tables(
         &self,
-        tx: Transaction,
+        mut tx: Transaction,
         buffer_pool: &BufferPool,
         tables: &HashMap<String, Arc<TableMeta>>,
     ) -> Result<()> {
+        if let Err(e) = self.validate_handle(&tx).await {
+            return Err(e);
+        }
         let tx_id = tx.id();
 
         // WAL: write CommitTxn and wait for persistence (Group Commit).
@@ -178,9 +323,16 @@ impl TransactionManager {
         let wal = self.wal_buffer.read().await.clone();
         if let Some(wal) = wal {
             if let Some(sticky) = wal.fatal_error() {
-                return Err(self
+                let (outcome, terminal) = self
                     .handle_commit_wal_failure(tx_id, sticky, buffer_pool, tables)
-                    .await);
+                    .await;
+                if terminal {
+                    tx.disarm();
+                } else {
+                    self.register_abandoned(tx_id);
+                    tx.disarm();
+                }
+                return Err(outcome);
             }
             // MS44 Iter002（T3）：会话闸门的等待记为 Lock——只含这一次
             // `.lock().await`，不含之后的刷盘等待（Queue）。
@@ -192,6 +344,7 @@ impl TransactionManager {
                     start.elapsed(),
                 );
             }
+            crate::transaction::commit_window::pause_before_durable(wal.wal_path()).await;
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -199,32 +352,181 @@ impl TransactionManager {
             let record = WalRecord::CommitTxn { tx_id, timestamp };
             let wait_result = wal.append_and_wait_checked(record, tx_id).await;
             drop(session_guard);
+            if wait_result.is_ok() {
+                crate::transaction::commit_window::pause_after_durable(wal.wal_path()).await;
+            }
             if let Err(e) = wait_result {
-                return Err(self
+                let (outcome, terminal) = self
                     .handle_commit_wal_failure(tx_id, e, buffer_pool, tables)
-                    .await);
+                    .await;
+                if terminal {
+                    tx.disarm();
+                } else {
+                    self.register_abandoned(tx_id);
+                    tx.disarm();
+                }
+                return Err(outcome);
             }
         }
 
-        // M10: Mark all versions as committed. CommitTxn is durable here:
-        // a failure leaves the active entry and versions for recovery
-        // backfill and blocks checkpoint truncation via committed_pending.
         if let Err(e) = self.commit_mark_versions(tx_id, buffer_pool).await {
             let detail = e.to_string();
             self.mark_committed_pending(tx_id).await;
+            tx.disarm();
             return Err(StorageError::CommittedLocalFinalizationFailed { tx_id, detail });
         }
-        let recorded_versions = self.tx_has_versions(tx_id).await;
+        let result = self.finish_committed_cleanup(tx_id).await;
+        tx.disarm();
+        result
+    }
 
-        // Remove from active list (and drop the per-transaction ledger entry);
-        // a versioned commit advances the writer epoch in the same critical
-        // section so waiters observe the new epoch with the removal. A missing
-        // active entry means the id was already terminal (for example a
-        // repeated commit of an already-committed transaction): report the
-        // finalization error without recording a recoverable pending state.
+    /// 统一取消安全单文件提交路径（MS70 T5 / ISS102）：所有生产调用者
+    /// （`Database::commit_dispatch`、CTAS、ALTER TABLE 隐式事务）经此执行。
+    ///
+    /// 提交点 = `WALBuffer::enqueue_commit_checked` 在同一 `flush_gate` 临界区
+    /// 内完成 `CommitTxn` 入队 + 等待者登记。入队前任意 await 点取消：无
+    /// `CommitTxn`，事务句柄随 Drop 登记 abandoned 供下次触发点回收。入队后
+    /// 同步切换阶段为 `Committing`、disarm 句柄并启动独立终局任务；调用方
+    /// future 被丢弃只放弃等待，终局任务继续等待持久确认并按 T1 分类收尾。
+    pub(crate) async fn commit_terminal_owned(
+        &self,
+        mut tx: Transaction,
+        buffer_pool: Arc<BufferPool>,
+        tables: Arc<HashMap<String, Arc<TableMeta>>>,
+        terminal_release: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    ) -> Result<()> {
+        if let Err(e) = self.validate_handle(&tx).await {
+            return Err(e);
+        }
+        let tx_id = tx.id();
+        let wal = self.wal_buffer.read().await.clone();
+        let Some(wal) = wal else {
+            // 无 WAL 会话（:memory:）：无持久提交点；直接本地终局。
+            tx.disarm();
+            let outcome = self
+                .finish_commit_terminal(tx_id, Ok(()), &buffer_pool, &tables)
+                .await;
+            release_terminal_if_cleared(self, &terminal_release, tx_id);
+            return outcome;
+        };
+
+        if let Some(sticky) = wal.fatal_error() {
+            let (outcome, terminal) = self
+                .handle_commit_wal_failure(tx_id, sticky, &buffer_pool, &tables)
+                .await;
+            if terminal {
+                tx.disarm();
+            } else {
+                self.register_abandoned(tx_id);
+                tx.disarm();
+            }
+            release_terminal_if_cleared(self, &terminal_release, tx_id);
+            return Err(outcome);
+        }
+
+        let gate_start = crate::diagnostics::wait_timing_start();
+        let session_guard = wal.session_gate_owned().lock_owned().await;
+        if let Some(start) = gate_start {
+            crate::diagnostics::record_wait(
+                crate::diagnostics::Category::Lock,
+                start.elapsed(),
+            );
+        }
+        crate::transaction::commit_window::pause_before_durable(wal.wal_path()).await;
+
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let record = WalRecord::CommitTxn { tx_id, timestamp };
+        let prepared = match wal.enqueue_commit_checked(record, tx_id).await {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                drop(session_guard);
+                let (outcome, terminal) = self
+                    .handle_commit_wal_failure(tx_id, e, &buffer_pool, &tables)
+                    .await;
+                if terminal {
+                    tx.disarm();
+                } else {
+                    self.register_abandoned(tx_id);
+                    tx.disarm();
+                }
+                release_terminal_if_cleared(self, &terminal_release, tx_id);
+                return Err(outcome);
+            }
+        };
+
+        // 已过提交点：以下到 spawn 之间没有 await 点——同步切换阶段、解除
+        // 句柄 Drop 登记并交接所有权给独立终局任务。
+        self.mark_committing(tx_id);
+        tx.disarm();
+        let manager = self.shared();
+        let pool = buffer_pool.clone();
+        let owned_tables = tables.clone();
+        let wal_for_task = wal.clone();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let wait_result = prepared.wait(&wal_for_task).await;
+            // 会话闸门保持既有覆盖范围：只包住追加/持久等待，不扩到
+            // `commit_mark_versions`/活跃移除/中止序列化（ISS113 留 T7/T8）。
+            drop(session_guard);
+            if wait_result.is_ok() {
+                crate::transaction::commit_window::pause_after_durable(wal_for_task.wal_path())
+                    .await;
+            }
+            let outcome = manager
+                .finish_commit_terminal(tx_id, wait_result, &pool, &owned_tables)
+                .await;
+            release_terminal_if_cleared(&manager, &terminal_release, tx_id);
+            let _ = result_tx.send(outcome);
+        });
+
+        match result_rx.await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(StorageError::ExecutionError(format!(
+                "commit terminal task for tx {tx_id} ended without a result"
+            ))),
+        }
+    }
+
+    /// 终局分类（T1 合同）：确认持久 → 版本标 committed + 清理；确定失败 →
+    /// 本地中止清理（失败保留可重试登记）；未知 → Indeterminate；已持久但
+    /// 本地最终化失败 → CommittedLocalPending。
+    async fn finish_commit_terminal(
+        &self,
+        tx_id: u64,
+        wait_result: std::result::Result<(), WalError>,
+        buffer_pool: &BufferPool,
+        tables: &HashMap<String, Arc<TableMeta>>,
+    ) -> Result<()> {
+        match wait_result {
+            Ok(()) => {
+                if let Err(e) = self.commit_mark_versions(tx_id, buffer_pool).await {
+                    let detail = e.to_string();
+                    self.mark_committed_pending(tx_id).await;
+                    return Err(StorageError::CommittedLocalFinalizationFailed { tx_id, detail });
+                }
+                self.finish_committed_cleanup(tx_id).await
+            }
+            Err(error) => {
+                let (outcome, terminal) = self
+                    .handle_commit_wal_failure(tx_id, error, buffer_pool, tables)
+                    .await;
+                if !terminal {
+                    self.register_abandoned(tx_id);
+                }
+                Err(outcome)
+            }
+        }
+    }
+
+    async fn finish_committed_cleanup(&self, tx_id: u64) -> Result<()> {
+        let recorded_versions = self.tx_has_versions(tx_id).await;
         {
             let mut registry = self.registry.write().await;
-            if !registry.active.remove(&tx_id) {
+            let previous = self.phases.lock().unwrap().remove(&tx_id);
+            if previous.is_none() {
                 drop(registry);
                 let detail = TransactionError::AlreadyCommitted(tx_id).to_string();
                 return Err(StorageError::CommittedLocalFinalizationFailed { tx_id, detail });
@@ -234,37 +536,45 @@ impl TransactionManager {
             }
             registry.contexts.remove(&tx_id);
             registry.poisoned.remove(&tx_id);
-            registry.committed_pending.remove(&tx_id);
         }
-
-        // Clear tx_versions
         self.tx_versions.write().await.remove(&tx_id);
-
         Ok(())
     }
 
+    /// 返回 `(错误, 是否已终态/无需放弃重试)`。未知结果与已本地清理的确定失败
+    /// 是终态（disarm 句柄）；本地清理失败的确定失败恢复 Active 阶段并登记
+    /// abandoned 供下一次触发点重试。
     async fn handle_commit_wal_failure(
         &self,
         tx_id: u64,
         error: WalError,
         buffer_pool: &BufferPool,
         tables: &HashMap<String, Arc<TableMeta>>,
-    ) -> StorageError {
+    ) -> (StorageError, bool) {
         if matches!(error, WalError::WriteOutcomeUnknown(_)) {
             self.mark_indeterminate(tx_id).await;
-            return StorageError::CommitOutcomeUnknown {
-                tx_id,
-                detail: error.to_string(),
-            };
+            return (
+                StorageError::CommitOutcomeUnknown {
+                    tx_id,
+                    detail: error.to_string(),
+                },
+                true,
+            );
         }
         // Known failure: CommitTxn is not durable. Clean up locally without
         // relying on another WAL write; on cleanup failure keep the active
         // entry so a retry observes the same state.
         match self.abort_local_cleanup(tx_id, buffer_pool, tables).await {
-            Ok(()) => error.into(),
-            Err(cleanup_err) => StorageError::ExecutionError(format!(
-                "commit failed: {error}; local abort cleanup failed: {cleanup_err}"
-            )),
+            Ok(()) => (error.into(), true),
+            Err(cleanup_err) => {
+                self.restore_active_after_commit_failure(tx_id);
+                (
+                    StorageError::ExecutionError(format!(
+                        "commit failed: {error}; local abort cleanup failed: {cleanup_err}"
+                    )),
+                    false,
+                )
+            }
         }
     }
 
@@ -276,11 +586,16 @@ impl TransactionManager {
         buffer_pool: &BufferPool,
         tables: &HashMap<String, Arc<TableMeta>>,
     ) -> Result<()> {
+        match self.phase_of(tx_id) {
+            Some(TxPhase::Active) | Some(TxPhase::Committing) => {}
+            Some(_) => return Err(TransactionError::NotActive(tx_id).into()),
+            None => return Err(TransactionError::AlreadyAborted(tx_id).into()),
+        }
         self.abort_cleanup_versions(tx_id, buffer_pool, tables)
             .await?;
         {
             let mut registry = self.registry.write().await;
-            if !registry.active.remove(&tx_id) {
+            if self.phases.lock().unwrap().remove(&tx_id).is_none() {
                 return Err(TransactionError::AlreadyAborted(tx_id).into());
             }
             registry.contexts.remove(&tx_id);
@@ -291,29 +606,32 @@ impl TransactionManager {
     }
 
     pub(crate) async fn mark_indeterminate(&self, tx_id: u64) {
-        self.registry.write().await.indeterminate.insert(tx_id);
+        self.phases.lock().unwrap().insert(tx_id, TxPhase::Indeterminate);
     }
 
     pub(crate) async fn is_indeterminate(&self, tx_id: u64) -> bool {
-        self.registry.read().await.indeterminate.contains(&tx_id)
+        matches!(self.phase_of(tx_id), Some(TxPhase::Indeterminate))
     }
 
     pub(crate) async fn mark_committed_pending(&self, tx_id: u64) {
-        self.registry
-            .write()
-            .await
-            .committed_pending
-            .insert(tx_id);
+        self.phases
+            .lock()
+            .unwrap()
+            .insert(tx_id, TxPhase::CommittedLocalPending);
     }
 
     pub(crate) async fn is_committed_pending(&self, tx_id: u64) -> bool {
-        self.registry.read().await.committed_pending.contains(&tx_id)
+        matches!(self.phase_of(tx_id), Some(TxPhase::CommittedLocalPending))
     }
 
     /// MS70 T1：是否存在不可判定或已持久但本地最终化未完成的事务。
     pub async fn has_unresolved_commit_states(&self) -> bool {
-        let registry = self.registry.read().await;
-        !registry.indeterminate.is_empty() || !registry.committed_pending.is_empty()
+        self.phases.lock().unwrap().values().any(|phase| {
+            matches!(
+                phase,
+                TxPhase::Indeterminate | TxPhase::CommittedLocalPending
+            )
+        })
     }
 
     /// Abort a transaction
@@ -324,12 +642,27 @@ impl TransactionManager {
     /// - Clears tx_versions
     pub async fn abort(
         &self,
-        tx: Transaction,
+        mut tx: Transaction,
         buffer_pool: &BufferPool,
         tables: &HashMap<String, Arc<TableMeta>>,
     ) -> Result<()> {
+        if let Err(e) = self.validate_handle(&tx).await {
+            return Err(e);
+        }
         let tx_id = tx.id();
-        self.abort_by_id(tx_id, buffer_pool, tables).await
+        let outcome = self.abort_by_id(tx_id, buffer_pool, tables).await;
+        match &outcome {
+            Ok(()) => tx.disarm(),
+            Err(_) => {
+                if !self.is_active_transaction(tx_id).await {
+                    tx.disarm();
+                } else {
+                    self.register_abandoned(tx_id);
+                    tx.disarm();
+                }
+            }
+        }
+        outcome
     }
 
     /// Abort a transaction addressed by id (MS34 Iter000, T01).
@@ -346,20 +679,27 @@ impl TransactionManager {
         buffer_pool: &BufferPool,
         tables: &HashMap<String, Arc<TableMeta>>,
     ) -> Result<()> {
-        // MS70 T1：提交结果未知的事务不可判定——拒绝中止/回滚，由恢复判定。
-        if self.is_indeterminate(tx_id).await {
-            return Err(StorageError::CommitOutcomeUnknown {
-                tx_id,
-                detail: "refusing to abort a transaction with unknown commit outcome".to_string(),
-            });
-        }
-        // MS70 T1：CommitTxn 已持久（本地最终化未完成）的事务是已提交终局——
-        // 拒绝中止/回滚，由恢复回填与 checkpoint 门控处理。
-        if self.is_committed_pending(tx_id).await {
-            return Err(StorageError::CommittedLocalFinalizationFailed {
-                tx_id,
-                detail: "refusing to abort a transaction whose commit is durable".to_string(),
-            });
+        // 按阶段在入口拒绝，先于任何 WAL/账目副作用：未知/已终结 id 不再写
+        // AbortTxn；未知结果与已提交本地未决保持既有错误分类。
+        match self.phase_of(tx_id) {
+            Some(TxPhase::Indeterminate) => {
+                return Err(StorageError::CommitOutcomeUnknown {
+                    tx_id,
+                    detail: "refusing to abort a transaction with unknown commit outcome"
+                        .to_string(),
+                });
+            }
+            Some(TxPhase::CommittedLocalPending) => {
+                return Err(StorageError::CommittedLocalFinalizationFailed {
+                    tx_id,
+                    detail: "refusing to abort a transaction whose commit is durable".to_string(),
+                });
+            }
+            Some(TxPhase::Committing) => {
+                return Err(TransactionError::NotActive(tx_id).into());
+            }
+            Some(TxPhase::Active) => {}
+            None => return Err(TransactionError::AlreadyAborted(tx_id).into()),
         }
         // WAL: write AbortTxn record (no need to wait for persistence)
         if let Some(wal) = self.wal_buffer.read().await.as_ref() {
@@ -374,7 +714,7 @@ impl TransactionManager {
         // an abort never advances the writer epoch)
         {
             let mut registry = self.registry.write().await;
-            if !registry.active.remove(&tx_id) {
+            if self.phases.lock().unwrap().remove(&tx_id).is_none() {
                 return Err(TransactionError::AlreadyAborted(tx_id).into());
             }
             registry.contexts.remove(&tx_id);
@@ -412,13 +752,9 @@ impl TransactionManager {
 
     /// Get current active transactions
     pub async fn active_transactions(&self) -> Vec<u64> {
-        self.registry
-            .read()
-            .await
-            .active
-            .iter()
-            .copied()
-            .collect()
+        let mut ids: Vec<u64> = self.phases.lock().unwrap().keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// MS68 T1：Serializable 显式事务的 begin 快照（克隆）——每条语句读同一
@@ -546,7 +882,7 @@ impl TransactionManager {
         {
             let mut registry = self.registry.write().await;
 
-            if !registry.active.remove(&tx_id) {
+            if self.phases.lock().unwrap().remove(&tx_id).is_none() {
                 return Err(TransactionError::NotFound(tx_id).into());
             }
             if recorded_versions {
@@ -1042,6 +1378,20 @@ async fn read_prev_index_keys(
     ))
 }
 
+/// 终局清理完成（阶段表已无该 id）后调用 Database 的写闸门释放回调；
+/// 未决/fail-stop 阶段保留闸门（回调不触发）。
+fn release_terminal_if_cleared(
+    manager: &TransactionManager,
+    release: &Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    tx_id: u64,
+) {
+    if !manager.has_live_phase(tx_id) {
+        if let Some(release) = release {
+            release(tx_id);
+        }
+    }
+}
+
 impl Default for TransactionManager {
     fn default() -> Self {
         Self::new()
@@ -1086,7 +1436,8 @@ mod tests {
         let tx = manager.begin().await;
 
         assert!(tx.id() > 0);
-        assert_eq!(tx.state(), TransactionState::Active);
+        assert!(manager.is_active_transaction(tx.id()).await);
+        assert!(manager.active_transactions().await.contains(&tx.id()));
         assert!(tx.snapshot().tx_id() > 0);
     }
 

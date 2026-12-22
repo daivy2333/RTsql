@@ -61,8 +61,9 @@ pub struct WALBuffer {
     pending_tx: UnboundedSender<u64>,
     /// 待提交事务号的接收端。锁只包住 `len` 或 `try_recv`。
     pending_rx: std::sync::Mutex<UnboundedReceiver<u64>>,
-    /// tx_id -> 等待者（通知句柄 + 诊断归属）
-    commit_waiters: Mutex<HashMap<u64, CommitWaiter>>,
+    /// tx_id -> 等待者（通知句柄 + 诊断归属）。短同步临界区（不跨 .await）以保证
+    /// 「记录入队 + 等待者登记」可在一个不中断的临界区内完成。
+    commit_waiters: std::sync::Mutex<HashMap<u64, CommitWaiter>>,
     /// 关闭标志。为真后后台循环退出，且不再 spawn。
     shutdown: AtomicBool,
     /// 暂停标志。为真时后台循环不刷盘，直到恢复或停止。
@@ -72,7 +73,7 @@ pub struct WALBuffer {
     /// 会话闸门。本模块的刷盘、暂停、恢复、停止和追加都不获取它。
     /// 提交路径尚未持有它，非测试构建没有读取点。
     #[allow(dead_code)]
-    session_gate: Mutex<()>,
+    session_gate: Arc<Mutex<()>>,
     /// 暂停、恢复或停止时唤醒后台循环和容量刷盘等待。
     state_notify: Notify,
     /// 刷盘循环是否正停在 select 上空等（正忙时通知不产生调度等待）。
@@ -101,11 +102,11 @@ impl WALBuffer {
             flush_notify: Notify::new(),
             pending_tx,
             pending_rx: std::sync::Mutex::new(pending_rx),
-            commit_waiters: Mutex::new(HashMap::new()),
+            commit_waiters: std::sync::Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             flush_gate: Mutex::new(()),
-            session_gate: Mutex::new(()),
+            session_gate: Arc::new(Mutex::new(())),
             state_notify: Notify::new(),
             flush_loop_idle: AtomicBool::new(false),
             capacity,
@@ -135,7 +136,31 @@ impl WALBuffer {
     /// 提交路径尚未持有它，非测试构建没有调用点。
     #[allow(dead_code)]
     pub(crate) fn session_gate(&self) -> &Mutex<()> {
-        &self.session_gate
+        self.session_gate.as_ref()
+    }
+
+    /// 终局任务需要持有的会话闸门 guard（owned：可随终局任务移入独立 task）。
+    pub(crate) fn session_gate_owned(&self) -> Arc<Mutex<()>> {
+        self.session_gate.clone()
+    }
+
+    /// 本缓冲的 WAL 文件路径（测试支撑的路径键，与数据库路径同源）。
+    pub(crate) fn wal_path(&self) -> &std::path::Path {
+        self.wal_writer.wal_path()
+    }
+
+    /// 测试用：当前已登记且尚未被刷盘取走的等待者键（排序）。
+    #[cfg(test)]
+    pub(crate) fn pending_commit_waiters_for_test(&self) -> Vec<u64> {
+        let mut keys: Vec<u64> = self
+            .commit_waiters
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect();
+        keys.sort_unstable();
+        keys
     }
 
     /// 追加 WAL 记录到内存缓冲，返回分配的 LSN
@@ -174,6 +199,17 @@ impl WALBuffer {
         record: WalRecord,
         wait_key: u64,
     ) -> Result<(), WalError> {
+        let prepared = self.enqueue_commit_checked(record, wait_key).await?;
+        prepared.wait(self).await
+    }
+
+    /// 提交点的原子段：记录入队 + 等待者登记（同一 `flush_gate` 临界区内；
+    /// 入队之后直到返回 `PreparedCommit` 没有 await 点，取消只能发生在入队前）。
+    pub(crate) async fn enqueue_commit_checked(
+        &self,
+        record: WalRecord,
+        wait_key: u64,
+    ) -> Result<PreparedCommit, WalError> {
         // 采集关闭时为 `None`——不建立归属，也不计时（同构）。
         let (slot, stage_id) = match crate::diagnostics::current_wait_slot() {
             Some((slot, stage_id)) => (Some(slot), stage_id),
@@ -181,7 +217,7 @@ impl WALBuffer {
         };
         let gate_start = crate::diagnostics::wait_timing_start();
         let result_cell = Arc::new(std::sync::Mutex::new(None));
-        let notify = {
+        let (notify, needs_shutdown_flush) = {
             let _gate = self.flush_gate.lock().await;
             if let Some(start) = gate_start {
                 crate::diagnostics::record_wait(Category::Lock, start.elapsed());
@@ -216,7 +252,7 @@ impl WALBuffer {
             let notified_at = Instant::now();
             let flush_was_idle = self.flush_loop_idle.load(Ordering::SeqCst);
             {
-                let mut waiters = self.commit_waiters.lock().await;
+                let mut waiters = self.commit_waiters.lock().unwrap();
                 waiters.insert(
                     wait_key,
                     CommitWaiter {
@@ -230,36 +266,21 @@ impl WALBuffer {
                 );
             }
             self.pending_tx.send(wait_key).unwrap();
-            if self.shutdown.load(Ordering::SeqCst) {
-                let _ = self.flush_locked().await;
-            }
-            notify
+            let needs_shutdown_flush = self.shutdown.load(Ordering::SeqCst);
+            (notify, needs_shutdown_flush)
         };
 
-        if !self.shutdown.load(Ordering::SeqCst) {
+        if !needs_shutdown_flush {
             self.flush_notify.notify_one();
         }
 
-        // Queue：刷盘任务先回写、后唤醒。
-        let queue_start = crate::diagnostics::wait_timing_start();
-        notify.notified().await;
-        if let Some(start) = queue_start {
-            let elapsed = start.elapsed();
-            let (io, schedule) = slot
-                .as_ref()
-                .and_then(|slot| slot.last_flush(stage_id))
-                .map(|flush| (flush.io, flush.schedule))
-                .unwrap_or((Duration::ZERO, Duration::ZERO));
-            let queue = elapsed.saturating_sub(io).saturating_sub(schedule);
-            crate::diagnostics::record_wait(Category::Queue, queue);
-        }
-
-        let result = result_cell
-            .lock()
-            .unwrap()
-            .take()
-            .expect("checked waiter must receive the flush result before being woken");
-        result
+        Ok(PreparedCommit {
+            notify,
+            result: result_cell,
+            slot,
+            stage_id,
+            needs_shutdown_flush,
+        })
     }
 
     /// 启动后台刷盘 task
@@ -444,7 +465,7 @@ impl WALBuffer {
 
         // 本批等待者（含诊断归属）：先取走，写盘后再回写并唤醒。
         let waiters: Vec<CommitWaiter> = {
-            let mut waiters = self.commit_waiters.lock().await;
+            let mut waiters = self.commit_waiters.lock().unwrap();
             let mut taken = Vec::with_capacity(committed_tx_ids.len());
             for tx_id in &committed_tx_ids {
                 if let Some(waiter) = waiters.remove(tx_id) {
@@ -531,6 +552,45 @@ impl WALBuffer {
         }
 
         write_result
+    }
+}
+
+/// 已过提交点、等待刷盘确认的提交等待句柄。
+///
+/// 持有通知句柄、结果槽与诊断归属；`wait` 可在独立终局任务中运行，调用方
+/// future 被丢弃只放弃等待，不丢弃该句柄（由终局任务拥有所有权）。
+pub(crate) struct PreparedCommit {
+    notify: Arc<Notify>,
+    result: WaitResultSlot,
+    slot: Option<WaitSlot>,
+    stage_id: Option<u64>,
+    needs_shutdown_flush: bool,
+}
+
+impl PreparedCommit {
+    pub(crate) async fn wait(self, buffer: &WALBuffer) -> Result<(), WalError> {
+        if self.needs_shutdown_flush {
+            buffer.do_flush().await;
+        }
+        // Queue：刷盘任务先回写、后唤醒。
+        let queue_start = crate::diagnostics::wait_timing_start();
+        self.notify.notified().await;
+        if let Some(start) = queue_start {
+            let elapsed = start.elapsed();
+            let (io, schedule) = self
+                .slot
+                .as_ref()
+                .and_then(|slot| slot.last_flush(self.stage_id))
+                .map(|flush| (flush.io, flush.schedule))
+                .unwrap_or((Duration::ZERO, Duration::ZERO));
+            let queue = elapsed.saturating_sub(io).saturating_sub(schedule);
+            crate::diagnostics::record_wait(Category::Queue, queue);
+        }
+        self.result
+            .lock()
+            .unwrap()
+            .take()
+            .expect("checked waiter must receive the flush result before being woken")
     }
 }
 

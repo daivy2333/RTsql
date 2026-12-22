@@ -3,6 +3,7 @@
 //! M3: Implement transaction ID allocation and MVCC snapshot read
 
 mod error;
+pub mod commit_window;
 pub mod group;
 pub mod group_window;
 mod manager;
@@ -37,7 +38,7 @@ pub enum IsolationLevel {
 }
 
 pub use error::{Result, TransactionError};
-pub use manager::{Transaction, TransactionManager, TransactionState};
+pub use manager::{Transaction, TransactionManager};
 pub use row_lock::RowLockTable;
 pub use session::TransactionSession;
 pub use snapshot::Snapshot;

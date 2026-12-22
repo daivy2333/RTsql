@@ -77,6 +77,11 @@ pub struct WalWriter {
 }
 
 impl WalWriter {
+    /// 本写入器的 WAL 文件路径（测试支撑路径键；非测试路径无直接读点）。
+    pub(crate) fn wal_path(&self) -> &std::path::Path {
+        &self.wal_path
+    }
+
     /// 打开或创建 WAL 文件
     pub fn open(db_path: &std::path::Path) -> Result<Self, WalError> {
         Self::open_with_io_failpoint(db_path, Arc::new(Mutex::new(None)), None)

@@ -5,6 +5,7 @@
 
 use crate::executor::query_budget::SharedBudget;
 use crate::executor::{PhysicalPlan, Value};
+use crate::pipeline::AutoCommitWriteGate;
 use crate::plan_cache::PlanCache;
 use crate::result::{ColumnMeta, RowCursor, SqlError, SqlOutcome};
 #[cfg(feature = "crypto")]
@@ -287,6 +288,42 @@ impl BackupSummary {
     }
 }
 
+/// MS70 T6：auto-commit 隐式事务语句级写闸门条目。闸门 guard 由数据库按
+/// 隐式事务 id 持有；只有「事务终局清理完成」与「语句作用域结束」都满足
+/// 才释放（调用方 future 取消只结束语句作用域，终局未完成时闸门保留）。
+struct AutoCommitGateEntry {
+    gates: Vec<AutoCommitWriteGate>,
+    statement_alive: bool,
+    terminal_done: bool,
+}
+
+/// MS70 T6：auto-commit 语句作用域租约——Drop 时标记语句结束；若终局已
+/// 完成则取出并释放闸门，否则由终局回调在完成时释放。
+pub(crate) struct StatementGateLease {
+    map: Arc<Mutex<HashMap<u64, AutoCommitGateEntry>>>,
+    tx_id: u64,
+}
+
+impl Drop for StatementGateLease {
+    fn drop(&mut self) {
+        let removed = {
+            let mut map = self.map.lock().unwrap();
+            match map.get_mut(&self.tx_id) {
+                Some(entry) => {
+                    entry.statement_alive = false;
+                    if entry.terminal_done {
+                        map.remove(&self.tx_id)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+        drop(removed);
+    }
+}
+
 /// Database is the central coordinator that owns all major RTsql subsystems.
 #[derive(Clone)]
 pub struct Database {
@@ -389,6 +426,10 @@ pub struct Database {
     /// 句柄共享同一 `Arc`。附加库参与事务登记在该库自身实例的注册表
     /// （键 = 该库内参与事务 id），组路径释放遍历 roster 全员。
     in_tx_write_guards: Arc<Mutex<HashMap<u64, tokio::sync::OwnedRwLockWriteGuard<()>>>>,
+    /// MS70 T6：auto-commit 隐式事务的语句级写闸门 guard（主库/附加目标或
+    /// 路由携带），按隐式事务 id 登记并随终局清理释放——语句 future 取消
+    /// 不再提前释放；失败/未决保留供重试/fail-stop。
+    auto_commit_write_guards: Arc<Mutex<HashMap<u64, AutoCommitGateEntry>>>,
     /// 打开时从页加密器复制的 32 字节。明文库和 `:memory:` 是 `None`。
     #[cfg(feature = "crypto")]
     encryption_key: Option<[u8; 32]>,
@@ -594,7 +635,14 @@ async fn wait_group_members_resolved(roster: &[GroupMember], timeout: Duration) 
 /// 首成员 + 参与库）在收敛等待 / 中止之后各释放自身注册表内的 guard。
 fn release_group_write_gates(roster: &[GroupMember]) {
     for member in roster {
-        member.db.release_tx_write_gate(member.tx_id);
+        // MS70 T6：只释放终局清理完成的成员；未收敛/失败/未知阶段保留闸门。
+        if !member
+            .db
+            .transaction_manager
+            .has_live_phase(member.tx_id)
+        {
+            member.db.release_terminal_write_gates(member.tx_id);
+        }
     }
 }
 
@@ -1071,6 +1119,7 @@ impl Database {
             write_gate: Arc::new(tokio::sync::RwLock::new(())),
             lock_wait_budget: lock_wait.unwrap_or(crate::storage::DEFAULT_LOCK_WAIT),
             in_tx_write_guards: Arc::new(Mutex::new(HashMap::new())),
+            auto_commit_write_guards: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "crypto")]
             encryption_key,
         })
@@ -1178,6 +1227,12 @@ impl Database {
         sql: &str,
         tx: &Transaction,
     ) -> std::result::Result<RowCursor, SqlError> {
+        if let Err(e) = self.transaction_manager.validate_handle(tx).await {
+            return Err(SqlError {
+                message: e.to_string(),
+                sqlstate: e.sqlstate().map(str::to_string),
+            });
+        }
         crate::pipeline::open_rows(self, sql, &[], Some(tx.id())).await
     }
 
@@ -1188,6 +1243,12 @@ impl Database {
         params: &[Value],
         tx: &Transaction,
     ) -> std::result::Result<RowCursor, SqlError> {
+        if let Err(e) = self.transaction_manager.validate_handle(tx).await {
+            return Err(SqlError {
+                message: e.to_string(),
+                sqlstate: e.sqlstate().map(str::to_string),
+            });
+        }
         crate::pipeline::open_rows(self, sql, params, Some(tx.id())).await
     }
 
@@ -1201,6 +1262,8 @@ impl Database {
     pub async fn begin(&self) -> Result<Transaction> {
         // MS70 T1（ISS90）：WAL 粘性失败（fail-stop）后 `begin` 拒绝。
         self.ensure_wal_writable()?;
+        // MS70 T4：回收触发点——被放弃的事务先清理再开新事务。
+        self.reclaim_abandoned_implicit_transactions().await?;
         Ok(self.transaction_manager.begin().await)
     }
 
@@ -1232,6 +1295,28 @@ impl Database {
         tables
     }
 
+    /// MS70 T5：统一取消安全单文件提交入口（单文件/CTAS/ALTER TABLE 共用）。
+    /// MS70 T6：终局任务在阶段清理完成时通过回调释放持有至终局的写闸门
+    /// （取消调用方 future 不丢释放；未决/fail-stop 阶段保留闸门）。
+    pub(crate) async fn commit_tx_terminal(
+        &self,
+        tx: Transaction,
+        tables: HashMap<String, Arc<TableMeta>>,
+    ) -> Result<()> {
+        let releaser = self.clone();
+        let release: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |tx_id| {
+            releaser.release_terminal_write_gates(tx_id);
+        });
+        self.transaction_manager
+            .commit_terminal_owned(
+                tx,
+                self.buffer_pool.clone(),
+                Arc::new(tables),
+                Some(release),
+            )
+            .await
+    }
+
     /// Commit an explicit transaction, making all of its writes durable and
     /// visible (WAL commit record + version marking).
     ///
@@ -1243,6 +1328,13 @@ impl Database {
     /// MS60 Iter003（T9）：参与注册表非空时走两阶段组提交路径（主库自身为
     /// roster 首成员）+ 收敛等待；空时既有单文件路径逐字节不变。
     pub async fn commit(&self, tx: Transaction) -> Result<CommitOutcome> {
+        // MS70 T4：句柄归属/活动校验先于任何副作用（包括回收）。
+        if let Err(e) = self.transaction_manager.validate_handle(&tx).await {
+            return Err(e);
+        }
+        // MS70 T4：回收触发点——在提交前清理被放弃事务（回收失败则当前事务
+        // 随 Drop 登记 abandoned，等待下次重试）。
+        self.reclaim_abandoned_implicit_transactions().await?;
         // MS44 Iter001（T2）：任务内阶段绑定存在时，把 `commit` 记为当前最内
         // 阶段的子阶段（隐式 DML 提交时最内阶段是 `execute`，阶段归属 Wal）；
         // 无绑定的任务（显式 COMMIT 的 session/CLI 调用、checkpoint 触发点）
@@ -1295,28 +1387,13 @@ impl Database {
             // 移出活跃集 / epoch 递增）完成之后释放；未知/本地最终化失败
             // 保持闸门不释放（fail-stop）。
             let tables = self.resolve_tx_tables(tx_id).await;
-            let outcome = self
-                .transaction_manager
-                .commit_with_tables(tx, &self.buffer_pool, &tables)
-                .await;
+            let outcome = self.commit_tx_terminal(tx, tables).await;
             return match outcome {
                 Ok(()) => {
-                    self.release_tx_write_gate(tx_id);
                     self.maybe_auto_checkpoint().await?;
                     Ok(CommitOutcome::Committed)
                 }
-                Err(e) => {
-                    let keep_gate = matches!(
-                        e,
-                        StorageError::CommitOutcomeUnknown { .. }
-                            | StorageError::CommittedLocalFinalizationFailed { .. }
-                            | StorageError::ExecutionError(_)
-                    );
-                    if !keep_gate {
-                        self.release_tx_write_gate(tx_id);
-                    }
-                    Err(e)
-                }
+                Err(e) => Err(e),
             };
         }
         self.commit_with_participants(tx, participants).await
@@ -1331,13 +1408,17 @@ impl Database {
     /// `abort_member` 的 `let _ =` 容错）→ 原错误返回。
     async fn commit_with_participants(
         &self,
-        tx: Transaction,
+        mut tx: Transaction,
         participants: Vec<InTxParticipant>,
     ) -> Result<CommitOutcome> {
         let primary = GroupMember {
             db: Arc::new(self.clone()),
             tx_id: tx.id(),
         };
+        // MS70 T5：组事务句柄在进入组协议前解除 Drop 登记——决议前取消由
+        // `PreparePhaseGuard` unwind 全员收尾；决议后取消由已标记终局保护的
+        // 分离提交任务完成，句柄 Drop 不得把已提交成员登记为 abandoned。
+        tx.disarm();
         let members: Vec<GroupMember> = participants
             .into_iter()
             .map(|participant| GroupMember {
@@ -1411,10 +1492,17 @@ impl Database {
     /// 中止本身失败（I/O 错误）时保留登记项，由下一个触发点重试；错误点名
     /// 返回给触发方（下一次写语句 / checkpoint）。
     pub(crate) async fn reclaim_abandoned_implicit_transactions(&self) -> Result<()> {
-        let pending: Vec<u64> = {
+        let mut pending: Vec<u64> = {
             let mut registry = self.implicit_transactions.lock().unwrap();
             registry.drain().collect()
         };
+        // MS70 T4：显式句柄 Drop 登记（含多文件主事务）同样在此回收。
+        for tx_id in self.transaction_manager.take_abandoned() {
+            if !pending.contains(&tx_id) {
+                pending.push(tx_id);
+            }
+        }
+        pending.sort_unstable();
         if pending.is_empty() {
             return Ok(());
         }
@@ -1429,7 +1517,7 @@ impl Database {
             }
         }
         if !failed.is_empty() {
-            self.implicit_transactions.lock().unwrap().extend(failed);
+            self.transaction_manager.requeue_abandoned(&failed);
         }
         match first_error {
             Some(e) => Err(e),
@@ -1437,25 +1525,75 @@ impl Database {
         }
     }
 
-    /// 单个被放弃事务的回收（MS34 Iter000，T01）。
+    /// 回收被放弃主事务登记的参与事务（MS70 T4/T6）：逐参与库走既有中止
+    /// 路径；失败成员保留在参与注册表与写闸门供下一次重试；清理成功的成员
+    /// 才释放闸门。
+    async fn reclaim_in_tx_participants(&self, tx_id: u64) -> Result<()> {
+        let participants = self.take_in_tx_participants(tx_id);
+        if participants.is_empty() {
+            return Ok(());
+        }
+        let mut first_error: Option<StorageError> = None;
+        for participant in participants {
+            if participant
+                .db
+                .transaction_manager
+                .is_active_transaction(participant.tx_id)
+                .await
+            {
+                let tables = participant.db.resolve_tx_tables(participant.tx_id).await;
+                if let Err(e) = participant
+                    .db
+                    .transaction_manager
+                    .abort_by_id(participant.tx_id, &participant.db.buffer_pool, &tables)
+                    .await
+                {
+                    if participant
+                        .db
+                        .transaction_manager
+                        .is_active_transaction(participant.tx_id)
+                        .await
+                    {
+                        self.register_in_tx_participant(
+                            tx_id,
+                            participant.db.clone(),
+                            participant.tx_id,
+                        );
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if !participant
+                .db
+                .transaction_manager
+                .has_live_phase(participant.tx_id)
+            {
+                participant
+                    .db
+                    .release_terminal_write_gates(participant.tx_id);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// 单个被放弃事务的回收（MS34 Iter000，T01；MS70 T4 扩至显式/参与）。
     async fn reclaim_implicit_tx(&self, tx_id: u64) -> Result<()> {
-        // MS70 T1（ISS90）：提交结果未知/已持久但本地最终化未完成的事务是
-        // 终局，回收不得中止/清理已可能提交的版本。
+        // MS70 T1/T4：只有 Active 阶段可回收；终态、提交中或未知/本地未决
+        // 状态一律跳过（登记项作为残留摘掉，不写 WAL、不碰版本）。
         if self.transaction_manager.is_indeterminate(tx_id).await
             || self.transaction_manager.is_committed_pending(tx_id).await
+            || !self.transaction_manager.is_active_transaction(tx_id).await
         {
             return Ok(());
         }
-        // 已提交 / 已中止的事务不再是「被放弃的那一条」——登记项是残留，
-        // 摘掉即可，不写 WAL、不碰版本。
-        if !self
-            .transaction_manager
-            .active_transactions()
-            .await
-            .contains(&tx_id)
-        {
-            return Ok(());
-        }
+        // MS70 T4：主事务若登记了参与库事务，先回收参与者/参与登记。
+        self.reclaim_in_tx_participants(tx_id).await?;
         // 解析该事务触及的表（与 `Database::rollback` 同源）。
         let version_tables = self.transaction_manager.tx_version_tables(tx_id).await;
         let mut tables: HashMap<String, Arc<TableMeta>> = HashMap::new();
@@ -1478,9 +1616,12 @@ impl Database {
             .transaction_manager
             .abort_by_id(tx_id, &self.buffer_pool, &tables)
             .await;
-        // MS69（T2/D3）：回收是 commit/rollback 之外的第三条终结路径——写
-        // 闸门 guard 在 abort 尝试之后释放（失败重试时释放幂等无害）。
-        self.release_tx_write_gate(tx_id);
+        // MS70 T6：回收成功（阶段已清除）才释放写闸门；中止清理失败保留
+        // 活动/版本与闸门，登记项由调用方重新入册供下一次触发点重试。
+        if !self.transaction_manager.has_live_phase(tx_id) {
+            self.release_terminal_write_gates(tx_id);
+            return Ok(());
+        }
         outcome.map_err(|e| {
             StorageError::ExecutionError(format!(
                 "abandoned implicit transaction {} reclaim failed: {}",
@@ -1590,6 +1731,12 @@ impl Database {
     /// 中止路径原样收尾。CLI 三退出路径经 `tx_session.rollback(db)` 单点
     /// 漏斗全覆盖（`src/cli/**` 零改动）。
     pub async fn rollback(&self, tx: Transaction) -> Result<()> {
+        // MS70 T4：句柄归属/活动校验先于任何副作用（包括回收）。
+        if let Err(e) = self.transaction_manager.validate_handle(&tx).await {
+            return Err(e);
+        }
+        // MS70 T4：回收触发点。
+        self.reclaim_abandoned_implicit_transactions().await?;
         let tx_id = tx.id();
         // 组回滚：参与文件逐个走既有中止路径（清册由取出完成）。中止次序
         // 参与者先、主库后——主库 abort 是既有尾部，错误面不变。
@@ -1620,10 +1767,11 @@ impl Database {
             .transaction_manager
             .abort(tx, &self.buffer_pool, &tables)
             .await;
-        // MS69（T2/D3）：主库与参与者写闸门在参与者与主库 abort 清理完成
-        // 之后释放（含错误返回路径，不遗留 guard；参与库 guard 已由
-        // abort_member 释放，重复释放幂等）。
-        self.release_tx_write_guards_for(tx_id, &participants);
+        // MS70 T6：主库闸门只在事务终局清理完成（阶段已清除）后释放；
+        // 参与者由 abort_member 按同一规则释放。中止/清理失败保留闸门供重试。
+        if !self.transaction_manager.has_live_phase(tx_id) {
+            self.release_terminal_write_gates(tx_id);
+        }
         outcome
     }
 
@@ -1643,6 +1791,12 @@ impl Database {
         sql: &str,
         tx: &Transaction,
     ) -> std::result::Result<SqlOutcome, SqlError> {
+        if let Err(e) = self.transaction_manager.validate_handle(tx).await {
+            return Err(SqlError {
+                message: e.to_string(),
+                sqlstate: e.sqlstate().map(str::to_string),
+            });
+        }
         crate::pipeline::execute_in_tx(self, sql, tx.id()).await
     }
 
@@ -1655,6 +1809,12 @@ impl Database {
         params: &[Value],
         tx: &Transaction,
     ) -> std::result::Result<SqlOutcome, SqlError> {
+        if let Err(e) = self.transaction_manager.validate_handle(tx).await {
+            return Err(SqlError {
+                message: e.to_string(),
+                sqlstate: e.sqlstate().map(str::to_string),
+            });
+        }
         crate::pipeline::execute_in_tx_with_params(self, sql, params, tx.id()).await
     }
 
@@ -1792,7 +1952,8 @@ impl Database {
     /// when the nine steps fail.
     async fn checkpoint_under_session_gate(&self) -> Result<()> {
         let Some(manager) = &self.checkpoint_manager else {
-            return Ok(());
+            // MS70 T4：无 checkpoint manager（内存/只读）也在此触发回收。
+            return self.reclaim_abandoned_implicit_transactions().await;
         };
         let wal = self.wal_buffer.clone();
         let _session = match &wal {
@@ -2126,20 +2287,35 @@ impl Database {
     pub(crate) async fn acquire_write_gate(
         &self,
     ) -> std::result::Result<tokio::sync::OwnedRwLockWriteGuard<()>, SqlError> {
-        match tokio::time::timeout(self.lock_wait_budget, self.write_gate.clone().write_owned())
-            .await
-        {
-            Ok(guard) => Ok(guard),
-            Err(_) => {
-                let e = StorageError::DatabaseLocked(format!(
-                    "write gate held by another writer: {}",
-                    self.path.display()
-                ));
-                Err(SqlError {
-                    message: e.to_string(),
-                    sqlstate: None,
-                })
+        let notify = self.transaction_manager.abandoned_notify();
+        let deadline = tokio::time::Instant::now() + self.lock_wait_budget;
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::select! {
+                biased;
+                acquired = tokio::time::timeout(remaining, self.write_gate.clone().write_owned()) => {
+                    return match acquired {
+                        Ok(guard) => Ok(guard),
+                        Err(_) => Err(self.write_gate_locked_error()),
+                    };
+                }
+                _ = &mut notified => {
+                    let _ = self.reclaim_abandoned_implicit_transactions().await;
+                }
             }
+        }
+    }
+
+    fn write_gate_locked_error(&self) -> SqlError {
+        let e = StorageError::DatabaseLocked(format!(
+            "write gate held by another writer: {}",
+            self.path.display()
+        ));
+        SqlError {
+            message: e.to_string(),
+            sqlstate: None,
         }
     }
 
@@ -2151,19 +2327,23 @@ impl Database {
     pub(crate) async fn acquire_write_gate_shared(
         &self,
     ) -> std::result::Result<tokio::sync::OwnedRwLockReadGuard<()>, SqlError> {
-        match tokio::time::timeout(self.lock_wait_budget, self.write_gate.clone().read_owned())
-            .await
-        {
-            Ok(guard) => Ok(guard),
-            Err(_) => {
-                let e = StorageError::DatabaseLocked(format!(
-                    "write gate held by another writer: {}",
-                    self.path.display()
-                ));
-                Err(SqlError {
-                    message: e.to_string(),
-                    sqlstate: None,
-                })
+        let notify = self.transaction_manager.abandoned_notify();
+        let deadline = tokio::time::Instant::now() + self.lock_wait_budget;
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::select! {
+                biased;
+                acquired = tokio::time::timeout(remaining, self.write_gate.clone().read_owned()) => {
+                    return match acquired {
+                        Ok(guard) => Ok(guard),
+                        Err(_) => Err(self.write_gate_locked_error()),
+                    };
+                }
+                _ = &mut notified => {
+                    let _ = self.reclaim_abandoned_implicit_transactions().await;
+                }
             }
         }
     }
@@ -2172,6 +2352,11 @@ impl Database {
     /// 闸门写持有非重入，登记命中即直接进入）。
     pub(crate) fn tx_write_gate_held(&self, tx_id: u64) -> bool {
         self.in_tx_write_guards.lock().unwrap().contains_key(&tx_id)
+            || self
+                .auto_commit_write_guards
+                .lock()
+                .unwrap()
+                .contains_key(&tx_id)
     }
 
     /// 登记显式事务的写闸门 guard（幂等：已持有即丢弃新 guard——同事务
@@ -2189,23 +2374,50 @@ impl Database {
             .or_insert(guard);
     }
 
-    /// 终结释放：取出即释放（写 guard drop → tokio RwLock 解锁）。
-    /// `commit_dispatch` / `rollback` 入口单点调用（成功与失败路径同施）；
-    /// 组路径对 roster 全员各调其自身实例（各自 tx id）。
-    pub(crate) fn release_tx_write_gate(&self, tx_id: u64) {
-        let _released = self.in_tx_write_guards.lock().unwrap().remove(&tx_id);
+    /// MS70 T6：登记 auto-commit 隐式事务的语句级写闸门（主库/附加目标或
+    /// 路由携带），并返回语句作用域租约（保留至当前语句函数返回/取消）。
+    pub(crate) fn register_auto_commit_write_gates(
+        &self,
+        tx_id: u64,
+        gates: Vec<AutoCommitWriteGate>,
+    ) -> StatementGateLease {
+        {
+            let mut map = self.auto_commit_write_guards.lock().unwrap();
+            let entry = map.entry(tx_id).or_insert_with(|| AutoCommitGateEntry {
+                gates: Vec::new(),
+                statement_alive: true,
+                terminal_done: false,
+            });
+            entry.gates.extend(gates);
+        }
+        StatementGateLease {
+            map: self.auto_commit_write_guards.clone(),
+            tx_id,
+        }
     }
 
-    /// 组/单路径共用的终结释放序：先主库（自身注册表、主事务 id），再
-    /// 参与者（各参与库注册表、各参与事务 id）。释放（guard drop）不阻塞、
-    /// 不取任何锁——先于提交等待 / 中止路径执行即保持锁序
-    /// `write_gate → session_gate` 唯一（commit 侧不持守卫进 session_gate
-    /// 等待）。
-    fn release_tx_write_guards_for(&self, tx_id: u64, participants: &[InTxParticipant]) {
-        self.release_tx_write_gate(tx_id);
-        for participant in participants {
-            participant.db.release_tx_write_gate(participant.tx_id);
-        }
+    /// MS70 T6：终局释放点——显式事务写闸门立即取出释放；auto-commit 写
+    /// 闸门标记终局完成，并在语句作用域已结束（或此刻结束）时释放。
+    /// guard 都在锁外 drop（幂等、不阻塞、不取锁）。只有阶段已清除的终局
+    /// 路径调用；未决/fail-stop 阶段保留登记与闸门。
+    pub(crate) fn release_terminal_write_gates(&self, tx_id: u64) {
+        let explicit = self.in_tx_write_guards.lock().unwrap().remove(&tx_id);
+        drop(explicit);
+        let removed = {
+            let mut map = self.auto_commit_write_guards.lock().unwrap();
+            match map.get_mut(&tx_id) {
+                Some(entry) => {
+                    entry.terminal_done = true;
+                    if !entry.statement_alive {
+                        map.remove(&tx_id)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+        drop(removed);
     }
 
     /// MS33 Iteration 001（T2.1）：受控 I/O 失败开关——arm 一次后，主库下一
@@ -2372,6 +2584,12 @@ impl PreparedStatement {
         params: &[Value],
         tx: &Transaction,
     ) -> std::result::Result<SqlOutcome, SqlError> {
+        if let Err(e) = self.db.transaction_manager.validate_handle(tx).await {
+            return Err(SqlError {
+                message: e.to_string(),
+                sqlstate: e.sqlstate().map(str::to_string),
+            });
+        }
         let _gate = self.exec_gate.lock().await;
         let (mut plan, param_count) = self.resolve_plan().await?;
         check_param_count(param_count, params)?;
@@ -3051,6 +3269,209 @@ mod tests {
         db.close().await.unwrap();
     }
 
+    /// MS70 T5（ISS102）：入队后、刷盘确认前取消——提交点已过，终局任务继续；
+    /// 刷盘确认后完成提交，运行期与崩溃重开一致、无 AbortTxn。
+    #[tokio::test]
+    async fn commit_cancel_after_enqueue_before_durable_completes_after_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enqueue_wait.db");
+        let db = Database::open(&path).await.unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+        let wal = db.wal_buffer.clone().unwrap();
+        wal.quiesce_for_checkpoint().await;
+
+        let tx = db.begin().await.unwrap();
+        let tx_id = tx.id();
+        db.execute_in_tx("INSERT INTO t VALUES (1)", &tx)
+            .await
+            .unwrap();
+        let committer = db.clone();
+        let handle = tokio::spawn(async move { committer.commit(tx).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if wal.pending_commit_waiters_for_test().contains(&tx_id) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("CommitTxn waiter must be enqueued while WAL is paused");
+
+        // 入队后、刷盘确认前取消调用方 future；记录仍在缓冲、尚未持久。
+        handle.abort();
+        let _ = handle.await;
+        match db.execute_sql("SELECT id FROM t").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => {
+                assert!(rows.is_empty(), "enqueued but not durable must stay invisible")
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+
+        // 手动刷盘（确定性缝）：CommitTxn 持久确认，终局任务完成提交。
+        wal.do_flush().await;
+        let trigger = db.begin().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if !db
+                    .transaction_manager
+                    .active_transactions()
+                    .await
+                    .contains(&tx_id)
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal commit must finish after flush");
+        db.rollback(trigger).await.unwrap();
+        match db.execute_sql("SELECT id FROM t").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => assert_eq!(rows, vec![vec![Value::Int(1)]]),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        wal.do_flush().await;
+        let mut reader = WalReader::open(&path.with_extension("wal")).unwrap();
+        let records = reader.read_all().unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|r| matches!(r, WalRecord::CommitTxn { tx_id: id, .. } if *id == tx_id)),
+            "CommitTxn must persist: {records:?}"
+        );
+        assert!(
+            !records
+                .iter()
+                .any(|r| matches!(r, WalRecord::AbortTxn { tx_id: id } if *id == tx_id)),
+            "post-enqueue cancel must not abort: {records:?}"
+        );
+        wal.shutdown().await.unwrap();
+        drop(db);
+        let reopened = Database::open(&path).await.unwrap();
+        match reopened.execute_sql("SELECT id FROM t").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => assert_eq!(rows, vec![vec![Value::Int(1)]]),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        reopened.close().await.unwrap();
+    }
+
+    /// MS70 T4（ISS92）：失效/非法句柄在任何公开入口被明确拒绝且零 WAL/
+    /// 账目副作用；保留的 AlreadyAborted/NotFound 内部防御语义不变。
+    #[tokio::test]
+    async fn invalid_or_stale_handle_rejected_without_wal_side_effects() {
+        use crate::transaction::TransactionError;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stale.db");
+        let db = Database::open(&path).await.unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.execute_sql("INSERT INTO t VALUES (1)").await.unwrap();
+        db.checkpoint().await.unwrap();
+        let tx = db.begin().await.unwrap();
+        let tx_id = tx.id();
+        db.execute_in_tx("INSERT INTO t VALUES (2)", &tx)
+            .await
+            .unwrap();
+        db.commit(tx).await.unwrap();
+        let wal = db.wal_buffer.clone().unwrap();
+        wal.do_flush().await;
+        let wal_path = path.with_extension("wal");
+        let wal_len_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+        let stale = db
+            .transaction_manager
+            .new_stale_for_test(tx_id, Snapshot::new(tx_id, Vec::new()));
+        let err = db.commit(stale).await.unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Transaction(TransactionError::NotActive(id)) if *id == tx_id),
+            "stale commit must be NotActive, got {err:?}"
+        );
+        assert_eq!(err.sqlstate(), None);
+
+        let stale = db
+            .transaction_manager
+            .new_stale_for_test(tx_id, Snapshot::new(tx_id, Vec::new()));
+        let err = db.rollback(stale).await.unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Transaction(TransactionError::NotActive(id)) if *id == tx_id),
+            "stale rollback must be NotActive, got {err:?}"
+        );
+        assert_eq!(err.sqlstate(), None);
+
+        let stale = db
+            .transaction_manager
+            .new_stale_for_test(tx_id, Snapshot::new(tx_id, Vec::new()));
+        let err = db
+            .execute_in_tx("INSERT INTO t VALUES (3)", &stale)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("not active"), "got {}", err.message);
+        assert_eq!(err.sqlstate, None);
+        let stale = db
+            .transaction_manager
+            .new_stale_for_test(tx_id, Snapshot::new(tx_id, Vec::new()));
+        let err = match db.open_rows_in_tx("SELECT id FROM t", &stale).await {
+            Ok(_) => panic!("stale open_rows_in_tx must be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.message.contains("not active"), "got {}", err.message);
+        assert_eq!(err.sqlstate, None);
+
+        let stmt = db.prepare("SELECT id FROM t").await.unwrap();
+        let stale = db
+            .transaction_manager
+            .new_stale_for_test(tx_id, Snapshot::new(tx_id, Vec::new()));
+        let err = stmt.execute_in_tx(&[], &stale).await.unwrap_err();
+        assert!(err.message.contains("not active"), "got {}", err.message);
+        assert_eq!(err.sqlstate, None);
+
+        let invalid = db.transaction_manager.new_stale_for_test(
+            999_999,
+            Snapshot::new(999_999, Vec::new()),
+        );
+        let err = db.commit(invalid).await.unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Transaction(TransactionError::InvalidHandle(id)) if *id == 999_999),
+            "future id handle must be InvalidHandle, got {err:?}"
+        );
+        assert_eq!(err.sqlstate(), None);
+
+        // 内部/竞态防御保留：已终结 id 的 abort_by_id/commit_by_id 仍给出
+        // 既有错误分类，且两者均在写 WAL 之前拒绝。
+        let err = db
+            .transaction_manager
+            .abort_by_id(tx_id, &db.buffer_pool, &HashMap::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Transaction(TransactionError::AlreadyAborted(id)) if *id == tx_id),
+            "terminal abort_by_id must keep AlreadyAborted, got {err:?}"
+        );
+        let err = db.transaction_manager.commit_by_id(tx_id).await.unwrap_err();
+        assert!(
+            matches!(&err, StorageError::Transaction(TransactionError::NotFound(id)) if *id == tx_id),
+            "terminal commit_by_id must keep NotFound, got {err:?}"
+        );
+
+        wal.do_flush().await;
+        let wal_len_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len_after, wal_len_before,
+            "rejected handles must not append CommitTxn/AbortTxn"
+        );
+        assert!(db.transaction_manager.active_transactions().await.is_empty());
+        assert!(db.transaction_manager.tx_versions().await.is_empty());
+
+        // 库仍可用。
+        db.execute_sql("INSERT INTO t VALUES (4)").await.unwrap();
+        db.close().await.unwrap();
+    }
+
     /// MS70 T1（ISS90）：已持久提交但本地最终化失败（committed-pending）是
     /// 已提交终局——回滚/回收拒绝中止，保持活跃与版本由恢复回填。
     #[tokio::test]
@@ -3252,4 +3673,316 @@ mod tests {
                 .await;
         assert_eq!(outcome, GroupWaitOutcome::Resolved);
     }
+    /// MS70 T6（ISS88）：组提交成员本地提交失败时该成员写闸门保持（不提前
+    /// 释放/不写 AbortTxn）；已收敛主成员闸门释放。
+    #[tokio::test]
+    async fn group_commit_member_failure_keeps_failed_member_gate() {
+        use crate::transaction::group_window::arm_group_prepare_window;
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("main.db");
+        let other_path = dir.path().join("other.db");
+        let main = Database::open_with_lock_wait(
+            &main_path,
+            IsolationLevel::RepeatableRead,
+            None,
+            Some(std::time::Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        let other = Arc::new(
+            Database::open_with_lock_wait(
+                &other_path,
+                IsolationLevel::RepeatableRead,
+                None,
+                Some(std::time::Duration::ZERO),
+            )
+            .await
+            .unwrap(),
+        );
+        main.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        other
+            .execute_sql("CREATE TABLE u (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        main.checkpoint().await.unwrap();
+        other.checkpoint().await.unwrap();
+
+        let main_tx = main.begin().await.unwrap();
+        let main_tx_id = main_tx.id();
+        main.execute_in_tx("INSERT INTO t VALUES (1)", &main_tx)
+            .await
+            .unwrap();
+        let mut part_tx = other.begin().await.unwrap();
+        let part_tx_id = part_tx.id();
+        other
+            .execute_in_tx("INSERT INTO u VALUES (5)", &part_tx)
+            .await
+            .unwrap();
+        part_tx.disarm();
+        drop(part_tx);
+        main.register_in_tx_participant(main_tx_id, other.clone(), part_tx_id);
+
+        let gate = arm_group_prepare_window(&main_path);
+        let committer = main.clone();
+        let handle = tokio::spawn(async move { committer.commit(main_tx).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !gate.reached() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("group prepare window must be reached");
+        other.arm_io_failure(IoFailPoint::WalFsync);
+        gate.release();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("group wait must finish within production timeout")
+            .expect("commit task must not panic")
+            .expect("durable group decision must yield a structured outcome");
+        match outcome {
+            CommitOutcome::CommittedLocalPending { unresolved_tx_ids } => {
+                assert_eq!(unresolved_tx_ids, vec![part_tx_id]);
+            }
+            other_outcome => panic!("expected CommittedLocalPending, got {other_outcome:?}"),
+        }
+        assert!(
+            !main.tx_write_gate_held(main_tx_id),
+            "converged primary gate must be released after successful member commit"
+        );
+        assert!(
+            other
+                .transaction_manager
+                .active_transactions()
+                .await
+                .contains(&part_tx_id),
+            "failed participant tx must remain active/pending"
+        );
+        assert!(
+            other.tx_write_gate_held(part_tx_id),
+            "failed participant member must keep its write gate"
+        );
+    }
+
+    /// MS70 T6（ISS88）：回滚中止清理失败（缺失表元数据/槽不可读）时主库写
+    /// 闸门保持；修复版本账目后下一次触发点重试成功才释放，无残闸。
+    #[tokio::test]
+    async fn rollback_abort_failure_keeps_write_gate_until_retry_succeeds() {
+        use crate::storage::RowId;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_lock_wait(
+            &dir.path().join("rollback_fail.db"),
+            IsolationLevel::RepeatableRead,
+            None,
+            Some(std::time::Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.execute_sql("CREATE TABLE s (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+
+        let tx = db.begin().await.unwrap();
+        let tx_id = tx.id();
+        db.execute_in_tx("INSERT INTO t VALUES (1)", &tx)
+            .await
+            .unwrap();
+        let meta = db.table_manager.get_table("t").await.unwrap();
+        let bad_rid = RowId::new(meta.data_page_head.0 as u32, 60_000);
+        db.transaction_manager
+            .record_version(tx_id, "t", bad_rid)
+            .await;
+
+        let err = db
+            .rollback(tx)
+            .await
+            .expect_err("abort cleanup must fail on an unreadable version slot");
+        assert!(
+            err.to_string().contains("slot not found"),
+            "expected slot-not-found cleanup failure, got {err}"
+        );
+        assert!(
+            db.transaction_manager
+                .active_transactions()
+                .await
+                .contains(&tx_id),
+            "failed rollback cleanup must keep the transaction active"
+        );
+        assert!(
+            db.tx_write_gate_held(tx_id),
+            "failed rollback cleanup must keep the write gate"
+        );
+
+        // 修复版本账目后，下一次触发点回收重试成功并释放闸门。
+        db.transaction_manager
+            .discard_tx_version_tables(tx_id, &["t".to_string()])
+            .await;
+        let trigger = db.begin().await.unwrap();
+        assert!(!db
+            .transaction_manager
+            .active_transactions()
+            .await
+            .contains(&tx_id));
+        assert!(
+            !db.tx_write_gate_held(tx_id),
+            "retry cleanup success must release the write gate"
+        );
+        db.rollback(trigger).await.unwrap();
+        db.execute_sql("INSERT INTO s VALUES (1)").await.unwrap();
+        match db.execute_sql("SELECT id FROM t").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => assert!(rows.is_empty()),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        db.close().await.unwrap();
+    }
+
+    /// MS70 T6（ISS88）：被放弃事务回收 abort 清理失败时保留登记与写闸门；
+    /// 下一次触发点重试成功才释放，零预算新写成功。
+    #[tokio::test]
+    async fn reclaim_abort_failure_keeps_write_gate_until_retry_succeeds() {
+        use crate::storage::RowId;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_lock_wait(
+            &dir.path().join("reclaim_fail.db"),
+            IsolationLevel::RepeatableRead,
+            None,
+            Some(std::time::Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.execute_sql("CREATE TABLE s (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+
+        let tx = db.begin().await.unwrap();
+        let tx_id = tx.id();
+        db.execute_in_tx("INSERT INTO t VALUES (1)", &tx)
+            .await
+            .unwrap();
+        let meta = db.table_manager.get_table("t").await.unwrap();
+        let bad_rid = RowId::new(meta.data_page_head.0 as u32, 60_000);
+        db.transaction_manager
+            .record_version(tx_id, "t", bad_rid)
+            .await;
+        drop(tx);
+
+        let err = match db.begin().await {
+            Ok(_) => panic!("reclaim abort cleanup failure must surface"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("slot not found"),
+            "expected slot-not-found reclaim failure, got {err}"
+        );
+        assert!(
+            db.transaction_manager
+                .active_transactions()
+                .await
+                .contains(&tx_id),
+            "failed reclaim must keep the transaction active"
+        );
+        assert!(
+            db.tx_write_gate_held(tx_id),
+            "failed reclaim must keep the write gate"
+        );
+
+        db.transaction_manager
+            .discard_tx_version_tables(tx_id, &["t".to_string()])
+            .await;
+        let trigger = db.begin().await.unwrap();
+        assert!(!db
+            .transaction_manager
+            .active_transactions()
+            .await
+            .contains(&tx_id));
+        assert!(
+            !db.tx_write_gate_held(tx_id),
+            "retry reclaim success must release the write gate"
+        );
+        db.rollback(trigger).await.unwrap();
+        db.execute_sql("INSERT INTO s VALUES (1)").await.unwrap();
+        match db.execute_sql("SELECT id FROM t").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => assert!(rows.is_empty()),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        db.close().await.unwrap();
+    }
+
+    /// MS70 T6（ISS88）：提交确定失败且本地中止清理失败时保留写闸门与可重试
+    /// 登记；修复账目后重试清理成功释放闸门、活跃集清空。
+    #[tokio::test]
+    async fn commit_failure_cleanup_failure_keeps_write_gate_until_retry_succeeds() {
+        use crate::storage::RowId;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_lock_wait(
+            &dir.path().join("commit_cleanup_fail.db"),
+            IsolationLevel::RepeatableRead,
+            None,
+            Some(std::time::Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.checkpoint().await.unwrap();
+
+        let tx = db.begin().await.unwrap();
+        let tx_id = tx.id();
+        db.execute_in_tx("INSERT INTO t VALUES (1)", &tx)
+            .await
+            .unwrap();
+        let meta = db.table_manager.get_table("t").await.unwrap();
+        let bad_rid = RowId::new(meta.data_page_head.0 as u32, 60_000);
+        db.transaction_manager
+            .record_version(tx_id, "t", bad_rid)
+            .await;
+
+        db.arm_io_failure(IoFailPoint::WalFsync);
+        let err = db
+            .commit(tx)
+            .await
+            .expect_err("known WAL failure with failing cleanup must return an error");
+        assert!(
+            err.to_string().contains("local abort cleanup failed"),
+            "expected cleanup failure classification, got {err}"
+        );
+        assert!(
+            db.transaction_manager
+                .active_transactions()
+                .await
+                .contains(&tx_id),
+            "cleanup failure must keep the transaction active"
+        );
+        assert!(
+            db.tx_write_gate_held(tx_id),
+            "cleanup failure must keep the write gate"
+        );
+
+        db.transaction_manager
+            .discard_tx_version_tables(tx_id, &["t".to_string()])
+            .await;
+        db.reclaim_abandoned_implicit_transactions()
+            .await
+            .unwrap();
+        assert!(!db
+            .transaction_manager
+            .active_transactions()
+            .await
+            .contains(&tx_id));
+        assert!(
+            !db.tx_write_gate_held(tx_id),
+            "retry cleanup success must release the write gate"
+        );
+    }
+
 }

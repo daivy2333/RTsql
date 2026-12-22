@@ -9,9 +9,16 @@
 #![cfg(feature = "network")]
 use rtsql::database::Database;
 use rtsql::network::protocol::{to_response, Response};
-use rtsql::storage::RowId;
-use rtsql::transaction::{Snapshot, Transaction};
+use rtsql::parser::parse_sql;
+use rtsql::pipeline::{
+    execute_stage_in_tx_routed, plan_stage_routed, AttachRoute, RoutedTables,
+};
+use rtsql::storage::{RowId, StorageError};
+use rtsql::transaction::IsolationLevel;
 use rtsql::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 use tempfile::tempdir;
 
 async fn open_db() -> (Database, tempfile::TempDir) {
@@ -438,43 +445,407 @@ async fn explicit_tx_survives_failed_statement() {
     assert_eq!(rows.len(), 2, "only the two successful inserts commit");
 }
 
-/// R1/S1.4: re-committing (or rolling back) an already-terminal tx id
-/// returns an explicit error and leaves the database usable.
+/// R1/S1.4（MS70 T4/ISS92 更新）：跨库句柄在另一库的公开入口被明确拒绝且
+/// 零副作用；A 的合法事务仍可继续使用并在 A 正常提交；B 的活跃集/版本/写
+/// 闸门/WAL 字节不变；B 自身事务仍可提交。
 #[tokio::test]
-async fn explicit_tx_double_commit_and_rollback_error() {
-    let (db, _dir) = open_db().await;
+async fn foreign_and_cross_db_handle_rejected_without_side_effects() {
+    let dir = tempdir().unwrap();
+    let db_a = Database::open(&dir.path().join("a.db")).await.unwrap();
+    let db_b = Database::open(&dir.path().join("b.db")).await.unwrap();
+    expect_ok(
+        &to_response(db_a.execute_sql("CREATE TABLE ta (id INT PRIMARY KEY)").await),
+        "create ta",
+    );
+    expect_ok(
+        &to_response(db_b.execute_sql("CREATE TABLE tb (id INT PRIMARY KEY)").await),
+        "create tb",
+    );
+
+    let tx_a = db_a.begin().await.unwrap();
+    let tx_b = db_b.begin().await.unwrap();
+    assert_eq!(
+        tx_a.id(),
+        tx_b.id(),
+        "two fresh databases allocate the same tx id (cross-db collision shape)"
+    );
+    expect_affected(
+        to_response(db_a.execute_in_tx("INSERT INTO ta VALUES (1)", &tx_a).await),
+        "A insert",
+    );
+    expect_affected(
+        to_response(db_b.execute_in_tx("INSERT INTO tb VALUES (10)", &tx_b).await),
+        "B insert",
+    );
+
+    // 让 B 的 WAL 文件长度可观察。
+    db_b.wal_buffer.as_ref().unwrap().do_flush().await;
+    let wal_b_path = db_b.path().with_extension("wal");
+    let wal_b_len = std::fs::metadata(&wal_b_path).map(|m| m.len()).unwrap_or(0);
+    let b_versions_before = db_b.transaction_manager.tx_versions().await;
+    let b_active_before = db_b.transaction_manager.active_transactions().await;
+    assert!(b_active_before.contains(&tx_b.id()));
+
+    // 借用入口：A 句柄在 B 上全部被拒绝（零副作用）。
+    let err = db_b
+        .execute_in_tx("INSERT INTO tb VALUES (11)", &tx_a)
+        .await
+        .unwrap_err();
+    assert_eq!(err.sqlstate, None);
+    assert!(
+        err.message.contains("another database"),
+        "expected ForeignTransaction, got: {}",
+        err.message
+    );
+    let err = db_b
+        .execute_in_tx_with_params("INSERT INTO tb VALUES (?)", &[Value::Int(12)], &tx_a)
+        .await
+        .unwrap_err();
+    assert_eq!(err.sqlstate, None);
+    assert!(err.message.contains("another database"));
+    let err = match db_b.open_rows_in_tx("SELECT id FROM tb", &tx_a).await {
+        Ok(_) => panic!("foreign open_rows_in_tx must be rejected"),
+        Err(e) => e,
+    };
+    assert_eq!(err.sqlstate, None);
+    assert!(err.message.contains("another database"));
+    let err = match db_b
+        .open_rows_in_tx_with_params("SELECT id FROM tb WHERE id = ?", &[Value::Int(1)], &tx_a)
+        .await
+    {
+        Ok(_) => panic!("foreign open_rows_in_tx_with_params must be rejected"),
+        Err(e) => e,
+    };
+    assert_eq!(err.sqlstate, None);
+    assert!(err.message.contains("another database"));
+    let prepared_b = db_b.prepare("SELECT id FROM tb").await.unwrap();
+    let err = prepared_b.execute_in_tx(&[], &tx_a).await.unwrap_err();
+    assert_eq!(err.sqlstate, None);
+    assert!(err.message.contains("another database"));
+
+    // 消费入口：B 拒绝 A 的句柄（ForeignTransaction）且零副作用。
+    let tx_a_commit = db_a.begin().await.unwrap();
+    let err = db_b.commit(tx_a_commit).await.unwrap_err();
+    assert!(
+        matches!(&err, StorageError::Transaction(_)),
+        "expected a Transaction handle rejection, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("another database"),
+        "expected ForeignTransaction, got {err}"
+    );
+    assert_eq!(err.sqlstate(), None);
+    let tx_a_rollback = db_a.begin().await.unwrap();
+    let err = db_b.rollback(tx_a_rollback).await.unwrap_err();
+    assert!(
+        matches!(&err, StorageError::Transaction(_)),
+        "expected a Transaction handle rejection, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("another database"),
+        "expected ForeignTransaction, got {err}"
+    );
+    assert_eq!(err.sqlstate(), None);
+
+    // B 零变化：活跃集、版本、WAL 字节、行数据（11/12 未写入）。
+    let b_active_after = db_b.transaction_manager.active_transactions().await;
+    assert_eq!(b_active_after, b_active_before);
+    assert_eq!(
+        db_b.transaction_manager.tx_versions().await,
+        b_versions_before
+    );
+    assert_eq!(
+        std::fs::metadata(&wal_b_path).map(|m| m.len()).unwrap_or(0),
+        wal_b_len,
+        "rejected foreign handles must not append B WAL records"
+    );
+
+    // A 事务仍可用并正常提交（两次 insert）。
+    expect_affected(
+        to_response(db_a.execute_in_tx("INSERT INTO ta VALUES (2)", &tx_a).await),
+        "A insert after foreign rejections",
+    );
+    db_a.commit(tx_a).await.unwrap();
+    assert_eq!(
+        expect_rows(
+            to_response(db_a.execute_sql("SELECT id FROM ta ORDER BY id").await),
+            "A rows"
+        ),
+        vec![vec![serde_json::json!(1)], vec![serde_json::json!(2)]]
+    );
+
+    // B 自身事务仍可提交；被拒绝的 11/12 行不存在。
+    db_b.commit(tx_b).await.unwrap();
+    assert_eq!(
+        expect_rows(
+            to_response(db_b.execute_sql("SELECT id FROM tb ORDER BY id").await),
+            "B rows"
+        ),
+        vec![vec![serde_json::json!(10)]]
+    );
+    db_a.close().await.unwrap();
+    db_b.close().await.unwrap();
+}
+
+/// R4/S4（MS70 T4/ISS92）：显式事务写入后直接 drop 句柄（不提交/不滚回）→
+/// 下一个写语句在取得写闸门之前触发回收；活跃集/`tx_versions`/写闸门清空，
+/// 运行期与崩溃重开均不可见；零预算下一写成功即证明闸门已释放。
+#[tokio::test]
+async fn dropped_explicit_tx_is_reclaimed_at_next_trigger() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("drop.db");
+    let db = Database::open_with_lock_wait(
+        &path,
+        IsolationLevel::RepeatableRead,
+        None,
+        Some(Duration::ZERO),
+    )
+    .await
+    .unwrap();
     expect_ok(
         &to_response(db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)").await),
         "create t",
     );
+    db.checkpoint().await.unwrap();
 
     let tx = db.begin().await.unwrap();
     let tx_id = tx.id();
-    db.commit(tx).await.unwrap();
+    expect_affected(
+        to_response(db.execute_in_tx("INSERT INTO t VALUES (1)", &tx).await),
+        "in-tx insert",
+    );
+    assert!(db
+        .transaction_manager
+        .active_transactions()
+        .await
+        .contains(&tx_id));
+    assert!(!db.transaction_manager.get_tx_versions(tx_id).await.is_empty());
+    drop(tx);
 
-    // The owned handle was consumed; re-entering the same tx id needs a
-    // reconstructed handle.
-    let again = Transaction::new(tx_id, Snapshot::new(tx_id, Vec::new()));
-    let err = db.commit(again).await.unwrap_err();
-    assert!(
-        err.to_string().contains("already committed"),
-        "expected AlreadyCommitted, got: {}",
-        err
+    // 下一个写语句：回收必须在取得零预算写闸门之前完成（否则登记残闸会
+    // 立即 DatabaseLocked）。
+    expect_affected(
+        to_response(db.execute_sql("INSERT INTO t VALUES (2)").await),
+        "next auto-commit write after dropped explicit tx",
+    );
+    assert!(!db
+        .transaction_manager
+        .active_transactions()
+        .await
+        .contains(&tx_id));
+    assert!(db.transaction_manager.get_tx_versions(tx_id).await.is_empty());
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT id FROM t ORDER BY id").await),
+            "runtime rows"
+        ),
+        vec![vec![serde_json::json!(2)]],
+        "dropped transaction row must be invisible at runtime"
     );
 
-    let again = Transaction::new(tx_id, Snapshot::new(tx_id, Vec::new()));
-    let err = db.rollback(again).await.unwrap_err();
-    assert!(
-        err.to_string().contains("already aborted"),
-        "expected AlreadyAborted, got: {}",
-        err
+    // 崩溃式重开（shutdown + drop，不 close）：丢弃的行不可见，后续提交保留。
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
+    drop(db);
+    let reopened = Database::open(&path).await.unwrap();
+    assert_eq!(
+        expect_rows(
+            to_response(reopened.execute_sql("SELECT id FROM t ORDER BY id").await),
+            "reopened rows"
+        ),
+        vec![vec![serde_json::json!(2)]],
+        "dropped transaction row must stay absent after reopen"
     );
+    reopened.close().await.unwrap();
+}
 
-    // Database still usable after both errors.
+/// R4/S4（MS70 T4/ISS92）：:memory: 库的显式 Drop 回收（checkpoint/close 触发）——
+/// 活跃集与版本清空、行不可见、后续写入正常。
+#[tokio::test]
+async fn dropped_in_memory_explicit_tx_is_reclaimed_at_next_trigger() {
+    let db = Database::open_in_memory().await.unwrap();
     expect_ok(
-        &to_response(db.execute_sql("INSERT INTO t (id) VALUES (1)").await),
-        "insert after errors",
+        &to_response(db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)").await),
+        "create t",
     );
+    let tx = db.begin().await.unwrap();
+    let tx_id = tx.id();
+    expect_affected(
+        to_response(db.execute_in_tx("INSERT INTO t VALUES (1)", &tx).await),
+        "in-tx insert",
+    );
+    drop(tx);
+    db.checkpoint().await.unwrap();
+    assert!(!db
+        .transaction_manager
+        .active_transactions()
+        .await
+        .contains(&tx_id));
+    assert!(db.transaction_manager.get_tx_versions(tx_id).await.is_empty());
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT id FROM t").await),
+            "memory runtime rows"
+        ),
+        Vec::<Vec<serde_json::Value>>::new()
+    );
+    expect_affected(
+        to_response(db.execute_sql("INSERT INTO t VALUES (2)").await),
+        "later write",
+    );
+
+    // 第二个放弃句柄由 close 触发回收。
+    let tx2 = db.begin().await.unwrap();
+    let tx2_id = tx2.id();
+    expect_affected(
+        to_response(db.execute_in_tx("INSERT INTO t VALUES (3)", &tx2).await),
+        "second in-tx insert",
+    );
+    drop(tx2);
+    db.close().await.unwrap();
+    assert!(!db
+        .transaction_manager
+        .active_transactions()
+        .await
+        .contains(&tx2_id));
+    assert!(db.transaction_manager.get_tx_versions(tx2_id).await.is_empty());
+}
+
+/// R4/S4（MS70 T4/ISS92）：多文件显式事务丢弃主句柄 → 主库触发回收同时
+/// 回收参与库的参与事务/版本/写闸门与参与登记；运行期与崩溃重开均不生效。
+#[tokio::test]
+async fn dropped_explicit_multi_file_tx_reclaims_participants() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.db");
+    let other_path = dir.path().join("other.db");
+    let main = Database::open_with_lock_wait(
+        &main_path,
+        IsolationLevel::RepeatableRead,
+        None,
+        Some(Duration::ZERO),
+    )
+    .await
+    .unwrap();
+    let other = Arc::new(
+        Database::open_with_lock_wait(
+            &other_path,
+            IsolationLevel::RepeatableRead,
+            None,
+            Some(Duration::ZERO),
+        )
+        .await
+        .unwrap(),
+    );
+    expect_ok(
+        &to_response(main.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)").await),
+        "create main t",
+    );
+    expect_ok(
+        &to_response(other.execute_sql("CREATE TABLE u (id INT PRIMARY KEY)").await),
+        "create other u",
+    );
+    main.checkpoint().await.unwrap();
+    other.checkpoint().await.unwrap();
+
+    let mut dbs = HashMap::new();
+    dbs.insert("o".to_string(), other.clone());
+    let route = AttachRoute::new(dbs);
+
+    let tx = main.begin().await.unwrap();
+    let main_tx_id = tx.id();
+    expect_affected(
+        to_response(main.execute_in_tx("INSERT INTO t VALUES (1)", &tx).await),
+        "main in-tx insert",
+    );
+    let sql = "INSERT INTO o.u VALUES (5)";
+    let stmts = parse_sql(sql).unwrap();
+    let mut routed = RoutedTables::new();
+    let plan = plan_stage_routed(&main, sql, stmts.first().unwrap(), Some(&route), &mut routed)
+        .await
+        .unwrap();
+    expect_affected(
+        to_response(execute_stage_in_tx_routed(&main, plan, main_tx_id, &routed).await),
+        "attached in-tx insert",
+    );
+    let participant_ids = other.transaction_manager.active_transactions().await;
+    assert_eq!(participant_ids.len(), 1, "participant tx must be active");
+    let part_tx_id = participant_ids[0];
+    drop(tx);
+
+    // 主库 begin 触发回收：主库与参与库的参与事务/版本一并清理。
+    let tx2 = main.begin().await.unwrap();
+    assert!(!main
+        .transaction_manager
+        .active_transactions()
+        .await
+        .contains(&main_tx_id));
+    assert!(
+        other.transaction_manager.active_transactions().await.is_empty(),
+        "participant tx must be reclaimed with the dropped main handle"
+    );
+    assert!(main
+        .transaction_manager
+        .get_tx_versions(main_tx_id)
+        .await
+        .is_empty());
+    assert!(other
+        .transaction_manager
+        .get_tx_versions(part_tx_id)
+        .await
+        .is_empty());
+
+    // 零预算下一写：主库与参与库写闸门均已释放。
+    expect_affected(
+        to_response(main.execute_in_tx("INSERT INTO t VALUES (2)", &tx2).await),
+        "main write after reclaim",
+    );
+    main.commit(tx2).await.unwrap();
+    let txo = other.begin().await.unwrap();
+    expect_affected(
+        to_response(other.execute_in_tx("INSERT INTO u VALUES (6)", &txo).await),
+        "participant write after reclaim",
+    );
+    other.commit(txo).await.unwrap();
+
+    assert_eq!(
+        expect_rows(
+            to_response(main.execute_sql("SELECT id FROM t").await),
+            "main runtime rows"
+        ),
+        vec![vec![serde_json::json!(2)]]
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(other.execute_sql("SELECT id FROM u").await),
+            "other runtime rows"
+        ),
+        vec![vec![serde_json::json!(6)]]
+    );
+
+    // 崩溃式重开：丢弃的两侧行均不生效，新提交保留。
+    main.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
+    other.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
+    drop(route);
+    drop(routed);
+    drop(other);
+    drop(main);
+    let main_reopened = Database::open(&main_path).await.unwrap();
+    let other_reopened = Database::open(&other_path).await.unwrap();
+    assert_eq!(
+        expect_rows(
+            to_response(main_reopened.execute_sql("SELECT id FROM t").await),
+            "reopened main rows"
+        ),
+        vec![vec![serde_json::json!(2)]]
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(other_reopened.execute_sql("SELECT id FROM u").await),
+            "reopened other rows"
+        ),
+        vec![vec![serde_json::json!(6)]]
+    );
+    main_reopened.close().await.unwrap();
+    other_reopened.close().await.unwrap();
 }
 
 /// R1/S1.5: without an explicit transaction, `execute_sql` still auto-commits.

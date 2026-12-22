@@ -177,10 +177,15 @@ pub(crate) async fn abort_member(member: &GroupMember) {
         .transaction_manager
         .abort_by_id(member.tx_id, &member.db.buffer_pool, &tables)
         .await;
-    // MS62 Iteration 004（T12-R5/design D15）/ MS69（T2/D3）：成员经 in-tx 叶
-    // 登记的写闸门 guard 在 abort 清理之后释放（幂等、不阻塞不取锁）；组
-    // 回滚分流与取消 unwind 同施，避免等待写者观察半中止状态。
-    member.db.release_tx_write_gate(member.tx_id);
+    // MS70 T6（ISS88）：只有 abort 清理完成（阶段已清除）才释放成员写闸门；
+    // 中止失败保留闸门与可重试登记，由后续回收/重试成功后释放。
+    if !member
+        .db
+        .transaction_manager
+        .has_live_phase(member.tx_id)
+    {
+        member.db.release_terminal_write_gates(member.tx_id);
+    }
 }
 
 /// unwind：全员走既有中止路径 + 清册（T6 注销面）。R2 的唯一回滚机制。
@@ -191,9 +196,11 @@ async fn unwind_members(roster: &[GroupMember], group_id: u64) {
     }
 }
 
-/// 决议后段的成员提交：`CommitTxn` 追加 + 检查等待 + 版本标 committed + 出
-/// 活跃集 + 清册。检查等待 `Err`（整批丢弃）→ 跳过本地提交且**保留**该成员
-/// 的未决组登记——T6 门控继续保住其准备记录，恢复决议判定自愈（S10 形态）。
+/// 决议后段的成员提交（MS70 T5：统一提交点与终局保护）：`CommitTxn` 入队
+/// （`enqueue_commit_checked` 原子步）即提交点，此后等待持久确认；确认成功
+/// 才标 committed/移出活跃集/注销未决组。本函数运行在分离终局任务中，外部
+/// 调用方 future 丢弃不取消；成员已在决议持久时标记提交终局保护，确定失败/
+/// 未知结果保留未决组登记与成员，不写 `AbortTxn`。
 async fn commit_member(member: &GroupMember, group_id: u64) {
     let wal = match wal_channel(member) {
         Ok(wal) => wal,
@@ -203,11 +210,36 @@ async fn commit_member(member: &GroupMember, group_id: u64) {
         tx_id: member.tx_id,
         timestamp: unix_millis(),
     };
-    if wal
-        .append_and_wait_checked(record, member.tx_id)
-        .await
-        .is_err()
-    {
+    crate::transaction::commit_window::pause_before_durable(wal.wal_path()).await;
+    let prepared = match wal.enqueue_commit_checked(record, member.tx_id).await {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            if matches!(e, crate::wal::WalError::WriteOutcomeUnknown(_)) {
+                member
+                    .db
+                    .transaction_manager
+                    .mark_indeterminate(member.tx_id)
+                    .await;
+            }
+            return;
+        }
+    };
+    member
+        .db
+        .transaction_manager
+        .mark_committing(member.tx_id);
+    let wait_result = prepared.wait(&wal).await;
+    if wait_result.is_ok() {
+        crate::transaction::commit_window::pause_after_durable(wal.wal_path()).await;
+    }
+    if let Err(e) = wait_result {
+        if matches!(e, crate::wal::WalError::WriteOutcomeUnknown(_)) {
+            member
+                .db
+                .transaction_manager
+                .mark_indeterminate(member.tx_id)
+                .await;
+        }
         return;
     }
     // `CommitTxn` 已持久——后续失败不再影响恢复结论（恢复按 WAL 分类重放），
@@ -219,6 +251,11 @@ async fn commit_member(member: &GroupMember, group_id: u64) {
         .await
         .is_err()
     {
+        member
+            .db
+            .transaction_manager
+            .mark_committed_pending(member.tx_id)
+            .await;
         return;
     }
     if member
@@ -230,6 +267,8 @@ async fn commit_member(member: &GroupMember, group_id: u64) {
     {
         return;
     }
+    // MS70 T6：成员终局本地提交完成（阶段已清除）后才释放其写闸门。
+    member.db.release_terminal_write_gates(member.tx_id);
     member.db.unregister_pending_group(group_id);
 }
 
@@ -329,6 +368,14 @@ impl GroupCoordinator {
 
         // 决议已持久 → 解除取消守卫（此后放弃不再回滚——决议即终局）。
         guard.disarm();
+        // MS70 T5：决议持久即全员提交终局——标记 Committing 终局保护，回收/
+        // 中止不得对已提交成员写 AbortTxn 或清理版本。
+        for member in &roster {
+            member
+                .db
+                .transaction_manager
+                .mark_group_committed_terminal(member.tx_id);
+        }
 
         // 决议后段分离驱动（detached——外部 future 丢弃不取消，S5 决议后丢弃
         // → 提交完成）。
