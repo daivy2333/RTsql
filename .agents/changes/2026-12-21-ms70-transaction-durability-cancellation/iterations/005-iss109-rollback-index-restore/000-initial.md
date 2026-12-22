@@ -158,3 +158,74 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入声明本
 - 同键多行合法条目：二级索引同值多行与哈希派生碰撞 PK 同键多行是既有语义；去重必须按 `(key, row_id)`/目标版本维度而非全局 key，回归用例覆盖，避免把合法多行条目误删。
 - Act 执行环境：只在本 worktree 改动；不触碰主仓库工作区、Lean change worktree/`formal/`、项目级产物/README/Issue；不新增依赖/脚本/`evidence/`；不运行无过滤全量或与其它 worktree 并发 cargo；M19 分批串行、每批 8–12 目标；B01 的 12 目标批次必须完整跑完并保留各目标计数。
 - 停止条件：同一验证点连续失败 3 次或同一问题连续修复 3 次未解决按公共规则 › 停止条件复盘回报；出现范围外实质缺陷按 M20/M23 报告（由 experience-recorder 登记、plan 追加 Iteration），不自行扩权修复。
+
+## Act Response
+
+- Status: reported
+
+### 实际改动
+
+完成 T11（ISS109 回滚索引还原确定性与同根因收敛）：
+
+- `src/transaction/manager.rs`
+  - `abort_cleanup_versions`：仍合并 `tx_versions` 与 `versions_created_by` 的版本集合，按 `(page_id, slot_id)` 排序去重后逐表调用 `cleanup_table_versions`。
+  - 新增 `cleanup_table_versions`（接受显式有序 `RowId` 序列的私有 helper，生产路径传排序去重后的收集结果，顺序单测可直接驱动 `[U,T]` / `[T,U]` / `[U,U,T]`），按 design D10 分四阶段执行：
+    1. 修改任何头/索引前读全部事务版本头，经 `resolve_restore_target` 沿 `next_version` 跳过本事务创建版本与已中和（`create_tx_id == 0 && is_deleted()`）版本，遇到其它事务墓碑停止，取首个存活目标；汇总去重目标集合。
+    2. 对每个事务版本逐索引类型清理指向它的条目：候选键取反向映射键与从版本自身 tuple 派生的键（`read_version_index_keys`），先 `search_all(key)` 确认含 `(key, row_id)`，PK 用 `delete_exact_rebalancing`，唯一/二级用 `delete_exact`；记录实际删除的键与对应目标供不可解码回退。
+    3. 对每个去重目标经 `read_prev_index_keys` 从目标 tuple 一次派生 PK/唯一/二级键，用 `ensure_index_entry`（`search_all(key)` 已含目标则跳过）幂等插入；目标 tuple 不可反序列化（`Ok(None)`，`mvcc_abort_test` raw 夹具）时按阶段 2 记录的原反查键幂等回插。
+    4. 全部索引清理/还原完成后统一对事务版本执行 `mark_aborted`（保留链指针）。
+  - 新增私有 helper：`resolve_restore_target`、`derive_index_keys_from_tuple`、`read_version_index_keys`、`push_index_key_candidate`、`FallbackRestoreKeys`/`fallback_keys_for`、`ensure_index_entry`；删除被目标还原 helper 取代的 `restore_tombstone_index_entries`；`read_prev_index_keys` 改为复用 `derive_index_keys_from_tuple`（`Ok(None)` 回退语义不变，返回类型使用 `Result<Option<DerivedIndexKeys>>` 别名）。
+  - 未修改 `IndexManager::insert/update/delete_exact*`、BTree 全局语义、`src/storage/btree/index_manager.rs`、执行器写路径（`update.rs`/`upsert.rs`/`delete.rs`/`insert.rs`）、WAL/页/文件/站点格式、恢复协议、隔离语义、写闸门、公开 API。
+- `tests/explicit_tx_test.rs`：新增确定性集成回归（每用例经 `open_db()` 使用独立 TempDir）：`rollback_of_update_then_delete_restores_single_index_entries`、`rollback_of_update_update_then_delete_restores_single_index_entries`、`rollback_of_update_update_restores_single_index_entries`、`rollback_of_insert_update_removes_index_entries`、`rollback_of_insert_delete_removes_index_entries`、`rollback_of_insert_update_delete_removes_index_entries`、`rollback_of_pk_set_null_clears_unique_and_secondary_entries`、`rollback_of_keyless_row_insert_and_update_cleans_unique_and_secondary`、`rollback_of_rekey_update_then_delete_restores_old_key_entries`、`rollback_of_multi_row_rekey_swap_restores_both_rows`、`rollback_of_upsert_do_update_twice_restores_single_index_entries`、`rollback_of_update_delete_multi_row_single_tx_single_index_entries`、`rollback_of_update_delete_across_tables_restores_single_index_entries`、`failed_replace_statement_leaves_single_three_index_entries`、`rollback_of_replace_restores_single_three_index_entries`；8 个既有用例断言未改（该文件 21 → 36 用例）。
+- `tests/commit_failure_test.rs`：按 Additional verification 新增 `commit_failure_local_cleanup_restores_single_update_delete_index_entries`（`abort_local_cleanup` 经同一清理路径；UPDATE→DELETE 提交失败本地清理后三索引各恰一条存活条目、崩溃重开只剩种子行且完整性干净）；既有 8 用例未改（8 → 9 用例）。
+- `src/transaction/manager.rs` `#[cfg(test)]`：新增 `cleanup_table_versions_is_order_independent_for_update_delete_chain`，用真实 `TableManager`/`IndexManager`（PK + UNIQUE + 二级三棵树）构造 `S ← U ← T` 链，分别以 `[U,T]`、`[T,U]`、`[U,U,T]` 调用 helper，断言终态一致（三树各恰 1 条指向 S、无 U/T 条目、U/T header 均 `is_deleted` 且 `create_tx_id = 0`、S 仍可见且已提交）。
+- 本 Cycle 文件（本 Act Response）。未修改 `tests/*.rs` 文件数（仍 205）；未创建 `evidence/`（Persisted Evidence: none）；未修改项目级产物、`formal/`、Lean worktree、主仓库工作区、Issue 条目或 README。
+
+### 与计划的偏差
+
+- 按 design D10 将 `restore_tombstone_index_entries` 替换为统一的「目标解析 + 逐索引精确清理 + 幂等目标还原」helper（`resolve_restore_target` / `cleanup_table_versions`），未保留旧 B 趟函数；`read_prev_index_keys` 保留并改为与目标派生共享 `derive_index_keys_from_tuple`。
+- 清理候选键同时取反向映射键与事务版本自身 tuple 派生键（仍先用 `search_all` 确认 `(key, row_id)` 在位），以覆盖陈旧/缺失反向映射；清理仍只用精确原语，未引入新索引语义。
+- 不可解码目标回退改为记录阶段 2 实际删除条目的原键再回插（与旧 A 趟回退终态一致，且不凭空回插未删除条目）；`tests/mvcc_abort_test.rs` 3 用例通过。
+- 新增用例比 Cycle Test 列表多覆盖 INSERT→UPDATE→DELETE、REPLACE 三索引回滚、失败 REPLACE 三索引、跨表 UPDATE→DELETE 与提交失败本地清理路径；均在 T11 Required behavior / Additional verification 范围内，未扩展生产范围。
+- 未遇到新的领域判断分叉，未再次触发 M24 专家咨询（沿用 design D10 已核对的 backend 结论）。
+
+### 自检
+
+- Gate 3 任务级 Review：需求覆盖 R9/S15 与 R8 兼容；先行测试为行为断言失败（非夹具未命中/无关编译错）；既有 `explicit_tx_test` / `commit_failure_test` 断言未改写；新增测试均为独立 TempDir + `--test-threads=1`，不以 sleep/重试/固定哈希种子判定；无计划外生产修改。
+- Gate 4：T11 的 Test、Additional verification、不变量与 Forbidden 逐项核对通过；M13（async 路径不持 `std::sync::Mutex` 跨 `.await`、闭包内无 `.await`、BTree 写仍经 `IndexManager` 既有 `spawn_blocking`）、M19（分批串行、每批 8–12 目标、`--test-threads=1 < /dev/null`、无无过滤全量调用、未取全量锁）、M22（未新增 `eprintln!`/`println!` 直写，错误走 `Result`）保持；未新增依赖/身份证明机制/判定层/专用脚本/`evidence/`；未改项目级产物/README/`formal/`/Lean worktree/主仓库。
+- 出现点分类核对（T11 Additional verification）：
+  - 已复现（已修复并有回归）：① B 趟 + `restore_tombstone_index_entries` 三索引无条件 insert 与按 PK 反向映射分桶混淆 UPDATE 版本/墓碑（原 `manager.rs:623-639,787-796,888-950`）：旧代码 `rollback_of_update_then_delete_restores_pre_update_version` RED（`[[1,"a"],[1,"a"]]` vs 单行）、`--lib` 顺序测试 `[T,U]` RED（PK `search_all` 得 `[S,S]`）、`rollback_of_update_update_then_delete_...` 与跨表用例 RED（重复点查行）；② A 趟同事务多 UPDATE 的立即前驱/立即 `mark_aborted`：`rollback_of_update_update_restores_single_index_entries` RED（点查返回中间版本 `[1,20,200]` 与 S 两行）；③ UPSERT 双 `DO UPDATE` 经 `IndexManager::update` 残留旧反向映射：`rollback_of_upsert_do_update_twice_...` RED（点查返回 `[1,20,200]` 而非 S）；④ `INSERT→UPDATE` 无存活前驱：`rollback_of_insert_update_removes_index_entries` RED（PK 树残留 `(key5, R)`）；⑤ `UPDATE SET PK=NULL` 与 keyless 唯一/二级残留：`rollback_of_pk_set_null_...` RED（UNIQUE `search_all` 2 条）、`rollback_of_keyless_row_insert_and_update_...` RED（keyless INSERT 回滚后 unique 树仍有条目；同用例旧代码先在 insert 断言失败，keyless UPDATE 分支未独立到达 RED，但静态同根因——无 PK 映射落 B 桶且 B 趟只回插旧键不清 U 新键——修复后同一用例对 INSERT 与 UPDATE 两向三索引断言均通过）。
+  - 待确认（动态未命中 RED，保留覆盖）：多行 rekey 交换（`rollback_of_multi_row_rekey_swap_restores_both_rows`）旧代码单次运行恰好全部断言通过（该小表同键条目顺序使歧义 `delete` 删到本事务版本，未观察到失败）；不将其计作已复现 RED，但统一清理已去除歧义 `delete` 并保留该确定性回归用例；rekey UPDATE→DELETE（`rollback_of_rekey_update_then_delete_...`）旧代码 RED 为重复点查行（ISS109 同形）。
+  - 不适用（保持不动）：`commit_mark_versions`（只写提交头/清页可见性缓存，无索引插入）；`wal/recovery.rs::rebuild_pk_indexes`（空树重建、每链唯一存活版本、跨链 PK/UNIQUE 重复显式 `RedoFailed`）；`table_manager.rs` 的 `backfill_added_column_tree`/`alter_drop_column`/`gc_table`/`table_has_live_rows`/`max_data_page_tx_id`（`pointed`/`visited` 仅成员判定、页序 Vec、非回滚还原；失败回滚走 manager 清理已受本修复覆盖）；`create_index.rs::backfill_tree`（新树、`seen` 仅 slot 查重）；`data_scan`/`index_range_scan`（仅可见性/成员集合，无索引写入）；`insert`/`update`/`upsert` 正常写路径与 recovery redo（按语句/单 LSN 顺序，非无序还原；`IndexManager::update` 旧映射不清为既有放大器，本次仅清理侧以 `search_all` 确认在位 + 精确删除规避，不改其语义）。`recovery.rs:1587-1596` Delete redo 既有 `find_key_by_row_id` + 歧义 delete 观察项保持不动。
+- 遗留 Minor：无；待确认动态修正（多行 rekey 交换未独立 RED、keyless UPDATE 与 INSERT 同用例旧 RED 停在 insert 断言）见上，均不构成 Acceptance gap。
+- 既有 `rollback_of_update_then_delete_restores_pre_update_version` 断言未改写；旧代码本次 RED 套件运行中该用例失败（`[[1,"a"],[1,"a"]]` vs `[[1,"a"]]`），修复后在最终代码上连续独立运行 12 次全部通过（记录见「验证」）。
+
+### 验证
+
+环境：Linux x86_64；所有 cargo 调用均 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2` 且 `-- --test-threads=1 < /dev/null`，批次与单跑严格串行；不运行无过滤全量、不取仓库级全量锁（按 Cycle 声明，全量留 Iteration 004 / T10）。
+
+- 先行 RED（修复前旧代码）：
+  - `cargo test --lib transaction::manager::tests::cleanup_table_versions_is_order_independent_for_update_delete_chain -- --test-threads=1 < /dev/null` 退出 **101**：`order [1, 0]: PK search_all must point only at S`，`left: [S, S]`（`RowId{page_id:2,slot_id:0}` 两条）`right: [S]`；`[U,T]` 通过、`[T,U]` 失败。
+  - `cargo test --test explicit_tx_test -- --test-threads=1 < /dev/null` 退出 **101**：`36 tests` 中 27 passed / 9 failed。失败用例与断言：`rollback_of_insert_update_removes_index_entries`（`PK tree must be empty`，残留 `key5 -> rid`）、`rollback_of_keyless_row_insert_and_update_cleans_unique_and_secondary`（`keyless insert rollback must clear unique index entries`）、`rollback_of_pk_set_null_clears_unique_and_secondary_entries`（UNIQUE `search_all` 2 条 `[U,S]`）、`rollback_of_rekey_update_then_delete_restores_old_key_entries`（旧主键点查两行）、`rollback_of_update_delete_across_tables_restores_single_index_entries`（PK `search_all` 2 条同 rid）、`rollback_of_update_then_delete_restores_pre_update_version`（`[[1,"a"],[1,"a"]]` vs 单行）、`rollback_of_update_then_delete_restores_single_index_entries`（本次 HashSet 顺序恰好通过，属同根因偶发）、`rollback_of_update_update_restores_single_index_entries`（点查 `[1,20,200]` + `[1,10,100]`）、`rollback_of_update_update_then_delete_restores_single_index_entries`（点查重复两行）、`rollback_of_upsert_do_update_twice_restores_single_index_entries`（点查 `[1,20,200]`）。`rollback_of_multi_row_rekey_swap_restores_both_rows`、`failed_replace_statement_leaves_single_three_index_entries`、`rollback_of_replace_restores_single_three_index_entries`、`insert_delete`/`insert_update_delete` 旧代码该次运行通过（记录见自检分类）。
+  - `cargo test --test commit_failure_test commit_failure_local_cleanup_restores_single_update_delete_index_entries -- --test-threads=1 < /dev/null` 旧代码本次单跑恰好退出 0（同 ISS109 HashSet 顺序偶发，非确定性通过），共享修复后与 `--lib` 顺序测试 RED 一并收敛。
+- 修复后 GREEN（最终代码）：
+  - `cargo test --lib transaction::manager::tests::cleanup_table_versions_is_order_independent_for_update_delete_chain -- --test-threads=1 < /dev/null` 退出 0：1 passed / 0 failed / 0 ignored。
+  - `cargo test --test explicit_tx_test -- --test-threads=1 < /dev/null` 退出 0：36 passed / 0 failed / 0 ignored。
+  - `cargo test --test mvcc_abort_test -- --test-threads=1 < /dev/null` 退出 0：3 passed / 0 failed / 0 ignored（不可解码 raw 夹具回退保持）。
+  - `cargo test --test commit_failure_test -- --test-threads=1 < /dev/null` 退出 0：9 passed / 0 failed / 0 ignored。
+  - `cargo check --all-targets` 退出 0：仅既有告警（`.cargo/config` 弃用、未修改 `tests/caller_operation_test.rs` 的 `Write`/`Child` 未用导入、未修改 `tests/wal_pair_integrity_test.rs` 的 `open_ok` dead_code）；无新增告警。
+- 稳定性判定（`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version`）：同一最终代码连续执行 12 次独立进程 `cargo test --test explicit_tx_test rollback_of_update_then_delete_restores_pre_update_version -- --test-threads=1 < /dev/null`：RUN 1–12 均退出 0，每次均为 `1 passed; 0 failed; 0 ignored`（12/12 PASS；修复前同用例旧代码失败）。
+- M19 受影响回归批（执行时 `ls tests/*.rs | wc -l` = 205；33 个受影响目标无重复、无缺失，文件数未变）：
+  - B00（1 目标）：`cargo test --lib --bins -- --test-threads=1 < /dev/null` 退出 0：lib `642 passed; 0 failed; 1 ignored`，bins `0 passed; 0 failed; 0 ignored`。
+  - B01（12 目标，原样重跑 MS70 Iteration 000 的 B02 恢复条件）：`cargo test --test group_commit_protocol_test --test group_recovery_test --test group_statement_matrix_test --test group_tx_session_test --test caller_operation_tx_test --test statement_cancellation_test --test explicit_tx_test --test default_isolation_test --test single_writer_guard_test --test cross_db_dml_test --test truncate_test --test insert_select_test -- --test-threads=1 < /dev/null` 退出 0：group_commit_protocol 10 + group_recovery 6 + group_statement_matrix 7 + group_tx_session 9 + caller_operation_tx 7 + statement_cancellation 9 + explicit_tx 36 + default_isolation 14 + single_writer_guard 18 + cross_db_dml 19 + truncate 7 + insert_select 12 = **154 passed / 0 failed / 0 ignored**（其中 `explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 通过；A3 的 B02 12 目标恢复条件满足）。
+  - B02（12 目标）：`cargo test --test update_index_maintenance_test --test upsert_test --test mvcc_abort_test --test mvcc_tombstone_visibility_test --test dml_tombstone_abandon_window_test --test index_manager_test --test secondary_index_test --test non_int_primary_key_test --test non_int_unique_constraint_test --test composite_index_lifecycle_test --test commit_failure_test --test keyless_row_test -- --test-threads=1 < /dev/null` 退出 0：update_index_maintenance 11 + upsert 36 + mvcc_abort 3 + mvcc_tombstone_visibility 11 + dml_tombstone_abandon_window 3 + index_manager 3 + secondary_index 27 + non_int_primary_key 17 + non_int_unique_constraint 14 + composite_index_lifecycle 7 + commit_failure 9 + keyless_row 4 = **145 passed / 0 failed / 0 ignored**。
+  - B03（9 目标）：`cargo test --test index_page_ownership_test --test key_type_conformance_test --test non_int_secondary_index_test --test string_secondary_index_test --test recovery_committed_tombstone_test --test recovery_unfinished_transaction_test --test mvcc_commit_test --test tx_statement_test --test keyless_eq_routing_test -- --test-threads=1 < /dev/null` 退出 0：index_page_ownership 6 + key_type_conformance 8 + non_int_secondary_index 5 + string_secondary_index 6 + recovery_committed_tombstone 25 + recovery_unfinished_transaction 8 + mvcc_commit 4 + tx_statement 21 + keyless_eq_routing 14 = **97 passed / 0 failed / 0 ignored**。
+  - 合计 4 批退出码均 0、failed 均 0（lib 642 + 集成 154 + 145 + 97 = 1038 passed，1 ignored 为既有长期 ignored 用例）。未运行无过滤全量、未取仓库级全量锁。
+
+### Experience Candidates
+
+None（未发现新的可复用 Runbook 流程或范围外新 Issue 候选；`recovery.rs:1587-1596` 既有观察项仍按 Plan 记录不动）。
+
+### 未解决问题
+
+无阻塞项。静态待确认的两处动态判定边界已如实记录（多行 rekey 交换旧代码单跑未 RED；keyless UPDATE 与 INSERT 合并用例旧 RED 先停在 insert 断言），修复后均由确定性断言覆盖；若 Plan 要求逐分支独立旧代码 RED，可在 Review 中判定，不影响当前 A1/A2/A3 行为验证结论。

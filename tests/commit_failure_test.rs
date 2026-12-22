@@ -883,3 +883,144 @@ async fn session_and_cli_report_local_pending_error() {
             .expect("healthy main shutdown must succeed");
     }
 }
+
+/// MS70 Iteration 005（T11 / ISS109）：已知提交失败本地清理（`abort_local_cleanup`
+/// → `abort_cleanup_versions`）对 UPDATE→DELETE 事务回滚后三索引各恰一条存活
+/// 条目，无重复/无悬空；崩溃重开原行仍在且完整性干净。
+#[tokio::test]
+async fn commit_failure_local_cleanup_restores_single_update_delete_index_entries() {
+    let (_dir, path) = fixture();
+    let seed_row = vec![Value::Int(1), Value::Int(10), Value::Int(100)];
+    {
+        let db = Database::open(&path).await.unwrap();
+        ok(
+            &db,
+            "CREATE TABLE t (id INT PRIMARY KEY, code INT UNIQUE, tag INT)",
+        )
+        .await;
+        ok(&db, "CREATE INDEX it ON t(tag)").await;
+        ok(&db, "INSERT INTO t VALUES (1, 10, 100)").await;
+        db.checkpoint().await.unwrap();
+
+        let tx = db.begin().await.unwrap();
+        let tx_id = tx.id();
+        exec_tx_ok(&db, "UPDATE t SET code = 20, tag = 200 WHERE id = 1", &tx).await;
+        exec_tx_ok(&db, "DELETE FROM t WHERE id = 1", &tx).await;
+
+        db.arm_io_failure(IoFailPoint::WalFsync);
+        let err = db
+            .commit(tx)
+            .await
+            .expect_err("a WAL fsync failure must fail single-file commit");
+        assert!(
+            err.to_string().contains("injected io failure (wal fsync)"),
+            "commit error must surface the injected WAL failure: {err}"
+        );
+        assert!(
+            db.transaction_manager.active_transactions().await.is_empty(),
+            "known failure cleanup must remove the tx from the active set"
+        );
+        assert!(
+            db.transaction_manager.get_tx_versions(tx_id).await.is_empty(),
+            "known failure cleanup must clear tx_versions"
+        );
+        assert_eq!(
+            rows(&db, "SELECT * FROM t").await,
+            vec![seed_row.clone()],
+            "failed update+delete transaction must leave exactly the pre-update row"
+        );
+
+        let meta = db.table_manager.get_table("t").await.unwrap();
+        let pk_key = Value::Int(1).to_key().unwrap().as_bytes().to_vec();
+        let unique_key = Value::Int(10).to_key().unwrap().as_bytes().to_vec();
+        let secondary_column = meta.columns[meta.secondary_indexes[0].column_index].1.clone();
+        let secondary_generation = meta.secondary_indexes[0].generation;
+        let secondary_key = Value::derive_secondary_index_key(
+            std::slice::from_ref(&secondary_column),
+            std::slice::from_ref(&Value::Int(100)),
+            secondary_generation,
+        )
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+        let pk_entries = meta.index_manager.search_all(&pk_key).await.unwrap();
+        let unique_entries = meta.unique_indexes[0]
+            .index
+            .search_all(&unique_key)
+            .await
+            .unwrap();
+        let secondary_entries = meta.secondary_indexes[0]
+            .index
+            .search_all(&secondary_key)
+            .await
+            .unwrap();
+        assert_eq!(
+            pk_entries.len(),
+            1,
+            "PK index must hold exactly one surviving entry: {pk_entries:?}"
+        );
+        assert_eq!(
+            unique_entries,
+            pk_entries,
+            "UNIQUE index must point at the same surviving version"
+        );
+        assert_eq!(
+            secondary_entries,
+            pk_entries,
+            "secondary index must point at the same surviving version"
+        );
+        let rid = pk_entries[0];
+        assert_eq!(
+            meta.index_manager.scan_all().await.unwrap(),
+            vec![(pk_key, rid)],
+            "PK tree must contain only the surviving entry"
+        );
+        assert_eq!(
+            meta.unique_indexes[0].index.scan_all().await.unwrap(),
+            vec![(unique_key, rid)],
+            "UNIQUE tree must contain only the surviving entry"
+        );
+        assert_eq!(
+            meta.secondary_indexes[0].index.scan_all().await.unwrap(),
+            vec![(secondary_key, rid)],
+            "secondary tree must contain only the surviving entry"
+        );
+        assert!(
+            meta.unique_indexes[0]
+                .index
+                .search_all(&Value::Int(20).to_key().unwrap().as_bytes())
+                .await
+                .unwrap()
+                .is_empty(),
+            "new unique value 20 must have no residue"
+        );
+        assert!(
+            meta.secondary_indexes[0]
+                .index
+                .search_all(
+                    Value::derive_secondary_index_key(
+                        std::slice::from_ref(&secondary_column),
+                        std::slice::from_ref(&Value::Int(200)),
+                        secondary_generation,
+                    )
+                    .unwrap()
+                    .as_bytes()
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+            "new secondary value 200 must have no residue"
+        );
+
+        crash(db).await;
+    }
+
+    let db = Database::open(&path).await.unwrap();
+    assert_eq!(
+        rows(&db, "SELECT * FROM t").await,
+        vec![seed_row],
+        "after crash recovery only the committed seed row may remain"
+    );
+    assert_check_clean(&db).await;
+    db.close().await.unwrap();
+}

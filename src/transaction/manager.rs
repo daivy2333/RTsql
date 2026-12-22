@@ -580,18 +580,13 @@ impl TransactionManager {
         Ok(())
     }
 
-    /// Cleanup uncommitted versions on abort (M10)
+    /// Cleanup uncommitted versions on abort (M10 / ISS109)
     ///
-    /// For each uncommitted version created by this transaction, grouped by
-    /// table (MS07-T04):
-    /// - If it has a previous version, update index to point to previous
-    /// - If it has no previous version, delete from index
-    ///
-    /// MS24 Iter001 replan (2.9/D9) 增加 B 趟：DELETE / REPLACE 的墓碑 slot
-    /// 从不进入索引（条目在删除时已清理），`find_key_by_row_id` 恒为 `None`，
-    /// 整段还原被跳过 → 回滚后被删行的 PK 与唯一条目不恢复（PK 等值点查漏行、
-    /// 唯一值被释放致 `UNIQUE` 静默失效）。两趟划分在任何索引写入之前一次性
-    /// 完成——这是处理顺序与 `record_version` 集合迭代顺序无关的唯一保证点。
+    /// 按表聚合后对每张表调用 [`cleanup_table_versions`]：先从版本链解析每个
+    /// 事务版本的存活还原目标（跳过本事务版本与已中和版本，目标去重），再逐
+    /// 索引类型精确清理指向事务版本的条目（PK / 唯一 / 二级全覆盖），随后按
+    /// 目标 tuple 幂等还原恰好一条存活条目，最后统一中和事务版本。终态与集合
+    /// 迭代顺序无关。
     pub async fn abort_cleanup_versions(
         &self,
         tx_id: u64,
@@ -610,10 +605,6 @@ impl TransactionManager {
                 ))
             })?;
 
-            // A 趟 / B 趟划分（MS24 replan 2.9）：按「当前是否持有索引条目」
-            // 分桶——A 趟为 INSERT / UPDATE 形态（条目在位，现状回退或移除），
-            // B 趟为条目已随删除清理的墓碑（需从前驱存活版本还原）。
-            //
             // change 2026-10-24-open-defect-batch-storage-ddl-legacy-evidence
             // Iteration 001（ISS24）：登记到 `tx_versions` 的版本之外，还要
             // 收回本事务在数据链上创建、但**未被登记**的版本——放弃窗口可能
@@ -622,182 +613,316 @@ impl TransactionManager {
             // 中和它 ⇒ 被放弃的改写隐藏了它已开始改写的行。
             let mut row_ids = row_ids;
             row_ids.extend(versions_created_by(buffer_pool, table_meta, tx_id).await?);
-
-            let mut indexed = Vec::new();
-            let mut tombstones = Vec::new();
-            for row_id in row_ids {
-                if table_meta
-                    .index_manager
-                    .find_key_by_row_id(row_id)
-                    .await
-                    .is_some()
-                {
-                    indexed.push(row_id);
-                } else {
-                    tombstones.push(row_id);
-                }
-            }
-
-            for row_id in indexed {
-                let header = buffer_pool.read_version_header(row_id).await?;
-                let prev_row_id = header.next_version();
-
-                // MS21 Iter000 (D1): 有前驱时从 prev 版本 tuple 派生真实
-                // PK/唯一键——rekey UPDATE 回滚时反查键是新键而 prev tuple
-                // 携带旧键，必须按派生键区分 rekey（删新键 + 按旧键回插）
-                // 与非 rekey（既有 update 快路径）。派生不可得时按既有形态
-                // 回退（见 `read_prev_index_keys`）。
-                let derived = match prev_row_id {
-                    Some(prev) => read_prev_index_keys(buffer_pool, table_meta, prev).await?,
-                    None => None,
-                };
-                let derived_pk: Option<Option<&[u8]>> =
-                    derived.as_ref().map(|(pk, _, _)| pk.as_deref());
-                let derived_uniques: Vec<Option<Option<&[u8]>>> = match &derived {
-                    Some((_, uniques, _)) => uniques.iter().map(|k| Some(k.as_deref())).collect(),
-                    None => vec![None; table_meta.unique_indexes.len()],
-                };
-                let derived_secondaries: Vec<Option<Option<&[u8]>>> = match &derived {
-                    Some((_, _, secondaries)) => {
-                        secondaries.iter().map(|k| Some(k.as_deref())).collect()
-                    }
-                    None => vec![None; table_meta.secondary_indexes.len()],
-                };
-
-                let key = table_meta.index_manager.find_key_by_row_id(row_id).await;
-
-                if let Some(key) = key {
-                    match (derived_pk, prev_row_id) {
-                        (Some(Some(dk)), Some(prev)) if dk == key.as_slice() => {
-                            // 非 rekey 快路径：派生键与反查键逐字节相等——
-                            // 既有 update 回退，行为逐字节不变。
-                            table_meta.index_manager.update(&key, prev).await?;
-                        }
-                        (Some(Some(dk)), Some(prev)) => {
-                            // rekey：反查键是新键而 prev tuple 携带旧键——
-                            // 删新键条目后按旧键回插（delete 先于 insert：
-                            // `row_to_key` 反向映射经 delete 清理）。
-                            table_meta.index_manager.delete(&key).await?;
-                            table_meta.index_manager.insert(dk, prev).await?;
-                        }
-                        (Some(None), Some(_)) => {
-                            // prev 键位 NULL / 不可键控：仅删除不回插。
-                            table_meta.index_manager.delete(&key).await?;
-                        }
-                        (None, Some(prev)) => {
-                            // prev tuple 不可读（派生不可得）：既有形态回退。
-                            table_meta.index_manager.update(&key, prev).await?;
-                        }
-                        (_, None) => {
-                            table_meta.index_manager.delete(&key).await?;
-                        }
-                    }
-                }
-
-                // MS23 Iteration 001 (2.7/D8): 唯一索引同型修复——不修复则
-                // 回滚的 INSERT 残留唯一条目，后续同值插入假阳性
-                // DuplicateKey。MS21 Iter000 (D1): 与 PK 臂同型按派生键
-                // 区分 rekey 回退。
-                for (entry, derived_key) in
-                    table_meta.unique_indexes.iter().zip(derived_uniques)
-                {
-                    let uindex = &entry.index;
-                    if let Some(key) = uindex.find_key_by_row_id(row_id).await {
-                        match (derived_key, prev_row_id) {
-                            (Some(Some(dk)), Some(prev)) if dk == key.as_slice() => {
-                                uindex.update(&key, prev).await?;
-                            }
-                            (Some(Some(dk)), Some(prev)) => {
-                                uindex.delete(&key).await?;
-                                uindex.insert(dk, prev).await?;
-                            }
-                            (Some(None), Some(_)) => {
-                                uindex.delete(&key).await?;
-                            }
-                            (None, Some(prev)) => {
-                                uindex.update(&key, prev).await?;
-                            }
-                            (_, None) => {
-                                uindex.delete(&key).await?;
-                            }
-                        }
-                    } else if let Some(prev) = prev_row_id {
-                        // MS21 Iter001 (D17)：值→NULL rekey 的对称还原——
-                        // 写入期已删除旧唯一条目且 NULL 不入索引，反查 None
-                        // 落此处。prev 唯一键可派生且非 NULL 时纯插入还原旧
-                        // 值占用（无 delete-先于-insert 次序约束）；键位
-                        // NULL 或派生不可得时无条目可还原，跳过。
-                        if let Some(Some(dk)) = derived_key {
-                            uindex.insert(dk, prev).await?;
-                        }
-                    }
-                }
-
-                // MS21 Iter002 (T2-d/D7)：二级索引同型回退——分支形状与唯一
-                // 臂一致，但写入一律 `delete_exact` + `insert`（D3：二级索引
-                // 禁用歧义原语 `delete`/`update`；重复键并存时二者均不可定位
-                // 唯一条目）。三支形态：
-                // 1. 派生键 Some（含 ==反查键的非 rekey 与 ≠的 rekey）：按
-                //    派生键换指 prev（delete_exact 删反查键条目 + insert 派
-                //    生键指向 prev——delete 先于 insert 的反向映射次序约束
-                //    同样适用）；
-                // 2. prev 键位 NULL：仅删反查键条目；
-                // 3. 派生不可得：按反查键换指 prev（与唯一臂 `update` 回退
-                //    的终态等价——反查键条目确定在位）。
-                // 反查 None 的对称还原分支（值→NULL 形态，镜像 D17）：prev
-                // 键可派生且非 NULL 时纯插入还原。
-                for (sindex, derived_key) in
-                    table_meta.secondary_indexes.iter().zip(derived_secondaries)
-                {
-                    if let Some(key) = sindex.index.find_key_by_row_id(row_id).await {
-                        match (derived_key, prev_row_id) {
-                            (Some(Some(dk)), Some(prev)) => {
-                                sindex.index.delete_exact(&key, row_id).await?;
-                                sindex.index.insert(dk, prev).await?;
-                            }
-                            (Some(None), Some(_)) => {
-                                sindex.index.delete_exact(&key, row_id).await?;
-                            }
-                            (None, Some(prev)) => {
-                                sindex.index.delete_exact(&key, row_id).await?;
-                                sindex.index.insert(&key, prev).await?;
-                            }
-                            (_, None) => {
-                                sindex.index.delete_exact(&key, row_id).await?;
-                            }
-                        }
-                    } else if let (Some(prev), Some(Some(dk))) = (prev_row_id, derived_key) {
-                        sindex.index.insert(dk, prev).await?;
-                    }
-                }
-
-                // MS07-T04: tombstone the aborted version. Index fixup alone
-                // leaves the tuple in its data-page slot, and snapshot-less
-                // scans (DataScan with `snapshot: None`) yield every slot
-                // that is not deleted — the rolled-back row would stay
-                // visible to `SELECT *`. Marking it aborted (MS09 Iter000
-                // T4/D2: create_tx_id = 0 + delete sentinel) makes scans skip
-                // it and — unlike the plain delete sentinel — marks it as
-                // belonging to no transaction, so the tombstone never
-                // suppresses the surviving predecessor versions.
-                update_version_header_in_data_page(buffer_pool, row_id, header.mark_aborted(), &[])
-                    .await?;
-            }
-
-            for row_id in tombstones {
-                restore_tombstone_index_entries(buffer_pool, table_meta, tx_id, row_id).await?;
-
-                // 与 A 趟同型的中性化：墓碑 slot 转为 aborted（create_tx_id = 0
-                // + delete 哨兵），扫描跳过且不抑制前驱存活版本——回滚后
-                // 「该删除未发生」。
-                let header = buffer_pool.read_version_header(row_id).await?;
-                update_version_header_in_data_page(buffer_pool, row_id, header.mark_aborted(), &[])
-                    .await?;
-            }
+            let mut ordered_versions: Vec<RowId> = row_ids.into_iter().collect();
+            ordered_versions.sort_by_key(|row_id| (row_id.page_id, row_id.slot_id));
+            ordered_versions.dedup();
+            cleanup_table_versions(buffer_pool, table_meta, tx_id, &ordered_versions).await?;
         }
 
         Ok(())
     }
+}
+
+/// 版本链目标解析：跳过本事务创建的版本与已中和（`create_tx_id == 0` 且
+/// `is_deleted()`）的 aborted 版本，取首个非本事务存活版本；其它事务的
+/// 墓碑不越过。无目标时返回 `None`。
+async fn resolve_restore_target(
+    buffer_pool: &BufferPool,
+    tx_id: u64,
+    start: Option<RowId>,
+) -> Result<Option<RowId>> {
+    let mut cursor = start;
+    let mut steps = 0usize;
+    while let Some(row_id) = cursor {
+        if steps >= MAX_TOMBSTONE_CHAIN_WALK {
+            break;
+        }
+        steps += 1;
+        let header = match buffer_pool.read_version_header(row_id).await {
+            Ok(header) => header,
+            Err(_) => break,
+        };
+        if header.create_tx_id() == tx_id {
+            cursor = header.next_version();
+            continue;
+        }
+        if header.is_deleted() {
+            if header.create_tx_id() == 0 {
+                cursor = header.next_version();
+                continue;
+            }
+            break;
+        }
+        return Ok(Some(row_id));
+    }
+    Ok(None)
+}
+
+type DerivedIndexKeys = (
+    Option<Vec<u8>>,
+    Vec<Option<Vec<u8>>>,
+    Vec<Option<Vec<u8>>>,
+);
+
+/// 按表 schema 与键派生单一来源（`extract_index_keys`）从 tuple 派生 PK、
+/// 唯一与二级键；tuple 不可按 schema 反序列化时返回 `None`（调用方走既有
+/// 反查键回退）。
+fn derive_index_keys_from_tuple(
+    table_meta: &Arc<TableMeta>,
+    unique_cols: &[Vec<usize>],
+    tuple: &[u8],
+) -> Option<DerivedIndexKeys> {
+    let schema: Vec<crate::storage::page_format::ColumnType> = table_meta
+        .columns
+        .iter()
+        .map(|(_, ct)| ct.clone())
+        .collect();
+    if crate::storage::page_format::deserialize_tuple_width(tuple, &schema).is_err() {
+        return None;
+    }
+    Some(crate::wal::recovery::extract_index_keys(
+        table_meta,
+        unique_cols,
+        tuple,
+    ))
+}
+
+/// 清理阶段从单个事务版本自身 tuple 派生候选键（用于定位指向该版本的
+/// 唯一/二级条目）；空 tuple（DELETE 墓碑）或不可解码时不提供候选。
+async fn read_version_index_keys(
+    buffer_pool: &BufferPool,
+    table_meta: &Arc<TableMeta>,
+    unique_cols: &[Vec<usize>],
+    row_id: RowId,
+) -> Result<Option<DerivedIndexKeys>> {
+    let tuple = match read_tuple_from_data_page(buffer_pool, row_id, |_, bytes| {
+        Ok(bytes.to_vec())
+    })
+    .await
+    {
+        Ok(tuple) => tuple,
+        Err(StorageError::SlotNotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if tuple.is_empty() {
+        return Ok(None);
+    }
+    Ok(derive_index_keys_from_tuple(table_meta, unique_cols, &tuple))
+}
+
+fn push_index_key_candidate(keys: &mut Vec<Vec<u8>>, key: &[u8]) {
+    if !keys.iter().any(|existing| existing.as_slice() == key) {
+        keys.push(key.to_vec());
+    }
+}
+
+/// 目标 tuple 不可解码时的还原回退：记录清理时实际删除的条目键，按原键
+/// 幂等回插到目标版本（与既有 `mvcc_abort_test` raw 夹具语义一致）。
+struct FallbackRestoreKeys {
+    pk: Vec<Vec<u8>>,
+    unique: Vec<Vec<Vec<u8>>>,
+    secondary: Vec<Vec<Vec<u8>>>,
+}
+
+impl FallbackRestoreKeys {
+    fn new(table_meta: &TableMeta) -> Self {
+        Self {
+            pk: Vec::new(),
+            unique: vec![Vec::new(); table_meta.unique_indexes.len()],
+            secondary: vec![Vec::new(); table_meta.secondary_indexes.len()],
+        }
+    }
+}
+
+fn fallback_keys_for<'a>(
+    fallback: &'a mut HashMap<RowId, FallbackRestoreKeys>,
+    table_meta: &TableMeta,
+    target: RowId,
+) -> &'a mut FallbackRestoreKeys {
+    fallback
+        .entry(target)
+        .or_insert_with(|| FallbackRestoreKeys::new(table_meta))
+}
+
+/// 幂等确保 `(key, row_id)` 在索引中恰存在一次：`search_all` 已包含该
+/// 目标版本时跳过（按目标版本维度去重，不按 key 全局去重——保留同键多行
+/// 合法条目）。
+async fn ensure_index_entry(
+    index: &crate::storage::btree::IndexManager,
+    key: &[u8],
+    row_id: RowId,
+) -> Result<()> {
+    if index.search_all(key).await?.contains(&row_id) {
+        return Ok(());
+    }
+    index.insert(key, row_id).await
+}
+
+/// 表级中止清理：先读版本头求每个事务版本的存活还原目标（去重目标集合），
+/// 再按索引类型精确清理指向事务版本的条目（确认在位后删除），随后按目标
+/// tuple 幂等还原目标条目，最后统一 `mark_aborted`。终态与输入版本顺序无关。
+async fn cleanup_table_versions(
+    buffer_pool: &BufferPool,
+    table_meta: &Arc<TableMeta>,
+    tx_id: u64,
+    ordered_versions: &[RowId],
+) -> Result<()> {
+    let unique_cols: Vec<Vec<usize>> = table_meta
+        .unique_indexes
+        .iter()
+        .map(|entry| entry.columns.clone())
+        .collect();
+
+    let mut seen: HashSet<RowId> = HashSet::new();
+    let versions: Vec<RowId> = ordered_versions
+        .iter()
+        .copied()
+        .filter(|row_id| seen.insert(*row_id))
+        .collect();
+
+    // 阶段 1：在修改任何版本头/索引前解析每个事务版本的目标存活版本。
+    let mut headers: Vec<(RowId, VersionHeader)> = Vec::with_capacity(versions.len());
+    let mut targets: HashMap<RowId, Option<RowId>> = HashMap::new();
+    let mut target_ids: Vec<RowId> = Vec::new();
+    for &row_id in &versions {
+        let header = buffer_pool.read_version_header(row_id).await?;
+        let target = resolve_restore_target(buffer_pool, tx_id, header.next_version()).await?;
+        if let Some(target) = target {
+            if !target_ids.contains(&target) {
+                target_ids.push(target);
+            }
+        }
+        targets.insert(row_id, target);
+        headers.push((row_id, header));
+    }
+    target_ids.sort_by_key(|row_id| (row_id.page_id, row_id.slot_id));
+
+    // 阶段 2：逐索引类型清理指向事务版本的条目——PK 用
+    // `delete_exact_rebalancing`，唯一/二级用 `delete_exact`，均先经
+    // `search_all` 确认 `(key, v)` 在位（避开陈旧反向映射导致的 KeyNotFound）。
+    let mut fallback: HashMap<RowId, FallbackRestoreKeys> = HashMap::new();
+    for &row_id in &versions {
+        let target = targets.get(&row_id).copied().flatten();
+        let derived =
+            read_version_index_keys(buffer_pool, table_meta, &unique_cols, row_id).await?;
+
+        let mut pk_candidates: Vec<Vec<u8>> = Vec::new();
+        if let Some(key) = table_meta.index_manager.find_key_by_row_id(row_id).await {
+            push_index_key_candidate(&mut pk_candidates, &key);
+        }
+        if let Some((Some(key), _, _)) = derived.as_ref() {
+            push_index_key_candidate(&mut pk_candidates, key);
+        }
+        for key in pk_candidates {
+            if table_meta
+                .index_manager
+                .search_all(&key)
+                .await?
+                .contains(&row_id)
+            {
+                table_meta
+                    .index_manager
+                    .delete_exact_rebalancing(&key, row_id)
+                    .await?;
+                if let Some(target) = target {
+                    let keys = fallback_keys_for(&mut fallback, table_meta, target);
+                    push_index_key_candidate(&mut keys.pk, &key);
+                }
+            }
+        }
+
+        for (index_pos, entry) in table_meta.unique_indexes.iter().enumerate() {
+            let mut candidates: Vec<Vec<u8>> = Vec::new();
+            if let Some(key) = entry.index.find_key_by_row_id(row_id).await {
+                push_index_key_candidate(&mut candidates, &key);
+            }
+            if let Some((_, uniques, _)) = derived.as_ref() {
+                if let Some(Some(key)) = uniques.get(index_pos) {
+                    push_index_key_candidate(&mut candidates, key);
+                }
+            }
+            for key in candidates {
+                if entry.index.search_all(&key).await?.contains(&row_id) {
+                    entry.index.delete_exact(&key, row_id).await?;
+                    if let Some(target) = target {
+                        let keys = fallback_keys_for(&mut fallback, table_meta, target);
+                        push_index_key_candidate(&mut keys.unique[index_pos], &key);
+                    }
+                }
+            }
+        }
+
+        for (index_pos, sindex) in table_meta.secondary_indexes.iter().enumerate() {
+            let mut candidates: Vec<Vec<u8>> = Vec::new();
+            if let Some(key) = sindex.index.find_key_by_row_id(row_id).await {
+                push_index_key_candidate(&mut candidates, &key);
+            }
+            if let Some((_, _, secondaries)) = derived.as_ref() {
+                if let Some(Some(key)) = secondaries.get(index_pos) {
+                    push_index_key_candidate(&mut candidates, key);
+                }
+            }
+            for key in candidates {
+                if sindex.index.search_all(&key).await?.contains(&row_id) {
+                    sindex.index.delete_exact(&key, row_id).await?;
+                    if let Some(target) = target {
+                        let keys = fallback_keys_for(&mut fallback, table_meta, target);
+                        push_index_key_candidate(&mut keys.secondary[index_pos], &key);
+                    }
+                }
+            }
+        }
+    }
+
+    // 阶段 3：去重目标逐索引幂等还原。目标 tuple 可解码时按派生键还原；
+    // 不可解码时按阶段 2 记录的原反查键还原。
+    for target in target_ids {
+        match read_prev_index_keys(buffer_pool, table_meta, target).await? {
+            Some((pk_key, unique_keys, secondary_keys)) => {
+                if let Some(key) = pk_key {
+                    ensure_index_entry(&table_meta.index_manager, &key, target).await?;
+                }
+                for (entry, key) in table_meta.unique_indexes.iter().zip(unique_keys) {
+                    if let Some(key) = key {
+                        ensure_index_entry(&entry.index, &key, target).await?;
+                    }
+                }
+                for (sindex, key) in table_meta.secondary_indexes.iter().zip(secondary_keys) {
+                    if let Some(key) = key {
+                        ensure_index_entry(&sindex.index, &key, target).await?;
+                    }
+                }
+            }
+            None => {
+                if let Some(keys) = fallback.get(&target) {
+                    for key in &keys.pk {
+                        ensure_index_entry(&table_meta.index_manager, key, target).await?;
+                    }
+                    for (entry, index_keys) in table_meta.unique_indexes.iter().zip(&keys.unique) {
+                        for key in index_keys {
+                            ensure_index_entry(&entry.index, key, target).await?;
+                        }
+                    }
+                    for (sindex, index_keys) in
+                        table_meta.secondary_indexes.iter().zip(&keys.secondary)
+                    {
+                        for key in index_keys {
+                            ensure_index_entry(&sindex.index, key, target).await?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 阶段 4：全部索引清理/还原完成后统一中和事务版本，避免先中和版本
+    // 截断后续链回溯。
+    for (row_id, header) in headers {
+        update_version_header_in_data_page(buffer_pool, row_id, header.mark_aborted(), &[])
+            .await?;
+    }
+
+    Ok(())
 }
 
 /// 数据链上由 `tx_id` 创建的版本（墓碑与其新版本）。
@@ -873,104 +998,26 @@ async fn versions_created_by(
     Ok(found)
 }
 
-/// 墓碑行索引条目还原（MS24 Iter001 replan 2.9 / design D9）：从墓碑的
-/// `next_version()` 出发回溯版本链，跳过本事务创建的版本，取首个非本事务
-/// 版本为还原目标，经 `wal::recovery::extract_index_keys` 派生 PK 键与各
-/// 唯一列键后逐项 `insert` 还原（条目已在删除时移除）。
-///
-/// 终止与跳过条件（均不报错，与既有 `SlotNotFound` 容忍同型）：
-/// - 墓碑无前驱（`next_version()` 为 `None`）——本事务插入后同事务删除的
-///   新行形态，无存活版本可还原；
-/// - 链上全部版本均由本事务创建——同上；
-/// - 链回溯超出 `MAX_TOMBSTONE_CHAIN_WALK` 上限（仅防御损坏库的无环性）；
-/// - slot 缺失 / 目标版本本身是墓碑 / 键不可键控（无键行、NULL 唯一值）——
-///   对应位 `None`，`extract_index_keys` 已按此语义返回。
-async fn restore_tombstone_index_entries(
-    buffer_pool: &BufferPool,
-    table_meta: &Arc<TableMeta>,
-    tx_id: u64,
-    tombstone_row_id: RowId,
-) -> Result<()> {
-    let unique_cols: Vec<Vec<usize>> = table_meta
-        .unique_indexes
-        .iter()
-        .map(|entry| entry.columns.clone())
-        .collect();
-
-    let mut cursor = buffer_pool
-        .read_version_header(tombstone_row_id)
-        .await?
-        .next_version();
-    let mut steps = 0usize;
-
-    while let Some(row_id) = cursor {
-        if steps >= MAX_TOMBSTONE_CHAIN_WALK {
-            break;
-        }
-        steps += 1;
-
-        // 单次页读同时取出版本头与（命中还原目标时的）元组字节。
-        let read = read_tuple_from_data_page(buffer_pool, row_id, |header, bytes| {
-            let is_target = header.create_tx_id() != tx_id && !header.is_deleted();
-            Ok((header, is_target.then(|| bytes.to_vec())))
-        })
-        .await;
-
-        let Ok((header, tuple)) = read else {
-            break;
-        };
-
-        if header.create_tx_id() == tx_id {
-            // 本事务创建的版本（update→delete 形态）——继续回溯。
-            cursor = header.next_version();
-            continue;
-        }
-
-        if let Some(tuple) = tuple {
-            let (pk_key, unique_keys, secondary_keys) =
-                crate::wal::recovery::extract_index_keys(table_meta, &unique_cols, &tuple);
-            if let Some(pk_key) = pk_key {
-                table_meta.index_manager.insert(&pk_key, row_id).await?;
-            }
-            for (entry, key) in table_meta.unique_indexes.iter().zip(unique_keys) {
-                if let Some(key) = key {
-                    entry.index.insert(&key, row_id).await?;
-                }
-            }
-            // MS21 Iter002 (T2-d/D7)：二级条目同型回插（条目已在删除时以
-            // `delete_exact` 清理；NULL 值无条目自然跳过）。
-            for (sindex, key) in table_meta.secondary_indexes.iter().zip(secondary_keys) {
-                if let Some(key) = key {
-                    sindex.index.insert(&key, row_id).await?;
-                }
-            }
-        }
-        break;
-    }
-
-    Ok(())
-}
-
 /// MS21 Iter000 (design D1)：单次页读 prev 版本 tuple 并派生其真实 PK 键
-/// 与各唯一列键（B 趟 `restore_tombstone_index_entries` 同型单次页读 +
-/// `wal::recovery::extract_index_keys` 单一派生源，键派生规则零变化）。
+/// 与各唯一列键（目标还原沿用单次页读 + `wal::recovery::extract_index_keys`
+/// 单一派生源，键派生规则零变化）。
 ///
 /// MS21 Iter002 (T2-d/D7)：签名兼提各二级列键（与唯一键同一派生调用，
 /// 无第二派生源）。
 ///
-/// `Ok(None)`（派生不可得，调用方按既有形态回退——`update` 反查键）：
+/// `Ok(None)`（派生不可得，调用方按原反查键回退）：
 /// - slot 不可读（`SlotNotFound`，夹具/损坏态可达）；
-/// - tuple 按表 schema 不可反序列化——变更前 A 趟从不读 prev tuple，且
-///   直构夹具（`mvcc_abort_test` 等）的条目键为手写字节、与 tuple 内容
-///   无关，该角落行为必须与变更前逐字节一致。
+/// - tuple 按表 schema 不可反序列化——直构夹具（`mvcc_abort_test` 等）的
+///   条目键为手写字节、与 tuple 内容无关，该角落行为必须与变更前逐字节
+///   一致。
 ///
-/// 反序列化成功但键位 NULL / 不可键控 → `Ok(Some((None, …)))`：调用方仅
-/// 删除不回插（真实键位 NULL 形态）。其余错误传播（与既有错误面同型）。
+/// 反序列化成功但键位 NULL / 不可键控 → `Ok(Some((None, …)))`：调用方跳过
+/// 该键不插入。其余错误传播（与既有错误面同型）。
 async fn read_prev_index_keys(
     buffer_pool: &BufferPool,
     table_meta: &Arc<TableMeta>,
     prev_row_id: RowId,
-) -> Result<Option<(Option<Vec<u8>>, Vec<Option<Vec<u8>>>, Vec<Option<Vec<u8>>>)>> {
+) -> Result<Option<DerivedIndexKeys>> {
     let unique_cols: Vec<Vec<usize>> = table_meta
         .unique_indexes
         .iter()
@@ -986,22 +1033,13 @@ async fn read_prev_index_keys(
             Err(e) => return Err(e),
         };
 
-    let schema: Vec<crate::storage::page_format::ColumnType> = table_meta
-        .columns
-        .iter()
-        .map(|(_, ct)| ct.clone())
-        .collect();
     // MS21 Iter003 (T3-a/D9)：宽度感知校验——窄行（ADD COLUMN 前写入）是
     // 合法形态不再判失败；撕裂/错位行仍 None 回退。
-    if crate::storage::page_format::deserialize_tuple_width(&tuple, &schema).is_err() {
-        return Ok(None);
-    }
-
-    Ok(Some(crate::wal::recovery::extract_index_keys(
+    Ok(derive_index_keys_from_tuple(
         table_meta,
         &unique_cols,
         &tuple,
-    )))
+    ))
 }
 
 impl Default for TransactionManager {
@@ -1475,5 +1513,235 @@ mod tests {
             manager.tx_versions().await.is_empty(),
             "the NotFound path must not touch tx_versions"
         );
+    }
+
+    /// 构造一个含 PK + UNIQUE + 二级三棵树的真实表，并写入链 S ← U ← T：
+    /// S 已提交存活；U 为本事务更新版本（next = S，索引先指 U）；T 为同事务
+    /// 删除墓碑（next = U，条目已随删除清空）。返回 (dir, pool, meta, S, U, T)。
+    async fn build_update_delete_cleanup_fixture() -> (
+        tempfile::TempDir,
+        Arc<BufferPool>,
+        Arc<TableMeta>,
+        RowId,
+        RowId,
+        RowId,
+    ) {
+        use crate::storage::page_format::{compute_tuple_size, serialize_tuple};
+        use crate::storage::ColumnType;
+        use crate::transaction::VersionHeader;
+
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(FileStorage::open(&dir.path().join("order.db")).unwrap());
+        let buffer_pool = Arc::new(BufferPool::new(16, storage.clone()).unwrap());
+        let table_manager = TableManager::new(buffer_pool.clone(), storage)
+            .await
+            .unwrap();
+        table_manager
+            .create_table_with_constraints(
+                "t",
+                vec![
+                    ("id".to_string(), ColumnType::Int, false, false, None),
+                    ("code".to_string(), ColumnType::Int, false, true, None),
+                    ("tag".to_string(), ColumnType::Int, false, false, None),
+                ],
+                "id",
+                true,
+                false,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let bp = buffer_pool.clone();
+        let secondary = Arc::new(
+            tokio::task::spawn_blocking(move || crate::storage::btree::IndexManager::new(bp))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        table_manager
+            .register_secondary_index("t", "it", 2, 0, Vec::new(), secondary)
+            .await
+            .unwrap();
+        let meta = table_manager.get_table("t").await.unwrap();
+
+        let schema = vec![ColumnType::Int, ColumnType::Int, ColumnType::Int];
+        let encode = |values: [i64; 3]| {
+            let values = vec![
+                crate::executor::Value::Int(values[0]),
+                crate::executor::Value::Int(values[1]),
+                crate::executor::Value::Int(values[2]),
+            ];
+            let mut buf = vec![0u8; compute_tuple_size(&values, &schema)];
+            serialize_tuple(&values, &schema, &mut buf).unwrap();
+            buf
+        };
+        let key = |v: i64| v.to_be_bytes().to_vec();
+        let pk_key = key(1);
+        let unique_old = key(10);
+        let unique_new = key(20);
+        let secondary_old = key(100);
+        let secondary_new = key(200);
+
+        let s_rid = write_tuple_to_data_page(
+            &buffer_pool,
+            &meta,
+            &VersionHeader::new(1, Some(1)),
+            &encode([1, 10, 100]),
+        )
+        .await
+        .unwrap();
+        meta.index_manager.insert(&pk_key, s_rid).await.unwrap();
+        meta.unique_indexes[0]
+            .index
+            .insert(&unique_old, s_rid)
+            .await
+            .unwrap();
+        meta.secondary_indexes[0]
+            .index
+            .insert(&secondary_old, s_rid)
+            .await
+            .unwrap();
+
+        let u_rid = write_tuple_to_data_page(
+            &buffer_pool,
+            &meta,
+            &VersionHeader::new(2, None).with_next_version(s_rid),
+            &encode([1, 20, 200]),
+        )
+        .await
+        .unwrap();
+        meta.index_manager
+            .delete_exact_rebalancing(&pk_key, s_rid)
+            .await
+            .unwrap();
+        meta.index_manager.insert(&pk_key, u_rid).await.unwrap();
+        meta.unique_indexes[0]
+            .index
+            .delete_exact(&unique_old, s_rid)
+            .await
+            .unwrap();
+        meta.unique_indexes[0]
+            .index
+            .insert(&unique_new, u_rid)
+            .await
+            .unwrap();
+        meta.secondary_indexes[0]
+            .index
+            .delete_exact(&secondary_old, s_rid)
+            .await
+            .unwrap();
+        meta.secondary_indexes[0]
+            .index
+            .insert(&secondary_new, u_rid)
+            .await
+            .unwrap();
+
+        let t_rid = write_tuple_to_data_page(
+            &buffer_pool,
+            &meta,
+            &VersionHeader::new(2, None)
+                .with_next_version(u_rid)
+                .mark_deleted(),
+            &[],
+        )
+        .await
+        .unwrap();
+        meta.index_manager
+            .delete_exact_rebalancing(&pk_key, u_rid)
+            .await
+            .unwrap();
+        meta.unique_indexes[0]
+            .index
+            .delete_exact(&unique_new, u_rid)
+            .await
+            .unwrap();
+        meta.secondary_indexes[0]
+            .index
+            .delete_exact(&secondary_new, u_rid)
+            .await
+            .unwrap();
+
+        (dir, buffer_pool, meta, s_rid, u_rid, t_rid)
+    }
+
+    /// T11 确定性顺序测试：同一 U←T 版本链分别以 [U,T]、[T,U]、[U,U,T]
+    /// 显式顺序驱动表级清理，终态必须一致（三棵树各恰一条指向 S；U/T 均
+    /// 中和为 aborted；S 保持存活）。不依赖 HashSet 种子或重复进程运行。
+    #[tokio::test]
+    async fn cleanup_table_versions_is_order_independent_for_update_delete_chain() {
+        let orders: [&[u8]; 3] = [&[0, 1], &[1, 0], &[0, 0, 1]];
+        let pk_key = 1i64.to_be_bytes().to_vec();
+        let unique_key = 10i64.to_be_bytes().to_vec();
+        let secondary_key = 100i64.to_be_bytes().to_vec();
+
+        for order in orders {
+            let (_dir, buffer_pool, meta, s_rid, u_rid, t_rid) =
+                build_update_delete_cleanup_fixture().await;
+            let ordered: Vec<RowId> = order
+                .iter()
+                .map(|&role| if role == 0 { u_rid } else { t_rid })
+                .collect();
+
+            cleanup_table_versions(&buffer_pool, &meta, 2, &ordered)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                meta.index_manager.search_all(&pk_key).await.unwrap(),
+                vec![s_rid],
+                "order {order:?}: PK search_all must point only at S"
+            );
+            assert_eq!(
+                meta.unique_indexes[0]
+                    .index
+                    .search_all(&unique_key)
+                    .await
+                    .unwrap(),
+                vec![s_rid],
+                "order {order:?}: UNIQUE search_all must point only at S"
+            );
+            assert_eq!(
+                meta.secondary_indexes[0]
+                    .index
+                    .search_all(&secondary_key)
+                    .await
+                    .unwrap(),
+                vec![s_rid],
+                "order {order:?}: secondary search_all must point only at S"
+            );
+            assert_eq!(
+                meta.index_manager.scan_all().await.unwrap(),
+                vec![(pk_key.clone(), s_rid)],
+                "order {order:?}: PK tree must hold one surviving entry"
+            );
+            assert_eq!(
+                meta.unique_indexes[0].index.scan_all().await.unwrap(),
+                vec![(unique_key.clone(), s_rid)],
+                "order {order:?}: UNIQUE tree must hold one surviving entry"
+            );
+            assert_eq!(
+                meta.secondary_indexes[0].index.scan_all().await.unwrap(),
+                vec![(secondary_key.clone(), s_rid)],
+                "order {order:?}: secondary tree must hold one surviving entry"
+            );
+            for aborted in [u_rid, t_rid] {
+                let header = buffer_pool.read_version_header(aborted).await.unwrap();
+                assert!(
+                    header.is_deleted(),
+                    "order {order:?}: aborted version {aborted} must be deleted"
+                );
+                assert_eq!(
+                    header.create_tx_id(),
+                    0,
+                    "order {order:?}: aborted version {aborted} must carry create_tx_id 0"
+                );
+            }
+            let surviving = buffer_pool.read_version_header(s_rid).await.unwrap();
+            assert!(!surviving.is_deleted(), "S must remain visible");
+            assert_eq!(surviving.create_tx_id(), 1);
+            assert_eq!(surviving.commit_tx_id(), Some(1));
+        }
     }
 }

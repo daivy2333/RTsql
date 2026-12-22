@@ -9,7 +9,9 @@
 #![cfg(feature = "network")]
 use rtsql::database::Database;
 use rtsql::network::protocol::{to_response, Response};
+use rtsql::storage::RowId;
 use rtsql::transaction::{Snapshot, Transaction};
+use rtsql::Value;
 use tempfile::tempdir;
 
 async fn open_db() -> (Database, tempfile::TempDir) {
@@ -40,6 +42,145 @@ fn expect_affected(resp: Response, what: &str) -> u64 {
         Response::AffectedRows { count } => count,
         other => panic!("{what}: expected AffectedRows, got {:?}", other),
     }
+}
+
+fn int_key(value: i64) -> Vec<u8> {
+    Value::Int(value)
+        .to_key()
+        .expect("INT key must derive")
+        .as_bytes()
+        .to_vec()
+}
+
+fn secondary_key(meta: &rtsql::storage::TableMeta, value: i64) -> Vec<u8> {
+    let index = &meta.secondary_indexes[0];
+    let column_type = meta.columns[index.column_index].1.clone();
+    Value::derive_secondary_index_key(
+        std::slice::from_ref(&column_type),
+        std::slice::from_ref(&Value::Int(value)),
+        index.generation,
+    )
+    .expect("secondary INT key must derive")
+    .as_bytes()
+    .to_vec()
+}
+
+fn row3(id: i64, code: i64, tag: i64) -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!(id),
+        serde_json::json!(code),
+        serde_json::json!(tag),
+    ]
+}
+
+async fn setup_pk_unique_secondary_table(db: &Database, table: &str) {
+    expect_ok(
+        &to_response(
+            db.execute_sql(&format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, code INT UNIQUE, tag INT)"
+            ))
+            .await,
+        ),
+        "create table with primary key and unique column",
+    );
+    expect_ok(
+        &to_response(
+            db.execute_sql(&format!("CREATE INDEX it_{table} ON {table}(tag)"))
+                .await,
+        ),
+        "create secondary index on tag",
+    );
+}
+
+/// Assert that PK, UNIQUE and secondary index trees each hold exactly one
+/// entry pointing at the same surviving version for `(pk, unique, secondary)`.
+async fn assert_single_index_entries(
+    db: &Database,
+    table: &str,
+    pk_value: i64,
+    unique_value: i64,
+    secondary_value: i64,
+    what: &str,
+) -> RowId {
+    let meta = db.table_manager.get_table(table).await.unwrap();
+    let pk_key = int_key(pk_value);
+    let unique_key = int_key(unique_value);
+    let secondary_key = secondary_key(&meta, secondary_value);
+
+    let pk_entries = meta.index_manager.search_all(&pk_key).await.unwrap();
+    assert_eq!(
+        pk_entries.len(),
+        1,
+        "{what}: PK search_all must contain exactly one entry, got {pk_entries:?}"
+    );
+    let unique_entries = meta.unique_indexes[0]
+        .index
+        .search_all(&unique_key)
+        .await
+        .unwrap();
+    assert_eq!(
+        unique_entries.len(),
+        1,
+        "{what}: UNIQUE search_all must contain exactly one entry, got {unique_entries:?}"
+    );
+    let secondary_entries = meta.secondary_indexes[0]
+        .index
+        .search_all(&secondary_key)
+        .await
+        .unwrap();
+    assert_eq!(
+        secondary_entries.len(),
+        1,
+        "{what}: secondary search_all must contain exactly one entry, got {secondary_entries:?}"
+    );
+
+    let rid = pk_entries[0];
+    assert_eq!(
+        unique_entries,
+        vec![rid],
+        "{what}: UNIQUE entry must point at the surviving version"
+    );
+    assert_eq!(
+        secondary_entries,
+        vec![rid],
+        "{what}: secondary entry must point at the surviving version"
+    );
+
+    assert_eq!(
+        meta.index_manager.scan_all().await.unwrap(),
+        vec![(pk_key, rid)],
+        "{what}: PK tree must contain only the surviving entry"
+    );
+    assert_eq!(
+        meta.unique_indexes[0].index.scan_all().await.unwrap(),
+        vec![(unique_key, rid)],
+        "{what}: UNIQUE tree must contain only the surviving entry"
+    );
+    assert_eq!(
+        meta.secondary_indexes[0].index.scan_all().await.unwrap(),
+        vec![(secondary_key, rid)],
+        "{what}: secondary tree must contain only the surviving entry"
+    );
+    rid
+}
+
+async fn assert_all_index_trees_empty(db: &Database, table: &str, what: &str) {
+    let meta = db.table_manager.get_table(table).await.unwrap();
+    let pk_scan = meta.index_manager.scan_all().await.unwrap();
+    assert!(
+        pk_scan.is_empty(),
+        "{what}: PK tree must be empty, got {pk_scan:?}"
+    );
+    let unique_scan = meta.unique_indexes[0].index.scan_all().await.unwrap();
+    assert!(
+        unique_scan.is_empty(),
+        "{what}: UNIQUE tree must be empty, got {unique_scan:?}"
+    );
+    let secondary_scan = meta.secondary_indexes[0].index.scan_all().await.unwrap();
+    assert!(
+        secondary_scan.is_empty(),
+        "{what}: secondary tree must be empty, got {secondary_scan:?}"
+    );
 }
 
 /// R1/S1.1: two in-tx INSERTs (different tables) become visible only through
@@ -1134,4 +1275,999 @@ async fn rollback_of_unique_set_to_null_consistent_across_crash_reopen() {
         "恢复后原行 (1, 5) 必须经唯一列扫描可达"
     );
     db2.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
+}
+
+// ===========================================================================
+// ISS109（R9）：回滚索引还原确定性——PK / 唯一 / 二级三索引在版本链多形态
+// 下的回滚终态恰一条指向存活版本，无重复/无悬空/无指向已中止或中间版本。
+// ===========================================================================
+
+/// ISS109 真实入口：UPDATE→DELETE 同一行回滚后三索引各恰一条指向更新前版本。
+#[tokio::test]
+async fn rollback_of_update_then_delete_restores_single_index_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+    expect_ok(
+        &to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (1, 10, 100)")
+                .await,
+        ),
+        "seed insert",
+    );
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE t SET code = 20, tag = 200 WHERE id = 1", &tx)
+                .await,
+        ),
+        "in-tx update",
+    );
+    expect_affected(
+        to_response(db.execute_in_tx("DELETE FROM t WHERE id = 1", &tx).await),
+        "in-tx delete",
+    );
+    db.rollback(tx).await.unwrap();
+
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE id = 1").await),
+            "pk point lookup after update+delete rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后主键点查必须只返回更新前版本"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t").await),
+            "full scan after update+delete rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后全表扫描必须恰一行且为更新前版本"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE code = 10").await),
+            "unique lookup after update+delete rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后原唯一值查询必须恰一行"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE tag = 100").await),
+            "secondary lookup after update+delete rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后原二级索引值查询必须恰一行"
+    );
+    assert_single_index_entries(&db, "t", 1, 10, 100, "update then delete rollback").await;
+
+    let resp = to_response(db.execute_sql("INSERT INTO t VALUES (1, 10, 300)").await);
+    assert!(
+        matches!(resp, Response::Error { .. }),
+        "回滚后原主键 1 必须仍被占用，got: {:?}",
+        resp
+    );
+    let resp = to_response(db.execute_sql("INSERT INTO t VALUES (2, 10, 300)").await);
+    assert!(
+        matches!(resp, Response::Error { .. }),
+        "回滚后原唯一值 10 必须仍被占用，got: {:?}",
+        resp
+    );
+    let resp = to_response(db.execute_sql("INSERT INTO t VALUES (2, 20, 200)").await);
+    assert!(
+        !matches!(resp, Response::Error { .. }),
+        "回滚后新唯一值 20 与新二级值 200 必须已释放，got: {:?}",
+        resp
+    );
+}
+
+/// UPDATE→UPDATE→DELETE 同事务链回滚后三索引各恰一条指向 S。
+#[tokio::test]
+async fn rollback_of_update_update_then_delete_restores_single_index_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+    expect_ok(
+        &to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (1, 10, 100)")
+                .await,
+        ),
+        "seed insert",
+    );
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE t SET code = 20, tag = 200 WHERE id = 1", &tx)
+                .await,
+        ),
+        "first in-tx update",
+    );
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE t SET code = 30, tag = 300 WHERE id = 1", &tx)
+                .await,
+        ),
+        "second in-tx update",
+    );
+    expect_affected(
+        to_response(db.execute_in_tx("DELETE FROM t WHERE id = 1", &tx).await),
+        "in-tx delete",
+    );
+    db.rollback(tx).await.unwrap();
+
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE id = 1").await),
+            "pk point lookup after update+update+delete rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后主键点查必须只返回更新前版本"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t").await),
+            "full scan after update+update+delete rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后全表扫描必须恰一行"
+    );
+    assert_single_index_entries(
+        &db,
+        "t",
+        1,
+        10,
+        100,
+        "update update delete rollback",
+    )
+    .await;
+}
+
+/// UPDATE→UPDATE 无 DELETE 时回滚后不得残留指向本事务中间版本的条目。
+#[tokio::test]
+async fn rollback_of_update_update_restores_single_index_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+    expect_ok(
+        &to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (1, 10, 100)")
+                .await,
+        ),
+        "seed insert",
+    );
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE t SET code = 20, tag = 200 WHERE id = 1", &tx)
+                .await,
+        ),
+        "first in-tx update",
+    );
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE t SET code = 30, tag = 300 WHERE id = 1", &tx)
+                .await,
+        ),
+        "second in-tx update",
+    );
+    db.rollback(tx).await.unwrap();
+
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE id = 1").await),
+            "pk point lookup after update+update rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后主键点查必须只返回更新前版本"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t").await),
+            "full scan after update+update rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后全表扫描必须恰一行"
+    );
+    assert_single_index_entries(&db, "t", 1, 10, 100, "update update rollback").await;
+}
+
+/// INSERT→UPDATE（无存活前驱）回滚后三索引为空且同键可重插。
+#[tokio::test]
+async fn rollback_of_insert_update_removes_index_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(
+            db.execute_in_tx("INSERT INTO t (id, code, tag) VALUES (5, 50, 500)", &tx)
+                .await,
+        ),
+        "in-tx insert",
+    );
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE t SET code = 60, tag = 600 WHERE id = 5", &tx)
+                .await,
+        ),
+        "in-tx update of own insert",
+    );
+    db.rollback(tx).await.unwrap();
+
+    assert_all_index_trees_empty(&db, "t", "insert then update rollback").await;
+    assert!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t").await),
+            "full scan after insert+update rollback",
+        )
+        .is_empty(),
+        "回滚后不得残留本事务新建行"
+    );
+    assert!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE id = 5").await),
+            "pk lookup after insert+update rollback",
+        )
+        .is_empty(),
+        "回滚后无存活前驱的行不得经主键点查可见"
+    );
+    expect_affected(
+        to_response(db.execute_sql("INSERT INTO t VALUES (5, 50, 500)").await),
+        "reinsert same keys after insert+update rollback",
+    );
+}
+
+/// INSERT→DELETE（无存活前驱）回滚后三索引为空且同键可重插。
+#[tokio::test]
+async fn rollback_of_insert_delete_removes_index_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(
+            db.execute_in_tx("INSERT INTO t (id, code, tag) VALUES (5, 50, 500)", &tx)
+                .await,
+        ),
+        "in-tx insert",
+    );
+    expect_affected(
+        to_response(db.execute_in_tx("DELETE FROM t WHERE id = 5", &tx).await),
+        "in-tx delete of own insert",
+    );
+    db.rollback(tx).await.unwrap();
+
+    assert_all_index_trees_empty(&db, "t", "insert then delete rollback").await;
+    assert!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t").await),
+            "full scan after insert+delete rollback",
+        )
+        .is_empty(),
+        "回滚后不得残留本事务新建后删除的行"
+    );
+    expect_affected(
+        to_response(db.execute_sql("INSERT INTO t VALUES (5, 50, 500)").await),
+        "reinsert same keys after insert+delete rollback",
+    );
+}
+
+/// INSERT→UPDATE→DELETE 同事务建删形态回滚后三索引为空且同键可重插。
+#[tokio::test]
+async fn rollback_of_insert_update_delete_removes_index_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(
+            db.execute_in_tx("INSERT INTO t (id, code, tag) VALUES (5, 50, 500)", &tx)
+                .await,
+        ),
+        "in-tx insert",
+    );
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE t SET code = 60, tag = 600 WHERE id = 5", &tx)
+                .await,
+        ),
+        "in-tx update",
+    );
+    expect_affected(
+        to_response(db.execute_in_tx("DELETE FROM t WHERE id = 5", &tx).await),
+        "in-tx delete",
+    );
+    db.rollback(tx).await.unwrap();
+
+    assert_all_index_trees_empty(&db, "t", "insert update delete rollback").await;
+    assert!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t").await),
+            "full scan after insert+update+delete rollback",
+        )
+        .is_empty(),
+        "回滚后不得残留本事务新建并删除的行"
+    );
+    expect_affected(
+        to_response(db.execute_sql("INSERT INTO t VALUES (5, 50, 500)").await),
+        "reinsert same keys after insert+update+delete rollback",
+    );
+}
+
+/// UPDATE SET PK = NULL 回滚后 PK/唯一/二级三索引皆还原为存活版本。
+#[tokio::test]
+async fn rollback_of_pk_set_null_clears_unique_and_secondary_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+    expect_ok(
+        &to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (1, 10, 100)")
+                .await,
+        ),
+        "seed insert",
+    );
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(db.execute_in_tx("UPDATE t SET id = NULL WHERE id = 1", &tx).await),
+        "in-tx pk to null",
+    );
+    db.rollback(tx).await.unwrap();
+
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE id = 1").await),
+            "pk lookup after pk-to-null rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后原主键点查必须返回存活版本"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t").await),
+            "full scan after pk-to-null rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后全表扫描必须恰一行存活版本"
+    );
+    assert_single_index_entries(&db, "t", 1, 10, 100, "pk-to-null rollback").await;
+
+    let resp = to_response(db.execute_sql("INSERT INTO t VALUES (2, 10, 300)").await);
+    assert!(
+        matches!(resp, Response::Error { .. }),
+        "回滚后原唯一值 10 必须仍被占用，got: {:?}",
+        resp
+    );
+}
+
+/// keyless 行（首列 String 隐式键不可键控）INSERT 与 UPDATE 回滚后唯一/二级
+/// 索引还原正确：插入回滚无残留可重插，更新回滚旧值占用、新值释放。
+#[tokio::test]
+async fn rollback_of_keyless_row_insert_and_update_cleans_unique_and_secondary() {
+    let (db, _dir) = open_db().await;
+    expect_ok(
+        &to_response(
+            db.execute_sql("CREATE TABLE k (s VARCHAR, name VARCHAR UNIQUE, v INT)")
+                .await,
+        ),
+        "create keyless table with unique and secondary",
+    );
+    expect_ok(
+        &to_response(db.execute_sql("CREATE INDEX ik ON k(v)").await),
+        "create secondary index on keyless table",
+    );
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(
+            db.execute_in_tx("INSERT INTO k VALUES ('a', 'n1', 11)", &tx)
+                .await,
+        ),
+        "in-tx keyless insert",
+    );
+    db.rollback(tx).await.unwrap();
+
+    let meta = db.table_manager.get_table("k").await.unwrap();
+    assert!(
+        meta.unique_indexes[0].index.scan_all().await.unwrap().is_empty(),
+        "keyless insert rollback must clear unique index entries"
+    );
+    assert!(
+        meta.secondary_indexes[0].index.scan_all().await.unwrap().is_empty(),
+        "keyless insert rollback must clear secondary index entries"
+    );
+    expect_affected(
+        to_response(db.execute_sql("INSERT INTO k VALUES ('a', 'n1', 11)").await),
+        "reinsert keyless row with same unique value",
+    );
+    let meta = db.table_manager.get_table("k").await.unwrap();
+    let seed_unique = meta.unique_indexes[0].index.scan_all().await.unwrap();
+    assert_eq!(seed_unique.len(), 1, "keyless seed row must have one unique entry");
+    let seed_rid = seed_unique[0].1;
+    assert_eq!(
+        meta.secondary_indexes[0].index.scan_all().await.unwrap(),
+        vec![(secondary_key(&meta, 11), seed_rid)],
+        "keyless seed row must have one secondary entry"
+    );
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE k SET name = 'n2', v = 22", &tx)
+                .await,
+        ),
+        "in-tx keyless update",
+    );
+    db.rollback(tx).await.unwrap();
+
+    let meta = db.table_manager.get_table("k").await.unwrap();
+    let unique_scan = meta.unique_indexes[0].index.scan_all().await.unwrap();
+    assert_eq!(
+        unique_scan,
+        vec![(seed_unique[0].0.clone(), seed_rid)],
+        "keyless update rollback must leave exactly the old unique entry, got {unique_scan:?}"
+    );
+    let secondary_scan = meta.secondary_indexes[0].index.scan_all().await.unwrap();
+    assert_eq!(
+        secondary_scan,
+        vec![(secondary_key(&meta, 11), seed_rid)],
+        "keyless update rollback must restore only the old secondary key 11"
+    );
+    assert!(
+        meta.secondary_indexes[0]
+            .index
+            .search_all(&secondary_key(&meta, 22))
+            .await
+            .unwrap()
+            .is_empty(),
+        "keyless update rollback must remove the new secondary key 22"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT s, name, v FROM k").await),
+            "full scan after keyless update rollback",
+        ),
+        vec![vec![
+            serde_json::json!("a"),
+            serde_json::json!("n1"),
+            serde_json::json!(11)
+        ]],
+        "回滚后 keyless 行必须恢复原值"
+    );
+
+    let resp = to_response(db.execute_sql("INSERT INTO k VALUES ('b', 'n1', 12)").await);
+    assert!(
+        matches!(resp, Response::Error { .. }),
+        "回滚后原唯一值 n1 必须仍被占用，got: {:?}",
+        resp
+    );
+    let resp = to_response(db.execute_sql("INSERT INTO k VALUES ('b', 'n2', 22)").await);
+    assert!(
+        !matches!(resp, Response::Error { .. }),
+        "回滚后新唯一值 n2 与新二级值 22 必须已释放，got: {:?}",
+        resp
+    );
+}
+
+/// rekey UPDATE→DELETE 回滚后旧键三索引各一条、新键无残留且可复用。
+#[tokio::test]
+async fn rollback_of_rekey_update_then_delete_restores_old_key_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+    expect_ok(
+        &to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (1, 10, 100)")
+                .await,
+        ),
+        "seed insert",
+    );
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(
+            db.execute_in_tx(
+                "UPDATE t SET id = 3, code = 30, tag = 300 WHERE id = 1",
+                &tx,
+            )
+            .await,
+        ),
+        "in-tx rekey update",
+    );
+    expect_affected(
+        to_response(db.execute_in_tx("DELETE FROM t WHERE id = 3", &tx).await),
+        "in-tx delete of rekeyed row",
+    );
+    db.rollback(tx).await.unwrap();
+
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE id = 1").await),
+            "old key point lookup after rekey+delete rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后旧主键 1 点查必须可达"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t").await),
+            "full scan after rekey+delete rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后全表扫描必须恰一行旧版本"
+    );
+    assert_single_index_entries(&db, "t", 1, 10, 100, "rekey update then delete rollback").await;
+    let meta = db.table_manager.get_table("t").await.unwrap();
+    assert!(meta.index_manager.search_all(&int_key(3)).await.unwrap().is_empty());
+    assert!(meta.unique_indexes[0]
+        .index
+        .search_all(&int_key(30))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(meta.secondary_indexes[0]
+        .index
+        .search_all(&secondary_key(&meta, 300))
+        .await
+        .unwrap()
+        .is_empty());
+    expect_affected(
+        to_response(db.execute_sql("INSERT INTO t VALUES (3, 30, 300)").await),
+        "reuse new keys after rekey+delete rollback",
+    );
+}
+
+/// 同事务多行 rekey 交换键后回滚：两行旧键各恰一条、无歧义删除误删。
+#[tokio::test]
+async fn rollback_of_multi_row_rekey_swap_restores_both_rows() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+    expect_affected(
+        to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (1, 10, 100)")
+                .await,
+        ),
+        "seed row 1",
+    );
+    expect_affected(
+        to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (2, 20, 200)")
+                .await,
+        ),
+        "seed row 2",
+    );
+    let meta = db.table_manager.get_table("t").await.unwrap();
+    let s1 = meta.index_manager.search(&int_key(1)).await.unwrap().unwrap();
+    let s2 = meta.index_manager.search(&int_key(2)).await.unwrap().unwrap();
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(db.execute_in_tx("UPDATE t SET id = 3 WHERE id = 1", &tx).await),
+        "rekey row 1 to 3",
+    );
+    expect_affected(
+        to_response(db.execute_in_tx("UPDATE t SET id = 1 WHERE id = 2", &tx).await),
+        "rekey row 2 to 1",
+    );
+    db.rollback(tx).await.unwrap();
+
+    let mut rows = expect_rows(
+        to_response(db.execute_sql("SELECT * FROM t").await),
+        "full scan after rekey swap rollback",
+    );
+    rows.sort_by_key(|row| row[0].as_i64().unwrap());
+    assert_eq!(
+        rows,
+        vec![row3(1, 10, 100), row3(2, 20, 200)],
+        "回滚后两行旧值必须完整还原"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE id = 1").await),
+            "point lookup id=1",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后 id=1 必须指向原第一行"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE id = 2").await),
+            "point lookup id=2",
+        ),
+        vec![row3(2, 20, 200)],
+        "回滚后 id=2 必须指向原第二行"
+    );
+    assert!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE id = 3").await),
+            "point lookup id=3",
+        )
+        .is_empty(),
+        "回滚后 rekey 新键 3 必须无残留"
+    );
+    let meta = db.table_manager.get_table("t").await.unwrap();
+    assert_eq!(
+        meta.index_manager.scan_all().await.unwrap(),
+        vec![(int_key(1), s1), (int_key(2), s2)],
+        "PK 索引必须恰含两行存活条目"
+    );
+    assert_eq!(
+        meta.unique_indexes[0].index.scan_all().await.unwrap(),
+        vec![(int_key(10), s1), (int_key(20), s2)],
+        "唯一索引必须恰含两行存活条目"
+    );
+    assert_eq!(
+        meta.secondary_indexes[0].index.scan_all().await.unwrap(),
+        vec![(secondary_key(&meta, 100), s1), (secondary_key(&meta, 200), s2)],
+        "二级索引必须恰含两行存活条目"
+    );
+}
+
+/// UPSERT ON CONFLICT DO UPDATE 两次回滚后三索引皆指向存活版本。
+#[tokio::test]
+async fn rollback_of_upsert_do_update_twice_restores_single_index_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+    expect_ok(
+        &to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (1, 10, 100)")
+                .await,
+        ),
+        "seed insert",
+    );
+
+    let tx = db.begin().await.unwrap();
+    expect_ok(
+        &to_response(
+            db.execute_in_tx(
+                "INSERT INTO t (id, code, tag) VALUES (1, 20, 200) ON CONFLICT (id) DO UPDATE SET code = excluded.code, tag = excluded.tag",
+                &tx,
+            )
+            .await,
+        ),
+        "first in-tx upsert do update",
+    );
+    expect_ok(
+        &to_response(
+            db.execute_in_tx(
+                "INSERT INTO t (id, code, tag) VALUES (1, 30, 300) ON CONFLICT (id) DO UPDATE SET code = excluded.code, tag = excluded.tag",
+                &tx,
+            )
+            .await,
+        ),
+        "second in-tx upsert do update",
+    );
+    db.rollback(tx).await.unwrap();
+
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE id = 1").await),
+            "point lookup after double upsert rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后主键点查必须返回原版本"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t").await),
+            "full scan after double upsert rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "回滚后全表扫描必须恰一行"
+    );
+    assert_single_index_entries(&db, "t", 1, 10, 100, "double upsert do update rollback").await;
+    let resp = to_response(db.execute_sql("INSERT INTO t VALUES (2, 10, 400)").await);
+    assert!(matches!(resp, Response::Error { .. }));
+    expect_affected(
+        to_response(db.execute_sql("INSERT INTO t VALUES (2, 20, 200)").await),
+        "reuse released upsert values after rollback",
+    );
+}
+
+/// 同事务多行 UPDATE→DELETE 回滚：共享二级值的合法多行条目按存活版本各一条。
+#[tokio::test]
+async fn rollback_of_update_delete_multi_row_single_tx_single_index_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+    expect_affected(
+        to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (1, 10, 100)")
+                .await,
+        ),
+        "seed row 1",
+    );
+    expect_affected(
+        to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (2, 20, 100)")
+                .await,
+        ),
+        "seed row 2 sharing secondary value",
+    );
+    let meta = db.table_manager.get_table("t").await.unwrap();
+    let s1 = meta.index_manager.search(&int_key(1)).await.unwrap().unwrap();
+    let s2 = meta.index_manager.search(&int_key(2)).await.unwrap().unwrap();
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE t SET code = 11, tag = 200 WHERE id = 1", &tx)
+                .await,
+        ),
+        "update row 1",
+    );
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE t SET code = 22, tag = 200 WHERE id = 2", &tx)
+                .await,
+        ),
+        "update row 2",
+    );
+    expect_affected(
+        to_response(db.execute_in_tx("DELETE FROM t WHERE id = 1", &tx).await),
+        "delete row 1",
+    );
+    expect_affected(
+        to_response(db.execute_in_tx("DELETE FROM t WHERE id = 2", &tx).await),
+        "delete row 2",
+    );
+    db.rollback(tx).await.unwrap();
+
+    let mut rows = expect_rows(
+        to_response(db.execute_sql("SELECT * FROM t").await),
+        "full scan after multi-row update+delete rollback",
+    );
+    rows.sort_by_key(|row| row[0].as_i64().unwrap());
+    assert_eq!(
+        rows,
+        vec![row3(1, 10, 100), row3(2, 20, 100)],
+        "回滚后两行必须为更新前版本"
+    );
+    let meta = db.table_manager.get_table("t").await.unwrap();
+    assert_eq!(
+        meta.index_manager.scan_all().await.unwrap(),
+        vec![(int_key(1), s1), (int_key(2), s2)],
+        "PK 索引必须恰含两行存活条目"
+    );
+    assert_eq!(
+        meta.unique_indexes[0].index.scan_all().await.unwrap(),
+        vec![(int_key(10), s1), (int_key(20), s2)],
+        "唯一索引必须恰含两行存活条目"
+    );
+    let mut shared = meta.secondary_indexes[0]
+        .index
+        .search_all(&secondary_key(&meta, 100))
+        .await
+        .unwrap();
+    shared.sort_by_key(|rid| (rid.page_id, rid.slot_id));
+    let mut expected = vec![s1, s2];
+    expected.sort_by_key(|rid| (rid.page_id, rid.slot_id));
+    assert_eq!(shared, expected, "同二级值两行存活条目必须各一条且不互相误删");
+    assert_eq!(
+        meta.secondary_indexes[0].index.scan_all().await.unwrap().len(),
+        2,
+        "二级索引必须恰含两条存活条目"
+    );
+    assert!(meta.secondary_indexes[0]
+        .index
+        .search_all(&secondary_key(&meta, 200))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// 同事务跨两表 UPDATE→DELETE 回滚后各表三索引皆恰一条存活条目。
+#[tokio::test]
+async fn rollback_of_update_delete_across_tables_restores_single_index_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+    setup_pk_unique_secondary_table(&db, "u").await;
+    expect_ok(
+        &to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (1, 10, 100)")
+                .await,
+        ),
+        "seed t",
+    );
+    expect_ok(
+        &to_response(
+            db.execute_sql("INSERT INTO u (id, code, tag) VALUES (2, 20, 200)")
+                .await,
+        ),
+        "seed u",
+    );
+
+    let tx = db.begin().await.unwrap();
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE t SET code = 11, tag = 101 WHERE id = 1", &tx)
+                .await,
+        ),
+        "update t",
+    );
+    expect_affected(
+        to_response(db.execute_in_tx("DELETE FROM t WHERE id = 1", &tx).await),
+        "delete t",
+    );
+    expect_affected(
+        to_response(
+            db.execute_in_tx("UPDATE u SET code = 21, tag = 201 WHERE id = 2", &tx)
+                .await,
+        ),
+        "update u",
+    );
+    expect_affected(
+        to_response(db.execute_in_tx("DELETE FROM u WHERE id = 2", &tx).await),
+        "delete u",
+    );
+    db.rollback(tx).await.unwrap();
+
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t").await),
+            "full scan t after cross-table rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "表 t 回滚后必须恰一行"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM u").await),
+            "full scan u after cross-table rollback",
+        ),
+        vec![row3(2, 20, 200)],
+        "表 u 回滚后必须恰一行"
+    );
+    assert_single_index_entries(&db, "t", 1, 10, 100, "cross-table rollback t").await;
+    assert_single_index_entries(&db, "u", 2, 20, 200, "cross-table rollback u").await;
+}
+
+/// 失败 REPLACE 经语句级 abort 回滚后三索引各恰一条且旧唯一值仍占用。
+#[tokio::test]
+async fn failed_replace_statement_leaves_single_three_index_entries() {
+    let (db, _dir) = open_db().await;
+    expect_ok(
+        &to_response(
+            db.execute_sql("CREATE TABLE f (id INT PRIMARY KEY, code INT UNIQUE, note VARCHAR)")
+                .await,
+        ),
+        "create table f",
+    );
+    expect_ok(
+        &to_response(db.execute_sql("CREATE INDEX if_note ON f(note)").await),
+        "create secondary index on note",
+    );
+    expect_ok(
+        &to_response(
+            db.execute_sql("INSERT INTO f (id, code, note) VALUES (1, 10, 'keep')")
+                .await,
+        ),
+        "seed insert",
+    );
+    let meta = db.table_manager.get_table("f").await.unwrap();
+    let seed_pk_scan = meta.index_manager.scan_all().await.unwrap();
+    let seed_unique_scan = meta.unique_indexes[0].index.scan_all().await.unwrap();
+    let seed_secondary_scan = meta.secondary_indexes[0].index.scan_all().await.unwrap();
+    assert_eq!(seed_pk_scan.len(), 1);
+    assert_eq!(seed_unique_scan.len(), 1);
+    assert_eq!(seed_secondary_scan.len(), 1);
+
+    let resp = to_response(
+        db.execute_sql("REPLACE INTO f (id, code, note) VALUES (1, 10, 123)")
+            .await,
+    );
+    assert!(
+        matches!(resp, Response::Error { .. }),
+        "REPLACE with an Int into the VARCHAR note column must be rejected, got: {:?}",
+        resp
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM f WHERE id = 1").await),
+            "point lookup after failed replace",
+        ),
+        vec![vec![
+            serde_json::json!(1),
+            serde_json::json!(10),
+            serde_json::json!("keep")
+        ]],
+        "失败 REPLACE 回滚后原行必须经主键点查可达"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM f").await),
+            "full scan after failed replace",
+        ),
+        vec![vec![
+            serde_json::json!(1),
+            serde_json::json!(10),
+            serde_json::json!("keep")
+        ]],
+        "失败 REPLACE 回滚后全表扫描必须恰一行"
+    );
+    let meta = db.table_manager.get_table("f").await.unwrap();
+    assert_eq!(
+        meta.index_manager.scan_all().await.unwrap(),
+        seed_pk_scan,
+        "PK 索引必须恢复原存活条目"
+    );
+    assert_eq!(
+        meta.unique_indexes[0].index.scan_all().await.unwrap(),
+        seed_unique_scan,
+        "唯一索引必须恢复原存活条目"
+    );
+    assert_eq!(
+        meta.secondary_indexes[0].index.scan_all().await.unwrap(),
+        seed_secondary_scan,
+        "二级索引必须恢复原存活条目"
+    );
+    let resp = to_response(db.execute_sql("INSERT INTO f VALUES (2, 10, 'other')").await);
+    assert!(
+        matches!(resp, Response::Error { .. }),
+        "失败 REPLACE 回滚后原唯一值 10 必须仍被占用，got: {:?}",
+        resp
+    );
+    expect_affected(
+        to_response(db.execute_sql("INSERT INTO f VALUES (2, 20, 'other')").await),
+        "insert new keys after failed replace rollback",
+    );
+}
+
+/// REPLACE 回滚后旧行三索引恰一条、新键值无残留且可复用。
+#[tokio::test]
+async fn rollback_of_replace_restores_single_three_index_entries() {
+    let (db, _dir) = open_db().await;
+    setup_pk_unique_secondary_table(&db, "t").await;
+    expect_ok(
+        &to_response(
+            db.execute_sql("INSERT INTO t (id, code, tag) VALUES (1, 10, 100)")
+                .await,
+        ),
+        "seed insert",
+    );
+
+    let tx = db.begin().await.unwrap();
+    expect_ok(
+        &to_response(
+            db.execute_in_tx("REPLACE INTO t (id, code, tag) VALUES (1, 20, 200)", &tx)
+                .await,
+        ),
+        "in-tx replace",
+    );
+    db.rollback(tx).await.unwrap();
+
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t WHERE id = 1").await),
+            "point lookup after replace rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "REPLACE 回滚后原行必须经主键点查可达"
+    );
+    assert_eq!(
+        expect_rows(
+            to_response(db.execute_sql("SELECT * FROM t").await),
+            "full scan after replace rollback",
+        ),
+        vec![row3(1, 10, 100)],
+        "REPLACE 回滚后全表扫描必须恰一行"
+    );
+    assert_single_index_entries(&db, "t", 1, 10, 100, "replace rollback").await;
+    let meta = db.table_manager.get_table("t").await.unwrap();
+    assert!(meta.unique_indexes[0]
+        .index
+        .search_all(&int_key(20))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(meta.secondary_indexes[0]
+        .index
+        .search_all(&secondary_key(&meta, 200))
+        .await
+        .unwrap()
+        .is_empty());
+    expect_affected(
+        to_response(db.execute_sql("INSERT INTO t VALUES (2, 20, 200)").await),
+        "reuse replaced values after rollback",
+    );
 }
