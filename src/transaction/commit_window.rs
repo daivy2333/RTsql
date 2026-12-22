@@ -1,14 +1,20 @@
-//! MS70 Iteration 002（T5 / design D3/D6）：提交窗测试支撑——按 WAL 路径
-//! 限定的两枚受控暂停点（沿用 `group_window.rs` 形态：静态 map、一次消费、
-//! 未布防零行为、`AtomicBool reached` + `Notify release`、无运行身份字段）。
+//! MS70 Iteration 002（T5 / design D3/D6）/ Iteration 003（T7 / ISS113）：
+//! 提交窗与故障窗测试支撑——按 WAL 路径限定的受控暂停点（沿用
+//! `group_window.rs` 形态：静态 map、一次消费、未布防零行为、`AtomicBool
+//! reached` + `Notify release`、无运行身份字段）。
 //!
 //! 仅测试构建可达（`#[cfg(test)]` 模块，`pub(crate)` 接口）：生产构建不存在
-//! 可布防的提交暂停入口，生产提交路径也不含暂停调用。
+//! 可布防的暂停入口，生产提交/检查点/中止路径也不含暂停调用。
 //!
 //! - **入队前窗 `BEFORE_DURABLE`**：`CommitTxn` 记录与等待者尚未交给 WAL
 //!   缓冲，事务仍归调用方；在此丢弃提交 future 不得产生 `CommitTxn`。
 //! - **持久后窗 `AFTER_DURABLE`**：`CommitTxn` 已确认持久、可见性标记未做；
 //!   在此丢弃提交 future 不得丢失终局或写成未提交。
+//! - **检查点持锁首行 `AFTER_SESSION_GATE`**：`checkpoint_under_session_gate`
+//!   取得 `session_gate` 后立即停住；用于确定性判定并发 checkpoint 是否已
+//!   进入持锁区（与提交/中止的持锁覆盖分支兼容）。
+//! - **中止入队后窗 `ABORT_AFTER_WAL`**：`abort_by_id` 追加 `AbortTxn` 后、
+//!   清理版本页/索引前停住；用于确定性构造中止与 checkpoint 的交错。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +52,8 @@ type ArmedMap = Mutex<Option<HashMap<PathBuf, Arc<CommitWindowGate>>>>;
 
 static BEFORE_DURABLE_ARMED: ArmedMap = Mutex::new(None);
 static AFTER_DURABLE_ARMED: ArmedMap = Mutex::new(None);
+static AFTER_SESSION_GATE_ARMED: ArmedMap = Mutex::new(None);
+static ABORT_AFTER_WAL_ARMED: ArmedMap = Mutex::new(None);
 
 /// 数据库路径统一转换为 WAL 路径键（与 `WALBuffer::wal_path()` 同源）。
 fn wal_key(db_path: &Path) -> PathBuf {
@@ -98,6 +106,28 @@ pub(crate) async fn pause_after_durable(wal_path: &Path) {
     pause(&AFTER_DURABLE_ARMED, wal_path).await;
 }
 
+/// 布防「checkpoint 取得 `session_gate` 后首行」窗口（路径限定、一次消费、
+/// 默认不生效）。
+pub(crate) fn arm_checkpoint_after_session_gate(db_path: &Path) -> Arc<CommitWindowGate> {
+    arm(&AFTER_SESSION_GATE_ARMED, db_path)
+}
+
+/// 消费检查点持锁首行窗（一次消费；未布防时立即返回）。
+pub(crate) async fn pause_after_session_gate(wal_path: &Path) {
+    pause(&AFTER_SESSION_GATE_ARMED, wal_path).await;
+}
+
+/// 布防「`AbortTxn` 追加后、清理页/索引前」窗口（路径限定、一次消费、
+/// 默认不生效）。
+pub(crate) fn arm_abort_after_wal(db_path: &Path) -> Arc<CommitWindowGate> {
+    arm(&ABORT_AFTER_WAL_ARMED, db_path)
+}
+
+/// 消费中止入队后窗（一次消费；未布防时立即返回）。
+pub(crate) async fn pause_abort_after_wal(wal_path: &Path) {
+    pause(&ABORT_AFTER_WAL_ARMED, wal_path).await;
+}
+
 #[cfg(test)]
 mod tests {
     //! MS70 Iteration 002（T5 / ISS102）：提交点、取消与失败终局状态机——确定性
@@ -107,13 +137,19 @@ mod tests {
     //! 与崩溃式重开（`wal.shutdown` + drop，不 `close`）后的行。等待只以暂停门
     //! `reached()` 或可观察状态为锚点，超时仅作夹具防死锁报错，不作行为判据。
 
-    use super::{arm_commit_after_durable, arm_commit_before_durable, CommitWindowGate};
+    use super::{
+        arm_abort_after_wal, arm_checkpoint_after_session_gate, arm_commit_after_durable,
+        arm_commit_before_durable, CommitWindowGate,
+    };
     use crate::database::{CommitOutcome, Database};
     use crate::parser::parse_sql;
     use crate::pipeline::{
         execute_stage_in_tx_routed, plan_stage_routed, AttachRoute, RoutedTables,
     };
-    use crate::transaction::group_window::{arm_group_decision_window, GroupWindowGate};
+    use crate::storage::{IoFailPoint, StorageError};
+    use crate::transaction::group_window::{
+        arm_group_decision_window, arm_group_prepare_window, GroupWindowGate,
+    };
     use crate::transaction::IsolationLevel;
     use crate::wal::{WalReader, WalRecord};
     use crate::{SqlOutcome, Value};
@@ -723,5 +759,287 @@ mod tests {
             vec![vec![Value::Int(10)], vec![Value::Int(11)]]
         );
         db.close().await.unwrap();
+    }
+
+    /// ISS113 用例 1（单文件提交-检查点）：`CommitTxn` 持久后与版本提交标记
+    /// 之间并发 checkpoint——旧窗口若可达则 checkpoint 先截断 WAL 并刷出
+    /// 未标提交的页，崩溃重开后已提交行丢失；修复后提交终局持 `session_gate`
+    /// 阻塞 checkpoint 至版本标记/清理完成，重开保留已提交行。
+    #[tokio::test]
+    async fn commit_checkpoint_window_preserves_committed_row_after_crash() {
+        let dir = TempDir::new().unwrap();
+        let (db, path) = open_file(&dir, "commit_cp.db").await;
+
+        let tx = db.begin().await.unwrap();
+        db.execute_in_tx("INSERT INTO t VALUES (1)", &tx)
+            .await
+            .unwrap();
+        let durable_gate = arm_commit_after_durable(&path);
+        let committer = db.clone();
+        let commit_handle = tokio::spawn(async move { committer.commit(tx).await });
+        wait_commit_gate(&durable_gate, "AFTER_DURABLE").await;
+
+        let cp_gate = arm_checkpoint_after_session_gate(&path);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let cp_db = db.clone();
+        let cp_handle = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            cp_db.checkpoint().await
+        });
+        // 闸门在 checkpoint 取得 session_gate 后首行；等该 task 跑到首个
+        // 阻塞点再判定它是否进入持锁区（不用墙钟/轮询次数作判据）。
+        started_rx.await.expect("checkpoint task must start");
+        if cp_gate.reached() {
+            // 旧窗口可达：checkpoint 在提交暂停于 AFTER_DURABLE 时进入。
+            cp_gate.release();
+            cp_handle
+                .await
+                .unwrap()
+                .expect("checkpoint must finish");
+            durable_gate.release();
+            commit_handle
+                .await
+                .unwrap()
+                .expect("commit must finish");
+        } else {
+            // 提交终局持有 session_gate：先完成提交，checkpoint 才能进入。
+            durable_gate.release();
+            commit_handle
+                .await
+                .unwrap()
+                .expect("commit must finish");
+            wait_commit_gate(&cp_gate, "AFTER_SESSION_GATE").await;
+            cp_gate.release();
+            cp_handle
+                .await
+                .unwrap()
+                .expect("checkpoint must finish");
+        }
+
+        assert_eq!(
+            rows(&db, "SELECT id FROM t ORDER BY id").await,
+            vec![vec![Value::Int(1)]],
+            "committed row must be visible at runtime"
+        );
+        crash(&db).await;
+        drop(db);
+        let reopened = Database::open(&path).await.unwrap();
+        assert_eq!(
+            rows(&reopened, "SELECT id FROM t ORDER BY id").await,
+            vec![vec![Value::Int(1)]],
+            "committed row must survive concurrent checkpoint crash reopen"
+        );
+        reopened.close().await.unwrap();
+    }
+
+    /// ISS113 用例 2（组提交主库 checkpoint 截断决议）：参与者 `CommitTxn`
+    /// 确定性失败（`WalFsync`），主库本地已收敛；旧实现主库 `commit_member`
+    /// 本地完成即注销主库 pending，外部 `checkpoint` 成功截断 `GroupDecision`，
+    /// 参与者崩溃重开后按无决议中性化、已提交组写入丢失；修复后主库 pending
+    /// 保留至全员收敛，checkpoint 返回 `PendingTransactionGroups` 且不截断
+    /// WAL/位点，参与者重开按决议 promote 行可见。
+    #[tokio::test]
+    async fn group_decision_survives_primary_checkpoint_when_participant_commit_fails() {
+        let dir = TempDir::new().unwrap();
+        let main_path = dir.path().join("main.db");
+        let other_path = dir.path().join("other.db");
+        let main = Database::open(&main_path).await.unwrap();
+        let other = Arc::new(Database::open(&other_path).await.unwrap());
+        ok(&main, "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR)").await;
+        ok(&main, "INSERT INTO t VALUES (1, 'seed')").await;
+        ok(&other, "CREATE TABLE u (id INT PRIMARY KEY, tag VARCHAR)").await;
+        ok(&other, "INSERT INTO u VALUES (1, 'x')").await;
+        main.checkpoint().await.unwrap();
+        other.checkpoint().await.unwrap();
+
+        let mut dbs = HashMap::new();
+        dbs.insert("o".to_string(), other.clone());
+        let route = AttachRoute::new(dbs);
+        let tx = main.begin().await.unwrap();
+        let main_tx = tx.id();
+        main.execute_in_tx("INSERT INTO t VALUES (3, 'c')", &tx)
+            .await
+            .unwrap();
+        let (plan, routed) = routed_plan(&main, &route, "INSERT INTO o.u VALUES (5, 'z')").await;
+        execute_stage_in_tx_routed(&main, plan, main_tx, &routed)
+            .await
+            .unwrap();
+        let part_tx = other
+            .transaction_manager
+            .active_transactions()
+            .await
+            .into_iter()
+            .next()
+            .expect("participant tx active");
+
+        let prepare_gate = arm_group_prepare_window(&main_path);
+        let committer = main.clone();
+        let handle = tokio::spawn(async move { committer.commit(tx).await });
+        wait_group_gate(&prepare_gate, "group prepare window").await;
+        other.arm_io_failure(IoFailPoint::WalFsync);
+        prepare_gate.release();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("group convergence wait must finish within production timeout")
+            .expect("commit task must not panic")
+            .expect("durable group decision must yield a structured outcome");
+        match outcome {
+            CommitOutcome::CommittedLocalPending { unresolved_tx_ids } => {
+                assert_eq!(
+                    unresolved_tx_ids,
+                    vec![part_tx],
+                    "only the failed participant may remain unresolved: {unresolved_tx_ids:?}"
+                );
+            }
+            other_outcome => panic!("expected CommittedLocalPending, got {other_outcome:?}"),
+        }
+        assert!(
+            !main
+                .transaction_manager
+                .active_transactions()
+                .await
+                .contains(&main_tx),
+            "primary must have converged locally"
+        );
+
+        let wal_path = main_path.with_extension("wal");
+        let site_path = main_path.with_extension("checkpoint");
+        let wal_len_before = std::fs::metadata(&wal_path).unwrap().len();
+        let site_before = std::fs::read(&site_path).unwrap();
+        let checkpoint_result = main.checkpoint().await;
+
+        // 崩溃式重开：不 close，丢弃未刷脏页。
+        let _ = other.wal_buffer.as_ref().unwrap().shutdown().await;
+        crash(&main).await;
+        drop(routed);
+        drop(route);
+        drop(other);
+        drop(main);
+
+        let other_re = Database::open(&other_path).await.unwrap();
+        let participant_rows = rows(&other_re, "SELECT tag FROM u WHERE id = 5").await;
+        assert_eq!(
+            participant_rows,
+            vec![vec![Value::String("z".to_string())]],
+            "participant row must be promoted via persisted GroupDecision after crash reopen; primary checkpoint result was {checkpoint_result:?}"
+        );
+        assert!(
+            matches!(checkpoint_result, Err(StorageError::PendingTransactionGroups { .. })),
+            "primary checkpoint must refuse while the group remains pending: {checkpoint_result:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            wal_len_before,
+            "refused checkpoint must not truncate the primary WAL"
+        );
+        assert_eq!(
+            std::fs::read(&site_path).unwrap(),
+            site_before,
+            "refused checkpoint must not move the checkpoint site"
+        );
+        let main_re = Database::open(&main_path).await.unwrap();
+        assert_eq!(
+            rows(&main_re, "SELECT id, name FROM t ORDER BY id").await,
+            vec![
+                vec![Value::Int(1), Value::String("seed".to_string())],
+                vec![Value::Int(3), Value::String("c".to_string())]
+            ],
+            "primary rows must stay visible after crash reopen"
+        );
+        main_re.close().await.unwrap();
+        other_re.close().await.unwrap();
+    }
+
+    /// ISS113 用例 3（中止-检查点）：`AbortTxn` 追加后、清理页/索引前并发
+    /// checkpoint——旧实现可在中止暂停期间进入并刷出未中和墓碑/已删索引、
+    /// 截断 `AbortTxn`，崩溃重开后中止删除生效且种子行丢失；修复后中止持
+    /// `session_gate` 阻塞 checkpoint，重开后中止写入不可见、种子行与索引
+    /// 恰一份且后续同键写读正常。
+    #[tokio::test]
+    async fn abort_checkpoint_window_preserves_seed_row_after_crash() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("abort_cp.db");
+        let db = Database::open(&path).await.unwrap();
+        ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
+        ok(&db, "CREATE INDEX idx_v ON t (v)").await;
+        ok(&db, "INSERT INTO t VALUES (1, 10)").await;
+        db.checkpoint().await.unwrap();
+
+        let tx = db.begin().await.unwrap();
+        db.execute_in_tx("DELETE FROM t WHERE id = 1", &tx)
+            .await
+            .unwrap();
+        db.execute_in_tx("INSERT INTO t VALUES (2, 20)", &tx)
+            .await
+            .unwrap();
+        let abort_gate = arm_abort_after_wal(&path);
+        let roller = db.clone();
+        let rollback_handle = tokio::spawn(async move { roller.rollback(tx).await });
+        wait_commit_gate(&abort_gate, "ABORT_AFTER_WAL").await;
+
+        let cp_gate = arm_checkpoint_after_session_gate(&path);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let cp_db = db.clone();
+        let cp_handle = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            cp_db.checkpoint().await
+        });
+        started_rx.await.expect("checkpoint task must start");
+        if cp_gate.reached() {
+            // 旧窗口可达：checkpoint 在中止暂停于 ABORT_AFTER_WAL 时进入。
+            cp_gate.release();
+            cp_handle
+                .await
+                .unwrap()
+                .expect("checkpoint must finish");
+            abort_gate.release();
+            rollback_handle
+                .await
+                .unwrap()
+                .expect("rollback must finish");
+        } else {
+            // 中止持有 session_gate：先完成回滚，checkpoint 才能进入。
+            abort_gate.release();
+            rollback_handle
+                .await
+                .unwrap()
+                .expect("rollback must finish");
+            wait_commit_gate(&cp_gate, "AFTER_SESSION_GATE").await;
+            cp_gate.release();
+            cp_handle
+                .await
+                .unwrap()
+                .expect("checkpoint must finish");
+        }
+
+        crash(&db).await;
+        drop(db);
+        let reopened = Database::open(&path).await.unwrap();
+        assert_eq!(
+            rows(&reopened, "SELECT id, v FROM t ORDER BY id").await,
+            vec![vec![Value::Int(1), Value::Int(10)]],
+            "aborted writes must not survive: only the committed seed row remains"
+        );
+        assert_eq!(
+            rows(&reopened, "SELECT id FROM t WHERE v = 10").await,
+            vec![vec![Value::Int(1)]],
+            "secondary index must still resolve the surviving seed row"
+        );
+        ok(&reopened, "INSERT INTO t VALUES (2, 20)").await;
+        assert_eq!(
+            rows(&reopened, "SELECT id, v FROM t ORDER BY id").await,
+            vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(2), Value::Int(20)]
+            ],
+            "same-key write after aborted transaction must work without duplicates"
+        );
+        assert_eq!(
+            rows(&reopened, "SELECT id FROM t WHERE v = 20").await,
+            vec![vec![Value::Int(2)]],
+            "secondary index must resolve the new row exactly once"
+        );
+        reopened.close().await.unwrap();
     }
 }

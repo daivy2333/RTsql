@@ -318,10 +318,27 @@ impl TransactionManager {
         let tx_id = tx.id();
 
         // WAL: write CommitTxn and wait for persistence (Group Commit).
-        // The session gate covers only this wait; checkpoint and close cannot
-        // run their quiesce/nine-step sequence in the middle of it.
+        // The session gate covers the durable wait and the local terminal
+        // finalization (version marks, active removal, tx_versions cleanup) so
+        // a concurrent checkpoint cannot truncate the durable terminal record
+        // before the committed marks are written to the pages.
         let wal = self.wal_buffer.read().await.clone();
-        if let Some(wal) = wal {
+        let session_guard = if let Some(wal) = &wal {
+            // MS44 Iter002（T3）：会话闸门的等待记为 Lock——只含这一次
+            // `.lock().await`，不含之后的刷盘等待（Queue）。
+            let gate_start = crate::diagnostics::wait_timing_start();
+            let guard = wal.session_gate().lock().await;
+            if let Some(start) = gate_start {
+                crate::diagnostics::record_wait(
+                    crate::diagnostics::Category::Lock,
+                    start.elapsed(),
+                );
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        if let Some(wal) = &wal {
             if let Some(sticky) = wal.fatal_error() {
                 let (outcome, terminal) = self
                     .handle_commit_wal_failure(tx_id, sticky, buffer_pool, tables)
@@ -334,16 +351,6 @@ impl TransactionManager {
                 }
                 return Err(outcome);
             }
-            // MS44 Iter002（T3）：会话闸门的等待记为 Lock——只含这一次
-            // `.lock().await`，不含之后的刷盘等待（Queue）。
-            let gate_start = crate::diagnostics::wait_timing_start();
-            let session_guard = wal.session_gate().lock().await;
-            if let Some(start) = gate_start {
-                crate::diagnostics::record_wait(
-                    crate::diagnostics::Category::Lock,
-                    start.elapsed(),
-                );
-            }
             #[cfg(test)]
             crate::transaction::commit_window::pause_before_durable(wal.wal_path()).await;
             let timestamp = std::time::SystemTime::now()
@@ -352,7 +359,6 @@ impl TransactionManager {
                 .as_millis() as u64;
             let record = WalRecord::CommitTxn { tx_id, timestamp };
             let wait_result = wal.append_and_wait_checked(record, tx_id).await;
-            drop(session_guard);
             if wait_result.is_ok() {
                 #[cfg(test)]
                 crate::transaction::commit_window::pause_after_durable(wal.wal_path()).await;
@@ -379,6 +385,7 @@ impl TransactionManager {
         }
         let result = self.finish_committed_cleanup(tx_id).await;
         tx.disarm();
+        drop(session_guard);
         result
     }
 
@@ -413,6 +420,7 @@ impl TransactionManager {
         };
 
         if let Some(sticky) = wal.fatal_error() {
+            let session_guard = wal.session_gate_owned().lock_owned().await;
             let (outcome, terminal) = self
                 .handle_commit_wal_failure(tx_id, sticky, &buffer_pool, &tables)
                 .await;
@@ -423,6 +431,7 @@ impl TransactionManager {
                 tx.disarm();
             }
             release_terminal_if_cleared(self, &terminal_release, tx_id);
+            drop(session_guard);
             return Err(outcome);
         }
 
@@ -445,7 +454,6 @@ impl TransactionManager {
         let prepared = match wal.enqueue_commit_checked(record, tx_id).await {
             Ok(prepared) => prepared,
             Err(e) => {
-                drop(session_guard);
                 let (outcome, terminal) = self
                     .handle_commit_wal_failure(tx_id, e, &buffer_pool, &tables)
                     .await;
@@ -456,6 +464,7 @@ impl TransactionManager {
                     tx.disarm();
                 }
                 release_terminal_if_cleared(self, &terminal_release, tx_id);
+                drop(session_guard);
                 return Err(outcome);
             }
         };
@@ -471,9 +480,6 @@ impl TransactionManager {
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let wait_result = prepared.wait(&wal_for_task).await;
-            // 会话闸门保持既有覆盖范围：只包住追加/持久等待，不扩到
-            // `commit_mark_versions`/活跃移除/中止序列化（ISS113 留 T7/T8）。
-            drop(session_guard);
             if wait_result.is_ok() {
                 #[cfg(test)]
                 crate::transaction::commit_window::pause_after_durable(wal_for_task.wal_path())
@@ -483,6 +489,10 @@ impl TransactionManager {
                 .finish_commit_terminal(tx_id, wait_result, &pool, &owned_tables)
                 .await;
             release_terminal_if_cleared(&manager, &terminal_release, tx_id);
+            // ISS113：会话闸门覆盖整个提交终局（持久等待 → 版本提交标记 →
+            // 活跃移除/账目清理 → 终局写闸门释放），并发 checkpoint 只能看到
+            // 提交前或已标提交后的页状态。
+            drop(session_guard);
             let _ = result_tx.send(outcome);
         });
 
@@ -670,7 +680,29 @@ impl TransactionManager {
     /// but the transaction is addressed by id instead of by an owned handle.
     /// The abandoned-implicit-transaction reclaim holds only the id (the
     /// statement future that owned the handle is gone).
+    ///
+    /// ISS113：整个中止序列在该库 `session_gate` 下执行，避免并发 checkpoint
+    /// 截断 `AbortTxn` 并刷出未清理页；已持锁的 checkpoint/backup 回收路径使用
+    /// [`Self::abort_by_id_locked`]，不重入锁。
     pub async fn abort_by_id(
+        &self,
+        tx_id: u64,
+        buffer_pool: &BufferPool,
+        tables: &HashMap<String, Arc<TableMeta>>,
+    ) -> Result<()> {
+        let wal = self.wal_buffer.read().await.clone();
+        let Some(wal) = wal else {
+            return self.abort_by_id_locked(tx_id, buffer_pool, tables).await;
+        };
+        let session_guard = wal.session_gate_owned().lock_owned().await;
+        let result = self.abort_by_id_locked(tx_id, buffer_pool, tables).await;
+        drop(session_guard);
+        result
+    }
+
+    /// [`Self::abort_by_id`] for callers that already hold this database's
+    /// `session_gate` (checkpoint/backup reclaim): no re-entrant lock.
+    pub(crate) async fn abort_by_id_locked(
         &self,
         tx_id: u64,
         buffer_pool: &BufferPool,
@@ -699,8 +731,10 @@ impl TransactionManager {
             None => return Err(TransactionError::AlreadyAborted(tx_id).into()),
         }
         // WAL: write AbortTxn record (no need to wait for persistence)
-        if let Some(wal) = self.wal_buffer.read().await.as_ref() {
+        if let Some(wal) = self.wal_buffer.read().await.clone() {
             wal.append(WalRecord::AbortTxn { tx_id }).await;
+            #[cfg(test)]
+            crate::transaction::commit_window::pause_abort_after_wal(wal.wal_path()).await;
         }
 
         // M10: Cleanup uncommitted versions

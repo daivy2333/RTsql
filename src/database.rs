@@ -596,7 +596,18 @@ const GROUP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// MS60 Iter003（T9）：组提交收敛等待——逐成员轮询其库活跃集至全部 tx id
 /// 移出（有界；`wait_active_empty` 先例形态，锚点 = 既有活跃集可观察面，
 /// 非专用协议字段或判定层）。超时返回 roster 顺序的未收敛 tx id。
+#[cfg(test)]
 async fn wait_group_members_resolved(roster: &[GroupMember], timeout: Duration) -> GroupWaitOutcome {
+    wait_group_members_resolved_for_group(roster, None, timeout).await
+}
+
+/// 生产组提交等待：除活跃集收敛外，还要求主库该未决组登记已注销（ISS113：
+/// 主库 pending 保留至全员本地终局，返回 `Committed` 前必须已注销）。
+async fn wait_group_members_resolved_for_group(
+    roster: &[GroupMember],
+    group_id: Option<u64>,
+    timeout: Duration,
+) -> GroupWaitOutcome {
     let collect_unresolved = || async {
         let mut unresolved_tx_ids = Vec::new();
         for member in roster {
@@ -627,7 +638,10 @@ async fn wait_group_members_resolved(roster: &[GroupMember], timeout: Duration) 
                     break;
                 }
             }
-            if all_out {
+            let pending_cleared = group_id
+                .map(|id| !roster[0].db.has_pending_group(id))
+                .unwrap_or(true);
+            if all_out && pending_cleared {
                 return;
             }
             tokio::task::yield_now().await;
@@ -1443,13 +1457,16 @@ impl Database {
         roster.push(primary.clone());
         roster.extend(members.iter().cloned());
         match coordinator.commit_group(primary, members).await {
-            Ok(_group_id) => {
-                let outcome = match wait_group_members_resolved(&roster, GROUP_WAIT_TIMEOUT).await {
-                    GroupWaitOutcome::Resolved => CommitOutcome::Committed,
-                    GroupWaitOutcome::TimedOut { unresolved_tx_ids } => {
-                        CommitOutcome::CommittedLocalPending { unresolved_tx_ids }
-                    }
-                };
+            Ok(group_id) => {
+                let outcome =
+                    match wait_group_members_resolved_for_group(&roster, Some(group_id), GROUP_WAIT_TIMEOUT)
+                        .await
+                    {
+                        GroupWaitOutcome::Resolved => CommitOutcome::Committed,
+                        GroupWaitOutcome::TimedOut { unresolved_tx_ids } => {
+                            CommitOutcome::CommittedLocalPending { unresolved_tx_ids }
+                        }
+                    };
                 // MS68（T2/D7）/ MS69（T2/D3）：roster 全员写闸门在成员收敛
                 //（版本标记/活跃集移除完成）之后释放，覆盖所有隔离级别。
                 release_group_write_gates(&roster);
@@ -1507,6 +1524,143 @@ impl Database {
         let result = self.reclaim_own_abandoned().await;
         self.reclaim_peer_abandoned().await;
         result
+    }
+
+    /// ISS113 已持锁回收（checkpoint/backup 持本库 `session_gate`）：本库被
+    /// 放弃事务用已持锁 abort 变体清理；参与库事务不能在持本库锁时取参与库
+    /// `session_gate`，收集为延迟清单由调用方在释放本库锁后清理。关联库回收
+    ///（peer）同样不得在持本库锁时进行，由调用方解锁后驱动。
+    async fn reclaim_own_abandoned_locked(&self) -> (Result<()>, Vec<InTxParticipant>) {
+        let mut pending: Vec<u64> = {
+            let mut registry = self.implicit_transactions.lock().unwrap();
+            registry.drain().collect()
+        };
+        for tx_id in self.transaction_manager.take_abandoned() {
+            if !pending.contains(&tx_id) {
+                pending.push(tx_id);
+            }
+        }
+        pending.sort_unstable();
+        if pending.is_empty() {
+            return (Ok(()), Vec::new());
+        }
+        let mut failed: Vec<u64> = Vec::new();
+        let mut first_error: Option<StorageError> = None;
+        let mut deferred: Vec<InTxParticipant> = Vec::new();
+        for tx_id in pending {
+            match self.reclaim_implicit_tx_locked(tx_id).await {
+                Ok(participants) => deferred.extend(participants),
+                Err(e) => {
+                    failed.push(tx_id);
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        if !failed.is_empty() {
+            self.transaction_manager.requeue_abandoned(&failed);
+        }
+        let result = match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
+        (result, deferred)
+    }
+
+    /// 已持锁上下文下的单个被放弃事务回收：只中止本库事务（`abort_by_id_locked`），
+    /// 并在成功后取出参与库清单返回给调用方延迟清理。
+    async fn reclaim_implicit_tx_locked(&self, tx_id: u64) -> Result<Vec<InTxParticipant>> {
+        if self.transaction_manager.is_indeterminate(tx_id).await
+            || self.transaction_manager.is_committed_pending(tx_id).await
+            || !self.transaction_manager.is_active_transaction(tx_id).await
+        {
+            return Ok(Vec::new());
+        }
+        let version_tables = self.transaction_manager.tx_version_tables(tx_id).await;
+        let mut tables: HashMap<String, Arc<TableMeta>> = HashMap::new();
+        let mut dropped_tables: Vec<String> = Vec::new();
+        for name in version_tables.keys() {
+            match self.table_manager.get_table(name).await {
+                Ok(meta) => {
+                    tables.insert(name.clone(), meta);
+                }
+                Err(_) => dropped_tables.push(name.clone()),
+            }
+        }
+        if !dropped_tables.is_empty() {
+            self.transaction_manager
+                .discard_tx_version_tables(tx_id, &dropped_tables)
+                .await;
+        }
+        let outcome = self
+            .transaction_manager
+            .abort_by_id_locked(tx_id, &self.buffer_pool, &tables)
+            .await;
+        if !self.transaction_manager.has_live_phase(tx_id) {
+            let participants = self.take_in_tx_participants(tx_id);
+            self.release_terminal_write_gates(tx_id);
+            return Ok(participants);
+        }
+        outcome.map_err(|e| {
+            StorageError::ExecutionError(format!(
+                "abandoned implicit transaction {} reclaim failed: {}",
+                tx_id, e
+            ))
+        })?;
+        Ok(Vec::new())
+    }
+
+    /// 解锁后清理延迟的参与库事务：逐个取得参与库自身 `session_gate`（不再
+    /// 持有本库 `session_gate`）；失败时登记到参与库自身可重试回收，成功后
+    /// 释放参与库终局写闸门。
+    async fn reclaim_deferred_participants(&self, participants: Vec<InTxParticipant>) -> Result<()> {
+        let mut first_error: Option<StorageError> = None;
+        for participant in participants {
+            if participant
+                .db
+                .transaction_manager
+                .is_active_transaction(participant.tx_id)
+                .await
+            {
+                let tables = participant.db.resolve_tx_tables(participant.tx_id).await;
+                if let Err(e) = participant
+                    .db
+                    .transaction_manager
+                    .abort_by_id(participant.tx_id, &participant.db.buffer_pool, &tables)
+                    .await
+                {
+                    if participant
+                        .db
+                        .transaction_manager
+                        .is_active_transaction(participant.tx_id)
+                        .await
+                    {
+                        participant
+                            .db
+                            .transaction_manager
+                            .register_abandoned(participant.tx_id);
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if !participant
+                .db
+                .transaction_manager
+                .has_live_phase(participant.tx_id)
+            {
+                participant
+                    .db
+                    .release_terminal_write_gates(participant.tx_id);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// MS70 T6 修复（F3）：登记路由语句的关联库（按实例去重；弱引用不延长
@@ -2006,60 +2160,83 @@ impl Database {
             return self.reclaim_abandoned_implicit_transactions().await;
         };
         let wal = self.wal_buffer.clone();
-        let _session = match &wal {
-            Some(wal) => Some(wal.session_gate().lock().await),
-            None => None,
+        let (result, deferred): (Result<()>, Vec<InTxParticipant>) = {
+            let _session = match &wal {
+                Some(wal) => Some(wal.session_gate().lock().await),
+                None => None,
+            };
+            #[cfg(test)]
+            if let Some(wal) = &wal {
+                crate::transaction::commit_window::pause_after_session_gate(wal.wal_path()).await;
+            }
+            // MS34 Iter000（T01）：回收先于 checkpoint——被放弃事务的未提交页不
+            // 应随 checkpoint 落盘（WAL 证据随截断消失后无从判断其归属）。本
+            // 点覆盖 `close()`、显式 checkpoint 命令与自动 checkpoint。
+            // ISS113：已持 session_gate，本库事务用已持锁 abort 变体；参与库
+            // 不能在持本库锁时取参与库 session_gate，延迟到解锁后清理。
+            let (reclaim_result, deferred) = self.reclaim_own_abandoned_locked().await;
+            let result = match reclaim_result {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    async {
+                        // change 2026-10-25-ms37-defect-ledger-closure
+                        // Iteration 006 / Cycle 000（T6 / M5）：**先发布「已提交但未发布」的
+                        // 窄化意图**，再让 checkpoint 截断 WAL——未发布的窄化意图随截断会
+                        // **永久丢失**（崩溃重开将无法发布该窄化 ⇒ 目录旧列数 + 数据面窄行
+                        // ⇒ 按位置错读，ISS25）。
+                        //
+                        // 发布失败 ⇒ 不截断（返回错误）⇒ 意图仍在 WAL 中。循环此时尚未暂停。
+                        self.table_manager.publish_committed_narrowings().await?;
+                        // MS65 Iter002（T10/R11）：**先收敛「已提交未收敛确认」的改名意图**，
+                        // 再让 checkpoint 截断 WAL——未收敛的意图随截断会**永久丢失**（崩溃
+                        // 重开无法收敛 ⇒ 改名持久性破口）。收敛幂等：目录已新名 = 零写确认。
+                        // 发布失败 ⇒ 不截断（返回错误）⇒ 意图仍在 WAL 中。
+                        self.table_manager.publish_committed_renames().await?;
+                        // T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）/ MS70 T2：
+                        // 未决组存在 → 显式 checkpoint/close 返回 `PendingTransactionGroups`
+                        //（不截断 WAL/位点，准备/决议记录物理保留）；自动 checkpoint 消费端
+                        //（`maybe_auto_checkpoint`）按顺延语义返回 Ok。集合空 → 既有行为。
+                        if self.has_pending_groups() {
+                            return Err(StorageError::PendingTransactionGroups {
+                                group_ids: self.pending_group_ids_snapshot(),
+                            });
+                        }
+                        // MS70 T1（ISS90）：提交结果未知/已持久但本地最终化失败的事务
+                        // 阻止 checkpoint 截断 WAL（恢复回填/重判现场保留）。
+                        if self.transaction_manager.has_unresolved_commit_states().await {
+                            return Err(StorageError::ExecutionError(
+                                "checkpoint refused: unresolved commit outcome or local finalization pending"
+                                    .to_string(),
+                            ));
+                        }
+                        if let Some(wal) = &wal {
+                            // MS70 T1/T2：WAL 粘性失败在 checkpoint 前/刷盘后拒绝，不截断
+                            // WAL 掩盖失败。
+                            if let Some(error) = wal.fatal_error() {
+                                return Err(StorageError::WalError(error.to_string()));
+                            }
+                            wal.quiesce_for_checkpoint().await;
+                            if let Some(error) = wal.fatal_error() {
+                                return Err(StorageError::WalError(error.to_string()));
+                            }
+                        }
+                        manager
+                            .checkpoint(|| self.transaction_manager.current_tx_id())
+                            .await
+                            .map(|_captured_lsn| ())
+                            .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))
+                    }
+                    .await
+                }
+            };
+            (result, deferred)
         };
-        // MS34 Iter000（T01）：回收先于 checkpoint——被放弃事务的未提交页不
-        // 应随 checkpoint 落盘（WAL 证据随截断消失后无从判断其归属）。本
-        // 点覆盖 `close()`、显式 checkpoint 命令与自动 checkpoint。
-        self.reclaim_abandoned_implicit_transactions().await?;
-        // change 2026-10-25-ms37-defect-ledger-closure
-        // Iteration 006 / Cycle 000（T6 / M5）：**先发布「已提交但未发布」的
-        // 窄化意图**，再让 checkpoint 截断 WAL——未发布的窄化意图随截断会
-        // **永久丢失**（崩溃重开将无法发布该窄化 ⇒ 目录旧列数 + 数据面窄行
-        // ⇒ 按位置错读，ISS25）。
-        //
-        // 发布失败 ⇒ 不截断（返回错误）⇒ 意图仍在 WAL 中。循环此时尚未暂停。
-        self.table_manager.publish_committed_narrowings().await?;
-        // MS65 Iter002（T10/R11）：**先收敛「已提交未收敛确认」的改名意图**，
-        // 再让 checkpoint 截断 WAL——未收敛的意图随截断会**永久丢失**（崩溃
-        // 重开无法收敛 ⇒ 改名持久性破口）。收敛幂等：目录已新名 = 零写确认。
-        // 发布失败 ⇒ 不截断（返回错误）⇒ 意图仍在 WAL 中。
-        self.table_manager.publish_committed_renames().await?;
-        // T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）/ MS70 T2：
-        // 未决组存在 → 显式 checkpoint/close 返回 `PendingTransactionGroups`
-        //（不截断 WAL/位点，准备/决议记录物理保留）；自动 checkpoint 消费端
-        //（`maybe_auto_checkpoint`）按顺延语义返回 Ok。集合空 → 既有行为。
-        if self.has_pending_groups() {
-            return Err(StorageError::PendingTransactionGroups {
-                group_ids: self.pending_group_ids_snapshot(),
-            });
-        }
-        // MS70 T1（ISS90）：提交结果未知/已持久但本地最终化失败的事务
-        // 阻止 checkpoint 截断 WAL（恢复回填/重判现场保留）。
-        if self.transaction_manager.has_unresolved_commit_states().await {
-            return Err(StorageError::ExecutionError(
-                "checkpoint refused: unresolved commit outcome or local finalization pending"
-                    .to_string(),
-            ));
-        }
-        if let Some(wal) = &wal {
-            // MS70 T1/T2：WAL 粘性失败在 checkpoint 前/刷盘后拒绝，不截断
-            // WAL 掩盖失败。
-            if let Some(error) = wal.fatal_error() {
-                return Err(StorageError::WalError(error.to_string()));
-            }
-            wal.quiesce_for_checkpoint().await;
-            if let Some(error) = wal.fatal_error() {
-                return Err(StorageError::WalError(error.to_string()));
-            }
-        }
-        manager
-            .checkpoint(|| self.transaction_manager.current_tx_id())
-            .await
-            .map(|_captured_lsn| ())
-            .map_err(|e| crate::storage::StorageError::WalError(e.to_string()))
+        // session_gate 已释放：此时才能清理延迟的参与库事务（取各参与库自身
+        // session_gate）与驱动关联库回收（不跨库嵌套持锁）。
+        let deferred_result = self.reclaim_deferred_participants(deferred).await;
+        self.reclaim_peer_abandoned().await;
+        result?;
+        deferred_result
     }
 
     /// MS66 Iteration 004（T16/A6）：库模式导出入口——`sql` 与 `rtsql dump`
@@ -2153,45 +2330,55 @@ impl Database {
         // 调用方丢弃本 future 时窗口可能停在 quiesce 上走不到恢复——守卫在
         // Drop 时把恢复排上运行时（`checkpoint` 同款）。
         let mut resume_on_drop = ResumeOnDrop::arm(wal.clone());
-        let summary: Result<BackupSummary> = {
+        let (summary, deferred): (Result<BackupSummary>, Vec<InTxParticipant>) = {
             let _session = wal.session_gate().lock().await;
             async {
                 // 与 `checkpoint_under_session_gate` 同序：回收 → 窄化发布 →
                 // 改名收敛 → 未决组复判 → quiesce → 九步。回收/发布失败不
                 // quiesce。MS65 Iter002（T10）：改名收敛幂等（已新名 = 零写
                 // 确认），失败不进入窗口（意图保留在 WAL）。
-                self.reclaim_abandoned_implicit_transactions().await?;
-                self.table_manager.publish_committed_narrowings().await?;
-                self.table_manager.publish_committed_renames().await?;
-                if self.has_pending_groups() {
-                    return Err(StorageError::ExecutionError(format!(
-                        "backup refused: cross-file transaction groups are pending: {}",
-                        self.path.display()
-                    )));
-                }
-                if self.transaction_manager.has_unresolved_commit_states().await {
-                    return Err(StorageError::ExecutionError(
-                        "backup refused: unresolved commit outcome or local finalization pending"
-                            .to_string(),
-                    ));
-                }
-                if let Some(error) = wal.fatal_error() {
-                    return Err(StorageError::WalError(error.to_string()));
-                }
-                wal.quiesce_for_checkpoint().await;
-                if let Some(error) = wal.fatal_error() {
-                    return Err(StorageError::WalError(error.to_string()));
-                }
-                manager
-                    .checkpoint(|| self.transaction_manager.current_tx_id())
-                    .await
-                    .map(|_captured_lsn| ())
-                    .map_err(|e| StorageError::WalError(e.to_string()))?;
-                // 九步完成（或零工作早退）后 `.db` 即 checkpoint-clean 完整
-                // 态——字节级拷贝。
-                tokio::fs::copy(self.path(), dest).await?;
-                // 窗口内逐基表行数取样（读语句不取任何闸门，窗口内可执行）。
-                self.sample_table_rows().await
+                // ISS113：已持 session_gate，用已持锁回收；参与库延迟至解锁后。
+                let (reclaim_result, deferred) = self.reclaim_own_abandoned_locked().await;
+                let summary = match reclaim_result {
+                    Err(e) => Err(e),
+                    Ok(()) => {
+                        async {
+                            self.table_manager.publish_committed_narrowings().await?;
+                            self.table_manager.publish_committed_renames().await?;
+                            if self.has_pending_groups() {
+                                return Err(StorageError::ExecutionError(format!(
+                                    "backup refused: cross-file transaction groups are pending: {}",
+                                    self.path.display()
+                                )));
+                            }
+                            if self.transaction_manager.has_unresolved_commit_states().await {
+                                return Err(StorageError::ExecutionError(
+                                    "backup refused: unresolved commit outcome or local finalization pending"
+                                        .to_string(),
+                                ));
+                            }
+                            if let Some(error) = wal.fatal_error() {
+                                return Err(StorageError::WalError(error.to_string()));
+                            }
+                            wal.quiesce_for_checkpoint().await;
+                            if let Some(error) = wal.fatal_error() {
+                                return Err(StorageError::WalError(error.to_string()));
+                            }
+                            manager
+                                .checkpoint(|| self.transaction_manager.current_tx_id())
+                                .await
+                                .map(|_captured_lsn| ())
+                                .map_err(|e| StorageError::WalError(e.to_string()))?;
+                            // 九步完成（或零工作早退）后 `.db` 即 checkpoint-clean 完整
+                            // 态——字节级拷贝。
+                            tokio::fs::copy(self.path(), dest).await?;
+                            // 窗口内逐基表行数取样（读语句不取任何闸门，窗口内可执行）。
+                            self.sample_table_rows().await
+                        }
+                        .await
+                    }
+                };
+                (summary, deferred)
             }
             .await
         };
@@ -2199,7 +2386,12 @@ impl Database {
         // 解除守卫，避免 Drop 再排一次。
         wal.resume_after_checkpoint().await;
         resume_on_drop.disarm();
-        summary
+        drop(_write_gate);
+        let deferred_result = self.reclaim_deferred_participants(deferred).await;
+        self.reclaim_peer_abandoned().await;
+        let summary = summary?;
+        deferred_result?;
+        Ok(summary)
     }
 
     /// 窗口内逐基表行数取样：catalog 基表枚举 + 既有执行通道
@@ -2257,6 +2449,11 @@ impl Database {
     /// T6（ms60）：门控判定——未决组集合非空。
     pub(crate) fn has_pending_groups(&self) -> bool {
         !self.pending_group_ids.lock().unwrap().is_empty()
+    }
+
+    /// ISS113：本库是否仍登记该未决组（组提交收敛等待用）。
+    fn has_pending_group(&self, group_id: u64) -> bool {
+        self.pending_group_ids.lock().unwrap().contains(&group_id)
     }
 
     /// MS70 T2：未决组 id 排序快照（错误报告稳定）。

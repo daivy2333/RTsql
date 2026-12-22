@@ -202,16 +202,20 @@ async fn unwind_members(roster: &[GroupMember], group_id: u64) {
     }
 }
 
-/// 决议后段的成员提交（MS70 T5：统一提交点与终局保护）：`CommitTxn` 入队
-/// （`enqueue_commit_checked` 原子步）即提交点，此后等待持久确认；确认成功
-/// 才标 committed/移出活跃集/注销未决组。本函数运行在分离终局任务中，外部
-/// 调用方 future 丢弃不取消；成员已在决议持久时标记提交终局保护，确定失败/
-/// 未知结果保留未决组登记与成员，不写 `AbortTxn`。
-async fn commit_member(member: &GroupMember, group_id: u64) {
+/// 决议后段的成员提交（MS70 T5 / ISS113）：`CommitTxn` 入队
+///（`enqueue_commit_checked` 原子步）即提交点，此后等待持久确认；整个成员
+/// 本地终局（等待持久 → 版本提交标记 → `commit_by_id`/活跃移除 → 终局写
+/// 闸门释放 → 自身 pending 组登记注销）在成员自身 `session_gate` 下执行，
+/// 并发 checkpoint 只能看到提交前 pending 错误或页已标提交可安全 flush。
+/// 主库（`is_primary`）的未决组登记留给协调者在全员本地终局成功后注销；
+/// 失败/未知/未收敛保留登记。本函数运行在分离终局任务中，外部调用方 future
+/// 丢弃不取消；确定失败/未知结果不写 `AbortTxn`。返回是否完成本地终局。
+async fn commit_member(member: &GroupMember, group_id: u64, is_primary: bool) -> bool {
     let wal = match wal_channel(member) {
         Ok(wal) => wal,
-        Err(_) => return,
+        Err(_) => return false,
     };
+    let session_guard = wal.session_gate_owned().lock_owned().await;
     let record = WalRecord::CommitTxn {
         tx_id: member.tx_id,
         timestamp: unix_millis(),
@@ -228,7 +232,8 @@ async fn commit_member(member: &GroupMember, group_id: u64) {
                     .mark_indeterminate(member.tx_id)
                     .await;
             }
-            return;
+            drop(session_guard);
+            return false;
         }
     };
     member
@@ -248,7 +253,8 @@ async fn commit_member(member: &GroupMember, group_id: u64) {
                 .mark_indeterminate(member.tx_id)
                 .await;
         }
-        return;
+        drop(session_guard);
+        return false;
     }
     // `CommitTxn` 已持久——后续失败不再影响恢复结论（恢复按 WAL 分类重放），
     // 仅影响本会话的内存可见性；保守保留未决组登记。
@@ -264,7 +270,8 @@ async fn commit_member(member: &GroupMember, group_id: u64) {
             .transaction_manager
             .mark_committed_pending(member.tx_id)
             .await;
-        return;
+        drop(session_guard);
+        return false;
     }
     if member
         .db
@@ -273,11 +280,16 @@ async fn commit_member(member: &GroupMember, group_id: u64) {
         .await
         .is_err()
     {
-        return;
+        drop(session_guard);
+        return false;
     }
     // MS70 T6：成员终局本地提交完成（阶段已清除）后才释放其写闸门。
     member.db.release_terminal_write_gates(member.tx_id);
-    member.db.unregister_pending_group(group_id);
+    if !is_primary {
+        member.db.unregister_pending_group(group_id);
+    }
+    drop(session_guard);
+    true
 }
 
 /// 组协调者原语（T7 / R1、R2）。语句无关：调用方自行完成各成员的
@@ -386,11 +398,20 @@ impl GroupCoordinator {
         }
 
         // 决议后段分离驱动（detached——外部 future 丢弃不取消，S5 决议后丢弃
-        // → 提交完成）。
+        // → 提交完成）。ISS113：主库未决组登记保留至全员本地提交完成；任一
+        // 成员失败/未知/未收敛则保留，由恢复决议自愈兜底。
         let members = roster.clone();
         tokio::spawn(async move {
-            for member in &members {
-                commit_member(member, group_id).await;
+            let mut all_completed = true;
+            for (index, member) in members.iter().enumerate() {
+                if !commit_member(member, group_id, index == 0).await {
+                    all_completed = false;
+                }
+            }
+            if all_completed {
+                if let Some(primary) = members.first() {
+                    primary.db.unregister_pending_group(group_id);
+                }
             }
         });
 
