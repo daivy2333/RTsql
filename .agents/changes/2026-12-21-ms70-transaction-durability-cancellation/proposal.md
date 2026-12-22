@@ -19,6 +19,7 @@
 | R7 | ISS113 提交-检查点并发窗口处置：对已登记但未复现的静态交错（`CommitTxn` 持久化后释放 `session_gate` 再 `commit_mark_versions` 的提交-检查点窗口，以及组提交主库 `GroupDecision` 截断、中止/checkpoint 并发的同根因静态路径）在 MS70 内先用受控暂停点做确定性复现；RED 成立后在本 change 内修复并验证提交写入在并发 checkpoint 与崩溃重开后保留，运行期/恢复结论一致；不得把未复现写成已确认，也不得静默略过（若复现不成立则停止回报 Plan，不虚构修复）。 |
 | R8 | 验证、兼容与交付：既有 RR/RC/Serializable 隔离语义、组提交协议与恢复结论、页/WAL/文件格式与数据不迁移保持；受影响回归集按 M19 分批通过，最终树在仓库级排他锁下完整通过 M19 分批全量；中英文 README 与用户可观察合同同步，模块边界变化形成同步清单；不引入身份证明机制、判定层、专用审计工具或新依赖；Lean 形式化义务为 None。 |
 | R9 | ISS109 回滚索引还原确定性（按 M23 在 MS70 change 追加 Iteration 005 / T11 承载）：显式事务对同一行执行 UPDATE→DELETE（及 UPDATE→UPDATE、INSERT→UPDATE→DELETE、rekey UPDATE→DELETE、已知提交失败本地清理等版本链形态）后回滚时，PK、唯一与二级索引按版本链确定性还原为恰好一个存活版本条目，不依赖 `HashSet` 迭代顺序、不重复插入、不残留指向已中止版本的条目；回滚后 `search_all(key)` 恰 1 条，点查与全表扫描各 1 行；覆盖 U→T 与 T→U 两种清理顺序的确定性回归（不依赖进程级 `HashSet` 随机种子）；完成同根因出现点排查与处置；既有 `explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 断言不弱化，修复后在最终代码重跑 MS70 Iteration 000 的 B02 整批确认退出 0 / 0 failed。 |
+| R10 | 提交终局跨任务诊断等待归属回归修复（按 M23 在 MS70 change 追加 Iteration 006 / T12 承载）：修复 MS70 Iteration 002（`85bb14e`）将单文件提交终局移入 `tokio::spawn` 后，`PreparedCommit::wait` 因 task-local 语句阶段绑定不跨任务传播而丢失 `Category::Queue` 等待归属的回归；单文件提交终局子任务及同根因组提交成员终局子任务中的 WAL flush 等待（及页读/清理等待）仍计入发起该语句的摘要（`Module::Wal` `commit` 阶段 `Category::Queue > 0`），且等待只出现在该语句摘要、不泄漏到其它语句；既有 `tests/diagnostics_wait_test.rs::commit_wait_classes_present` 断言不删改、不放宽，新增确定性回归在修复前 RED（Queue=0ns）、修复后 GREEN；M22 诊断观察语义、SQL 结果/错误文本/SQLSTATE 不变，不改 `record_wait` 的 `try_with` 容错策略掩盖丢失；修复后最终树冻结并在仓库级排他锁下完成 M19 分批全量，T10 的完成以本 Iteration 的最终全量结果为准。 |
 
 ## 场景草图
 
@@ -39,6 +40,7 @@
 | S13 兼容与旧合同保持 | RR/RC/Serializable、跨文件组提交、WAL/恢复/加密/只读/内存会话 | 运行既有合同与回归测试（含更新后的旧语义断言） | 隔离、错误、锁等待、只读 25006、组协议 WAL 记录与恢复、页/文件/WAL 格式不变；被本次新合同替换的旧断言更新且其余不弱化。 |
 | S14 交付与全量验证 | 全部实现完成、工作区冻结 | 受影响回归按 M19 分批；最终树持 `<git-common-dir>/full-test.lock` 跑完整 M19 分批全量；核对文档/模块边界清单 | 受影响回归与全量各批退出码 0 且 failed 0、覆盖对账 0；README/模块同步清单与实现一致；无身份证明机制/判定层/专用脚本/`evidence/`。 |
 | S15 事务回滚索引还原（ISS109） | 表有种子行（PK/唯一/二级索引条目在位）；显式事务对同一行执行 UPDATE→DELETE（含多次 UPDATE、rekey、INSERT→UPDATE→DELETE、多行/跨表与已知 WAL 提交失败本地清理等形态） | 回滚（或提交失败本地清理）后按版本链清理事务创建的版本 | 每个存活键在 PK、唯一、二级索引各恰 1 条且指向存活版本；`search_all` 恰 1 条、点查与全表扫描各 1 行；无重复条目、无指向已中止版本的条目；结果不随版本清理顺序（U→T 与 T→U）变化；既有失败用例断言保持并通过。 |
+| S16 提交终局跨任务等待归属 | 诊断采集开启，库/表就绪；单文件 auto-commit 写语句（或同根因组提交成员终局）经 `Database::commit` 打开 `Wal` `commit` 阶段并在 `tokio::spawn` 终局任务中等待 `CommitTxn` 刷盘确认 | 执行 `INSERT` 后读取诊断摘要，再执行查询；修复前同场景 `commit` 阶段 `Category::Queue=0ns`，修复后经诊断门面捕获并在子任务恢复同一语句阶段作用域 | 发起插入语句的 `commit` 阶段 `Category::Queue > 0`（Lock/Io/Schedule 语义与既有 MS44 合同一致），行可见且诊断不改变 SQL 结果；等待只出现在该语句的 `commit` 阶段，不泄漏到随后查询摘要；既有 `commit_wait_classes_present` 与新增确定性回归在修复前 RED、修复后 GREEN。 |
 
 ## 用户可观察接口与输出变化（M22 明示）
 
@@ -48,6 +50,7 @@
 - WAL 写盘/fsync 失败后进入粘性失败（fail-stop）：当前会话后续写/提交、checkpoint、close 返回明确错误且不截断 WAL；写盘结果无法判定时返回 `commit outcome unknown:` 错误；已持久提交但本地最终化失败返回 `commit persisted but local finalization failed:` 错误（均无新增 SQLSTATE；MS71 再分类）。
 - `Transaction::new` 不再公开（伪造/跨库/失效句柄被拒绝），公开死枚举 `TransactionState` 移除；`Database::commit`/`TransactionSession::commit` 的 `CommittedLocalPending` 在 CLI 输出中表现为明确错误消息。
 - README 中英文与 RustDoc 对 `Database::close()` 的文件锁合同改为与实现一致（锁由打开的存储句柄持有，随最后一个 `Database` 句柄 drop 或进程退出释放）。
+- 诊断等待归属（M22 观察面，R10）：修复 MS70 回归后，单文件提交终局 `tokio::spawn` 子任务（及同根因组提交成员终局子任务）中发生的 WAL flush 等待与子任务内页读/清理等待恢复计入发起语句的 `commit` 阶段（组提交语句摘要补齐此前因 task-local 不跨 spawn 而静默丢失的成员终局等待统计）；不改变 SQL 结果、错误文本、SQLSTATE、诊断公开模型或默认配置。
 
 ## 明确不做
 
@@ -58,12 +61,15 @@
 - 引入身份证明/判定层/专用审计工具、新依赖、以测试专用协议替代真实行为断言。
 - 不为 ISS109 重设计索引多版本化，也不改变索引树「同键多条目」对合法多行（二级索引同值、哈希派生键碰撞）的允许语义或索引页/树格式。
 - 修改项目级产物（milestones、`tasks.md`、`SNAPSHOT.md`、模块条目、M/I/R、Issue）——由主分支上的 docs-maintainer / experience-recorder 单元处理；不触碰 Lean change worktree 与其分支；不触碰主仓库工作区。
+- 不改变诊断观察语义与默认配置，不为消除本回归而修改 `record_wait`/`wait_timing_start`/`current_wait_slot` 的 `try_with` 容错策略、删除或弱化既有诊断断言；不扩展提交终局取消安全/状态机/写闸门/ISS113 合同；不改 WAL/页/文件/恢复协议或公开 API；`alter_table` 四处分派 spawn 与 `data_scan` 预取 spawn 等既有同模式观察项不在本次扩范围（见 design D11 分类）。
 
 ## 依赖与已批准方向
 
 - 硬前置 MS69 已合并 master（合并提交 `1bcb203`，当前基点 `8b587c4`）；MS69 的默认 RR 快照/40001、写闸门按形状分派、组账目清理、ISS112 恢复回填是本计划的当前基线。
 - 消费 Issue：ISS88、ISS89、ISS90、ISS92、ISS93、ISS94、ISS102、ISS113；追加承载 ISS109（既有 open 实质缺陷，Act Iteration 000 阻塞暴露，按 M23 在 MS70 change 追加 Iteration 005 / T11 修复，承载落点与理由见 design D10）。各 Issue 在 `8b587c4` 上的逐项核对结论见首个 Iteration 的 Plan Context「Investigation Facts」与 design。
 - 路线：MS70 是 MS70 → MS71 → MS72 → MS75 与 Lean 路线 MS90/MS91/MS95/MS96 相关基线的链头；本 change 不改动 Lean 路线或 `formal/`。
+
+- 本次回归 Issue 候选：Iteration 004 T10 B06 暴露的 `diagnostics_wait_test::commit_wait_classes_present` 失败由本 change 提交 `85bb14e` 引入，按 M23 由 experience-recorder 登记 Issue，按 M23 追加 Iteration 006 / T12 落地修复与最终全量；关闭与指针更新由 Recorder 在最终全量通过后按用户指令执行，本分支不改 Issue 条目。
 
 ## Gate 1 记录
 
@@ -73,3 +79,4 @@
 - ISS113 未列入原 MS70 Exit criteria，本提案按 `Consumes` 与派发要求将确定性复现纳入本阶段；若复现成立则修复属于 MS70 提交持久化/恢复一致合同的必要条件，不新增产品功能面，不静默把未复现写成已确认。
 - Gate 1 批准：派发 goal 注入声明本次 goal 指令构成用户批准检查点的批准；未扩大 goal 范围，无跳过项。
 - ISS109（R9）为 Act Iteration 000 阻塞暴露的既有实质缺陷，按 M23 追加 Iteration 005/T11 承载；属同一 goal 授权范围（未扩大范围：缺陷位于 `src/transaction/manager.rs` 同事务域，且本 change 新增的提交失败本地清理路径 `abort_local_cleanup` 使 `abort_cleanup_versions` 新增可达性）。
+- R10 为 MS70 change 自身引入的诊断等待归属回归修复（恢复既有 MS44/M22 诊断观察归属，不新增产品功能面或用户可见 SQL/错误合同），按 M23 追加 Iteration 006 / T12 承载；M24 领域分叉（修复形态、跨任务作用域传递、`record_wait` 容错与回归测试设计）已咨询只读 `backend`/`testing` 专家并将采纳结论/替代方案记入 design D11 与 Iteration 006 Plan Context；属同一 goal 授权范围，无跳过项/无用户拍板项。
