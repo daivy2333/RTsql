@@ -162,6 +162,96 @@ async fn test_retry_exhaustion_still_rejects_readonly_open() {
     assert_locked(&err);
 }
 
+/// MS70 T9（ISS94 / design D7）：`close()` 不显式解锁——advisory 文件锁由
+/// 打开的存储句柄（`Arc<File>`）持有，克隆共享同一句柄。持有任一克隆时
+/// 第二打开者得 `DatabaseLocked`；全部句柄 drop 后锁随 fd 释放，可重开。
+#[tokio::test]
+async fn test_clone_keeps_lock_after_close_until_last_handle_drops() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+
+    let original = Database::open(&path).await.unwrap();
+    let clone = original.clone();
+
+    original.close().await.unwrap();
+
+    // close() 后原句柄与克隆都仍在：锁仍持有。
+    let err = expect_locked(
+        Database::open_with_lock_wait(&path, IsolationLevel::RepeatableRead, None, ZERO_WAIT).await,
+    );
+    assert_locked(&err);
+
+    // 丢弃原句柄但保留克隆：锁仍持有。
+    drop(original);
+    let err = expect_locked(
+        Database::open_with_lock_wait(&path, IsolationLevel::RepeatableRead, None, ZERO_WAIT).await,
+    );
+    assert_locked(&err);
+
+    // 全部句柄 drop 后锁释放，可重开。
+    drop(clone);
+    let reopened = Database::open(&path).await;
+    assert!(
+        reopened.is_ok(),
+        "reopen after all handles drop should succeed: {:?}",
+        reopened.as_ref().err()
+    );
+}
+
+/// MS70 T9（ISS94 / design D7）：`close(&self)` 不置 closed 状态——仍持有
+/// 克隆时该克隆可继续读写；锁保持到最后一个句柄 drop。
+#[tokio::test]
+async fn test_clone_remains_usable_after_close() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+
+    let original = Database::open(&path).await.unwrap();
+    let clone = original.clone();
+
+    original
+        .execute_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        .await
+        .unwrap();
+    original
+        .execute_sql("INSERT INTO t VALUES (1, 'one')")
+        .await
+        .unwrap();
+
+    original.close().await.unwrap();
+
+    let inserted = clone
+        .execute_sql("INSERT INTO t VALUES (2, 'two')")
+        .await
+        .unwrap();
+    assert!(
+        matches!(inserted, rtsql::result::SqlOutcome::AffectedRows(1)),
+        "insert through clone after close should affect one row, got: {inserted:?}"
+    );
+    let rows = match clone
+        .execute_sql("SELECT id, v FROM t ORDER BY id")
+        .await
+        .unwrap()
+    {
+        rtsql::result::SqlOutcome::Rows { rows, .. } => rows,
+        other => panic!("expected Rows, got: {other:?}"),
+    };
+    assert_eq!(rows.len(), 2, "rows after close: {rows:?}");
+
+    // 全部句柄 drop 后锁释放，重开可见两份写入。
+    drop(original);
+    drop(clone);
+    let reopened = Database::open(&path).await.unwrap();
+    let rows = match reopened
+        .execute_sql("SELECT id, v FROM t ORDER BY id")
+        .await
+        .unwrap()
+    {
+        rtsql::result::SqlOutcome::Rows { rows, .. } => rows,
+        other => panic!("expected Rows, got: {other:?}"),
+    };
+    assert_eq!(rows.len(), 2, "reopened rows: {rows:?}");
+}
+
 /// Cycle 001（replan）T12：close→立即重开循环回归见证——flock 释放可见性
 /// 窗口（design D10）不再以测试可见频率产生假 `DatabaseLocked`。修复前为
 /// 统计性偶发（纯 std 探针 2/20000 量级，父 Cycle Review Finding 9），

@@ -380,7 +380,7 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 - `Database::dump_sql()`：将数据库导出为 SQL 文本，与 `rtsql dump` 输出逐字节一致（含断链告警）。
 - `Database::restore_sql(sql)`：按 CLI `restore` 语义将 dump 文本恢复进空库；CLI 的 `dump` / `restore` / `schema` 复用同一实现。
 - `Database::checkpoint()`：刷写 checkpoint。
-- `Database::close()`：刷写、执行 checkpoint 并释放文件锁。
+- `Database::close()`：刷写缓冲池、执行 checkpoint（存在未决事务组时返回未决组错误）、关闭 WAL（失败时返回错误；两阶段均失败时一并报告）；**不**释放 advisory 文件锁。文件锁由打开的存储句柄持有，被 `Database` 的每个克隆共享，仅在最后一个 `Database` 句柄（含克隆）被丢弃或进程退出时释放——需要释放锁须丢弃全部克隆与句柄，或退出进程。
 
 ## 架构
 

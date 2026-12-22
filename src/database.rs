@@ -2089,6 +2089,14 @@ impl Database {
     /// Read-write `close` runs the same pre-flush and nine-step sequence as
     /// [`Database::checkpoint`], then stops the flush loop. It does not call
     /// the public `checkpoint()` method, so the loop is not resumed.
+    ///
+    /// File-lock contract (MS70 T9 / ISS94, design D7): `close()` does not
+    /// release the advisory file lock. The lock is held by the open storage
+    /// handle (`Arc<File>`), which every clone of this `Database` shares, and
+    /// is released only when the last `Database` handle (clones included) is
+    /// dropped or the process exits. To release the lock, drop every clone
+    /// and handle or exit the process; `close(&self)` itself only runs the
+    /// checkpoint and WAL shutdown described above.
     pub async fn close(&self) -> Result<()> {
         let checkpoint_result = self.checkpoint_under_session_gate().await;
         let shutdown_result = match &self.wal_buffer {

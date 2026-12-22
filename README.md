@@ -380,7 +380,7 @@ The main entry points are:
 - `Database::dump_sql()` — export the database as SQL text, byte-identical to `rtsql dump` output (including broken-chain warnings).
 - `Database::restore_sql(sql)` — restore dump text into an empty database with the CLI `restore` semantics; the CLI `dump` / `restore` / `schema` commands reuse the same implementation.
 - `Database::checkpoint()` — flush a checkpoint.
-- `Database::close()` — flush, checkpoint, and release the file lock.
+- `Database::close()` — flush the buffer pool, run a checkpoint (fails with a pending-groups error while unresolved transaction groups remain), and shut the WAL down (a failure is returned; both failing is reported together); it does **not** release the advisory file lock. The lock is held by the open storage handle, shared by every clone of the `Database`, and is released only when the last `Database` handle (clones included) is dropped or the process exits — to release the lock, drop every clone and handle or exit the process.
 
 ## Architecture
 
