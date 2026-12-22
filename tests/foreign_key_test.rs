@@ -754,7 +754,7 @@ async fn fk_persists_reopen_crash_restore_and_blocks_parent_drop() {
         .await;
         exec_ok(&db, "INSERT INTO cp VALUES (1)").await;
         exec_ok(&db, "INSERT INTO ck VALUES (1, 1)").await;
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
         drop(db);
         let db = Database::open(&path).await.unwrap();
         // （重开句柄在本块尾 dump 后同样显式落盘关闭。）

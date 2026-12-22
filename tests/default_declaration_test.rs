@@ -57,7 +57,7 @@ async fn expect_table_absent(db: &Database, table: &str, what: &str) {
 }
 
 async fn shutdown(db: &Database) {
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ---- CLI 夹具（cli_test 先例：独立 TempDir CWD + RTSQL_HOME，管道非 TTY） ----

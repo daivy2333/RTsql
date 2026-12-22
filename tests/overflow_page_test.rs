@@ -207,7 +207,7 @@ async fn sql_boundary_4073_4074_4075_roundtrip() {
         );
     }
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// chunk 边界：tuple_bytes = N+3 跨 4080 页容量（4079 单页 / 4080 恰满单页 /
@@ -234,7 +234,7 @@ async fn sql_chunk_boundary_sizes_roundtrip() {
         assert_eq!(row[1].as_str().map(|s| s.len()), Some(sizes[i]), "row {i}");
     }
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// UPDATE 增长（内联 → 超页）与缩回（超页 → 内联）：新版本各自形态正确，
@@ -259,7 +259,7 @@ async fn update_grow_into_overflow_and_shrink_back() {
     ));
     assert_eq!(rows[0][0].as_str(), Some("tiny"));
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// 超页行与内联行混排：全表扫描与计数正确（无静默跳行/错位）。
@@ -288,7 +288,7 @@ async fn mixed_inline_and_oversized_rows_scan() {
         assert_eq!(row[1].as_i64(), Some(expect), "row k={k}");
     }
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// 主键点查命中超页行（find_visible_version 装配面）。
@@ -314,7 +314,7 @@ async fn pk_point_lookup_hits_oversized_row() {
     ));
     assert_eq!(rows[0][0].as_str(), Some("inline"));
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -504,7 +504,7 @@ async fn oversized_insert_survives_crash_recovery() {
         db.checkpoint().await.unwrap();
         let big = "c".repeat(9000);
         exec_ok(&db, &format!("INSERT INTO t VALUES (1, '{big}')")).await;
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     } // drop without close = crash
 
     // RED：重放 slot_data = 22 + 9003 无法经 add_slot_with_logical_id 落位
@@ -515,7 +515,7 @@ async fn oversized_insert_survives_crash_recovery() {
         ));
         assert_eq!(rows.len(), 1, "recovered row must be visible via PK lookup");
         assert_eq!(rows[0][0].as_str().map(|s| s.len()), Some(9000));
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     } // crash again: the same WAL replays a second time
 
     // 幂等：重复恢复不重放失败、不重复分配链页，行保持一致
@@ -546,7 +546,7 @@ async fn oversized_update_crash_recovery_two_states() {
         db.checkpoint().await.unwrap();
         let big = "u".repeat(5000);
         exec_ok(&db, &format!("UPDATE t SET v = '{big}' WHERE k = 1")).await;
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     } // crash #1
 
     {
@@ -557,7 +557,7 @@ async fn oversized_update_crash_recovery_two_states() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0].as_str().map(|s| s.len()), Some(5000));
         exec_ok(&db, "UPDATE t SET v = 'tiny' WHERE k = 1").await;
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     } // crash #2
 
     {
@@ -583,7 +583,7 @@ async fn keyless_oversized_row_crash_recovery() {
         db.checkpoint().await.unwrap();
         let big = "n".repeat(9000);
         exec_ok(&db, &format!("INSERT INTO t VALUES (NULL, '{big}')")).await;
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     } // crash
 
     {
@@ -636,7 +636,7 @@ async fn create_index_backfill_with_oversized_rows() {
     ));
     assert_eq!(rows[0][0], serde_json::json!(2));
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -696,7 +696,7 @@ async fn write_channel_matrix_oversized() {
     assert_eq!(rows[2][0], serde_json::json!(3));
     assert_eq!(rows[2][1], serde_json::json!(5300), "REPLACE-wins row");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// 65535/65536 两 tag 切换点 SQL 层可达：两行都经溢出链存取，长度逐字节
@@ -724,7 +724,7 @@ async fn long_string_tag_switch_point_sql_layer() {
         "TAG_LONG_STRING boundary"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// CTAS 物化含超页源行：建表→物化→读回一致。
@@ -744,7 +744,7 @@ async fn ctas_materializes_oversized_source_rows() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0], serde_json::json!(7000));
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// INSERT SELECT 跨库写超页行：附加库源 → 主库目标物化写入。ATTACH 为
@@ -817,7 +817,7 @@ async fn non_string_oversized_value_keeps_rejection() {
         "rejection must be side-effect free"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// 加密库（AES-256-GCM 页加密）超页写读 + 崩溃恢复：4124B 加密步长下
@@ -834,7 +834,7 @@ async fn encrypted_oversized_write_read_and_crash_recovery() {
         db.checkpoint().await.unwrap();
         let big = "e".repeat(8500);
         exec_ok(&db, &format!("INSERT INTO t VALUES (1, '{big}')")).await;
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     } // crash
 
     {
@@ -898,7 +898,7 @@ async fn one_megabyte_row_crash_recovery_baseline() {
         exec_ok(&db, &format!("INSERT INTO t VALUES (1, '{big}')")).await;
         let rows = query_rows(to_response(db.execute_sql("SELECT length(v) FROM t").await));
         assert_eq!(rows[0][0], serde_json::json!(1_000_000));
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     } // crash
 
     {

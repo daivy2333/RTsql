@@ -79,7 +79,7 @@ async fn window_ranking_returns_one_row_per_input_row() {
     nums.sort();
     assert_eq!(nums, vec![1, 2, 3, 4, 5], "ROW_NUMBER 名次恰为 1..=5: {rows:?}");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S1 分区内序列：PARTITION BY g ORDER BY v——g=1 分区 v 序 10<30、
@@ -107,7 +107,7 @@ async fn row_number_orders_within_partition() {
         "分区内 ROW_NUMBER 序列: {rows:?}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S2 并列名次：RANK 跳跃（1,2,2,4,5）、DENSE_RANK 无跳跃（1,2,2,3,4）、
@@ -146,7 +146,7 @@ async fn rank_and_dense_rank_with_ties() {
         assert_eq!(row[2], json!((i + 1) as i64), "ROW_NUMBER() OVER () 按输入序编号: {rows:?}");
     }
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S13 空表：窗口查询返回 0 行（不产生幽灵行）。
@@ -161,7 +161,7 @@ async fn window_over_empty_table_returns_zero_rows() {
     ));
     assert!(rows.is_empty(), "空表窗口查询必须 0 行: {rows:?}");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -190,7 +190,7 @@ async fn mixed_projection_plain_column_and_aliased_window_item() {
         "混排投影 + 窗口别名排序 + LIMIT: {rows:?}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// T3 先行测试（S9）：派生表包裹的 top-N-per-group。
@@ -218,7 +218,7 @@ async fn derived_table_top_n_per_group() {
         "派生表 top-N-per-group: {rows:?}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S8 表达式项嵌窗口调用：窗口调用在算术表达式内注册并引用扩展列。
@@ -245,7 +245,7 @@ async fn window_call_in_expression_item() {
         "表达式项内窗口调用引用扩展列: {rows:?}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S10 JOIN 基座：窗口子句在组合行布局上编译，每 JOIN 输出行恰一行。
@@ -275,7 +275,7 @@ async fn window_over_join_base() {
         "JOIN 基座窗口: {rows:?}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S11 派生通道全量：CTE / CTAS / INSERT SELECT 源。
@@ -317,7 +317,7 @@ async fn window_through_cte_ctas_insert_select() {
     ));
     assert_eq!(rows, vec![vec![json!(1)]], "INSERT SELECT 源窗口: {rows:?}");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -346,7 +346,7 @@ async fn explain_shows_window_operator() {
     assert!(joined.contains("g"), "EXPLAIN 须含分区键: {joined}");
     assert!(joined.contains("ASC"), "EXPLAIN 须含排序方向: {joined}");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -370,7 +370,7 @@ async fn qualify_is_named_rejected() {
         "QUALIFY 子句必须点名拒绝，实际: {msg}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// E3 WINDOW 子句（命名窗口）计划期点名拒绝——改前 RED（静默忽略）。
@@ -398,7 +398,7 @@ async fn window_clause_is_named_rejected() {
         "OVER 命名窗口引用必须点名拒绝，实际: {msg}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// E1/E3/E4/E5/E6/E7/E8 拒绝矩阵：清单外窗口名保持 0A000 点名（含函数名）；
@@ -602,7 +602,7 @@ async fn out_of_scope_window_forms_are_named_rejected() {
         "group-by-guard",
     ).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// E7 no-FROM 上下文：窗口项经 build_no_from_select 拒绝面点名拒绝。
@@ -619,7 +619,7 @@ async fn window_in_no_from_select_is_named_rejected() {
         "no-FROM 窗口项必须点名拒绝，实际: {msg}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -795,7 +795,7 @@ async fn aggregate_over_cumulative_default_frame() {
     );
     assert_eq!(state.as_deref(), Some("42601"), "GROUP_CONCAT 分隔符 42601");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// T8 先行测试（R2 显式 RANGE / R7 E4-001）：显式 `RANGE BETWEEN UNBOUNDED
@@ -898,7 +898,7 @@ async fn explicit_range_default_frame_equivalence() {
     );
     assert_eq!(state.as_deref(), Some("42601"), "排名帧 42601");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// T9 先行测试（R3 S6 / R7 E9）：LAG/LEAD 偏移函数端到端生效——改前 RED
@@ -1088,7 +1088,7 @@ async fn lag_lead_offset_and_default() {
     );
     assert_eq!(state.as_deref(), Some("42601"), "偏移帧 42601");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -1318,7 +1318,7 @@ async fn rows_frame_sliding_aggregate() {
     )
     .await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// T13 先行测试（R4 S7 边界面 / R5 EXPLAIN 帧直出）：空帧空集语义、
@@ -1535,7 +1535,7 @@ async fn rows_frame_empty_and_edge_bounds() {
         .join("\n");
     assert_eq!(joined, joined_again, "同计划两次渲染须逐字节一致");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -1616,5 +1616,5 @@ async fn top_level_order_by_nulls_qualifier_is_named_rejected() {
         "无限定词 DESC 对照: {rows:?}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }

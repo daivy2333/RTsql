@@ -170,7 +170,7 @@ async fn aborted_insert_reinsert_crash_recovery_succeeds() {
     );
 
     // 崩溃模拟：WAL 落盘（shutdown ≠ close，不触发 checkpoint）后 drop。
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 
     // 修复前：dense-assignment violation → RedoFailed → open 失败（RED）。
@@ -178,7 +178,7 @@ async fn aborted_insert_reinsert_crash_recovery_succeeds() {
     assert_committed_terminal_state(&db2).await;
 
     // 重跑幂等：再次崩溃重开（WAL 未截断），重放收敛结果一致。
-    db2.wal_buffer.as_ref().unwrap().shutdown().await;
+    db2.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db2);
     let db3 = Database::open(&path).await.unwrap();
     let count = to_response(db3.execute_sql("SELECT COUNT(*) FROM c").await);
@@ -205,7 +205,7 @@ async fn committed_writes_without_abort_recover_unchanged() {
     seed_schema(&db).await;
     committed_writes(&db).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 
     let db2 = Database::open(&path).await.unwrap();
@@ -249,7 +249,7 @@ async fn abort_without_reinsert_recovers_cleanly() {
     committed_writes(&db).await;
     aborting_multi_row_insert(&db).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 
     let db2 = Database::open(&path).await.unwrap();

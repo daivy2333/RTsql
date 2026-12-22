@@ -230,8 +230,10 @@ async fn second_shutdown_after_close_returns() {
         .expect("read-write session has a WAL buffer");
     tokio::time::timeout(Duration::from_secs(2), wal.shutdown())
         .await
-        .expect("the first shutdown after close must return");
+        .expect("the first shutdown after close must return")
+        .expect("the first shutdown after close must succeed");
     tokio::time::timeout(Duration::from_secs(2), wal.shutdown())
         .await
-        .expect("the second shutdown after close must return");
+        .expect("the second shutdown after close must return")
+        .expect("the second shutdown after close must succeed");
 }

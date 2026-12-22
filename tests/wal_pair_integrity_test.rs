@@ -213,7 +213,7 @@ async fn v2_site_roundtrip_preserves_filter_semantics() {
 
     // 位点之后的事务走 WAL，崩溃模拟（不经 close/checkpoint）。
     exec_ok(&db, "INSERT INTO t VALUES (2, 20)").await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 
     let db = Database::open(&path).await.unwrap();

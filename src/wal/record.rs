@@ -1039,6 +1039,10 @@ pub enum WalError {
     ChecksumMismatch,
     /// 密封帧认证失败（GCM 失败，或带 LSN 内层与信封 LSN 不一致）
     AuthFailed,
+    /// 写盘结果未知：写入/同步失败且回滚到批前偏移也无法证明批字节未持久
+    /// （MS70 Iteration 000 T1 / ISS90）。调用方不得据此中止事务或截断 WAL，
+    /// 重开由恢复按 WAL 记录判定。
+    WriteOutcomeUnknown(String),
     /// Redo 阶段失败（上下文含表名或 tx_id；K05 显式化，不再静默吞错）
     RedoFailed(String),
     /// 组决议不可判定（change ms60-cross-file-commit Iteration 001 / Cycle
@@ -1060,6 +1064,9 @@ impl std::fmt::Display for WalError {
             WalError::IoError(msg) => write!(f, "WAL IO error: {}", msg),
             WalError::ChecksumMismatch => write!(f, "WAL record CRC32 checksum mismatch"),
             WalError::AuthFailed => write!(f, "authentication failed"),
+            WalError::WriteOutcomeUnknown(msg) => {
+                write!(f, "WAL write outcome unknown: {}", msg)
+            }
             WalError::RedoFailed(msg) => write!(f, "WAL redo failed: {}", msg),
             WalError::GroupDecisionUnavailable {
                 group_id,

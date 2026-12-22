@@ -222,7 +222,7 @@ fn bench_concurrent_conflict(c: &mut Criterion) {
                                 );
                                 match db.execute_in_tx(&sql, &tx).await {
                                     Ok(_) => match db.commit(tx).await {
-                                        Ok(()) => {
+                                        Ok(_) => {
                                             committed += 1;
                                             successes.fetch_add(1, Ordering::Relaxed);
                                         }

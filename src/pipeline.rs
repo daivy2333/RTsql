@@ -1,4 +1,4 @@
-use crate::database::{Database, ImplicitTxGuard, OperationContext};
+use crate::database::{CommitOutcome, Database, ImplicitTxGuard, OperationContext};
 use crate::diagnostics::{
     close_stage, finish_delivered_rows, note_first_delivered_row, open_stage, record_stage,
     stage_instant, Module, Summary,
@@ -667,6 +667,16 @@ async fn execute_stage_routed_gated(
     if let Some(rejection) = readonly_rejection(database, &plan) {
         return Err(rejection);
     }
+    // MS70 T1（ISS90）：WAL 粘性失败（fail-stop）后写语句入口拒绝；
+    // 读语句可继续。
+    if write_plan_kind(&plan).is_some() {
+        if let Err(e) = database.ensure_wal_writable() {
+            return Err(SqlError {
+                message: e.to_string(),
+                sqlstate: e.sqlstate().map(str::to_string),
+            });
+        }
+    }
     // MS62 T5：写闸门——写形状计划在两叶入口（`readonly_rejection` 消费点
     // 之后同点）取得，持至本语句执行完成（guard 随函数作用域释放）。备份
     // 持锁期间写语句在入口等待、不产生脏页（S5）；锁序 write_gate →
@@ -893,7 +903,7 @@ async fn execute_stage_routed_gated(
             let run_result = (handler)(context, node.args.clone()).await;
             match run_result {
                 Ok(()) => match database.commit(tx).await {
-                    Ok(()) => {
+                    Ok(CommitOutcome::Committed) => {
                         guard.disarm();
                         for participant_guard in guards.lock().unwrap().iter_mut() {
                             participant_guard.disarm();
@@ -901,6 +911,19 @@ async fn execute_stage_routed_gated(
                         Ok(SqlOutcome::AffectedRows(
                             write_count.load(std::sync::atomic::Ordering::SeqCst),
                         ))
+                    }
+                    Ok(CommitOutcome::CommittedLocalPending { unresolved_tx_ids }) => {
+                        guard.disarm();
+                        for participant_guard in guards.lock().unwrap().iter_mut() {
+                            participant_guard.disarm();
+                        }
+                        Err(SqlError {
+                            message: format!(
+                                "commit committed; local convergence pending: {:?}",
+                                unresolved_tx_ids
+                            ),
+                            sqlstate: None,
+                        })
                     }
                     Err(commit_err) => Err(SqlError {
                         message: format!("Commit failed: {}", commit_err),
@@ -941,6 +964,12 @@ async fn execute_stage_routed_gated(
             let (target_db, local_name) = routed_db(routed, database, &target_name);
             if let Some(rejection) = readonly_rejection(target_db, &plan) {
                 return Err(rejection);
+            }
+            if let Err(e) = target_db.ensure_wal_writable() {
+                return Err(SqlError {
+                    message: e.to_string(),
+                    sqlstate: e.sqlstate().map(str::to_string),
+                });
             }
 
             // MS34 Iter000（T01）：回收先于本语句的隐式事务——被放弃的上一条
@@ -1064,13 +1093,27 @@ async fn execute_stage_routed_gated(
                     // ——每个提交库按自身阈值检查，design D3）。既有文案形态
                     // 不变——内层错误已点名 `checkpoint failed`
                     // （`wal-auto-checkpoint` R4）；本臂不做破坏性清理。
-                    if let Err(commit_err) = target_db.commit(tx).await {
-                        return Err(SqlError {
-                            message: format!("Commit failed: {}", commit_err),
-                            sqlstate: None,
-                        });
+                    match target_db.commit(tx).await {
+                        Ok(CommitOutcome::Committed) => {
+                            guard.disarm();
+                        }
+                        Ok(CommitOutcome::CommittedLocalPending { unresolved_tx_ids }) => {
+                            guard.disarm();
+                            return Err(SqlError {
+                                message: format!(
+                                    "commit committed; local convergence pending: {:?}",
+                                    unresolved_tx_ids
+                                ),
+                                sqlstate: None,
+                            });
+                        }
+                        Err(commit_err) => {
+                            return Err(SqlError {
+                                message: format!("Commit failed: {}", commit_err),
+                                sqlstate: None,
+                            });
+                        }
                     }
-                    guard.disarm();
                 }
             }
             response
@@ -1592,13 +1635,21 @@ async fn execute_ctas_routed(
     //    fsync、版本已标 committed），沿用上面的 drop_table 会删掉已提交
     //    数据的表，违反 `wal-auto-checkpoint` R4。故拆两段：事务提交本身
     //    失败才清理，提交成功后的 checkpoint 失败只点名传播（表存活）。
+    let tx_tables = database.resolve_tx_tables(tx_id).await;
     if let Err(e) = database
         .transaction_manager
-        .commit(tx, &database.buffer_pool)
+        .commit_with_tables(tx, &database.buffer_pool, &tx_tables)
         .await
     {
-        // 提交失败：事务可能仍活跃——登记项保留，由下一个触发点回收。
-        let _ = database.table_manager.drop_table(&node.table_name).await;
+        // 提交失败：确定失败已由提交入口清理；未知/本地最终化失败保持
+        // fail-stop（不删表——已可能提交）。
+        if !matches!(
+            e,
+            StorageError::CommitOutcomeUnknown { .. }
+                | StorageError::CommittedLocalFinalizationFailed { .. }
+        ) {
+            let _ = database.table_manager.drop_table(&node.table_name).await;
+        }
         return Err(SqlError {
             message: format!("Commit failed: {e}"),
             sqlstate: None,
@@ -1818,6 +1869,16 @@ async fn execute_stage_in_tx_routed_gated(
     // 先按只读状态点名，事务保持活跃（沿既有语句级失败语义）。
     if let Some(rejection) = readonly_rejection(database, &plan) {
         return Err(rejection);
+    }
+    // MS70 T1（ISS90）：WAL 粘性失败（fail-stop）后显式事务写语句入口
+    // 拒绝；读语句可继续。
+    if write_plan_kind(&plan).is_some() {
+        if let Err(e) = database.ensure_wal_writable() {
+            return Err(SqlError {
+                message: e.to_string(),
+                sqlstate: e.sqlstate().map(str::to_string),
+            });
+        }
     }
     // MS62 T5：写闸门（与 `execute_stage_routed_gated` 同点同理由——两叶
     // 入口各挂一次；写形状持至本语句执行完成，读计划不取）。

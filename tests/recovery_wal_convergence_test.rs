@@ -38,7 +38,7 @@ async fn exec_ok(db: &Database, sql: &str) {
 /// 崩溃模拟（同既有 seed_pending_wal 纪律）：WAL 落盘（shutdown ≠ close）
 /// 后 drop，不经 close()/checkpoint()。
 async fn crash(db: Database) {
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 }
 

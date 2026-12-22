@@ -188,6 +188,73 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入授权声
 
 ## Act Response
 
+- Status: blocked
+
+### 实际改动
+
+接管上一轮未提交草稿并按 T1 → T2 补齐/修正后，当前工作区完成 T1、T2 实现与测试（未提交前 diff 统计：82 个修改文件 + 新增 `tests/commit_failure_test.rs`）。主要符号改动：
+
+- `src/wal/record.rs`：新增 `WalError::WriteOutcomeUnknown(String)` 及 Display（`WAL write outcome unknown: ...`）；既有变体/文案片段保留。
+- `src/storage/file_storage.rs`：`IoFailPoint::WalOutcomeUnknown`（默认惰性、一次性测试注入点）。
+- `src/wal/writer.rs`：`write_batch` 在文件锁内捕获批前偏移；写/同步失败尝试 `set_len(base_offset)` + `sync_all()` 回退；写前失败或回退+同步成功归 `WalError::IoError`，回退/同步失败、join 失败与注入未知归 `WriteOutcomeUnknown`；批内终结 tx id 仅整批成功后移出 `unfinished_tx_ids`；新增 `#[cfg(test)] TestBatchFault`/`arm_test_batch_fault` 与内联用例 `write_batch_known_absent_vs_unknown_classification`。
+- `src/wal/buffer.rs`：所有 waiter 统一携带 `result: WaitResultSlot`；记录入队与 waiter 登记在 `flush_gate` 同一临界区（`append_and_wait_checked`），移除 `append_commit_and_wait`；`flush_locked -> Result<(), WalError>` 向每个 waiter 回写本批实际结果并记录粘性首错；新增 `fatal_error`/`record_fatal`/`is_failed`，失败后拒绝入队/等待/继续写后续批；`shutdown -> Result<(), WalError>`（成功重复 `Ok`、失败保持同一粘性错误、join 错误记录并传播）；内联测试改写/新增 `wal_fsync_failpoint_drops_whole_batch_out_of_wal`、`mixed_batch_failure_surfaces_to_all_waiters`、`sticky_failure_blocks_subsequent_waits_and_flushes`、`checked_wait_success_returns_ok_and_record_persists`、`shutdown_surfaces_flush_failure_and_is_sticky`，并更新 `second_shutdown_returns`/`shutdown_after_quiesce_flushes_paused_records` 等。
+- `src/storage/error.rs`：新增 `CommitOutcomeUnknown { tx_id, detail }`、`CommittedLocalFinalizationFailed { tx_id, detail }`、`PendingTransactionGroups { group_ids }`、`CloseFailed { checkpoint, shutdown }`；`sqlstate()` 对全部新变体保持 `None`，既有 `SerializationFailure -> 40001` 不变。
+- `src/transaction/manager.rs`：`commit_with_tables`（`commit` 保留为无表元数据包装）改为单次 checked 提交等待；确定失败走 `abort_local_cleanup`（不写 `AbortTxn`，还原索引/墓碑、移除 active、清 `tx_versions`）；未知结果标记 `indeterminate` 并返回 `CommitOutcomeUnknown`，不 abort/不清理；确认持久后本地 `commit_mark_versions` 失败标记 `committed_pending` 并返回 `CommittedLocalFinalizationFailed`；新增 `has_unresolved_commit_states`；`abort_by_id` 拒绝 indeterminate/committed-pending；`reclaim_implicit_tx`（`src/database.rs`）同样不处理这两类终局。
+- `src/transaction/group.rs`：新增 `GroupCommitError::DecisionOutcomeUnknown`；`GroupDecision` 写盘未知时 disarm 守卫、不 unwind/不中止成员并保留未决组登记；确定失败维持既有 unwind。
+- `src/transaction/session.rs`：`TransactionSession::commit -> Result<CommitOutcome, SqlError>`，既有 `session_storage_error` 映射与文案/SQLSTATE 透传保持。
+- `src/database.rs`：新增 `CommitOutcome::{Committed, CommittedLocalPending}`、`GroupWaitOutcome`、`GROUP_WAIT_TIMEOUT = 5s`、`wait_group_members_resolved(roster, timeout)`（按 roster 顺序返回未收敛 id）；`Database::commit -> Result<CommitOutcome>`；`ensure_wal_writable`/`resolve_tx_tables`；`commit_with_participants` 对成功决议区分 `Committed`/`CommittedLocalPending`，未知决议标记 roster 全员 indeterminate 并返回 `CommitOutcomeUnknown`；`maybe_auto_checkpoint` 未决组顺延 `Ok(())`；`checkpoint_under_session_gate` 遇未决组返回 `PendingTransactionGroups`、遇未决提交状态/粘性失败拒绝且不截断；`close` 无论 checkpoint 结果都 shutdown WAL，双 Err 返回 `CloseFailed`，单侧 Err 返回该侧；`backup_to` 增加未决提交状态/粘性失败拒绝（既有未决组拒绝与零副作用保持）；内联测试更新/新增 `pending_group_checkpoint_returns_error_and_preserves_wal_and_site`（原 `pending_group_blocks_checkpoint_truncation_until_unregistered` 按合同改名）、`pending_group_close_still_shuts_down_wal`、`maybe_auto_checkpoint_defers_on_pending_group`、`truncate_refuses_when_checkpoint_skipped_pending_groups`、`shutdown_failure_is_propagated_by_close`、`wait_group_members_resolved_times_out_with_unresolved_ids`、`committed_pending_refuses_abort_and_reclaim`。
+- `src/pipeline.rs`：写语句入口/目标库检查粘性 WAL 失败（读语句继续）；CALL/auto-commit DML 对 `CommittedLocalPending` 映射固定前缀 `commit committed; local convergence pending: ...` 的 `SqlError`（`sqlstate: None`），`Committed` 保持成功；CTAS 直调 `commit_with_tables` 并解析表元数据，未知/本地最终化失败不删表。
+- `src/cli/mod.rs`：`TxStatementKind::Commit` 对 `Committed` 渲染 Affected(0)，对 `CommittedLocalPending` 返回 `StatementFailure::Sql` 同名固定前缀（`sqlstate None`），`Err` 仍经既有 `SqlError` 通道；`benches/wal_group_commit_bench.rs`、`benches/concurrent_bench.rs`、`src/executor/alter_table.rs` 等调用点适配新签名。
+- 测试：新增 `tests/commit_failure_test.rs`（8 个用例：单文件提交/auto-commit 写盘失败、粘性 fail-stop、未知提交不 abort、begin 拒绝、组参与者失败 `CommittedLocalPending`、组决议未知不 unwind、会话/pipeline 固定前缀）；`tests/group_statement_matrix_test.rs::s10_post_decision_participant_batch_failure_self_heal`、`tests/wal_buffer_test.rs`（`append_and_wait_checked` 迁移与 shutdown 结果断言）、`tests/group_commit_protocol_test.rs::s2_window1_prepare_batch_failure_all_ineffective` 与新合同对齐；其余约 66 个既有测试文件的 `.shutdown().await` 机械迁移为 `.unwrap()`/`.expect(...)`（失败注入后故意 crash 场景显式断言预期错误，不产生 `unused_must_use`）。
+- 未修改项目级 docs/milestones/modules/M/I/R/SNAPSHOT/issues/Runbook/`formal/`，未创建 `evidence/` 目录；Persisted Evidence: none。
+
+### 与计划的偏差
+
+- `src/database.rs::pending_group_blocks_checkpoint_truncation_until_unregistered` 按 T2 新合同改写并改名为 `pending_group_checkpoint_returns_error_and_preserves_wal_and_site`（断言 `PendingTransactionGroups` 含 id、`sqlstate None`、WAL/位点字节不变、注销后 checkpoint 恢复截断）。
+- 粘性失败使失败后 `wal.append(AbortTxn)` 也被拒绝：`tests/group_statement_matrix_test.rs::s2_window1...` 与 `tests/group_commit_protocol_test.rs::s2_window1...` 原“participant 必带 AbortTxn”断言按新合同改为“participant 无 AbortTxn/无 CommitTxn、shutdown 返回注入错误”，其余不生效/无 GroupDecision 断言保留。
+- `tests/commit_failure_test.rs`：group fixture 增加双方 `seed` 表+种行以保证首次 checkpoint 位点存在；`group_commit_participant_wal_failure_reports_local_pending` 将跨库 tx id 可能碰撞的 `!unresolved.contains(main_tx)` 改为精确 `unresolved_tx_ids == vec![part_tx]` + 主库活跃集已移除的独立验证；`crash` 辅助断言 shutdown 返回粘性注入错误；组决议未知与 participant 失败后的 shutdown 显式断言预期 Err/Ok。
+- `TransactionManager::commit_with_tables` 的 active 移除失败分支返回 `CommittedLocalFinalizationFailed` 但不再对已终止事务（如重复提交）标记 `committed_pending`，避免把既有 `explicit_tx_double_commit_and_rollback_error` 的已提交终局挂成待恢复并误阻 checkpoint；同时 `reclaim_implicit_tx`/`abort_by_id` 对 `committed_pending` 一并拒绝中止/回收，落实不变量「回收/回滚不处理不可判定/已提交终局」（新增内联测试）。
+- `pending_group_close_still_shuts_down_wal` 夹具在首次 close 前插入一行以确定产生 `.checkpoint` 位点文件（原夹具建空表 close 零工作早退，位点文件不存在）。
+- 其余无计划外改动；T3–T10 未触碰。
+
+### 自检
+
+- 任务级 Review：需求覆盖 T1/T2 Required behavior；测试先行/更新与合同一致；无计划外实现/无身份证明机制/无专用脚本/无新依赖/无 `eprintln!/println!` 直写；新增错误变体 `sqlstate()` 全为 `None`；M13 锁纪律未破坏（`fatal_error`/`committed_pending` 等临界区不跨 `.await`；WAL writer 仅 blocking 闭包内持文件锁）；WAL/页/位点格式、恢复协议、`Snapshot::is_visible`、隔离语义、锁序 `write_gate → session_gate`、事务 id 单调与 `advance_past` 未改。
+- 初始现场构建：`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo check --all-targets` 退出 0（草稿可编译）；最终同命令退出 0，仅既有告警：`.cargo/config` 弃用提示、未修改文件 `tests/caller_operation_test.rs` 的 `Write`/`Child` 未用导入、`tests/wal_pair_integrity_test.rs` 既有 `open_ok` dead_code（HEAD 即存在）；无新增告警、无 `unused_must_use`。
+- 自检/回归中发现并已修复：`pending_group_close_still_shuts_down_wal` 位点文件夹具缺口；`committed_pending` 回收守卫缺口（新测试先失败后通过）；`explicit_tx_double_commit_and_rollback_error` 因重复提交被误标 committed_pending 的回归（已去误标）；group 测试因跨库 tx id 碰撞的脆弱断言；prepare 失败后 participant AbortTxn 旧合同断言。
+- 敏感性证据（临时移除守卫 → 对应用例 RED → 备份还原，`git diff` 与实验前逐字节相同）：
+  1. `src/wal/writer.rs::write_batch` 临时移除回退+未知分类臂：`cargo test --lib wal::writer::tests::write_batch_known_absent_vs_unknown_classification -- --test-threads=1` 退出 101，断言 `rollback must truncate back to the batch-start offset`（left 50 / right 25）失败；还原后 diff 一致。
+  2. `src/wal/buffer.rs::record_fatal` 临时改为 no-op：`cargo test --lib wal::buffer::tests::sticky_failure_blocks_subsequent_waits_and_flushes -- --test-threads=1` 退出 101，panic `sticky fatal error must be recorded`；还原后 diff 一致。
+  3. `src/transaction/manager.rs::handle_commit_wal_failure` 临时移除 `WriteOutcomeUnknown -> CommitOutcomeUnknown` 分支：`cargo test --test commit_failure_test commit_outcome_unknown_classification_does_not_abort -- --test-threads=1` 退出 101，得到 `WalError(...)` 而非 `CommitOutcomeUnknown`；还原后 diff 一致。
+- 未解决问题见「阻塞交接」；已知 open Issue `ISS109-update-delete-rollback-duplicate-index-entries` 构成本次 B02 阻塞，非本 change 引入。
+
+### 验证
+
+环境：Linux x86_64；所有调用均 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、`-- --test-threads=1 < /dev/null`，批间严格串行；本 Cycle 不需仓库级全量锁（全量留 Iteration 004 T10）。
+
+- `ls tests/*.rs | wc -l` = 205（原 204 + 新增 `commit_failure_test.rs`）。覆盖对账基准为执行时实际文件集合：B00–B03 的 33 个目标与补充 B04 的 8 个目标均在集合内；B01/B02/B03/B04 目标之间无重复（B02 剩余 8 目标补充执行不重复计入 B00–B04 批次表，单列 B02b）。
+- B00（1 目标，最终代码）：`cargo test --lib --bins -- --test-threads=1 < /dev/null` 退出 0：lib `641 passed; 0 failed; 1 ignored`，bins `0 passed; 0 failed; 0 ignored`。
+- B01（12 目标）：`cargo test --test wal_buffer_test --test wal_auto_checkpoint_test --test wal_writer_test --test wal_handle_test --test wal_integration_test --test wal_record_test --test checkpoint_test --test checkpoint_command_test --test checkpoint_skip_test --test checkpoint_redo_reduction_test --test write_failure_state_test --test commit_failure_test -- --test-threads=1 < /dev/null` 退出 0：checkpoint_command 6 + checkpoint_redo_reduction 9 + checkpoint_skip 6 + checkpoint_test 2 + commit_failure_test 8 + wal_auto_checkpoint 11 + wal_buffer 5 + wal_handle 4 + wal_integration 2 + wal_record 21 + wal_writer 4 + write_failure_state 3 = **81 passed; 0 failed; 0 ignored**。
+- B02（12 目标）：同命令（`group_commit_protocol_test`、`group_recovery_test`、`group_statement_matrix_test`、`group_tx_session_test`、`caller_operation_tx_test`、`statement_cancellation_test`、`explicit_tx_test`、`default_isolation_test`、`single_writer_guard_test`、`cross_db_dml_test`、`truncate_test`、`insert_select_test`）**未通过**：3 次整批尝试均在 `tests/explicit_tx_test.rs::rollback_of_update_then_delete_restores_pre_update_version` 失败（前 4 个目标已执行：caller_operation_tx 7 + cross_db_dml 19 + default_isolation 14 + explicit_tx 20 passed / 1 failed；后续 8 目标未执行，退出 101）。失败现象 `[[1,"a"],[1,"a"]]` vs `[[1,"a"]]`，与既有 open `ISS109` 一致；在基线 HEAD `eb99dbc` 临时 worktree 上单用例 8 次运行 4 passed / 4 failed，当前树 3 次单用例 2 failed / 1 passed，确认非本 change 引入且为进程级 `HashSet` 种子相关的既有偶发缺陷。
+- B02b（B02 未执行剩余 8 目标，补充诊断验证）：`cargo test --test group_commit_protocol_test --test group_recovery_test --test group_statement_matrix_test --test group_tx_session_test --test insert_select_test --test single_writer_guard_test --test statement_cancellation_test --test truncate_test -- --test-threads=1 < /dev/null` 退出 0：10+6+7+9+12+18+9+7 = **78 passed; 0 failed; 0 ignored**（不将 B02b 视作 B02 批次通过）。
+- B03（8 目标）：`cargo test --test recovery_test --test recovery_e2e_test --test recovery_wal_convergence_test --test recovery_committed_tombstone_test --test recovery_unfinished_transaction_test --test recovery_error_surface_test --test wal_recovery_large_test --test recovery_tail_persistence_test -- --test-threads=1 < /dev/null` 退出 0：25+6+3+4+3+8+5+7 = **61 passed; 0 failed; 0 ignored**。
+- B04（补充受影响目标 8 个，T1/T2 新发现涉及 failpoint/close/shutdown/位点目标）：`cargo test --test drop_persistence_test --test ddl_layout_publication_test --test free_page_lifecycle_test --test release_durability_precondition_test --test session_lifecycle_test --test wal_pair_integrity_test --test backup_test --test ddl_crash_recovery_test -- --test-threads=1 < /dev/null` 退出 0：11+23+12+2+7+7+7+6 = **75 passed; 0 failed; 0 ignored**（仅既有 `open_ok` dead_code 告警）。
+- 自动 checkpoint 既有断言保持：`tests/insert_select_test.rs`（B02b）、`tests/cross_db_dml_test.rs`（B02 失败批前 19 passed/0 failed）通过。
+- 结论：T1/T2 实现与全部已执行目标中除既有 `ISS109` 偶发用例外均通过；B02 批次未满足「退出码 0 且 failed 0」，A3 未满足，按 Gate 5 阻塞交接。
+
+### Experience Candidates
+
+None（无新增候选；阻塞相关的既有 open Issue `ISS109-update-delete-rollback-duplicate-index-entries` 已登记，无需重复登记 Issue 候选）。
+
+### 阻塞交接
+
+- 位置：当前 Cycle Iteration 000 / Cycle 000 的 T1、T2 验证阶段（Step 8–10），Gate 4；同一验证点（B02 批次 / `explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version`）连续 3 次整批尝试失败，命中停止条件。
+- Plan 预期 vs 实际：A3 要求 B00–B03 四批各自退出 0 / 0 failed；实际 B00、B01、B03 通过，B02 在 `explicit_tx_test` 因既有 open ISS109 失败（3 次整批退出 101，均 20 passed / 1 failed，后续 8 目标未执行；B02b 补充 8 目标 78 passed / 0 failed）。
+- 影响：T1/T2 功能与本 Cycle 范围内合同已实现并由 B00/B01/B02b/B03/B04 验证（含敏感性证据），但 Acceptance A3 未满足，不能标记本 Cycle 完成。该失败与基线 HEAD 独立复现一致，非本 change 引入；按范围红线不在本 Cycle 修复 `abort_cleanup_versions`/`restore_tombstone_index_entries`。
+- 已完成 / 部分完成 / 未开始：T1、T2 实现与测试已完成；B00、B01、B03、B04 通过；B02 仅完成 4 目标执行（3 目标通过、1 目标 20/21 通过）且剩余 8 目标通过补充调用验证；Cycle 内无未开始 task。修改文件清单与工作区状态见上（82 modified + 1 new test，另本 Cycle 文件 Act Response）。
+- 已通过 Gate：Gate 3 任务级 Review 自检通过；Gate 4 因 B02/A3 阻塞。Persisted Evidence：none（未创建 `evidence/`）。
+- 恢复条件：解决 `ISS109`（由其承载 change/Iteration 修复并合入）或由 Plan/用户明确处置 ISS109 豁免并确认接受当前 B02 证据；随后在最终代码上重跑 B02 整批（12 目标）确认退出 0 / 0 failed（若需继续当前 Cycle 可走 Plan Review 或用户恢复指令）。
+
 ## Plan Review
 
 - Review Result: pending

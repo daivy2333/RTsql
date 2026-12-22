@@ -81,7 +81,7 @@ async fn build_checkpoint_scenario(dir: &TempDir, mode: SiteMode) -> PathBuf {
         );
     }
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
     path
 }
@@ -317,7 +317,7 @@ async fn redo_count_converges_after_checkpoint() {
                 .await,
         );
     }
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 
     let (buffer_pool, table_manager) = fresh_recovery_components(&path).await;

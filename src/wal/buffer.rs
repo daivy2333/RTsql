@@ -2,7 +2,7 @@
 //!
 //! 将 WAL 记录先写入内存缓冲，满足以下条件之一时批量刷盘：
 //! - 缓冲区满（capacity 条记录）
-//! - commit 请求（append_commit_and_wait 触发）
+//! - commit 请求（append_and_wait_checked 触发）
 //! - 定时器到期（flush_interval_ms）；`quiesce_for_checkpoint` 期间定时器不写未达容量的记录
 //! - shutdown 时强制刷盘
 //!
@@ -37,12 +37,12 @@ struct CommitWaiter {
     flush_was_idle: bool,
     /// T5（change ms60-cross-file-commit Iteration 001 / Cycle 000）：检查
     /// 等待者的结果槽——刷盘按本次 `write_batch` 的实际结果回写（先回写、
-    /// 后唤醒）。普通提交等待者为 `None`（恒 `Ok` 语义，R6/R12 既有承诺）。
-    result: Option<WaitResultSlot>,
+    /// 后唤醒）。MS70 T1（ISS90）：普通/检查等待统一，所有等待者均带结果槽。
+    result: WaitResultSlot,
 }
 
-/// 检查等待者的结果槽（T5）：刷盘回写本次 `write_batch` 的实际结果，等待者
-/// 唤醒后取走。普通提交等待者不带槽。
+/// 等待者的结果槽（T5/MS70 T1）：刷盘回写本次 `write_batch` 的实际结果，等待者
+/// 唤醒后取走。
 type WaitResultSlot = Arc<std::sync::Mutex<Option<Result<(), WalError>>>>;
 
 /// WAL 内存缓冲 + Group Commit
@@ -83,6 +83,9 @@ pub struct WALBuffer {
     flush_interval_ms: u64,
     /// 后台 task handle（使用 std::sync::Mutex，因为 start_flush_loop 在 tokio runtime 内调用）
     flush_handle: std::sync::Mutex<Option<JoinHandle<()>>>,
+    /// T1（ISS90）：粘性首错——任意刷盘失败后保留，后续入队/等待立即失败。
+    /// 短临界区只做读写，不跨 `.await`（M13）。
+    fatal_error: std::sync::Mutex<Option<WalError>>,
 }
 
 impl WALBuffer {
@@ -108,6 +111,23 @@ impl WALBuffer {
             capacity,
             flush_interval_ms,
             flush_handle: std::sync::Mutex::new(None),
+            fatal_error: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// T1（ISS90）：粘性失败查询——首次刷盘失败后保留，后续入队/等待拒绝。
+    pub(crate) fn fatal_error(&self) -> Option<WalError> {
+        self.fatal_error.lock().unwrap().clone()
+    }
+
+    fn is_failed(&self) -> bool {
+        self.fatal_error.lock().unwrap().is_some()
+    }
+
+    fn record_fatal(&self, error: &WalError) {
+        let mut slot = self.fatal_error.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(error.clone());
         }
     }
 
@@ -123,6 +143,10 @@ impl WALBuffer {
     /// 如果缓冲区满（达到 capacity），在暂停结束后刷盘。暂停期间不持有刷盘闸门。
     pub async fn append(&self, record: WalRecord) -> u64 {
         let lsn = self.current_lsn.fetch_add(1, Ordering::SeqCst);
+        // T1（ISS90）：粘性失败后拒绝入队——不再向通道追加新记录。
+        if self.is_failed() {
+            return lsn;
+        }
         self.records_tx.send((lsn, record)).unwrap();
 
         let should_flush = {
@@ -137,89 +161,14 @@ impl WALBuffer {
         lsn
     }
 
-    /// 注册 commit 等待 + 通知后台刷盘
+    /// 检查等待：追加 `record` 并等待承载它的那次刷盘，按本次
+    /// `write_batch` 的实际结果返回 `Ok`/`Err`（整批丢弃/失败时得 `Err`，
+    /// 不悬挂、不假 `Ok`）。`wait_key` 是等待者登记键（与 `commit_waiters`
+    /// 键空间同构，调用方用当次事务 id）。
     ///
-    /// 调用者应先 append CommitTxn/Commit 记录，再调用此方法等待持久化确认。
-    /// 多个并发事务的 commit 会合并到同一次 fsync（Group Commit）。
-    ///
-    /// MS44 Iter002（T3）：刷盘闸门的等待记为 Lock；`notified().await` 的
-    /// 剩余部分记为 Queue（减去本次刷盘的 Io 与 Schedule）。登记时把当前
-    /// 语句的等待槽与阶段 id 一起放进等待表——刷盘任务只对被它释放的等待者
-    /// 回写 Io 与 Schedule。
-    pub async fn append_commit_and_wait(&self, tx_id: u64) -> Result<(), WalError> {
-        // 采集关闭时为 `None`——不建立归属，也不计时。
-        let (slot, stage_id) = match crate::diagnostics::current_wait_slot() {
-            Some((slot, stage_id)) => (Some(slot), stage_id),
-            None => (None, None),
-        };
-        let gate_start = crate::diagnostics::wait_timing_start();
-        let waiter = {
-            let _gate = self.flush_gate.lock().await;
-            if let Some(start) = gate_start {
-                crate::diagnostics::record_wait(Category::Lock, start.elapsed());
-            }
-            let notify = Arc::new(Notify::new());
-            // 通知时刻与刷盘循环的空闲状态：Schedule 的起点与「是否正忙」。
-            let notified_at = Instant::now();
-            let flush_was_idle = self.flush_loop_idle.load(Ordering::SeqCst);
-            {
-                let mut waiters = self.commit_waiters.lock().await;
-                waiters.insert(
-                    tx_id,
-                    CommitWaiter {
-                        notify: notify.clone(),
-                        slot: slot.clone(),
-                        stage_id,
-                        notified_at,
-                        flush_was_idle,
-                        result: None,
-                    },
-                );
-            }
-            self.pending_tx.send(tx_id).unwrap();
-            if self.shutdown.load(Ordering::SeqCst) {
-                self.flush_locked().await;
-            }
-            notify
-        };
-
-        if !self.shutdown.load(Ordering::SeqCst) {
-            self.flush_notify.notify_one();
-        }
-
-        // Queue：`notified().await` 的实测耗时减去本次刷盘已记入该语句的
-        // Io 与 Schedule（刷盘任务先回写、后唤醒，这里读到的一定是本次的）。
-        let queue_start = crate::diagnostics::wait_timing_start();
-        waiter.notified().await;
-        if let Some(start) = queue_start {
-            let elapsed = start.elapsed();
-            let (io, schedule) = slot
-                .as_ref()
-                .and_then(|slot| slot.last_flush(stage_id))
-                .map(|flush| (flush.io, flush.schedule))
-                .unwrap_or((Duration::ZERO, Duration::ZERO));
-            let queue = elapsed.saturating_sub(io).saturating_sub(schedule);
-            crate::diagnostics::record_wait(Category::Queue, queue);
-        }
-        Ok(())
-    }
-
-    /// T5（change ms60-cross-file-commit Iteration 001 / Cycle 000）：协议
-    /// 专用检查等待——追加 `record` 并等待承载它的那次刷盘，按本次
-    /// `write_batch` 的实际结果返回 `Ok`/`Err`（整批丢弃时得 `Err`，不悬挂、
-    /// 不假 `Ok`）。`wait_key` 是等待者登记键（与 `commit_waiters` 键空间
-    /// 同构，调用方用当次事务 id）。
-    ///
-    /// 与 [`Self::append_commit_and_wait`] 的差异面（其余登记/唤醒/诊断结构
-    /// 同构）：
-    ///
-    /// - 记录入队与等待者登记在同一 `flush_gate` 临界区内完成——二者对刷盘
-    ///   原子，杜绝「先到的刷盘带走记录、后到的刷盘带回执」的假 `Ok` 窗口
-    ///   （普通提交路径不存在该问题：其承诺就是尽力持久化的 `Ok`）；
-    /// - 等待者带结果槽，刷盘先回写、后唤醒（`flush_locked` 既有次序）。
-    ///
-    /// 普通提交等待路径（`append_commit_and_wait`）行为逐字节不变（恒
-    /// `Ok`，含失败——R6/SNAPSHOT 既有承诺）。
+    /// MS70 T1（ISS90）：统一普通/检查等待双轨——记录入队与等待者登记在
+    /// 同一 `flush_gate` 临界区内完成（二者对刷盘原子）；所有等待者带结果
+    /// 槽，刷盘先回写、后唤醒；粘性失败后直接返回首错且不再入队。
     pub async fn append_and_wait_checked(
         &self,
         record: WalRecord,
@@ -237,6 +186,10 @@ impl WALBuffer {
             if let Some(start) = gate_start {
                 crate::diagnostics::record_wait(Category::Lock, start.elapsed());
             }
+            // T1（ISS90）：粘性失败——立即返回首错，不入队不登记。
+            if let Some(sticky) = self.fatal_error() {
+                return Err(sticky);
+            }
             // 容量前置刷盘（与 `append` 的容量触发同义，闸内直接执行；暂停
             // 时跳过——记录与等待者随恢复后的刷盘同批承载，同批即同结果）。
             let should_flush = {
@@ -247,7 +200,12 @@ impl WALBuffer {
                 && !self.paused.load(Ordering::SeqCst)
                 && !self.shutdown.load(Ordering::SeqCst)
             {
-                self.flush_locked().await;
+                if let Err(e) = self.flush_locked().await {
+                    return Err(e);
+                }
+            }
+            if let Some(sticky) = self.fatal_error() {
+                return Err(sticky);
             }
             // 记录直接入队（绕过 `append` 的容量触发——已在闸内处理；
             // unbounded 通道，容量只是刷盘启发式）。LSN 分配与 `append`
@@ -267,13 +225,13 @@ impl WALBuffer {
                         stage_id,
                         notified_at,
                         flush_was_idle,
-                        result: Some(Arc::clone(&result_cell)),
+                        result: Arc::clone(&result_cell),
                     },
                 );
             }
             self.pending_tx.send(wait_key).unwrap();
             if self.shutdown.load(Ordering::SeqCst) {
-                self.flush_locked().await;
+                let _ = self.flush_locked().await;
             }
             notify
         };
@@ -282,7 +240,7 @@ impl WALBuffer {
             self.flush_notify.notify_one();
         }
 
-        // Queue：同 `append_commit_and_wait`（刷盘任务先回写、后唤醒）。
+        // Queue：刷盘任务先回写、后唤醒。
         let queue_start = crate::diagnostics::wait_timing_start();
         notify.notified().await;
         if let Some(start) = queue_start {
@@ -322,7 +280,7 @@ impl WALBuffer {
         let interval = time::Duration::from_millis(self.flush_interval_ms);
 
         loop {
-            if self.shutdown.load(Ordering::SeqCst) {
+            if self.shutdown.load(Ordering::SeqCst) || self.is_failed() {
                 break;
             }
             if self.paused.load(Ordering::SeqCst) {
@@ -349,7 +307,9 @@ impl WALBuffer {
             if self.paused.load(Ordering::SeqCst) {
                 continue;
             }
-            self.flush_locked().await;
+            if self.flush_locked().await.is_err() {
+                break;
+            }
         }
     }
 
@@ -359,7 +319,7 @@ impl WALBuffer {
     /// 3. 通知等待中的 commit 事务
     pub async fn do_flush(&self) {
         let _gate = self.flush_gate.lock().await;
-        self.flush_locked().await;
+        let _ = self.flush_locked().await;
     }
 
     /// 先刷出当前缓冲，再让定时器停在可被恢复或停止唤醒的位置。
@@ -374,7 +334,7 @@ impl WALBuffer {
         self.state_notify.notify_waiters();
 
         let _gate = self.flush_gate.lock().await;
-        self.flush_locked().await;
+        let _ = self.flush_locked().await;
     }
 
     /// 恢复定时器刷盘。已经停止时直接返回，不启动新任务。checkpoint 尚未调用。
@@ -387,13 +347,17 @@ impl WALBuffer {
         self.state_notify.notify_waiters();
     }
 
-    /// 关闭：刷盘所有缓冲 + 停止后台 task
-    pub async fn shutdown(&self) {
-        {
+    /// 关闭：刷盘所有缓冲 + 停止后台 task（MS70 T2 / ISS93）
+    ///
+    /// 返回 `Result<(), WalError>`：最终 flush 失败或已有粘性首错返回错误；
+    /// join 失败也返回错误并记录为粘性失败。成功关闭后重复调用返回 `Ok(())`，
+    /// 曾失败则重复调用返回同一粘性错误。
+    pub async fn shutdown(&self) -> Result<(), WalError> {
+        let flush_result = {
             let _gate = self.flush_gate.lock().await;
             self.shutdown.store(true, Ordering::SeqCst);
-            self.flush_locked().await;
-        }
+            self.flush_locked().await
+        };
 
         self.state_notify.notify_waiters();
         self.flush_notify.notify_one();
@@ -403,8 +367,19 @@ impl WALBuffer {
             guard.take()
         };
 
-        if let Some(handle) = handle {
-            let _ = handle.await;
+        let join_result = match handle {
+            Some(handle) => handle.await.map_err(|e| {
+                let error = WalError::IoError(format!("flush loop join failed: {e}"));
+                self.record_fatal(&error);
+                error
+            }),
+            None => Ok(()),
+        };
+
+        match (flush_result, join_result) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Err(e)) => Err(e),
+            (Ok(()), Ok(())) => Ok(()),
         }
     }
 
@@ -429,20 +404,20 @@ impl WALBuffer {
             if !self.shutdown.load(Ordering::SeqCst) && self.paused.load(Ordering::SeqCst) {
                 continue;
             }
-            self.flush_locked().await;
+            let _ = self.flush_locked().await;
             break;
         }
     }
 
     /// 调用方必须已经持有 `flush_gate`。
     ///
-    /// 取走缓冲和 pending，尝试 `write_batch`，然后唤醒这次取走的等待者。
-    /// `write_batch` 失败时仍然唤醒，避免等待者停在 `notified()`。
+    /// 取走缓冲和 pending，尝试 `write_batch`，然后向本次取走的全部等待者
+    /// 回写结果并唤醒。粘性失败后不再写盘：丢弃新记录并向等待者回写粘性首错。
     ///
     /// MS44 Iter002（T3）：本次刷盘的 Io（`write_batch` 的整段耗时）与
     /// Schedule（通知到开始处理这批的间隔）只回写给被这次刷盘释放、且带
     /// 诊断槽的等待者——先回写、后唤醒，保证语句侧读到的是本次的值。
-    async fn flush_locked(&self) {
+    async fn flush_locked(&self) -> Result<(), WalError> {
         let records: Vec<(u64, WalRecord)>;
         let committed_tx_ids: Vec<u64>;
         // 本批开始处理的时刻（Schedule 的终点）。
@@ -479,42 +454,64 @@ impl WALBuffer {
             taken
         };
 
+        // T1（ISS90）：粘性失败后不再写后续批——唤醒本批等待者并返回首错。
+        if let Some(sticky) = self.fatal_error() {
+            for waiter in &waiters {
+                *waiter.result.lock().unwrap() = Some(Err(sticky.clone()));
+            }
+            for waiter in waiters {
+                waiter.notify.notify_one();
+            }
+            return Err(sticky);
+        }
+
         // 有诊断归属的等待者才需要给写盘计时（采集全关时零成本）。
         let tracing = waiters.iter().any(|waiter| waiter.slot.is_some());
         let mut io = Duration::ZERO;
-        // T5（ms60）：本次刷盘的实际写入结果——检查等待者据此得 `Ok`/`Err`。
+        // T5（ms60）：本次刷盘的实际写入结果——所有等待者据此得 `Ok`/`Err`。
         // 空记录批（无写入发生）按 `Ok` 计。
         let mut write_result: Result<(), WalError> = Ok(());
 
         if !records.is_empty() {
-            // Compute file-offset-based LSN for each record so WalReader can parse them
-            let base_offset = self.wal_writer.get_current_lsn().await.unwrap_or(0);
+            match self.wal_writer.get_current_lsn().await {
+                Err(e) => {
+                    let err = WalError::WriteOutcomeUnknown(format!(
+                        "WAL position read failed before batch: {e}"
+                    ));
+                    self.record_fatal(&err);
+                    write_result = Err(err);
+                }
+                Ok(base_offset) => {
+                    let mut file_offset_lsn_records = Vec::with_capacity(records.len());
+                    let mut offset = base_offset;
+                    for (_logical_lsn, record) in records {
+                        let on_disk_len = self
+                            .wal_writer
+                            .framed_len(record.serialize_with_lsn(offset).len() as u64);
+                        file_offset_lsn_records.push((offset, record));
+                        offset += on_disk_len;
+                    }
 
-            let mut file_offset_lsn_records = Vec::with_capacity(records.len());
-            let mut offset = base_offset;
-            for (_logical_lsn, record) in records {
-                let on_disk_len = self
-                    .wal_writer
-                    .framed_len(record.serialize_with_lsn(offset).len() as u64);
-                file_offset_lsn_records.push((offset, record));
-                offset += on_disk_len;
+                    // Io = 这次 `write_batch` 的整段耗时（失败也照记）。失败仍
+                    // 回写并唤醒所有等待者（不悬挂）。
+                    let io_start = if tracing { Some(Instant::now()) } else { None };
+                    write_result = self
+                        .wal_writer
+                        .write_batch(file_offset_lsn_records)
+                        .await;
+                    io = io_start
+                        .map(|start| start.elapsed())
+                        .unwrap_or(Duration::ZERO);
+                    if let Err(e) = &write_result {
+                        self.record_fatal(e);
+                    }
+                }
             }
-
-            // Io = 这次 `write_batch` 的整段耗时（失败也照记）。失败仍唤醒
-            // 所有等待者（不悬挂）：普通等待者恒 `Ok`（R6 既有承诺），检查
-            // 等待者经结果槽拿到本次实际结果。
-            let io_start = if tracing { Some(Instant::now()) } else { None };
-            write_result = self.wal_writer.write_batch(file_offset_lsn_records).await;
-            io = io_start
-                .map(|start| start.elapsed())
-                .unwrap_or(Duration::ZERO);
         }
 
         // 回写结果与 Io、Schedule（先回写，后唤醒）。
         for waiter in &waiters {
-            if let Some(cell) = &waiter.result {
-                *cell.lock().unwrap() = Some(write_result.clone());
-            }
+            *waiter.result.lock().unwrap() = Some(write_result.clone());
             let Some(slot) = &waiter.slot else {
                 continue;
             };
@@ -532,6 +529,8 @@ impl WALBuffer {
         for waiter in waiters {
             waiter.notify.notify_one();
         }
+
+        write_result
     }
 }
 
@@ -597,7 +596,7 @@ mod tests {
             "second record must stay out of the WAL while the timer is paused, got {while_paused:?}"
         );
 
-        buffer.shutdown().await;
+        buffer.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -614,7 +613,7 @@ mod tests {
         );
         drop(held);
 
-        buffer.shutdown().await;
+        buffer.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -632,7 +631,7 @@ mod tests {
             "timer should write the buffered record within 1 second after resume, got {records:?}"
         );
 
-        buffer.shutdown().await;
+        buffer.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -647,6 +646,9 @@ mod tests {
             stopped.is_ok(),
             "shutdown after quiesce should finish within 2 seconds"
         );
+        stopped
+            .unwrap()
+            .expect("shutdown after quiesce must report success");
 
         let records = read_records(file.path());
         assert!(
@@ -659,7 +661,7 @@ mod tests {
     async fn resume_after_shutdown_does_not_flush_by_timer() {
         let (file, buffer) = open_buffer(100, 50);
         buffer.start_flush_loop();
-        buffer.shutdown().await;
+        buffer.shutdown().await.unwrap();
         buffer.resume_after_checkpoint().await;
         buffer.append(WalRecord::BeginTxn { tx_id: 31 }).await;
 
@@ -675,8 +677,14 @@ mod tests {
     async fn second_shutdown_returns() {
         let (_file, buffer) = open_buffer(100, 10_000);
         buffer.start_flush_loop();
-        buffer.shutdown().await;
-        buffer.shutdown().await;
+        buffer
+            .shutdown()
+            .await
+            .expect("first shutdown must report success");
+        buffer
+            .shutdown()
+            .await
+            .expect("repeated shutdown after success must return Ok");
     }
 
     #[tokio::test]
@@ -728,7 +736,7 @@ mod tests {
             "record must stay out of the WAL until flush, got {records:?}"
         );
 
-        buffer.shutdown().await;
+        buffer.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -736,7 +744,17 @@ mod tests {
         let (_file, buffer) = open_buffer(100, 10_000);
 
         let waiting = buffer.clone();
-        let handle = tokio::spawn(async move { waiting.append_commit_and_wait(7).await });
+        let handle = tokio::spawn(async move {
+            waiting
+                .append_and_wait_checked(
+                    WalRecord::CommitTxn {
+                        tx_id: 7,
+                        timestamp: 0,
+                    },
+                    7,
+                )
+                .await
+        });
 
         let queued = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -771,9 +789,9 @@ mod tests {
     // change ms60-cross-file-commit Iteration 001 / Cycle 000（T5）：检查等待
     // 通道的两段 RED。
 
-    /// （RED-a）armed `WalFsync` → `write_batch` 整批失败、零字节落盘：
-    /// 记录缺席见证。普通提交等待路径仍 `Ok`（R6 既有承诺不变）。
-    /// pre-fix：`write_batch` 不消费 failpoint → 记录在盘（RED）。
+    /// armed `WalFsync` → `write_batch` 整批失败、零字节落盘：检查等待者
+    /// 收到实际失败而不是 `Ok`；记录缺席；失败进入粘性 fail-stop，后续
+    /// 等待/入队一律拒绝。
     #[tokio::test]
     async fn wal_fsync_failpoint_drops_whole_batch_out_of_wal() {
         let file = NamedTempFile::new().unwrap();
@@ -786,8 +804,24 @@ mod tests {
 
         buffer.append(WalRecord::BeginTxn { tx_id: 1 }).await;
         *slot.lock().unwrap() = Some(crate::storage::IoFailPoint::WalFsync);
-        // 普通提交等待路径：失败仍 Ok（R6 既有承诺见证）。
-        assert_eq!(buffer.append_commit_and_wait(1).await, Ok(()));
+        let err = buffer
+            .append_and_wait_checked(
+                WalRecord::CommitTxn {
+                    tx_id: 1,
+                    timestamp: 0,
+                },
+                1,
+            )
+            .await
+            .expect_err("checked wait must surface the whole-batch failure");
+        assert!(
+            err.to_string().contains("injected io failure (wal fsync)"),
+            "failure must name the injected fsync fault, got {err}"
+        );
+        assert!(
+            buffer.fatal_error().is_some(),
+            "a failed flush must enter sticky fail-stop"
+        );
 
         let records = read_records(file.path());
         assert!(
@@ -795,7 +829,26 @@ mod tests {
             "armed WalFsync must fail the whole batch before any byte lands, got {records:?}"
         );
 
-        buffer.shutdown().await;
+        // 粘性失败：后续等待立即拒绝且新记录不入队。
+        let second = buffer
+            .append_and_wait_checked(WalRecord::BeginTxn { tx_id: 2 }, 2)
+            .await
+            .expect_err("sticky failure must reject subsequent waits");
+        assert!(
+            second.to_string().contains("injected io failure (wal fsync)"),
+            "subsequent wait must report the sticky error, got {second}"
+        );
+        assert!(
+            !read_records(file.path())
+                .iter()
+                .any(|record| matches!(record, WalRecord::BeginTxn { tx_id: 2 })),
+            "records appended after fail-stop must not reach the WAL"
+        );
+
+        assert!(
+            buffer.shutdown().await.is_err(),
+            "sticky failure must persist through shutdown"
+        );
     }
 
     /// （RED-b）armed `WalFsync` → 检查等待者得 `Err`；未 arm → `Ok` 且记录
@@ -833,16 +886,16 @@ mod tests {
             "failed batch must leave the record out of the WAL"
         );
 
-        buffer.shutdown().await;
+        assert!(
+            buffer.shutdown().await.is_err(),
+            "sticky failure must persist through shutdown"
+        );
     }
 
-    /// （D15 第三条）混合批失败的不对称：同一刷盘批内普通等待者 `Ok`、
-    /// 检查等待者 `Err`，整批记录缺席。
-    ///
-    /// 不启动刷盘循环——pending 数到 2 后无任何消费方，轮询无竞态；布防与
-    /// 手动 `do_flush` 保证两等待者由同一次失败刷盘承载。
+    /// 混合批失败对所有等待者一致：同一次失败刷盘内的两个检查等待者都
+    /// 收到 `Err`，整批记录缺席。
     #[tokio::test]
-    async fn mixed_batch_failure_is_asymmetric() {
+    async fn mixed_batch_failure_surfaces_to_all_waiters() {
         let file = NamedTempFile::new().unwrap();
         let slot: crate::storage::IoFailPointSlot = Arc::new(std::sync::Mutex::new(None));
         let writer = Arc::new(
@@ -850,14 +903,15 @@ mod tests {
         );
         let buffer = Arc::new(WALBuffer::new(writer, 100, 10_000));
 
-        let normal = buffer.clone();
-        let normal_handle = tokio::spawn(async move {
-            normal.append(WalRecord::BeginTxn { tx_id: 1 }).await;
-            normal.append_commit_and_wait(1).await
+        let first = buffer.clone();
+        let first_handle = tokio::spawn(async move {
+            first
+                .append_and_wait_checked(WalRecord::BeginTxn { tx_id: 1 }, 1)
+                .await
         });
-        let checked = buffer.clone();
-        let checked_handle = tokio::spawn(async move {
-            checked
+        let second = buffer.clone();
+        let second_handle = tokio::spawn(async move {
+            second
                 .append_and_wait_checked(WalRecord::BeginTxn { tx_id: 2 }, 2)
                 .await
         });
@@ -882,22 +936,21 @@ mod tests {
         *slot.lock().unwrap() = Some(crate::storage::IoFailPoint::WalFsync);
         buffer.do_flush().await;
 
-        let normal_result = tokio::time::timeout(Duration::from_secs(2), normal_handle)
+        let first_result = tokio::time::timeout(Duration::from_secs(2), first_handle)
             .await
-            .expect("normal waiter must be woken by the flush")
-            .expect("normal waiter task must not panic");
-        assert_eq!(
-            normal_result,
-            Ok(()),
-            "normal commit waiter stays Ok on failure (R6)"
-        );
-        let checked_result = tokio::time::timeout(Duration::from_secs(2), checked_handle)
+            .expect("first waiter must be woken by the flush")
+            .expect("first waiter task must not panic");
+        let second_result = tokio::time::timeout(Duration::from_secs(2), second_handle)
             .await
-            .expect("checked waiter must be woken by the flush")
-            .expect("checked waiter task must not panic");
+            .expect("second waiter must be woken by the flush")
+            .expect("second waiter task must not panic");
         assert!(
-            checked_result.is_err(),
-            "checked waiter surfaces the whole-batch failure"
+            first_result.is_err(),
+            "first checked waiter must surface the whole-batch failure"
+        );
+        assert!(
+            second_result.is_err(),
+            "second checked waiter must surface the whole-batch failure"
         );
 
         let records = read_records(file.path());
@@ -906,6 +959,111 @@ mod tests {
             "the failed batch must leave both records out of the WAL, got {records:?}"
         );
 
-        buffer.shutdown().await;
+        assert!(
+            buffer.shutdown().await.is_err(),
+            "sticky failure must persist through shutdown"
+        );
+    }
+
+    /// 成功路径：检查等待 `Ok` 且记录持久在盘。
+    #[tokio::test]
+    async fn checked_wait_success_returns_ok_and_record_persists() {
+        let file = NamedTempFile::new().unwrap();
+        let slot: crate::storage::IoFailPointSlot = Arc::new(std::sync::Mutex::new(None));
+        let writer = Arc::new(
+            WalWriter::open_with_io_failpoint(file.path(), Arc::clone(&slot), None).unwrap(),
+        );
+        let buffer = Arc::new(WALBuffer::new(writer, 100, 10_000));
+        buffer.start_flush_loop();
+
+        buffer
+            .append_and_wait_checked(WalRecord::BeginTxn { tx_id: 11 }, 11)
+            .await
+            .expect("checked wait must succeed without an armed failpoint");
+        assert!(
+            contains_begin(&read_records(file.path()), 11),
+            "success-path record must land in the WAL"
+        );
+
+        buffer.shutdown().await.unwrap();
+    }
+
+    /// 粘性失败：失败刷盘后后续检查等待立即返回粘性首错、`append` 不再
+    /// 入队、`do_flush` 也不写出新批。
+    #[tokio::test]
+    async fn sticky_failure_blocks_subsequent_waits_and_flushes() {
+        let file = NamedTempFile::new().unwrap();
+        let slot: crate::storage::IoFailPointSlot = Arc::new(std::sync::Mutex::new(None));
+        let writer = Arc::new(
+            WalWriter::open_with_io_failpoint(file.path(), Arc::clone(&slot), None).unwrap(),
+        );
+        let buffer = Arc::new(WALBuffer::new(writer, 100, 10_000));
+        buffer.start_flush_loop();
+
+        *slot.lock().unwrap() = Some(crate::storage::IoFailPoint::WalFsync);
+        buffer
+            .append_and_wait_checked(WalRecord::BeginTxn { tx_id: 1 }, 1)
+            .await
+            .expect_err("armed fsync failure must surface");
+        let sticky = buffer.fatal_error().expect("sticky fatal error must be recorded");
+
+        let again = buffer
+            .append_and_wait_checked(WalRecord::BeginTxn { tx_id: 2 }, 2)
+            .await
+            .expect_err("sticky failure must reject later waits");
+        assert_eq!(again, sticky, "later waits must observe the sticky first error");
+
+        buffer.append(WalRecord::BeginTxn { tx_id: 3 }).await;
+        buffer.do_flush().await;
+
+        let records = read_records(file.path());
+        assert!(
+            !contains_begin(&records, 1)
+                && !contains_begin(&records, 2)
+                && !contains_begin(&records, 3),
+            "fail-stop must not write any record after the failed batch, got {records:?}"
+        );
+
+        assert!(
+            buffer.shutdown().await.is_err(),
+            "sticky failure must persist through shutdown"
+        );
+    }
+
+    /// 暂停定时器、入未刷记录、arm `WalFsync`：`shutdown` 返回 Err 且记录未
+    /// 落盘；再次 `shutdown` 仍返回同一粘性错误（不洗白）。
+    #[tokio::test]
+    async fn shutdown_surfaces_flush_failure_and_is_sticky() {
+        let file = NamedTempFile::new().unwrap();
+        let slot: crate::storage::IoFailPointSlot = Arc::new(std::sync::Mutex::new(None));
+        let writer = Arc::new(
+            WalWriter::open_with_io_failpoint(file.path(), Arc::clone(&slot), None).unwrap(),
+        );
+        let buffer = Arc::new(WALBuffer::new(writer, 100, 10_000));
+        buffer.start_flush_loop();
+        buffer.quiesce_for_checkpoint().await;
+        buffer.append(WalRecord::BeginTxn { tx_id: 41 }).await;
+        *slot.lock().unwrap() = Some(crate::storage::IoFailPoint::WalFsync);
+
+        let err = buffer
+            .shutdown()
+            .await
+            .expect_err("shutdown must surface the flush failure");
+        assert!(
+            err.to_string().contains("injected io failure (wal fsync)"),
+            "shutdown error must name the injected fsync: {err}"
+        );
+        assert!(
+            !contains_begin(&read_records(file.path()), 41),
+            "failed shutdown flush must leave the record absent from the WAL"
+        );
+        let again = buffer
+            .shutdown()
+            .await
+            .expect_err("repeated shutdown must keep returning the failure");
+        assert!(
+            again.to_string().contains("injected io failure (wal fsync)"),
+            "repeated shutdown must not whitewash the failure: {again}"
+        );
     }
 }

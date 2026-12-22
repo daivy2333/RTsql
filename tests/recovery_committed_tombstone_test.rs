@@ -56,7 +56,7 @@ async fn count(db: &Database, table: &str) -> u64 {
 
 /// 崩溃模拟：WAL 落盘后 drop 句柄（不 close）——脏页丢失。
 async fn crash(db: Database) {
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 }
 

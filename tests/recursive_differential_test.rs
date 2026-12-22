@@ -209,7 +209,7 @@ async fn graph_traversal_matches_sqlite() {
     let fork = "WITH RECURSIVE walk(n) AS (SELECT 10 UNION ALL SELECT dst FROM edges JOIN walk ON src = walk.n) SELECT n FROM walk";
     differential(&db, &conn, "R8-fork", fork).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R8：树形遍历（UNION 去重形态）差分。
@@ -235,7 +235,7 @@ async fn tree_traversal_matches_sqlite() {
     let tree = "WITH RECURSIVE reach(n) AS (SELECT 1 UNION SELECT dst FROM edges JOIN reach ON src = reach.n) SELECT n FROM reach";
     differential(&db, &conn, "R8-tree", tree).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R8：成环输入 UNION 收敛差分（不动点结果一致）。
@@ -259,7 +259,7 @@ async fn cycle_union_converges_matches_sqlite() {
     let cycle = "WITH RECURSIVE walk(n) AS (SELECT 1 UNION SELECT dst FROM edges JOIN walk ON src = walk.n) SELECT n FROM walk";
     differential(&db, &conn, "R8-cycle", cycle).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R8：多定义差分（非递归定义消费递归定义结果）。
@@ -285,7 +285,7 @@ async fn multi_definition_matches_sqlite() {
                  SELECT c FROM total";
     differential(&db, &conn, "R8-multi-definition", multi).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R8：通道包裹（派生表 / JOIN / 子查询消费递归 CTE）差分。
@@ -324,5 +324,5 @@ async fn channel_wrappers_match_sqlite() {
                     SELECT id FROM nodes WHERE id IN (SELECT n FROM walk) ORDER BY id";
     differential(&db, &conn, "R8-wrapper-subquery", subquery).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }

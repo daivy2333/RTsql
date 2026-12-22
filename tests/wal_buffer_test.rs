@@ -62,7 +62,7 @@ async fn test_wal_buffer_append_returns_lsn() {
     assert!(lsn2 > lsn1, "LSN should increase: {} > {}", lsn2, lsn1);
     assert!(lsn3 > lsn2, "LSN should increase: {} > {}", lsn3, lsn2);
 
-    buffer.shutdown().await;
+    buffer.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -103,7 +103,7 @@ async fn test_wal_buffer_flush_on_capacity() {
         records.len()
     );
 
-    buffer.shutdown().await;
+    buffer.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -122,10 +122,26 @@ async fn test_group_commit_multiple_txns() {
 
     // Both transactions commit concurrently - group commit
     let handle1 = tokio::spawn(async move {
-        buf1.append_commit_and_wait(10).await.unwrap();
+        buf1.append_and_wait_checked(
+            WalRecord::CommitTxn {
+                tx_id: 10,
+                timestamp: 0,
+            },
+            10,
+        )
+        .await
+        .unwrap();
     });
     let handle2 = tokio::spawn(async move {
-        buf2.append_commit_and_wait(20).await.unwrap();
+        buf2.append_and_wait_checked(
+            WalRecord::CommitTxn {
+                tx_id: 20,
+                timestamp: 0,
+            },
+            20,
+        )
+        .await
+        .unwrap();
     });
 
     handle1.await.unwrap();
@@ -187,7 +203,7 @@ async fn test_wal_buffer_shutdown_flushes() {
     );
 
     // Shutdown should flush all buffered records
-    buffer.shutdown().await;
+    buffer.shutdown().await.unwrap();
 
     // Now records should be in the WAL file
     let size_after = wal_file_size(db_path);
@@ -212,27 +228,34 @@ async fn commit_wait_after_shutdown_returns_ok() {
     let db_path = temp_file.path();
     let buffer = create_wal_buffer(db_path, 100, 10_000);
 
-    buffer.shutdown().await;
+    buffer.shutdown().await.unwrap();
 
     buffer.append(WalRecord::BeginTxn { tx_id: 42 }).await;
 
     let waited = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        buffer.append_commit_and_wait(42),
+        buffer.append_and_wait_checked(
+            WalRecord::CommitTxn {
+                tx_id: 42,
+                timestamp: 0,
+            },
+            42,
+        ),
     )
     .await;
 
     assert!(
         waited.is_ok(),
-        "append_commit_and_wait after shutdown should finish within 2 seconds"
+        "checked wait after shutdown should finish within 2 seconds"
     );
     waited.unwrap().unwrap();
 
     let records = read_wal_records(db_path);
     assert!(
-        records
-            .iter()
-            .any(|record| matches!(record, WalRecord::BeginTxn { tx_id: 42 })),
-        "WAL should contain the BeginTxn appended after shutdown, got {records:?}"
+        records.iter().any(
+            |record| matches!(record, WalRecord::BeginTxn { tx_id: 42 })
+                || matches!(record, WalRecord::CommitTxn { tx_id: 42, .. })
+        ),
+        "WAL should contain the record appended after shutdown, got {records:?}"
     );
 }

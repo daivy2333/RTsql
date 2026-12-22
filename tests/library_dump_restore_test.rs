@@ -204,7 +204,7 @@ async fn library_dump_restore_roundtrip_keeps_non_int_keys() {
         "restored db must have no error-level findings: {:?}",
         report.findings
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S18/R13（T16 First test，`cli` 门控）：同一库文件经真实 `rtsql dump` 与
@@ -297,7 +297,7 @@ async fn library_dump_matches_cli_dump_byte_for_byte() {
         dump.warnings.is_empty(),
         "empty db must produce no warnings"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S23（T16 断链对照，`cli` 门控）：`break_chain_at_head` 构造断链后，
@@ -416,7 +416,7 @@ async fn library_dump_broken_chain_warning_matches_cli_stderr() {
 
     let db = Database::open(&path).await.unwrap();
     let dump = db.dump_sql().await.expect("dump_sql failed");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     assert_eq!(dump.warnings.len(), 1, "one library warning");
     assert_eq!(
         dump.warnings[0],
@@ -488,7 +488,7 @@ async fn library_restore_rejects_nonempty_target() {
         serde_json::json!(1)
     );
     expect_error(&db, "SELECT COUNT(*) FROM t", "not found").await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 
     // 只有视图的库视为空：建表 → 建视图 → 删基表，catalog 只剩视图行。
@@ -523,7 +523,7 @@ async fn library_restore_rejects_nonempty_target() {
         serde_json::json!(1),
         "import into view-only db succeeds"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S21（T17）：解析失败返回解析错误（sqlstate None）、零执行、库仍空。
@@ -550,7 +550,7 @@ async fn library_restore_parse_failure_executes_nothing() {
         "no table may exist after a failed parse: {:?}",
         tables
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S22（T17）：第 k 条失败文案 `"statement k of n failed …"` 形状（含前缀
@@ -601,7 +601,7 @@ async fn library_restore_statement_failure_stops_and_keeps_prefix() {
             query_scalar_json(&db, "SELECT COUNT(*) FROM t").await,
             serde_json::json!(0)
         );
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
         drop(db);
     }
     // 重开可见：表 t 存在（前缀已提交），行 3 不存在（后继未执行）。
@@ -611,7 +611,7 @@ async fn library_restore_statement_failure_stops_and_keeps_prefix() {
         serde_json::json!(0),
         "statement 1 (CREATE) committed and visible after reopen"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 
     // sqlstate 如实转发臂：CHECK 违反带既有 23514 分类。
@@ -633,7 +633,7 @@ async fn library_restore_statement_failure_stops_and_keeps_prefix() {
         Some("23514"),
         "check violation forwards the existing classification"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S19/S22（T17）：只读句柄导入在首条写语句失败，错误定位到该语句，库无

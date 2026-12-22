@@ -479,7 +479,7 @@ async fn string_index_clean_reopen_and_pending_wal_agree() {
             .len(),
             1
         );
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     }
     let db = Database::open(&path).await.unwrap();
     let (_, column_type) = string_column(&db, "t", "name").await;

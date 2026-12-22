@@ -185,7 +185,7 @@ async fn backup_after_crash_tail_matches_reopened_truth() {
     for i in 10..15 {
         exec_ok(&db, &format!("INSERT INTO t VALUES ({i}, {i})")).await;
     }
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 
     // 真值基准：重开源库（恢复重放后）观测行数。

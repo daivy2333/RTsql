@@ -57,8 +57,15 @@ pub enum GroupCommitError {
         tx_id: u64,
         source: String,
     },
-    /// 主库决议记录未能持久化。
+    /// 主库决议记录未能持久化（确定失败）。
     DecisionFailed { group_id: u64, source: String },
+    /// 主库决议记录写盘结果未知（MS70 T2）——不得 unwind/中止成员，保留
+    /// 未决组登记，由恢复判定终局。
+    DecisionOutcomeUnknown {
+        group_id: u64,
+        tx_id: u64,
+        source: String,
+    },
     /// 成员没有 WAL 通道（只读 / 内存库不能作为组成员）。
     NoWalChannel { tx_id: u64 },
 }
@@ -77,6 +84,14 @@ impl std::fmt::Display for GroupCommitError {
             GroupCommitError::DecisionFailed { group_id, source } => {
                 write!(f, "group {group_id} decision failed: {source}")
             }
+            GroupCommitError::DecisionOutcomeUnknown {
+                group_id,
+                tx_id,
+                source,
+            } => write!(
+                f,
+                "group {group_id} decision outcome unknown for tx {tx_id}: {source}"
+            ),
             GroupCommitError::NoWalChannel { tx_id } => {
                 write!(f, "group member tx {tx_id} has no WAL channel")
             }
@@ -294,6 +309,16 @@ impl GroupCoordinator {
             timestamp: unix_millis(),
         };
         if let Err(e) = wal.append_and_wait_checked(decision, primary_tx_id).await {
+            if matches!(e, crate::wal::WalError::WriteOutcomeUnknown(_)) {
+                // MS70 T2：决议写盘结果未知——不 unwind/不中止任何成员，
+                // 保留未决组登记；guard 解除以免 Drop 触发 unwind。
+                guard.disarm();
+                return Err(GroupCommitError::DecisionOutcomeUnknown {
+                    group_id,
+                    tx_id: primary_tx_id,
+                    source: e.to_string(),
+                });
+            }
             unwind_members(&roster, group_id).await;
             guard.disarm();
             return Err(GroupCommitError::DecisionFailed {

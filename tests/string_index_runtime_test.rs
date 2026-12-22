@@ -495,7 +495,7 @@ async fn sql_string_index_clean_reopen_and_pending_wal() {
     assert_clean(&db).await;
 
     exec(&db, "INSERT INTO t VALUES (3, 'late')").await;
-    db.wal_buffer.as_ref().expect("wal buffer").shutdown().await;
+    db.wal_buffer.as_ref().expect("wal buffer").shutdown().await.unwrap();
     drop(db);
 
     let db = Database::open(&path).await.unwrap();

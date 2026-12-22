@@ -5,7 +5,7 @@ use crate::storage::{
     RowId, StorageError, TableMeta,
 };
 use crate::transaction::{Snapshot, TransactionError, TransactionId, VersionHeader};
-use crate::wal::{WALBuffer, WalRecord};
+use crate::wal::{WALBuffer, WalError, WalRecord};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -72,6 +72,12 @@ struct TxRegistry {
     /// MS68 T2：被串行化冲突中止（毒化）的事务——首写校验失败时登记，事务
     /// 终结时清理；毒化事务的后续语句与 COMMIT 均返回 40001。
     poisoned: HashSet<u64>,
+    /// MS70 T1（ISS90）：提交写盘结果未知的事务——不可判定/fail-stop，
+    /// 回收与回滚拒绝处理。
+    indeterminate: HashSet<u64>,
+    /// MS70 T1（ISS90）：CommitTxn 已持久但本地最终化失败——fail-stop，
+    /// 阻止 checkpoint 截断 WAL。
+    committed_pending: HashSet<u64>,
 }
 
 /// TransactionManager manages transaction lifecycle
@@ -140,19 +146,46 @@ impl TransactionManager {
     /// - Marks all versions as committed
     /// - Removes from active list
     /// - Clears tx_versions
+    ///
+    /// Compatibility wrapper for callers without table metadata (manager-only
+    /// unit tests); database paths resolve table metadata and call
+    /// [`Self::commit_with_tables`] so a known WAL write failure can run the
+    /// local abort cleanup.
     pub async fn commit(&self, tx: Transaction, buffer_pool: &BufferPool) -> Result<()> {
+        self.commit_with_tables(tx, buffer_pool, &HashMap::new())
+            .await
+    }
+
+    /// Commit with resolved table metadata for local failure cleanup (MS70 T1 / ISS90).
+    ///
+    /// Success is reported only after the checked WAL wait confirms `CommitTxn`
+    /// durability, versions are marked committed, the active entry is removed and
+    /// `tx_versions` is cleared. A known WAL write failure performs local abort
+    /// cleanup without writing another WAL record; an unknown write outcome marks
+    /// the transaction indeterminate (no abort/no cleanup); a local finalization
+    /// failure after durable persistence marks it committed-pending.
+    pub(crate) async fn commit_with_tables(
+        &self,
+        tx: Transaction,
+        buffer_pool: &BufferPool,
+        tables: &HashMap<String, Arc<TableMeta>>,
+    ) -> Result<()> {
         let tx_id = tx.id();
 
         // WAL: write CommitTxn and wait for persistence (Group Commit).
-        // The session gate covers only this wait, so checkpoint and close
-        // cannot run their quiesce/nine-step sequence in the middle of it.
-        // The gate is released before versions are marked committed.
+        // The session gate covers only this wait; checkpoint and close cannot
+        // run their quiesce/nine-step sequence in the middle of it.
         let wal = self.wal_buffer.read().await.clone();
         if let Some(wal) = wal {
+            if let Some(sticky) = wal.fatal_error() {
+                return Err(self
+                    .handle_commit_wal_failure(tx_id, sticky, buffer_pool, tables)
+                    .await);
+            }
             // MS44 Iter002（T3）：会话闸门的等待记为 Lock——只含这一次
             // `.lock().await`，不含之后的刷盘等待（Queue）。
             let gate_start = crate::diagnostics::wait_timing_start();
-            let _session = wal.session_gate().lock().await;
+            let session_guard = wal.session_gate().lock().await;
             if let Some(start) = gate_start {
                 crate::diagnostics::record_wait(
                     crate::diagnostics::Category::Lock,
@@ -163,33 +196,124 @@ impl TransactionManager {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
-            wal.append(WalRecord::CommitTxn { tx_id, timestamp }).await;
-            wal.append_commit_and_wait(tx_id).await?;
+            let record = WalRecord::CommitTxn { tx_id, timestamp };
+            let wait_result = wal.append_and_wait_checked(record, tx_id).await;
+            drop(session_guard);
+            if let Err(e) = wait_result {
+                return Err(self
+                    .handle_commit_wal_failure(tx_id, e, buffer_pool, tables)
+                    .await);
+            }
         }
 
-        // M10: Mark all versions as committed
-        self.commit_mark_versions(tx_id, buffer_pool).await?;
+        // M10: Mark all versions as committed. CommitTxn is durable here:
+        // a failure leaves the active entry and versions for recovery
+        // backfill and blocks checkpoint truncation via committed_pending.
+        if let Err(e) = self.commit_mark_versions(tx_id, buffer_pool).await {
+            let detail = e.to_string();
+            self.mark_committed_pending(tx_id).await;
+            return Err(StorageError::CommittedLocalFinalizationFailed { tx_id, detail });
+        }
         let recorded_versions = self.tx_has_versions(tx_id).await;
 
         // Remove from active list (and drop the per-transaction ledger entry);
         // a versioned commit advances the writer epoch in the same critical
-        // section so waiters observe the new epoch with the removal.
+        // section so waiters observe the new epoch with the removal. A missing
+        // active entry means the id was already terminal (for example a
+        // repeated commit of an already-committed transaction): report the
+        // finalization error without recording a recoverable pending state.
         {
             let mut registry = self.registry.write().await;
             if !registry.active.remove(&tx_id) {
-                return Err(TransactionError::AlreadyCommitted(tx_id).into());
+                drop(registry);
+                let detail = TransactionError::AlreadyCommitted(tx_id).to_string();
+                return Err(StorageError::CommittedLocalFinalizationFailed { tx_id, detail });
             }
             if recorded_versions {
                 registry.write_epoch += 1;
             }
             registry.contexts.remove(&tx_id);
             registry.poisoned.remove(&tx_id);
+            registry.committed_pending.remove(&tx_id);
         }
 
         // Clear tx_versions
         self.tx_versions.write().await.remove(&tx_id);
 
         Ok(())
+    }
+
+    async fn handle_commit_wal_failure(
+        &self,
+        tx_id: u64,
+        error: WalError,
+        buffer_pool: &BufferPool,
+        tables: &HashMap<String, Arc<TableMeta>>,
+    ) -> StorageError {
+        if matches!(error, WalError::WriteOutcomeUnknown(_)) {
+            self.mark_indeterminate(tx_id).await;
+            return StorageError::CommitOutcomeUnknown {
+                tx_id,
+                detail: error.to_string(),
+            };
+        }
+        // Known failure: CommitTxn is not durable. Clean up locally without
+        // relying on another WAL write; on cleanup failure keep the active
+        // entry so a retry observes the same state.
+        match self.abort_local_cleanup(tx_id, buffer_pool, tables).await {
+            Ok(()) => error.into(),
+            Err(cleanup_err) => StorageError::ExecutionError(format!(
+                "commit failed: {error}; local abort cleanup failed: {cleanup_err}"
+            )),
+        }
+    }
+
+    /// MS70 T1：known commit failure 的本地中止清理——不写 WAL 记录，按
+    /// 既有中止路径还原索引/墓碑化版本并移出活跃集/清账目。
+    pub(crate) async fn abort_local_cleanup(
+        &self,
+        tx_id: u64,
+        buffer_pool: &BufferPool,
+        tables: &HashMap<String, Arc<TableMeta>>,
+    ) -> Result<()> {
+        self.abort_cleanup_versions(tx_id, buffer_pool, tables)
+            .await?;
+        {
+            let mut registry = self.registry.write().await;
+            if !registry.active.remove(&tx_id) {
+                return Err(TransactionError::AlreadyAborted(tx_id).into());
+            }
+            registry.contexts.remove(&tx_id);
+            registry.poisoned.remove(&tx_id);
+        }
+        self.tx_versions.write().await.remove(&tx_id);
+        Ok(())
+    }
+
+    pub(crate) async fn mark_indeterminate(&self, tx_id: u64) {
+        self.registry.write().await.indeterminate.insert(tx_id);
+    }
+
+    pub(crate) async fn is_indeterminate(&self, tx_id: u64) -> bool {
+        self.registry.read().await.indeterminate.contains(&tx_id)
+    }
+
+    pub(crate) async fn mark_committed_pending(&self, tx_id: u64) {
+        self.registry
+            .write()
+            .await
+            .committed_pending
+            .insert(tx_id);
+    }
+
+    pub(crate) async fn is_committed_pending(&self, tx_id: u64) -> bool {
+        self.registry.read().await.committed_pending.contains(&tx_id)
+    }
+
+    /// MS70 T1：是否存在不可判定或已持久但本地最终化未完成的事务。
+    pub async fn has_unresolved_commit_states(&self) -> bool {
+        let registry = self.registry.read().await;
+        !registry.indeterminate.is_empty() || !registry.committed_pending.is_empty()
     }
 
     /// Abort a transaction
@@ -222,6 +346,21 @@ impl TransactionManager {
         buffer_pool: &BufferPool,
         tables: &HashMap<String, Arc<TableMeta>>,
     ) -> Result<()> {
+        // MS70 T1：提交结果未知的事务不可判定——拒绝中止/回滚，由恢复判定。
+        if self.is_indeterminate(tx_id).await {
+            return Err(StorageError::CommitOutcomeUnknown {
+                tx_id,
+                detail: "refusing to abort a transaction with unknown commit outcome".to_string(),
+            });
+        }
+        // MS70 T1：CommitTxn 已持久（本地最终化未完成）的事务是已提交终局——
+        // 拒绝中止/回滚，由恢复回填与 checkpoint 门控处理。
+        if self.is_committed_pending(tx_id).await {
+            return Err(StorageError::CommittedLocalFinalizationFailed {
+                tx_id,
+                detail: "refusing to abort a transaction whose commit is durable".to_string(),
+            });
+        }
         // WAL: write AbortTxn record (no need to wait for persistence)
         if let Some(wal) = self.wal_buffer.read().await.as_ref() {
             wal.append(WalRecord::AbortTxn { tx_id }).await;

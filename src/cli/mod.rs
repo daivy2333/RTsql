@@ -9,7 +9,7 @@ pub mod resolve;
 mod serve;
 mod session;
 
-use crate::database::Database;
+use crate::database::{CommitOutcome, Database};
 use crate::diagnostics::{Module, StageTimer};
 use crate::parser::planner::{
     classify_attach_statement, classify_transaction_statement, AttachInfo, TxStatementKind,
@@ -1306,22 +1306,38 @@ async fn execute_statement(
 
     match classify_transaction_statement(stmt) {
         Ok(Some(tx_kind)) => {
-            let outcome = match tx_kind {
-                TxStatementKind::Begin => tx_session.begin(ctx.db).await,
-                TxStatementKind::Commit => tx_session.commit(ctx.db).await,
-                TxStatementKind::Rollback => tx_session.rollback(ctx.db).await,
+            let failure: Option<StatementFailure> = match tx_kind {
+                TxStatementKind::Begin => tx_session
+                    .begin(ctx.db)
+                    .await
+                    .err()
+                    .map(|error| StatementFailure::Sql(error.message, error.sqlstate)),
+                TxStatementKind::Commit => match tx_session.commit(ctx.db).await {
+                    Ok(CommitOutcome::Committed) => None,
+                    Ok(CommitOutcome::CommittedLocalPending { unresolved_tx_ids }) => {
+                        Some(StatementFailure::Sql(
+                            format!(
+                                "commit committed; local convergence pending: {:?}",
+                                unresolved_tx_ids
+                            ),
+                            None,
+                        ))
+                    }
+                    Err(error) => Some(StatementFailure::Sql(error.message, error.sqlstate)),
+                },
+                TxStatementKind::Rollback => tx_session
+                    .rollback(ctx.db)
+                    .await
+                    .err()
+                    .map(|error| StatementFailure::Sql(error.message, error.sqlstate)),
             };
-            return match outcome {
-                // D4：事务语句无行集，直接渲染 Affected(0)（与 DDL 同构形状）
-                Ok(()) => {
-                    io.stdout(&render(ctx.kind, &[], &QueryPayload::Affected(0)))
-                        .map_err(StatementFailure::Output)?;
-                    Ok(false)
-                }
-                // 会话事务操作失败经 SqlError 透传 SQLSTATE（串行化失败 40001，
-                // 其余无分类）；既有错误文案逐字节不变。
-                Err(error) => Err(StatementFailure::Sql(error.message, error.sqlstate)),
-            };
+            if let Some(failure) = failure {
+                return Err(failure);
+            }
+            // D4：事务语句无行集，直接渲染 Affected(0)（与 DDL 同构形状）
+            io.stdout(&render(ctx.kind, &[], &QueryPayload::Affected(0)))
+                .map_err(StatementFailure::Output)?;
+            return Ok(false);
         }
         Ok(None) => {}
         Err(e) => {
@@ -1591,7 +1607,12 @@ mod tests {
                 }
             }
             // 冲刷缓冲并停掉后台 flush loop：恢复期间不允许同进程并发写者
-            db.wal_buffer.as_ref().unwrap().shutdown().await;
+            db.wal_buffer
+                .as_ref()
+                .unwrap()
+                .shutdown()
+                .await
+                .expect("WAL shutdown must succeed");
             drop(db);
         }
         let wal_before = std::fs::metadata(&wal_path).unwrap().len();

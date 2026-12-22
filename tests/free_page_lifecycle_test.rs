@@ -54,7 +54,7 @@ async fn rows(db: &Database, sql: &str) -> Vec<Vec<serde_json::Value>> {
 
 /// 崩溃模拟：WAL 落盘后丢弃句柄（不 close → 脏页不刷、不 checkpoint）。
 async fn crash(db: Database) {
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 }
 

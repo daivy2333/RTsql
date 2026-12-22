@@ -43,7 +43,7 @@ async fn seed_clean(path: &Path, key: Option<&str>) {
         exec_ok(&db, &format!("INSERT INTO t VALUES ({i}, 'row-{i}')")).await;
     }
     db.checkpoint().await.unwrap();
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 }
 
@@ -56,7 +56,7 @@ async fn seed_pending_wal(path: &Path) {
     for i in 0..300 {
         exec_ok(&db, &format!("INSERT INTO t VALUES ({i}, {i})")).await;
     }
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 }
 
@@ -653,7 +653,7 @@ async fn test_check_unreferenced_overflow_is_info_exit_0() {
     )
     .await;
     db.checkpoint().await.unwrap();
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     // 在页锁外抹掉 locator 标记字节：行不再引用链，链页成为未引用空间。
     let head = db
         .table_manager

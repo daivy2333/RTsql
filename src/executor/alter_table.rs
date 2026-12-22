@@ -419,9 +419,10 @@ impl Executor for AlterTableExecutor {
                     // 最后同步步 4 的内存面（引用旧名的视图 `ViewMeta.sql`
                     // 就地更新；TableManager 不持有 views，执行器臂协调）。
                     Ok(Ok(renamed_views)) => {
+                        let tx_tables = self.database.resolve_tx_tables(tx_id).await;
                         self.database
                             .transaction_manager
-                            .commit(tx, &self.database.buffer_pool)
+                            .commit_with_tables(tx, &self.database.buffer_pool, &tx_tables)
                             .await?;
                         guard.disarm();
                         self.database
@@ -564,9 +565,10 @@ impl Executor for AlterTableExecutor {
                     .await;
                 match result {
                     Ok(pending) => {
+                        let tx_tables = self.database.resolve_tx_tables(tx_id).await;
                         self.database
                             .transaction_manager
-                            .commit(tx, &self.database.buffer_pool)
+                            .commit_with_tables(tx, &self.database.buffer_pool, &tx_tables)
                             .await?;
                         // 库属隐式事务已提交 → 解除语句作用域守卫。
                         guard.disarm();

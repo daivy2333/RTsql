@@ -45,7 +45,7 @@ async fn seed_pending_wal(path: &Path, key: Option<&str>) {
             other => panic!("insert {i} failed: {other:?}"),
         }
     }
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 }
 

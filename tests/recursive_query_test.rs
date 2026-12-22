@@ -81,7 +81,7 @@ async fn linear_chain_union_all_matches_sqlite() {
     let rows = query_rows(to_response(db.execute_sql(CHAIN_WALK).await));
     assert_eq!(rows, vec![vec![json!(1)], vec![json!(2)], vec![json!(3)]]);
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R2-S3：成环输入 UNION 形态不动点收敛、首现序确定结果
@@ -100,7 +100,7 @@ async fn union_cycle_terminates_with_dedup() {
         "UNION 全局去重集不动点停止，行序 = 首现序"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R4-S5：EXPLAIN 输出递归算子、同计划两连渲染逐字节一致、执行零副作用
@@ -130,7 +130,7 @@ async fn explain_shows_recursive_operator() {
     let rows = query_rows(to_response(db.execute_sql(CHAIN_WALK).await));
     assert_eq!(rows, vec![vec![json!(1)], vec![json!(2)], vec![json!(3)]]);
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R1-S2：递归部分同时引用基表与 CTE 的小图遍历（行集按手算期望断言；
@@ -167,7 +167,7 @@ async fn graph_traversal_join_base() {
         "递归部分同时引用基表 edges 与 CTE reach（多源行序不锁定，按行集断言）"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R5-S4：同一递归 CTE 经派生表 / JOIN 基座 / CTAS / INSERT SELECT / IN 子
@@ -257,7 +257,7 @@ async fn channels_derived_join_ctas_insert_select_subquery() {
         vec![vec![json!(11)], vec![json!(12)], vec![json!(13)]]
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S6/S7 边界面点名拒绝断言：消息含递归 CTE 名 + SQLSTATE 0A000。
@@ -286,7 +286,7 @@ async fn recursive_part_rejections_aggregates() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S6：递归部分 HAVING 点名拒绝。
@@ -301,7 +301,7 @@ async fn recursive_part_rejections_having() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S6：递归部分 DISTINCT 点名拒绝。
@@ -316,7 +316,7 @@ async fn recursive_part_rejections_distinct() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S6：递归部分窗口函数点名拒绝。
@@ -331,7 +331,7 @@ async fn recursive_part_rejections_window() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S6：递归部分嵌套集合操作点名拒绝（INTERSECT 结合强于 UNION——右臂
@@ -347,7 +347,7 @@ async fn recursive_part_rejections_nested_set_operations() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S7：递归部分自引用多次（≠1）点名拒绝。
@@ -362,7 +362,7 @@ async fn recursive_part_rejections_self_reference_multiple() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S7：自引用进入子查询点名拒绝。
@@ -377,7 +377,7 @@ async fn recursive_part_rejections_self_reference_in_subquery() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S7：自引用进入派生表点名拒绝。
@@ -392,7 +392,7 @@ async fn recursive_part_rejections_self_reference_in_derived() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S7：定义级 ORDER BY 点名拒绝（遍历控制语义 Non-goal）。
@@ -407,7 +407,7 @@ async fn recursive_part_rejections_definition_order_by() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S7：定义级 LIMIT 点名拒绝（SQLite 的限深用法不得无声失效）。
@@ -422,7 +422,7 @@ async fn recursive_part_rejections_definition_limit() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S7：定义级 OFFSET 点名拒绝（001 Review F4 见证——SKILL.md 拒绝清单
@@ -438,7 +438,7 @@ async fn recursive_part_rejections_definition_offset() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S7：定义级 FETCH 点名拒绝（001 Review F4 见证——SKILL.md 拒绝清单
@@ -454,7 +454,7 @@ async fn recursive_part_rejections_definition_fetch() {
         "walk",
     )
     .await;
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S7：递归体顶层 INTERSECT / EXCEPT 点名拒绝。
@@ -467,7 +467,7 @@ async fn recursive_part_rejections_top_level_intersect_except() {
         let sql = format!("WITH RECURSIVE walk(n) AS (SELECT 1 {op} SELECT 2) SELECT n FROM walk");
         assert_recursive_rejected(&db, &sql, "walk").await;
     }
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S7：锚点自引用维持既有拒绝（InvalidQuery `cannot reference itself`）。
@@ -497,7 +497,7 @@ async fn recursive_part_rejections_anchor_self_reference() {
             "{sql}: 既有 InvalidQuery 分类维持 58000: {msg}"
         );
     }
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R6-S8：子查询内 WITH / WITH RECURSIVE 维持既有拒绝。
@@ -516,7 +516,7 @@ async fn with_inside_subquery_still_rejected() {
             "{sql}: 子查询内 WITH 维持既有拒绝: {msg}"
         );
     }
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R7-S10：`WITH RECURSIVE` 关键字宽容——内容非递归的定义走既有非递归
@@ -562,7 +562,7 @@ async fn recursive_keyword_permissive_nonrecursive_content() {
     ));
     assert_eq!(rows, vec![vec![json!(1)], vec![json!(2)], vec![json!(3)]]);
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R1-S11：列别名列表生效；别名数 / 步进宽度不符走既有计数不符通道。
@@ -603,7 +603,7 @@ async fn column_alias_list_and_defaults() {
     ));
     assert!(msg.contains("walk"), "步进宽度不符点名 CTE 名: {msg}");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R1-S12：空锚点 → 0 行、零次迭代。
@@ -621,5 +621,5 @@ async fn empty_anchor_zero_rows() {
     ));
     assert_eq!(rows, Vec::<Vec<serde_json::Value>>::new(), "空锚点零迭代");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }

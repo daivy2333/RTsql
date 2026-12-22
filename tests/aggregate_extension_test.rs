@@ -70,7 +70,7 @@ async fn count_distinct_basic() {
         "COUNT(DISTINCT v) 必须按去重非 NULL 计数（1,1,2,NULL → 2）"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R1-S2：全 NULL 组去重计数为 0。
@@ -87,7 +87,7 @@ async fn count_distinct_all_null_zero() {
     ));
     assert_eq!(rows, vec![vec![json!(0)]], "全 NULL 去重计数必须为 0");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R1-S3：多参数 `COUNT(DISTINCT a, b)` 计划期点名拒绝。
@@ -105,7 +105,7 @@ async fn count_distinct_multi_arg_rejected() {
         "多参数 COUNT(DISTINCT a, b) 必须点名拒绝并提及 COUNT，实际: {msg}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R2-S1：`SUM(DISTINCT v)` 去重求和（1,1,2 → 3）。
@@ -127,7 +127,7 @@ async fn sum_distinct() {
         "SUM(DISTINCT v) 必须按去重值求和"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R2-S2：`AVG(DISTINCT v)` 去重平均（1,1,3 → 2.0）。
@@ -149,7 +149,7 @@ async fn avg_distinct() {
         "AVG(DISTINCT v) 必须按去重值求平均（去重后 1,3 → 2.0）"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R2-S3：`MIN(DISTINCT v)` 等价普通 MIN（3,1,1 → 1）。
@@ -172,7 +172,7 @@ async fn min_distinct_eq_plain() {
         "MIN(DISTINCT v) 必须与普通 MIN(v) 逐值一致（SQLite 对齐）"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R2-S4：DISTINCT 量化词与 GROUP BY 组合按分组语义。
@@ -196,7 +196,7 @@ async fn distinct_with_group_by() {
         "count(DISTINCT v) 必须按分组去重计数（a 组 1,1,2 → 2）"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R3-S1：`group_concat(v)` 默认逗号分隔（'a','b','c' → 'a,b,c'）。
@@ -218,7 +218,7 @@ async fn group_concat_default_sep() {
         "group_concat 必须按输入行序以逗号连接组内非 NULL 值"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R3-S2：`group_concat(v, '|')` 自定义字面量分隔符。
@@ -239,7 +239,7 @@ async fn group_concat_custom_sep() {
         "group_concat 第二参数字面量必须作为分隔符"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R3-S3：NULL 跳过；全 NULL 组 → NULL。
@@ -266,7 +266,7 @@ async fn group_concat_null_skip_and_all_null_group() {
         "group_concat 必须跳过 NULL 值且全 NULL 组返回 NULL"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R3-S4：非字面量分隔符计划期点名拒绝。
@@ -286,7 +286,7 @@ async fn group_concat_non_literal_sep_rejected() {
         "非字面量分隔符必须点名拒绝并提及 separator，实际: {msg}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R4-S1：既有五聚合无 DISTINCT 形态结果与输出名零变化。
@@ -321,7 +321,7 @@ async fn existing_aggregates_unchanged() {
         "既有五聚合形态结果必须逐值不变"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R1/R2/R3-④：新聚合形态的输出列名（契约 Required behavior ④）——
@@ -425,7 +425,7 @@ async fn nested_aggregate_max_plus_one() {
     let db = seed_expr_table(&dir).await;
     let rows = query_rows(to_response(db.execute_sql("SELECT MAX(id)+1 FROM t").await));
     assert_eq!(rows, vec![vec![json!(4)]], "MAX(id)+1 必须单行返回 next-id");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S6：`COALESCE(MAX(id),0)+1` 嵌套 + 空表退化（全 NULL 组 → 1）。
@@ -446,7 +446,7 @@ async fn nested_aggregate_coalesce_empty_and_data() {
         db.execute_sql("SELECT COALESCE(MAX(id),0)+1 FROM e").await,
     ));
     assert_eq!(rows, vec![vec![json!(1)]], "空表 COALESCE(MAX(id),0)+1 → 1");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S9：纯常量项与聚合混排合法（修复前：Non-aggregated column '1'）。
@@ -462,7 +462,7 @@ async fn constant_mixing_with_aggregate() {
         vec![vec![json!(3), json!(1)]],
         "常量项必须与聚合混排合法"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S9（Risks 注记）：TypedString 日期字面量同样属纯常量项。
@@ -479,7 +479,7 @@ async fn constant_mixing_typed_string_date() {
         vec![vec![json!(3), json!("2024-01-01")]],
         "TypedString 日期字面量按常量项混排"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S9：INSERT SELECT 源同语义——常量混排两列目标写入可达。
@@ -495,7 +495,7 @@ async fn constant_mixing_insert_select_source() {
         vec![vec![json!(3), json!(1)]],
         "INSERT SELECT 源常量混排必须写入"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S11：DISTINCT 量化词在表达式内保持去重。
@@ -512,7 +512,7 @@ async fn sum_distinct_inside_expression() {
         vec![vec![json!(61)]],
         "SUM(DISTINCT v)+1 = 60+1（去重保持）"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S6：GROUP BY 查询的嵌入聚合表达式项按分组语义求值。
@@ -533,7 +533,7 @@ async fn grouped_nested_aggregate_expression() {
         ],
         "分组嵌入聚合表达式必须按组求值"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -556,7 +556,7 @@ async fn having_arithmetic_filter() {
         vec![vec![json!(20), json!(2)], vec![json!(30), json!(3)]],
         "HAVING 算术腿必须按 max+1>2 过滤"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S7：AND/OR 组合腿。
@@ -588,7 +588,7 @@ async fn having_and_or_legs() {
         vec![vec![json!(10), json!(1)], vec![json!(30), json!(3)]],
         "OR 组合腿过滤"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S7：双侧复合腿（聚合算术 vs 聚合算术）。
@@ -607,7 +607,7 @@ async fn having_composite_legs_both_sides() {
         vec![vec![json!(30), json!(3), json!(30)]],
         "复合左右腿比较"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S7：COALESCE 腿（空输入组退化）。
@@ -625,7 +625,7 @@ async fn having_coalesce_leg() {
         vec![vec![json!(0), json!(null)]],
         "COALESCE 腿在空输入组成立"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S7：CASE 腿。
@@ -640,7 +640,7 @@ async fn having_case_leg() {
         .await),
     );
     assert_eq!(rows, vec![vec![json!(30), json!(3)]], "CASE 腿按组求值过滤");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S7：标量函数腿（upper 作用于分组键）。
@@ -658,7 +658,7 @@ async fn having_scalar_function_leg() {
         .await,
     ));
     assert_eq!(rows, vec![vec![json!("a"), json!(1)]], "标量函数腿可达");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -685,7 +685,7 @@ async fn order_by_aggregate_expression_asc() {
         ],
         "ORDER BY MAX(id)+1 升序"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S8：降序 + 与裸列键混排。
@@ -719,7 +719,7 @@ async fn order_by_aggregate_expression_desc_mixed_keys() {
         ],
         "裸列键与表达式键混排"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S8：`ORDER BY MAX(v)`——SELECT 未出现的聚合调用经预扫描注册后可达。
@@ -740,7 +740,7 @@ async fn order_by_aggregate_not_in_select() {
         ],
         "ORDER BY MAX(v)（SELECT 无此聚合）按 MAX(v) 降序"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -761,7 +761,7 @@ async fn where_aggregate_rejected() {
         msg.contains("Unsupported expression type: MAX"),
         "WHERE 内聚合必须经既有通道点名，实际: {msg}"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S10：JOIN ON 内聚合计划期点名拒绝。
@@ -779,7 +779,7 @@ async fn join_on_aggregate_rejected() {
         msg.contains("Unsupported expression type: MAX"),
         "JOIN ON 内聚合必须经既有通道点名，实际: {msg}"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S10：嵌套聚合 `MAX(MIN(x))` 经聚合参数校验点名拒绝。
@@ -801,7 +801,7 @@ async fn nested_aggregate_rejected() {
         msg.contains("Invalid aggregate argument"),
         "表达式内嵌套聚合同样点名拒绝，实际: {msg}"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S10：无 GROUP BY 的非聚合列引用既有拒绝语义保持。
@@ -816,7 +816,7 @@ async fn nonagg_column_without_group_by_rejected() {
         msg.contains("Non-aggregated column 'v'"),
         "无 GROUP BY 非聚合列引用必须点名，实际: {msg}"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S10：聚合嵌入表达式内的非聚合列引用按同族通道点名（新路由下编译期拒绝）。
@@ -829,7 +829,7 @@ async fn nested_nonagg_column_in_expression_rejected() {
         msg.contains("Non-aggregated column 'v'"),
         "表达式内非聚合列引用必须点名，实际: {msg}"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -871,7 +871,7 @@ async fn duplicate_alias_resolves_to_own_output() {
         ],
         "重复别名时每个聚合项必须解析到自己的注册输出（第三列 = MAX(b)）"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S24-②：别名遮蔽 result_column_name——`MAX(b)` 的规范名 max_b 撞
@@ -893,7 +893,7 @@ async fn alias_shadowing_result_name_resolves_correctly() {
         ],
         "别名遮蔽规范名时 MAX(b) 必须解析到自己的注册输出"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S24-③：同②形态的 HAVING 引用按调用解析（修复前：按 MAX(a) 过滤，
@@ -916,7 +916,7 @@ async fn having_disambiguates_shadowed_call() {
         ],
         "HAVING MAX(b) 必须按 MAX(b) 的注册输出过滤（两组均保留）"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S24-④：同②形态的嵌入引用按调用解析（修复前：MAX(b) 被显示名去重
@@ -937,7 +937,7 @@ async fn embedded_reference_disambiguates_shadowed_call() {
         ],
         "嵌入 MAX(b)+1 必须解析到 MAX(b) 的注册输出"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S24 对照：同一调用多次出现共享一个输出列（`SELECT MAX(id), MAX(id)+1`
@@ -954,7 +954,7 @@ async fn shared_output_column_for_same_call() {
         vec![vec![json!(3), json!(4)]],
         "同一调用共享输出列：MAX(id)+1 与 MAX(id) 同源"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -996,7 +996,7 @@ async fn aggregate_over_window_is_effective() {
         "S2 混排项聚合 OVER: {rows:?}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S3 两段（保持拒绝）：HAVING 内聚合带 OVER 点名拒绝（42601，OVER +
@@ -1036,5 +1036,5 @@ async fn aggregate_over_in_having_is_named_rejected() {
         other => panic!("S3 形态 2 HAVING 聚合 OVER 必须计划期点名拒绝，实际: {other:?}"),
     }
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }

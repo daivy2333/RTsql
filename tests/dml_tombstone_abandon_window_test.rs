@@ -439,7 +439,7 @@ async fn committed_delete_keeps_the_canonical_tombstone_slot() {
 
     // WAL 面：`Delete` 记录携带**被删行**的 rid（不是墓碑槽的 rid）——恢复期按它
     // 重建墓碑槽。
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     let wal_path = db_path(&dir).with_extension("wal");
     let records = WalReader::open(&wal_path).unwrap().read_all().unwrap();
     let delete_records: Vec<&WalRecord> = records

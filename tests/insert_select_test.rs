@@ -873,7 +873,7 @@ async fn insert_select_target_auto_checkpoint_failure_preserves_commit() {
     );
 
     // 崩溃丢弃 + 修复现场后重开：数据经 WAL 恢复。
-    other.wal_buffer.as_ref().unwrap().shutdown().await;
+    other.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(other);
     drop(route);
     drop(main);

@@ -16,7 +16,7 @@ use crate::storage::{
     MemoryStorage, Result, StorageError, TableManager, TableMeta,
 };
 use crate::table_stats::{ColumnStat, SessionStats};
-use crate::transaction::group::{abort_member, GroupCoordinator, GroupMember};
+use crate::transaction::group::{abort_member, GroupCommitError, GroupCoordinator, GroupMember};
 use crate::transaction::{IsolationLevel, Snapshot, Transaction, TransactionManager};
 use crate::wal::{CheckpointManager, RecoveryManager, WALBuffer, WalReader, WalRecord, WalWriter};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -37,6 +37,18 @@ pub(crate) enum OpenMode {
     ReadWrite,
     ReadOnly,
     Memory,
+}
+
+/// MS70 T1（ISS90/R1）：提交终局结果。
+///
+/// - `Committed`：仅当 `CommitTxn` 确认持久、版本标 committed、活跃集移除
+///   与 `tx_versions` 清理全部完成后返回。
+/// - `CommittedLocalPending { unresolved_tx_ids }`：组提交决议已持久（已提交
+///   终局）但本地成员未在等待窗口内收敛（T2）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitOutcome {
+    Committed,
+    CommittedLocalPending { unresolved_tx_ids: Vec<u64> },
 }
 
 /// MS26 T1：只读打开的 WAL 未决谓词（`readonly-open-mode` R2）。
@@ -518,12 +530,37 @@ pub struct OperationContext {
     pub(crate) write_count: Arc<AtomicU64>,
 }
 
+/// MS60 Iter003（T9）/ MS70 T2（R5）：组提交收敛等待结果。决议已持久即
+/// 终局：超时不改变提交结论，通过 `CommittedLocalPending` 暴露未收敛成员。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupWaitOutcome {
+    Resolved,
+    TimedOut { unresolved_tx_ids: Vec<u64> },
+}
+
+/// 生产组等待窗口（既有 5 秒）。
+const GROUP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// MS60 Iter003（T9）：组提交收敛等待——逐成员轮询其库活跃集至全部 tx id
 /// 移出（有界；`wait_active_empty` 先例形态，锚点 = 既有活跃集可观察面，
-/// 非专用协议字段或判定层）。决议已持久即终局：超时不改变提交结论，仅本
-/// 地可见性可能滞后（S10 形态由恢复决议判定自愈）。
-async fn wait_group_members_resolved(roster: &[GroupMember]) {
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+/// 非专用协议字段或判定层）。超时返回 roster 顺序的未收敛 tx id。
+async fn wait_group_members_resolved(roster: &[GroupMember], timeout: Duration) -> GroupWaitOutcome {
+    let collect_unresolved = || async {
+        let mut unresolved_tx_ids = Vec::new();
+        for member in roster {
+            if member
+                .db
+                .transaction_manager
+                .active_transactions()
+                .await
+                .contains(&member.tx_id)
+            {
+                unresolved_tx_ids.push(member.tx_id);
+            }
+        }
+        unresolved_tx_ids
+    };
+    let waited = tokio::time::timeout(timeout, async {
         loop {
             let mut all_out = true;
             for member in roster {
@@ -545,6 +582,12 @@ async fn wait_group_members_resolved(roster: &[GroupMember]) {
         }
     })
     .await;
+    match waited {
+        Ok(()) => GroupWaitOutcome::Resolved,
+        Err(_) => GroupWaitOutcome::TimedOut {
+            unresolved_tx_ids: collect_unresolved().await,
+        },
+    }
 }
 
 /// MS68（T2/D7）：Serializable 组提交的写闸门延迟释放——roster 全员（主库
@@ -1156,7 +1199,37 @@ impl Database {
     /// Statements issued through [`Database::execute_sql`] keep their
     /// implicit auto-commit behavior and do not interact with this handle.
     pub async fn begin(&self) -> Result<Transaction> {
+        // MS70 T1（ISS90）：WAL 粘性失败（fail-stop）后 `begin` 拒绝。
+        self.ensure_wal_writable()?;
         Ok(self.transaction_manager.begin().await)
+    }
+
+    /// MS70 T1（ISS90）：WAL 粘性失败查询——写语句入口、`begin`、`commit`
+    /// 与 checkpoint/close/backup 检查并返回明确错误。
+    pub(crate) fn ensure_wal_writable(&self) -> Result<()> {
+        if let Some(wal) = &self.wal_buffer {
+            if let Some(error) = wal.fatal_error() {
+                return Err(StorageError::WalError(error.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// MS70 T1（ISS90）：解析事务版本涉及的表的元数据（本地中止清理/提交
+    /// 失败收尾）。
+    pub(crate) async fn resolve_tx_tables(&self, tx_id: u64) -> HashMap<String, Arc<TableMeta>> {
+        let mut tables = HashMap::new();
+        for name in self
+            .transaction_manager
+            .tx_version_tables(tx_id)
+            .await
+            .keys()
+        {
+            if let Ok(meta) = self.table_manager.get_table(name).await {
+                tables.insert(name.clone(), meta);
+            }
+        }
+        tables
     }
 
     /// Commit an explicit transaction, making all of its writes durable and
@@ -1169,7 +1242,7 @@ impl Database {
     ///
     /// MS60 Iter003（T9）：参与注册表非空时走两阶段组提交路径（主库自身为
     /// roster 首成员）+ 收敛等待；空时既有单文件路径逐字节不变。
-    pub async fn commit(&self, tx: Transaction) -> Result<()> {
+    pub async fn commit(&self, tx: Transaction) -> Result<CommitOutcome> {
         // MS44 Iter001（T2）：任务内阶段绑定存在时，把 `commit` 记为当前最内
         // 阶段的子阶段（隐式 DML 提交时最内阶段是 `execute`，阶段归属 Wal）；
         // 无绑定的任务（显式 COMMIT 的 session/CLI 调用、checkpoint 触发点）
@@ -1199,7 +1272,7 @@ impl Database {
     /// 等待）——锁序 `write_gate → session_gate` 保持唯一；成功与失败
     /// 路径同施（释放先于任何可失败操作）。无守卫事务（只读显式事务）
     /// 查找即空、零行为差异。
-    async fn commit_dispatch(&self, tx: Transaction) -> Result<()> {
+    async fn commit_dispatch(&self, tx: Transaction) -> Result<CommitOutcome> {
         let tx_id = tx.id();
         // MS68（T2/R4）/ MS69（T2/D3）：毒化的 RR 与 Serializable 事务的
         // COMMIT 不写提交记录——走既有回滚路径整笔收尾（主库 + 参与清单，
@@ -1219,13 +1292,31 @@ impl Database {
         let participants = self.take_in_tx_participants(tx_id);
         if participants.is_empty() {
             // MS69（T2/D3）：单文件提交的写闸门在可见性更新（版本提交标记 /
-            // 移出活跃集 / epoch 递增）完成之后释放；失败返回亦释放（无残闸），
-            // 释放先于 maybe_auto_checkpoint。
-            let outcome = self.transaction_manager.commit(tx, &self.buffer_pool).await;
-            self.release_tx_write_gate(tx_id);
+            // 移出活跃集 / epoch 递增）完成之后释放；未知/本地最终化失败
+            // 保持闸门不释放（fail-stop）。
+            let tables = self.resolve_tx_tables(tx_id).await;
+            let outcome = self
+                .transaction_manager
+                .commit_with_tables(tx, &self.buffer_pool, &tables)
+                .await;
             return match outcome {
-                Ok(()) => self.maybe_auto_checkpoint().await,
-                Err(e) => Err(e),
+                Ok(()) => {
+                    self.release_tx_write_gate(tx_id);
+                    self.maybe_auto_checkpoint().await?;
+                    Ok(CommitOutcome::Committed)
+                }
+                Err(e) => {
+                    let keep_gate = matches!(
+                        e,
+                        StorageError::CommitOutcomeUnknown { .. }
+                            | StorageError::CommittedLocalFinalizationFailed { .. }
+                            | StorageError::ExecutionError(_)
+                    );
+                    if !keep_gate {
+                        self.release_tx_write_gate(tx_id);
+                    }
+                    Err(e)
+                }
             };
         }
         self.commit_with_participants(tx, participants).await
@@ -1242,7 +1333,7 @@ impl Database {
         &self,
         tx: Transaction,
         participants: Vec<InTxParticipant>,
-    ) -> Result<()> {
+    ) -> Result<CommitOutcome> {
         let primary = GroupMember {
             db: Arc::new(self.clone()),
             tx_id: tx.id(),
@@ -1255,28 +1346,44 @@ impl Database {
             })
             .collect();
         let coordinator = GroupCoordinator::new();
-        match coordinator
-            .commit_group(primary.clone(), members.clone())
-            .await
-        {
+        let mut roster = Vec::with_capacity(members.len() + 1);
+        roster.push(primary.clone());
+        roster.extend(members.iter().cloned());
+        match coordinator.commit_group(primary, members).await {
             Ok(_group_id) => {
-                let mut roster = Vec::with_capacity(members.len() + 1);
-                roster.push(primary);
-                roster.extend(members);
-                wait_group_members_resolved(&roster).await;
+                let outcome = match wait_group_members_resolved(&roster, GROUP_WAIT_TIMEOUT).await {
+                    GroupWaitOutcome::Resolved => CommitOutcome::Committed,
+                    GroupWaitOutcome::TimedOut { unresolved_tx_ids } => {
+                        CommitOutcome::CommittedLocalPending { unresolved_tx_ids }
+                    }
+                };
                 // MS68（T2/D7）/ MS69（T2/D3）：roster 全员写闸门在成员收敛
                 //（版本标记/活跃集移除完成）之后释放，覆盖所有隔离级别。
                 release_group_write_gates(&roster);
-                self.maybe_auto_checkpoint().await
+                self.maybe_auto_checkpoint().await?;
+                Ok(outcome)
             }
             Err(e) => {
-                let mut roster = Vec::with_capacity(members.len() + 1);
-                roster.push(primary);
-                roster.extend(members);
+                if let GroupCommitError::DecisionOutcomeUnknown { tx_id, .. } = &e {
+                    // MS70 T2：决议写盘结果未知——不得 unwind/中止成员，保留
+                    // 未决组登记与写闸门；成员进入不可判定 fail-stop，返回
+                    // CommitOutcomeUnknown 由恢复判定终局。
+                    for member in &roster {
+                        member
+                            .db
+                            .transaction_manager
+                            .mark_indeterminate(member.tx_id)
+                            .await;
+                    }
+                    return Err(StorageError::CommitOutcomeUnknown {
+                        tx_id: *tx_id,
+                        detail: e.to_string(),
+                    });
+                }
                 for member in &roster {
                     abort_member(member).await;
                 }
-                // MS69（T2/D3）：组提交失败路径在 roster 中止之后释放全员。
+                // MS69（T2/D3）：组提交确定失败路径在 roster 中止之后释放全员。
                 release_group_write_gates(&roster);
                 Err(StorageError::ExecutionError(e.to_string()))
             }
@@ -1332,6 +1439,13 @@ impl Database {
 
     /// 单个被放弃事务的回收（MS34 Iter000，T01）。
     async fn reclaim_implicit_tx(&self, tx_id: u64) -> Result<()> {
+        // MS70 T1（ISS90）：提交结果未知/已持久但本地最终化未完成的事务是
+        // 终局，回收不得中止/清理已可能提交的版本。
+        if self.transaction_manager.is_indeterminate(tx_id).await
+            || self.transaction_manager.is_committed_pending(tx_id).await
+        {
+            return Ok(());
+        }
         // 已提交 / 已中止的事务不再是「被放弃的那一条」——登记项是残留，
         // 摘掉即可，不写 WAL、不碰版本。
         if !self
@@ -1392,6 +1506,11 @@ impl Database {
         // 里会让 R3 顺延条件永远为真（自动 checkpoint 无限顺延、WAL 不再被
         // 截断）。
         self.reclaim_abandoned_implicit_transactions().await?;
+        // MS70 T2：未决组存在时自动 checkpoint 按既有顺延语义返回 Ok——
+        // 不执行九步、不截断 WAL、不把已提交事务变错。
+        if self.has_pending_groups() {
+            return Ok(());
+        }
         // 只读 / 内存会话结构性无 WAL 通道（R3 零写入），直接返回。
         let Some(writer) = &self.wal_writer else {
             return Ok(());
@@ -1410,9 +1529,13 @@ impl Database {
         {
             return Ok(());
         }
-        self.checkpoint().await.map_err(|e| {
-            crate::storage::StorageError::WalError(format!("checkpoint failed after commit: {e}"))
-        })
+        match self.checkpoint().await {
+            Ok(()) => Ok(()),
+            Err(StorageError::PendingTransactionGroups { .. }) => Ok(()),
+            Err(e) => Err(crate::storage::StorageError::WalError(format!(
+                "checkpoint failed after commit: {e}"
+            ))),
+        }
     }
 
     /// 设置 WAL 字节水位阈值（MS26 T5，`wal-auto-checkpoint` R2）——打开后
@@ -1603,11 +1726,20 @@ impl Database {
     /// [`Database::checkpoint`], then stops the flush loop. It does not call
     /// the public `checkpoint()` method, so the loop is not resumed.
     pub async fn close(&self) -> Result<()> {
-        let result = self.checkpoint_under_session_gate().await;
-        if let Some(wal) = &self.wal_buffer {
-            wal.shutdown().await;
+        let checkpoint_result = self.checkpoint_under_session_gate().await;
+        let shutdown_result = match &self.wal_buffer {
+            Some(wal) => wal.shutdown().await.map_err(StorageError::from),
+            None => Ok(()),
+        };
+        match (checkpoint_result, shutdown_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(e), Ok(())) => Err(e),
+            (Ok(()), Err(e)) => Err(e),
+            (Err(checkpoint), Err(shutdown)) => Err(StorageError::CloseFailed {
+                checkpoint: checkpoint.to_string(),
+                shutdown: shutdown.to_string(),
+            }),
         }
-        result
     }
 
     /// T2（change 2026-10-04-external-review-gaps D2）：打开时 WAL 是否曾含
@@ -1684,17 +1816,33 @@ impl Database {
         // 重开无法收敛 ⇒ 改名持久性破口）。收敛幂等：目录已新名 = 零写确认。
         // 发布失败 ⇒ 不截断（返回错误）⇒ 意图仍在 WAL 中。
         self.table_manager.publish_committed_renames().await?;
-        // T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）：未决
-        // 组存在 → 跳过 quiesce 与九步（整体跳过——S8 判据「位点不动或整体
-        // 跳过」，WAL 与位点文件字节不动，准备/决议记录物理保留）。集合空 →
-        // 既有行为逐字节不变。回收（上）与窄化发布（上）照常先行；显式
-        // `checkpoint`、`close` 与 `maybe_auto_checkpoint` 三个消费点经本点
-        // 自动同门控。
+        // T6（change ms60-cross-file-commit Iteration 001 / Cycle 000）/ MS70 T2：
+        // 未决组存在 → 显式 checkpoint/close 返回 `PendingTransactionGroups`
+        //（不截断 WAL/位点，准备/决议记录物理保留）；自动 checkpoint 消费端
+        //（`maybe_auto_checkpoint`）按顺延语义返回 Ok。集合空 → 既有行为。
         if self.has_pending_groups() {
-            return Ok(());
+            return Err(StorageError::PendingTransactionGroups {
+                group_ids: self.pending_group_ids_snapshot(),
+            });
+        }
+        // MS70 T1（ISS90）：提交结果未知/已持久但本地最终化失败的事务
+        // 阻止 checkpoint 截断 WAL（恢复回填/重判现场保留）。
+        if self.transaction_manager.has_unresolved_commit_states().await {
+            return Err(StorageError::ExecutionError(
+                "checkpoint refused: unresolved commit outcome or local finalization pending"
+                    .to_string(),
+            ));
         }
         if let Some(wal) = &wal {
+            // MS70 T1/T2：WAL 粘性失败在 checkpoint 前/刷盘后拒绝，不截断
+            // WAL 掩盖失败。
+            if let Some(error) = wal.fatal_error() {
+                return Err(StorageError::WalError(error.to_string()));
+            }
             wal.quiesce_for_checkpoint().await;
+            if let Some(error) = wal.fatal_error() {
+                return Err(StorageError::WalError(error.to_string()));
+            }
         }
         manager
             .checkpoint(|| self.transaction_manager.current_tx_id())
@@ -1810,7 +1958,19 @@ impl Database {
                         self.path.display()
                     )));
                 }
+                if self.transaction_manager.has_unresolved_commit_states().await {
+                    return Err(StorageError::ExecutionError(
+                        "backup refused: unresolved commit outcome or local finalization pending"
+                            .to_string(),
+                    ));
+                }
+                if let Some(error) = wal.fatal_error() {
+                    return Err(StorageError::WalError(error.to_string()));
+                }
                 wal.quiesce_for_checkpoint().await;
+                if let Some(error) = wal.fatal_error() {
+                    return Err(StorageError::WalError(error.to_string()));
+                }
                 manager
                     .checkpoint(|| self.transaction_manager.current_tx_id())
                     .await
@@ -1886,6 +2046,19 @@ impl Database {
     /// T6（ms60）：门控判定——未决组集合非空。
     pub(crate) fn has_pending_groups(&self) -> bool {
         !self.pending_group_ids.lock().unwrap().is_empty()
+    }
+
+    /// MS70 T2：未决组 id 排序快照（错误报告稳定）。
+    fn pending_group_ids_snapshot(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .pending_group_ids
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// MS60 Iter003（T8）：参与注册表查询——主逻辑事务在该库（按 `Arc` 同一
@@ -2432,12 +2605,12 @@ mod tests {
     // change ms60-cross-file-commit Iteration 001 / Cycle 000（T6 / R5-S8）：
     // checkpoint 组门控。
 
-    /// 未决组存在 → checkpoint 整体跳过（WAL 与位点文件字节不动，记录物理
-    /// 保留）；注销后既有截断行为恢复。三个消费点（显式 checkpoint、close、
-    /// 自动水位）同走 `checkpoint_under_session_gate`，本点门控自动同效。
+    /// 未决组存在 → checkpoint 整体拒绝（`PendingTransactionGroups`，WAL 与
+    /// 位点文件字节不动，记录物理保留）；注销后既有截断行为恢复。三个消费
+    /// 点（显式 checkpoint、close、自动水位）同走 `checkpoint_under_session_gate`。
     /// pre-fix：无门控 → 九步截断（RED）。
     #[tokio::test]
-    async fn pending_group_blocks_checkpoint_truncation_until_unregistered() {
+    async fn pending_group_checkpoint_returns_error_and_preserves_wal_and_site() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {
@@ -2456,7 +2629,21 @@ mod tests {
         let site_before = std::fs::read(&site_path).unwrap();
 
         db.register_pending_group(7);
-        db.checkpoint().await.unwrap();
+        let err = db
+            .checkpoint()
+            .await
+            .expect_err("a pending group must reject explicit checkpoint");
+        match &err {
+            StorageError::PendingTransactionGroups { group_ids } => {
+                assert_eq!(group_ids, &vec![7], "error must name the pending group id");
+            }
+            other => panic!("expected PendingTransactionGroups, got {other:?}"),
+        }
+        assert!(
+            err.to_string().contains("pending"),
+            "pending-group error must mention pending: {err}"
+        );
+        assert_eq!(err.sqlstate(), None);
         assert_eq!(
             std::fs::metadata(&wal_path).unwrap().len(),
             wal_len_before,
@@ -2750,5 +2937,319 @@ mod tests {
         }
 
         db.close().await.unwrap();
+    }
+
+    /// MS70 T2（R5/S8）：未决组下 `close` 返回 `PendingTransactionGroups`
+    /// 错误且不截断 WAL/位点，但仍执行 WAL shutdown（缓冲记录刷出、后台停
+    /// 止、再次 shutdown 稳定返回 Ok）。
+    #[tokio::test]
+    async fn pending_group_close_still_shuts_down_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let db = Database::open(&path).await.unwrap();
+            db.execute_sql("CREATE TABLE t (id INT)").await.unwrap();
+            db.execute_sql("INSERT INTO t VALUES (1)")
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        }
+
+        let db = Database::open(&path).await.unwrap();
+        let wal = db.wal_buffer.clone().unwrap();
+        wal.quiesce_for_checkpoint().await;
+        wal.append(WalRecord::BeginTxn { tx_id: 999 }).await;
+
+        let wal_path = path.with_extension("wal");
+        let site_path = path.with_extension("checkpoint");
+        let wal_len_before = std::fs::metadata(&wal_path).unwrap().len();
+        let site_before = std::fs::read(&site_path).unwrap();
+
+        db.register_pending_group(7);
+        let err = db
+            .close()
+            .await
+            .expect_err("close with a pending group must report the pending group");
+        match &err {
+            StorageError::PendingTransactionGroups { group_ids } => {
+                assert_eq!(group_ids, &vec![7]);
+            }
+            other => panic!("expected PendingTransactionGroups, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&site_path).unwrap(),
+            site_before,
+            "pending group close must not move the checkpoint site"
+        );
+        assert!(
+            std::fs::metadata(&wal_path).unwrap().len() >= wal_len_before,
+            "pending group close must not truncate the WAL"
+        );
+        let records = {
+            let mut reader = WalReader::open(&wal_path).unwrap();
+            reader.read_all().unwrap()
+        };
+        assert!(
+            records
+                .iter()
+                .any(|record| matches!(record, WalRecord::BeginTxn { tx_id } if *tx_id == 999)),
+            "close must still flush the WAL buffer during shutdown, got {records:?}"
+        );
+        let again = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wal.shutdown(),
+        )
+        .await
+        .expect("repeated shutdown must return promptly");
+        assert!(
+            again.is_ok(),
+            "repeated shutdown after a successful shutdown must be Ok: {again:?}"
+        );
+        db.unregister_pending_group(7);
+    }
+
+    /// MS70 T2（R5）：自动 checkpoint 遇未决组按既有顺延语义返回 Ok 且不
+    /// 截断；注销后正常执行并重置字节计数。
+    #[tokio::test]
+    async fn maybe_auto_checkpoint_defers_on_pending_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let db = Database::open(&path).await.unwrap();
+        db.execute_sql("CREATE TABLE t (id INT)").await.unwrap();
+        db.execute_sql("INSERT INTO t VALUES (1)").await.unwrap();
+        db.checkpoint().await.unwrap();
+        db.set_checkpoint_bytes_threshold(1);
+
+        let wal_path = path.with_extension("wal");
+        let site_path = path.with_extension("checkpoint");
+        let site_before = std::fs::read(&site_path).unwrap();
+
+        db.register_pending_group(7);
+        db.execute_sql("INSERT INTO t VALUES (2)").await.unwrap();
+        assert_eq!(
+            std::fs::read(&site_path).unwrap(),
+            site_before,
+            "pending group must defer auto checkpoint without touching the site"
+        );
+        assert!(
+            std::fs::metadata(&wal_path).unwrap().len() > 0,
+            "WAL must not be truncated by auto checkpoint while a group is pending"
+        );
+        db.maybe_auto_checkpoint()
+            .await
+            .expect("auto checkpoint must defer as Ok while a group is pending");
+
+        db.unregister_pending_group(7);
+        db.maybe_auto_checkpoint()
+            .await
+            .expect("auto checkpoint must run after the pending group clears");
+        assert_eq!(
+            db.wal_writer.as_ref().unwrap().bytes_appended(),
+            0,
+            "auto checkpoint after unregister must reset the appended-byte counter"
+        );
+        db.close().await.unwrap();
+    }
+
+    /// MS70 T1（ISS90）：已持久提交但本地最终化失败（committed-pending）是
+    /// 已提交终局——回滚/回收拒绝中止，保持活跃与版本由恢复回填。
+    #[tokio::test]
+    async fn committed_pending_refuses_abort_and_reclaim() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tx = db.begin().await.unwrap();
+        let tx_id = tx.id();
+        db.transaction_manager.mark_committed_pending(tx_id).await;
+
+        let err = db
+            .transaction_manager
+            .abort_by_id(tx_id, &db.buffer_pool, &HashMap::new())
+            .await
+            .expect_err("committed-pending transaction must refuse abort");
+        assert!(
+            matches!(
+                &err,
+                StorageError::CommittedLocalFinalizationFailed { tx_id: id, .. } if *id == tx_id
+            ),
+            "abort refusal must classify as committed-pending: {err:?}"
+        );
+        assert_eq!(err.sqlstate(), None);
+        assert!(
+            db.transaction_manager
+                .active_transactions()
+                .await
+                .contains(&tx_id),
+            "refused abort must keep the transaction active"
+        );
+
+        db.reclaim_implicit_tx(tx_id).await.unwrap();
+        assert!(
+            db.transaction_manager
+                .active_transactions()
+                .await
+                .contains(&tx_id),
+            "reclaim must not abort a committed-pending transaction"
+        );
+        assert!(!db.transaction_manager.is_indeterminate(tx_id).await);
+    }
+
+    /// MS70 T2（R5）：未决组使 checkpoint 返回 PendingTransactionGroups；
+    /// TRUNCATE 经 checkpoint-first 自然拒绝且表行仍在。
+    #[tokio::test]
+    async fn truncate_refuses_when_checkpoint_skipped_pending_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let db = Database::open(&path).await.unwrap();
+        db.execute_sql("CREATE TABLE t (id INT)").await.unwrap();
+        db.execute_sql("INSERT INTO t VALUES (1)").await.unwrap();
+        db.checkpoint().await.unwrap();
+
+        db.register_pending_group(7);
+        let err = db
+            .execute_sql("TRUNCATE TABLE t")
+            .await
+            .expect_err("TRUNCATE must refuse while a pending group blocks checkpoint");
+        assert!(
+            err.message.contains("pending"),
+            "TRUNCATE error must name pending groups: {}",
+            err.message
+        );
+        match db.execute_sql("SELECT id FROM t").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => assert_eq!(rows, vec![vec![Value::Int(1)]]),
+            other => panic!("expected rows, got {other:?}"),
+        }
+
+        db.unregister_pending_group(7);
+        db.execute_sql("TRUNCATE TABLE t").await.unwrap();
+        match db.execute_sql("SELECT id FROM t").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => assert!(rows.is_empty(), "table must be truncated"),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        db.close().await.unwrap();
+    }
+
+    /// MS70 T2（R5/S8）：`close` 传播两阶段错误——checkpoint 与 shutdown
+    /// 均失败时返回 `CloseFailed`（含两原因）；仅 shutdown 失败时直接返回
+    /// 该 WAL 错误。
+    #[tokio::test]
+    async fn shutdown_failure_is_propagated_by_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let db = Database::open(&path).await.unwrap();
+            db.execute_sql("CREATE TABLE t (id INT)").await.unwrap();
+            db.close().await.unwrap();
+        }
+
+        let db = Database::open(&path).await.unwrap();
+        let wal = db.wal_buffer.clone().unwrap();
+        wal.quiesce_for_checkpoint().await;
+        wal.append(WalRecord::BeginTxn { tx_id: 555 }).await;
+        db.register_pending_group(7);
+        db.arm_io_failure(IoFailPoint::WalFsync);
+        let wal_path = path.with_extension("wal");
+        let wal_len_before = std::fs::metadata(&wal_path).unwrap().len();
+
+        let err = db
+            .close()
+            .await
+            .expect_err("close must combine checkpoint and shutdown failures");
+        match &err {
+            StorageError::CloseFailed {
+                checkpoint,
+                shutdown,
+            } => {
+                assert!(
+                    checkpoint.contains("pending"),
+                    "checkpoint reason must name pending groups: {checkpoint}"
+                );
+                assert!(
+                    shutdown.contains("injected io failure (wal fsync)"),
+                    "shutdown reason must name the injected failure: {shutdown}"
+                );
+            }
+            other => panic!("expected CloseFailed, got {other:?}"),
+        }
+        assert_eq!(err.sqlstate(), None);
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            wal_len_before,
+            "failed close must not truncate the WAL"
+        );
+        assert!(
+            wal.shutdown().await.is_err(),
+            "failed shutdown must remain sticky on repeat"
+        );
+        db.unregister_pending_group(7);
+
+        // 仅 shutdown 失败：checkpoint 侧成功（无 manager 的零工作路径），
+        // close 直接返回 WAL 错误而不是 CloseFailed。
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = dir2.path().join("t.db");
+        let mut db2 = Database::open(&path2).await.unwrap();
+        db2.execute_sql("CREATE TABLE t (id INT)").await.unwrap();
+        let wal2 = db2.wal_buffer.clone().unwrap();
+        wal2.quiesce_for_checkpoint().await;
+        wal2.append(WalRecord::BeginTxn { tx_id: 556 }).await;
+        db2.arm_io_failure(IoFailPoint::WalFsync);
+        db2.checkpoint_manager = None;
+        let err2 = db2
+            .close()
+            .await
+            .expect_err("shutdown failure must propagate through close");
+        assert!(
+            matches!(err2, StorageError::WalError(_)),
+            "shutdown-only failure must surface as WAL error, got {err2:?}"
+        );
+        assert!(
+            err2.to_string()
+                .contains("injected io failure (wal fsync)"),
+            "shutdown-only error must name the injected failure: {err2}"
+        );
+        assert_eq!(err2.sqlstate(), None);
+    }
+
+    /// MS70 T2（R5）：组收敛等待超时返回未收敛 tx id（按 roster 稳定顺序），
+    /// 全员收敛返回 Resolved。
+    #[tokio::test]
+    async fn wait_group_members_resolved_times_out_with_unresolved_ids() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let tx1 = db.begin().await.unwrap();
+        let tx2 = db.begin().await.unwrap();
+        let members = vec![
+            GroupMember {
+                db: db.clone(),
+                tx_id: tx1.id(),
+            },
+            GroupMember {
+                db: db.clone(),
+                tx_id: tx2.id(),
+            },
+        ];
+
+        let outcome =
+            wait_group_members_resolved(&members, std::time::Duration::ZERO).await;
+        assert_eq!(
+            outcome,
+            GroupWaitOutcome::TimedOut {
+                unresolved_tx_ids: vec![tx1.id(), tx2.id()],
+            },
+            "timeout must report unresolved ids in roster order"
+        );
+
+        db.rollback(tx1).await.unwrap();
+        let outcome =
+            wait_group_members_resolved(&members, std::time::Duration::ZERO).await;
+        assert_eq!(
+            outcome,
+            GroupWaitOutcome::TimedOut {
+                unresolved_tx_ids: vec![tx2.id()],
+            }
+        );
+
+        db.rollback(tx2).await.unwrap();
+        let outcome =
+            wait_group_members_resolved(&members, std::time::Duration::from_millis(100))
+                .await;
+        assert_eq!(outcome, GroupWaitOutcome::Resolved);
     }
 }

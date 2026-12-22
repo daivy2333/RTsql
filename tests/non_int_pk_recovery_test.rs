@@ -25,7 +25,7 @@ fn db_path(dir: &TempDir) -> PathBuf {
 
 /// 崩溃：WAL shutdown 后 drop，不 close（runbook 配方）。
 async fn crash(db: Database) {
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 }
 
@@ -96,7 +96,7 @@ async fn non_int_pk_survives_crash_recovery() {
     // 表内行数与崩溃前一致（重复拒绝零副作用）。
     expect_count(&db, "t", 3).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S12（重建臂）：恢复重建后按值 DELETE 只删指定行、剩余行可查、同值可
@@ -200,7 +200,7 @@ async fn rebuilt_index_keeps_both_rows_and_value_delete_targets_matching_row() {
     let scalar = query_scalar(&db, "SELECT v FROM t WHERE code = 'B'").await;
     assert_eq!(scalar, serde_json::json!(22), "重插的 B 可查");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// 放弃回收（R7/T5）：显式 TEXT 主键行的多版本回收语义成立——gc_table
@@ -235,5 +235,5 @@ async fn gc_reclaims_old_versions_of_explicit_text_pk_rows() {
     expect_count(&db, "t", 2).await;
     expect_error(&db, "INSERT INTO t VALUES ('A', 9)", "Duplicate key").await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }

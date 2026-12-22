@@ -121,6 +121,8 @@ pub enum IoFailPoint {
     DataWrite,
     /// 下一次 WAL fsync 在 `sync_all` 之前失败。
     WalFsync,
+    /// 下一次 WAL 批写盘在写入前返回结果未知（MS70 T1 测试支撑）。
+    WalOutcomeUnknown,
 }
 
 /// 共享失败开关单元：`Database` 持有并分发给主库 `FileStorage` 与
