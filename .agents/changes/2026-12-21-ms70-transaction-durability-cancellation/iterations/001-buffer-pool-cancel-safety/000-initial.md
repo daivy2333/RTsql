@@ -126,3 +126,63 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入声明本
 - 测试夹具确定性：用 oneshot/Notify 控制进入写盘与放行，不用 sleep/轮询次数作为判据；`JoinHandle::abort` 后要 await JoinError/结束确认析构；对可能阻塞的测试用有界超时只作夹具防死锁错误消息，不放宽行为断言；每用例独立实例/TempDir，不依赖执行顺序或并发度。
 - 范围与停止：若实现中需要改 `AsyncStorage` trait 必需语义、页/文件/WAL 格式、事务/恢复协议或公开 API，停止并回报 Plan；范围外实质缺陷按 M20/M23 报告（Recorder 登记、Plan 追加 Iteration），不自行扩权修复；同一验证点连续失败 3 次或同一问题连续修复 3 次未解决按公共规则 › 停止条件复盘回报。
 - 既有结果沿用：Iteration 000/005 的验证结论覆盖未变可沿用（来源 Act Response 与两 Iteration accepted Plan Review）；本 Iteration 不重跑其测试批，仅跑自身 B00/B01 与所需定向检查。
+
+## Act Response
+
+- Status: reported
+
+### 实际改动
+
+完成 T3（ISS89 BufferPool 写盘取消安全与 `clock_hand` 同步化）：
+
+- `src/storage/buffer_pool.rs`
+  - 私有状态共享：`pages` 改为 `Arc<PageTable>`（`PageTable = DashMap<PageId, Arc<std::sync::Mutex<PageFrame>>>`），`clock_hand` 改为 `Arc<std::sync::Mutex<Vec<PageId>>>`；`BufferPool::new` 对应调整，公开字段不暴露、公开 API/方法签名与行为不变。
+  - `clock_hand` 同步化并保证任何 `.await` 期间不持有：`get_page` 插入后短锁 push；`free_page` 在块内短锁 retain 后释放再 await `storage.free_page`；`evict_one` 的候选选取、延迟回队与终态回队均在短同步临界区完成，`storage.write_page` 的 await 在锁外（锁序注释说明 `clock_hand` 短同步临界区）。
+  - 新增私有取消安全 helper：`finish_write_in_flight` / `finish_pages_in_flight`（成功清 `write_in_flight` 且保留在途期间再改脏的 `dirty=true`；失败清在途并恢复 `dirty=true`）；`PendingClaims`（Drop 将已认领未发出的页恢复为 `dirty=true`、`write_in_flight=false`，并提供升序连续段前缀切分 `contiguous_prefix_len` / `take_prefix`）；`spawn_flush_write` / `await_flush_write`（以独立 `tokio::spawn` task 执行 `write_page` / `write_page_run` 并由写盘 task 自身完成终态收尾；调用方 future 被 drop/abort 只放弃等待、不放弃终态，JoinError 恢复失败态并上浮 `StorageError::JoinError`）。
+  - `flush_claimed` 改为 `PendingClaims` 持有未发出认领页：按页号升序切相邻连续段，段长 ≥2 调 `write_page_run`、单页调 `write_page`；失败时失败段页由写盘 task 恢复、其后未尝试页由 Drop 守卫恢复脏位并清在途，更早成功段保持清洁、Err 上浮；取消时当前已发出段由写盘 task 独立收尾、未发出段由守卫恢复。`flush_pages` 逐页认领后经写盘 task 收尾；`flush_all` / `flush_all_except` 认领阶段保持。
+  - 新增 `finalize_evicted_page` / `spawn_evict_write` / `await_evict_write`：`evict_one` 选中 Write 候选后释放同步锁并在独立 task 写盘；终态清在途，失败恢复 `dirty=true`、候选留在池内并回 `clock_hand`、错误上浮；成功且仍脏或 `ref_count > 0` 时保留在池并回 `clock_hand`，成功且干净且无引用才 `pages.remove`；取消时不丢候选、不卡 clock 锁、不产生永久在途。
+  - 移除旧的 `BufferPool::restore_dirty_from` / `BufferPool::finish_write_in_flight` 方法，由上述自由函数统一收尾；`has_dirty_pages` 只读探针、容量/加载双检/可见性映射/`PageGuard`/`PageFrame` 与页格式未改。
+  - `#[cfg(test)]`：新增可控夹具 `ControlledWriteStorage`（`write_page`/`write_page_run` 共用调用序号，按 `outcomes` 队列返还成功/失败，`gate_call` 指定第 N 次调用先发 entered 等 release，成功才记录持久化字节，记录两类调用序列）与 `dirty_page_with_byte` / `yield_background_finalize` / `persisted_has` helper；新增 6 个确定性内联测试：`flush_all_cancel_during_inflight_write_restores_dirty_and_rewrites_latest`、`flush_pages_cancel_restores_unwritten_and_inflight_pages`、`flush_all_except_run_cancel_restores_claimed_run_pages`、`evict_one_cancel_requeues_candidate_and_releases_clock`、`redirty_during_inflight_write_blocks_concurrent_write_and_preserves_latest`、`cancel_before_dispatch_restores_dirty_without_write_call`。既有 `GatedWriteStorage`、`PrefixThenFail`、`RunThenFail`、`frame_state` 与既有断言未改写（仅测试模块 import 增 `VecDeque` 与 `Future`）。
+- 本 Cycle 文件（Act Response）。未创建 `evidence/`（Persisted Evidence: none）；未修改 `src/storage/page_frame.rs`、`src/storage/async_storage.rs`、`src/storage/file_storage.rs`、`tests/*.rs`（仍 N=205）、项目级产物、`formal/`、Lean worktree、主仓库工作区或 Issue 条目。
+
+### 与计划的偏差
+
+- 测试夹具选择新增独立 `ControlledWriteStorage` 而非修改既有 `GatedWriteStorage` 字段，以保持既有夹具与既有断言逐字不动；满足 Task Test 对「消费 entered/release 后返回成功或失败并可记录持久化字节、多页/run 暂停」的要求。
+- 按 Cycle 允许补充 `cancel_before_dispatch_restores_dirty_without_write_call`，覆盖已认领未发出页的 Drop 守卫恢复与无写调用。
+- `evict_one` 写盘终态增加 `ref_count == 0` 才移除的条件，落实 Risks 中「写盘期间新引用不得误驱逐」的既有不变量；其余驱逐与失败返回语义保持。
+- `redirty_during_inflight_write_blocks_concurrent_write_and_preserves_latest` 在旧代码基线即通过：旧 `claim_dirty_for_write` + 成功 `finish_write_in_flight` 已保留在途期间再改脏的 dirty 位且 `write_in_flight` 阻止并发写，该形态不代表 ISS89 缺陷；保留该用例作为防回归护栏，未删弱断言（按 Cycle 要求记录说明）。
+- 未遇到新的领域判断分叉，未触发 M24 专家咨询；沿用 design D4 已记录的 backend 方向与 testing 取消夹具结论，未改 `AsyncStorage` trait 必需语义或页/文件/WAL 格式。
+
+### 自检
+
+- Gate 3 任务级 Review：需求符合 R3/S5 与 R8；文件/符号/调用者/错误路径逐项覆盖；既有夹具与断言未改写；新增测试均为行为断言驱动（取消由 oneshot 门 + `JoinHandle::abort` + future 析构触发，无 sleep/墙钟/超时/重试/固定哈希种子）；无计划外修改、无新增告警、无身份证明机制或判定层；无 Critical/Important 发现，无遗留 Minor。
+- Gate 4：T3 的 Test、Additional verification、Invariants 与 Forbidden 逐项核对通过；A1/A2 满足。
+- M13：`clock_hand` 改为 `std::sync::Mutex` 短临界区，所有 `.await` 期间不持锁；写盘 task 的终态收尾在 await 之后同步执行，无 `std::sync::MutexGuard` 跨 `.await`；未新增闭包内 `.await` 或 BufferPool 闭包递归调用；存储/BTree 写仍走既有 `spawn_blocking`。
+- M19：所有 cargo 调用均为独立目标/批次、`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、`-- --test-threads=1 < /dev/null`、批间串行；无默认并行度、无无目标过滤全量调用、未取仓库级全量锁（最终全量留 Iteration 004 / T10）。
+- M22：未新增 `eprintln!`/`println!` 直写；无新依赖、专用脚本、`evidence/`、身份证明机制或判定层；未触碰 `formal/`、Lean worktree、主仓库工作区、项目级产物与 Issue 条目。
+
+### 验证
+
+环境：Linux x86_64；全部 cargo 调用均 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2` 且 `-- --test-threads=1 < /dev/null`，批间严格串行；本 Cycle 不取仓库级全量锁。
+
+- 先行 RED（实现前旧代码，新增测试已加入 `src/storage/buffer_pool.rs`）：`cargo test --lib storage::buffer_pool -- --test-threads=1 < /dev/null` 退出 **101**：`test result: FAILED. 5 passed; 5 failed; 0 ignored; 0 measured; 639 filtered out`。失败断言原文：
+  - `flush_all_cancel_during_inflight_write_restores_dirty_and_rewrites_latest`：`assertion left == right failed: completed success clears in-flight and keeps the page dirty when re-dirtied`（`left: (true, true)` / `right: (true, false)`）。
+  - `flush_pages_cancel_restores_unwritten_and_inflight_pages`：`assertion left == right failed: cancelled in-flight page completes clean after success`（`left: (false, true)` / `right: (false, false)`）。
+  - `flush_all_except_run_cancel_restores_claimed_run_pages`：`assertion left == right failed: claimed-but-unsent page is restored by the drop guard`（`left: (false, true)` / `right: (true, false)`）。
+  - `evict_one_cancel_requeues_candidate_and_releases_clock`：`clock_hand must not be held across await (free_page must progress)`。
+  - `cancel_before_dispatch_restores_dirty_without_write_call`：`assertion left == right failed: claimed-but-unsent page is restored without a write call`（`left: (false, true)` / `right: (true, false)`）。
+  - 基线通过的 2 个新形态：`redirty_during_inflight_write_blocks_concurrent_write_and_preserves_latest`（旧代码非取消再改脏路径已满足，见偏差说明）与 4 个既有 `storage::buffer_pool` 用例；无 FAILED 来自夹具编译/未命中门。
+- 修复后 GREEN（定向）：`cargo test --lib storage::buffer_pool -- --test-threads=1 < /dev/null` 退出 **0**：`10 passed; 0 failed; 0 ignored`（随后仅更新 `flush_claimed` 注释，最终代码由下方 B00 实跑覆盖）。
+- `cargo check --all-targets` 退出 **0**；仅既有告警（`.cargo/config` 弃用提示、未修改 `tests/caller_operation_test.rs` 的 `Write`/`Child` 未用导入、未修改 `tests/wal_pair_integrity_test.rs` 的 `open_ok` dead_code），`src/` 与 `src/storage/buffer_pool.rs` 无告警，无新增告警。
+- M19 受影响回归（执行时 `ls tests/*.rs | wc -l` = 205；无新增测试文件，B01 11 目标与 Cycle 清单逐一对应、无重复无遗漏）：
+  - B00（1 目标，最终代码）：`cargo test --lib --bins -- --test-threads=1 < /dev/null` 退出 **0**：lib **648 passed; 0 failed; 1 ignored**（基线 642/0/1 + 新增 6 用例；含 `storage::buffer_pool` 全部 10 用例），bins **0 passed; 0 failed; 0 ignored**。
+  - B01（11 目标，最终代码）：`cargo test --test storage_test --test file_storage_io_test --test write_failure_state_test --test concurrent_test --test checkpoint_test --test checkpoint_redo_reduction_test --test drop_persistence_test --test free_page_lifecycle_test --test backup_test --test btree_test --test release_durability_precondition_test -- --test-threads=1 < /dev/null` 退出 **0**：backup 7 + btree 10 + checkpoint_redo_reduction 9 + checkpoint 2 + concurrent 10 + drop_persistence 11 + file_storage_io 4 + free_page_lifecycle 12 + release_durability_precondition 2 + storage 21 + write_failure_state 3 = **91 passed; 0 failed; 0 ignored**。
+  - 既有 `storage::buffer_pool` 用例保持通过：`failed_flush_then_evict_keeps_the_new_bytes`、`failed_run_restores_every_page_in_the_run`（B00）。
+
+### Experience Candidates
+
+None（未发现新的可复用 Runbook 流程；未发现当前 change 范围外的实质缺陷候选）。
+
+### 未解决问题
+
+无阻塞项、无未决用户决定；未命中停止条件。`redirty_during_inflight_write_blocks_concurrent_write_and_preserves_latest` 旧基线即通过的事实已记录为回归护栏，不构成 Acceptance gap。
