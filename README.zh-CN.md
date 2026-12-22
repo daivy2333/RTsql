@@ -382,6 +382,13 @@ rtsql serve app --listen 127.0.0.1:5432 --max-connections 32
 - `Database::checkpoint()`：刷写 checkpoint。
 - `Database::close()`：刷写缓冲池、执行 checkpoint（存在未决事务组时返回未决组错误）、关闭 WAL（失败时返回错误；两阶段均失败时一并报告）；**不**释放 advisory 文件锁。文件锁由打开的存储句柄持有，被 `Database` 的每个克隆共享，仅在最后一个 `Database` 句柄（含克隆）被丢弃或进程退出时释放——需要释放锁须丢弃全部克隆与句柄，或退出进程。
 
+### 事务与持久化合同
+
+- **事务句柄：** `Database::begin()` 返回归调用方所有的 `Transaction` 句柄。句柄不可伪造——构造为 crate 内部私有，属于另一数据库/另一次打开或事务已终结的句柄会被事务入口（`execute_in_tx`、`commit`、`rollback` 及其变体）以事务错误拒绝且零副作用。公开的 `TransactionState` 枚举与 `Transaction::state()` 访问器已移除；句柄只暴露 `id()` 与 `snapshot()`。丢弃活跃句柄即放弃该事务：下一次回收触发点（写语句、`begin`、`commit`、`rollback`、checkpoint、close 或自动 checkpoint 边界）将其版本回滚清理；清理失败保留登记，待后续重试。
+- **提交结果：** `Database::commit(tx)` 返回 `Result<CommitOutcome>`，`TransactionSession::commit` 返回同一结果（映射为 `SqlError`）。只有 `CommitTxn` 记录确认持久、版本已标记提交、活跃条目移除且版本账目清理完成后，才报告 `CommitOutcome::Committed`。`CommitOutcome::CommittedLocalPending { unresolved_tx_ids }` 表示组提交决议已持久（事务已提交），但部分成员在等待窗口内尚未本地收敛——这是终局结果，不得重试或回滚。SQL auto-commit/CALL 与 CLI 事务将其报告为错误 `commit committed; local convergence pending: [..]`，无 SQLSTATE（退出码 `3`）。提交期间的 WAL 失败会被报告，不会静默成功：确定写失败在本地清理后返回错误；写盘结果未知返回 `commit outcome unknown: tx ...`，事务进入不可判定态由恢复裁定；持久化后本地最终化失败返回 `commit persisted but local finalization failed: tx ...`，提交保持已持久终局并阻止 checkpoint 截断。
+- **显式 checkpoint 与 close：** 存在未决跨文件事务组时，`Database::checkpoint()` 与 `Database::close()` 返回 `StorageError::PendingTransactionGroups { group_ids }`（`checkpoint refused: pending transaction groups remain: [...]`），WAL 与 checkpoint 位点字节不动；`Database::backup_to` 以未决组错误拒绝。提交边界的自动 checkpoint 改为顺延，不把已提交事务改为错误。`Database::close()` 无论 checkpoint 结果如何都执行 WAL shutdown，单侧失败直接返回该错误，两侧都失败时组合为 `StorageError::CloseFailed`；`Database::close()` 不释放文件锁（见上一条）。
+- **WAL shutdown 与 fail-stop：** `WALBuffer::shutdown()` 返回 `Result<(), WalError>`——最终刷盘失败或已有的粘性失败；成功关闭后重复调用返回 `Ok(())`。首次 WAL 刷盘/写失败即成为粘性失败（fail-stop）：后续批次不再入队也不再写盘，写语句、`Database::begin()` 与 `commit` 返回首个 WAL 错误（读语句仍可继续），`checkpoint`、`close` 与 `backup` 拒绝截断 WAL。
+
 ## 架构
 
 SQL 文本由 `sqlparser-rs` 解析，转换为物理计划，再由 Volcano 风格执行器树运行。执行管道通过基于 DashMap 的缓冲池和 B-Tree 主键索引读取符合 MVCC 可见性的行。固定大小的 slotted page 保存序列化行和版本链。WAL 记录提供 redo 恢复，checkpoint 持久化安全重放位置并限制 WAL 增长。页加密封装在 `FileStorage` 中；缓冲池和执行器只处理普通 4096 字节页镜像。
