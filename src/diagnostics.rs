@@ -857,6 +857,34 @@ where
     STATEMENT_STAGES.scope(Arc::new(Mutex::new(StageStack::default())), f)
 }
 
+/// 捕获的语句阶段作用域：调用方任务在 `tokio::spawn` 前取得，子任务以
+/// [`with_statement_scope`] 恢复同一语句的阶段与等待归属。门面独占跨异步
+/// 上下文关联（M22）；`StageStack` 保持私有，只传不透明句柄。
+pub(crate) struct StatementStageScope(Arc<Mutex<StageStack>>);
+
+/// 捕获当前任务的语句阶段绑定：有绑定（采集打开）返回句柄，无绑定（采集
+/// 全关或非语句任务）返回 `None`——不建立作用域、不分配、不计时。
+pub(crate) fn capture_statement_scope() -> Option<StatementStageScope> {
+    STATEMENT_STAGES
+        .try_with(|stack| StatementStageScope(Arc::clone(stack)))
+        .ok()
+}
+
+/// 在捕获的语句作用域中运行 `future`；无句柄时原样运行。跨任务边界
+/// （`tokio::spawn`）的子任务经此恢复发起语句的阶段栈与等待槽归属。
+pub(crate) async fn with_statement_scope<F>(
+    scope: Option<StatementStageScope>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    match scope {
+        Some(scope) => STATEMENT_STAGES.scope(scope.0, future).await,
+        None => future.await,
+    }
+}
+
 /// 阶段计时起点：绑定存在时 `Some`（`Database::commit` 等深层代码在绑定外
 /// 得到 `None`，计时零成本）。
 pub(crate) fn stage_instant() -> Option<Instant> {

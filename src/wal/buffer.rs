@@ -219,7 +219,7 @@ impl WALBuffer {
         };
         let gate_start = crate::diagnostics::wait_timing_start();
         let result_cell = Arc::new(std::sync::Mutex::new(None));
-        let (notify, needs_shutdown_flush) = {
+        let (notify, needs_shutdown_flush, queue_start) = {
             let _gate = self.flush_gate.lock().await;
             if let Some(start) = gate_start {
                 crate::diagnostics::record_wait(Category::Lock, start.elapsed());
@@ -252,6 +252,10 @@ impl WALBuffer {
             self.records_tx.send((lsn, record)).unwrap();
             let notify = Arc::new(Notify::new());
             let notified_at = Instant::now();
+            // Queue 等待起点在提交点（入队/交接处）捕获；采集关闭无等待槽
+            // 时不取，子任务不能等到被调度后再取起点（Notify permit 已存
+            // 时 elapsed≈0 会饱和为 0）。
+            let queue_start = slot.as_ref().map(|_| notified_at);
             let flush_was_idle = self.flush_loop_idle.load(Ordering::SeqCst);
             {
                 let mut waiters = self.commit_waiters.lock().unwrap();
@@ -269,7 +273,7 @@ impl WALBuffer {
             }
             self.pending_tx.send(wait_key).unwrap();
             let needs_shutdown_flush = self.shutdown.load(Ordering::SeqCst);
-            (notify, needs_shutdown_flush)
+            (notify, needs_shutdown_flush, queue_start)
         };
 
         if !needs_shutdown_flush {
@@ -281,6 +285,7 @@ impl WALBuffer {
             result: result_cell,
             slot,
             stage_id,
+            queue_start,
             needs_shutdown_flush,
         })
     }
@@ -566,6 +571,8 @@ pub(crate) struct PreparedCommit {
     result: WaitResultSlot,
     slot: Option<WaitSlot>,
     stage_id: Option<u64>,
+    /// Queue 等待起点：调用方提交点捕获（无等待槽时为 `None`）。
+    queue_start: Option<Instant>,
     needs_shutdown_flush: bool,
 }
 
@@ -574,10 +581,9 @@ impl PreparedCommit {
         if self.needs_shutdown_flush {
             buffer.do_flush().await;
         }
-        // Queue：刷盘任务先回写、后唤醒。
-        let queue_start = crate::diagnostics::wait_timing_start();
+        // Queue：刷盘任务先回写、后唤醒；起点已在调用方提交点捕获。
         self.notify.notified().await;
-        if let Some(start) = queue_start {
+        if let Some(start) = self.queue_start {
             let elapsed = start.elapsed();
             let (io, schedule) = self
                 .slot

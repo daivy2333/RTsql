@@ -129,6 +129,64 @@ async fn commit_wait_classes_present() {
     );
 }
 
+/// R10 / S16：提交终局移入独立任务后，WAL flush 的 Queue 等待仍计入
+/// 发起语句的 `Wal` `commit` 阶段（且只出现在该阶段），不泄漏到随后查询。
+#[tokio::test]
+async fn commit_queue_wait_attributed_to_issuing_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("wait.db")).await.unwrap();
+    db.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+
+    db.set_diagnostics(stats_config());
+    match db.execute_sql("INSERT INTO t VALUES (1)").await.unwrap() {
+        SqlOutcome::AffectedRows(1) => {}
+        other => panic!("insert must affect exactly one row, got {other:?}"),
+    }
+
+    let summaries = db.diagnostic_summaries();
+    assert_eq!(
+        summaries.len(),
+        1,
+        "only the insert statement is summarized: {summaries:?}"
+    );
+    let summary = &summaries[0];
+    let commit = stage_stat(summary, Module::Wal, "commit");
+    assert_eq!(commit.count, 1, "the commit stage is recorded once");
+    assert!(
+        commit.waits.get(Category::Queue) > Duration::ZERO,
+        "the commit terminal task attributes its flush wait to the issuing statement: {:?}",
+        commit.waits
+    );
+    for stage in &summary.stages {
+        let is_commit = stage.module == Module::Wal && stage.name == "commit";
+        assert_eq!(
+            stage.waits.get(Category::Queue) > Duration::ZERO,
+            is_commit,
+            "only the Wal commit stage carries the queue wait: {stage:?}"
+        );
+    }
+
+    let rows = query_rows(&db, "SELECT id FROM t").await;
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
+
+    let summaries = db.diagnostic_summaries();
+    assert_eq!(summaries.len(), 2, "the insert and the following query");
+    let query = &summaries[1];
+    assert!(
+        query.stages.iter().all(|stage| stage.name != "commit"),
+        "a read-only query has no commit stage: {query:?}"
+    );
+    assert!(
+        query
+            .stages
+            .iter()
+            .all(|stage| stage.waits.wait_total() == Duration::ZERO),
+        "the commit waits do not leak into the following query: {query:?}"
+    );
+}
+
 /// 需求 3 / S9b：解析阶段记为计算——Compute 大于 0，且没有 Io（解析阶段
 /// 不读文件页）。
 #[tokio::test]

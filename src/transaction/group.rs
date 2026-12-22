@@ -401,18 +401,22 @@ impl GroupCoordinator {
         // → 提交完成）。ISS113：主库未决组登记保留至全员本地提交完成；任一
         // 成员失败/未知/未收敛则保留，由恢复决议自愈兜底。
         let members = roster.clone();
+        let statement_scope = crate::diagnostics::capture_statement_scope();
         tokio::spawn(async move {
-            let mut all_completed = true;
-            for (index, member) in members.iter().enumerate() {
-                if !commit_member(member, group_id, index == 0).await {
-                    all_completed = false;
+            crate::diagnostics::with_statement_scope(statement_scope, async move {
+                let mut all_completed = true;
+                for (index, member) in members.iter().enumerate() {
+                    if !commit_member(member, group_id, index == 0).await {
+                        all_completed = false;
+                    }
                 }
-            }
-            if all_completed {
-                if let Some(primary) = members.first() {
-                    primary.db.unregister_pending_group(group_id);
+                if all_completed {
+                    if let Some(primary) = members.first() {
+                        primary.db.unregister_pending_group(group_id);
+                    }
                 }
-            }
+            })
+            .await;
         });
 
         // 暂停点二：决议持久后 / 参与者提交前——分离段已派出，丢弃本 future

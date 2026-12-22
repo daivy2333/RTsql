@@ -477,23 +477,29 @@ impl TransactionManager {
         let pool = buffer_pool.clone();
         let owned_tables = tables.clone();
         let wal_for_task = wal.clone();
+        let statement_scope = crate::diagnostics::capture_statement_scope();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let wait_result = prepared.wait(&wal_for_task).await;
-            if wait_result.is_ok() {
-                #[cfg(test)]
-                crate::transaction::commit_window::pause_after_durable(wal_for_task.wal_path())
+            crate::diagnostics::with_statement_scope(statement_scope, async move {
+                let wait_result = prepared.wait(&wal_for_task).await;
+                if wait_result.is_ok() {
+                    #[cfg(test)]
+                    crate::transaction::commit_window::pause_after_durable(
+                        wal_for_task.wal_path(),
+                    )
                     .await;
-            }
-            let outcome = manager
-                .finish_commit_terminal(tx_id, wait_result, &pool, &owned_tables)
-                .await;
-            release_terminal_if_cleared(&manager, &terminal_release, tx_id);
-            // ISS113：会话闸门覆盖整个提交终局（持久等待 → 版本提交标记 →
-            // 活跃移除/账目清理 → 终局写闸门释放），并发 checkpoint 只能看到
-            // 提交前或已标提交后的页状态。
-            drop(session_guard);
-            let _ = result_tx.send(outcome);
+                }
+                let outcome = manager
+                    .finish_commit_terminal(tx_id, wait_result, &pool, &owned_tables)
+                    .await;
+                release_terminal_if_cleared(&manager, &terminal_release, tx_id);
+                // ISS113：会话闸门覆盖整个提交终局（持久等待 → 版本提交标记 →
+                // 活跃移除/账目清理 → 终局写闸门释放），并发 checkpoint 只能看到
+                // 提交前或已标提交后的页状态。
+                drop(session_guard);
+                let _ = result_tx.send(outcome);
+            })
+            .await;
         });
 
         match result_rx.await {
