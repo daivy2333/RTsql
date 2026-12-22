@@ -18,6 +18,7 @@
 | R6 | `close` 文件锁合同与文档一致（ISS94）：按 design 选定「显式释放文件锁」或「README 合同对齐」之一，使中英文 README、实现与测试对 `Database::close()` 的文件锁语义一致，并说明 `Database` 克隆句柄与重开锁等待的边界。 |
 | R7 | ISS113 提交-检查点并发窗口处置：对已登记但未复现的静态交错（`CommitTxn` 持久化后释放 `session_gate` 再 `commit_mark_versions` 的提交-检查点窗口，以及组提交主库 `GroupDecision` 截断、中止/checkpoint 并发的同根因静态路径）在 MS70 内先用受控暂停点做确定性复现；RED 成立后在本 change 内修复并验证提交写入在并发 checkpoint 与崩溃重开后保留，运行期/恢复结论一致；不得把未复现写成已确认，也不得静默略过（若复现不成立则停止回报 Plan，不虚构修复）。 |
 | R8 | 验证、兼容与交付：既有 RR/RC/Serializable 隔离语义、组提交协议与恢复结论、页/WAL/文件格式与数据不迁移保持；受影响回归集按 M19 分批通过，最终树在仓库级排他锁下完整通过 M19 分批全量；中英文 README 与用户可观察合同同步，模块边界变化形成同步清单；不引入身份证明机制、判定层、专用审计工具或新依赖；Lean 形式化义务为 None。 |
+| R9 | ISS109 回滚索引还原确定性（按 M23 在 MS70 change 追加 Iteration 005 / T11 承载）：显式事务对同一行执行 UPDATE→DELETE（及 UPDATE→UPDATE、INSERT→UPDATE→DELETE、rekey UPDATE→DELETE、已知提交失败本地清理等版本链形态）后回滚时，PK、唯一与二级索引按版本链确定性还原为恰好一个存活版本条目，不依赖 `HashSet` 迭代顺序、不重复插入、不残留指向已中止版本的条目；回滚后 `search_all(key)` 恰 1 条，点查与全表扫描各 1 行；覆盖 U→T 与 T→U 两种清理顺序的确定性回归（不依赖进程级 `HashSet` 随机种子）；完成同根因出现点排查与处置；既有 `explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 断言不弱化，修复后在最终代码重跑 MS70 Iteration 000 的 B02 整批确认退出 0 / 0 failed。 |
 
 ## 场景草图
 
@@ -37,6 +38,7 @@
 | S12 取消与重开一致性 | 显式/auto-commit 写入后各阶段取消或失败 | 依次崩溃重开、`close` 重开、新会话读取 | 提交点前取消/失败均不复活或泄漏；提交点后取消/成功重开均可见；无“运行期未提交、重开已提交”或相反；索引与行数据一致。 |
 | S13 兼容与旧合同保持 | RR/RC/Serializable、跨文件组提交、WAL/恢复/加密/只读/内存会话 | 运行既有合同与回归测试（含更新后的旧语义断言） | 隔离、错误、锁等待、只读 25006、组协议 WAL 记录与恢复、页/文件/WAL 格式不变；被本次新合同替换的旧断言更新且其余不弱化。 |
 | S14 交付与全量验证 | 全部实现完成、工作区冻结 | 受影响回归按 M19 分批；最终树持 `<git-common-dir>/full-test.lock` 跑完整 M19 分批全量；核对文档/模块边界清单 | 受影响回归与全量各批退出码 0 且 failed 0、覆盖对账 0；README/模块同步清单与实现一致；无身份证明机制/判定层/专用脚本/`evidence/`。 |
+| S15 事务回滚索引还原（ISS109） | 表有种子行（PK/唯一/二级索引条目在位）；显式事务对同一行执行 UPDATE→DELETE（含多次 UPDATE、rekey、INSERT→UPDATE→DELETE、多行/跨表与已知 WAL 提交失败本地清理等形态） | 回滚（或提交失败本地清理）后按版本链清理事务创建的版本 | 每个存活键在 PK、唯一、二级索引各恰 1 条且指向存活版本；`search_all` 恰 1 条、点查与全表扫描各 1 行；无重复条目、无指向已中止版本的条目；结果不随版本清理顺序（U→T 与 T→U）变化；既有失败用例断言保持并通过。 |
 
 ## 用户可观察接口与输出变化（M22 明示）
 
@@ -54,12 +56,13 @@
 - 放宽或改变 MS68/MS69 已交付的 RR/RC/Serializable 隔离语义、毒化/SQLSTATE `40001`、auto-commit 写闸门按形状与隔离级别分派（D9）与 `backup_to` 停写窗口。
 - 把未复现的 ISS113 静态推导写成已确认缺陷；也不在无验证的情况下静默丢弃。
 - 引入身份证明/判定层/专用审计工具、新依赖、以测试专用协议替代真实行为断言。
+- 不为 ISS109 重设计索引多版本化，也不改变索引树「同键多条目」对合法多行（二级索引同值、哈希派生键碰撞）的允许语义或索引页/树格式。
 - 修改项目级产物（milestones、`tasks.md`、`SNAPSHOT.md`、模块条目、M/I/R、Issue）——由主分支上的 docs-maintainer / experience-recorder 单元处理；不触碰 Lean change worktree 与其分支；不触碰主仓库工作区。
 
 ## 依赖与已批准方向
 
 - 硬前置 MS69 已合并 master（合并提交 `1bcb203`，当前基点 `8b587c4`）；MS69 的默认 RR 快照/40001、写闸门按形状分派、组账目清理、ISS112 恢复回填是本计划的当前基线。
-- 消费 Issue：ISS88、ISS89、ISS90、ISS92、ISS93、ISS94、ISS102、ISS113。各 Issue 在 `8b587c4` 上的逐项核对结论见首个 Iteration 的 Plan Context「Investigation Facts」与 design。
+- 消费 Issue：ISS88、ISS89、ISS90、ISS92、ISS93、ISS94、ISS102、ISS113；追加承载 ISS109（既有 open 实质缺陷，Act Iteration 000 阻塞暴露，按 M23 在 MS70 change 追加 Iteration 005 / T11 修复，承载落点与理由见 design D10）。各 Issue 在 `8b587c4` 上的逐项核对结论见首个 Iteration 的 Plan Context「Investigation Facts」与 design。
 - 路线：MS70 是 MS70 → MS71 → MS72 → MS75 与 Lean 路线 MS90/MS91/MS95/MS96 相关基线的链头；本 change 不改动 Lean 路线或 `formal/`。
 
 ## Gate 1 记录
@@ -69,3 +72,4 @@
 - 实现层面的领域分叉（终局与结果未知表达、取消/恢复判定、ISS113 处置、close 锁方向）按 M24 咨询只读专家，结论、理由与被替代方案写入 design；不新增用户问卷分叉。
 - ISS113 未列入原 MS70 Exit criteria，本提案按 `Consumes` 与派发要求将确定性复现纳入本阶段；若复现成立则修复属于 MS70 提交持久化/恢复一致合同的必要条件，不新增产品功能面，不静默把未复现写成已确认。
 - Gate 1 批准：派发 goal 注入声明本次 goal 指令构成用户批准检查点的批准；未扩大 goal 范围，无跳过项。
+- ISS109（R9）为 Act Iteration 000 阻塞暴露的既有实质缺陷，按 M23 追加 Iteration 005/T11 承载；属同一 goal 授权范围（未扩大范围：缺陷位于 `src/transaction/manager.rs` 同事务域，且本 change 新增的提交失败本地清理路径 `abort_local_cleanup` 使 `abort_cleanup_versions` 新增可达性）。

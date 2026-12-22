@@ -14,8 +14,9 @@
 | T8 | ISS113 根因修复：提交-检查点 / 组决议 / 中止序列化 | R7 | Iteration 003 |
 | T9 | `close` 文件锁合同与文档对齐（ISS94） | R6 | Iteration 004 |
 | T10 | 收尾 M19 分批全量、文档核对与同步清单 | R8 | Iteration 004 |
+| T11 | 修复 ISS109：UPDATE→DELETE 回滚按无序集合重复还原索引条目（确定性还原与同根因排查回归） | R9, R8 | Iteration 005 |
 
-执行依据（Task Definition）只写在当前 Iteration 的 Cycle；本文件只保留任务编号、标题、requirement 映射与 Iteration 规划。当前唯一展开的 Iteration 为 Iteration 000（`iterations/000-durable-outcome-contract/000-initial.md`）；其余 Iteration 只保留规划，由后续 Plan 按 accepted 结果展开。
+执行依据（Task Definition）只写在当前 Iteration 的 Cycle；本文件只保留任务编号、标题、requirement 映射与 Iteration 规划。当前已展开的 Iteration 为 Iteration 000（`iterations/000-durable-outcome-contract/000-initial.md`，已完成 T1/T2 交付并被 Plan Review 判 replan-required）与按 M23 追加并置 ready 的 Iteration 005（`iterations/005-iss109-rollback-index-restore/000-initial.md`，承载 ISS109/T11）；其余 Iteration 只保留规划，由后续 Plan 按 accepted 结果展开。
 
 ## Iteration Plan
 
@@ -30,6 +31,7 @@
  - B02（12 目标）：`group_commit_protocol_test`、`group_recovery_test`、`group_statement_matrix_test`、`group_tx_session_test`、`caller_operation_tx_test`、`statement_cancellation_test`、`explicit_tx_test`、`default_isolation_test`、`single_writer_guard_test`、`cross_db_dml_test`、`truncate_test`、`insert_select_test`；
  - B03（8 目标）：`recovery_test`、`recovery_e2e_test`、`recovery_wal_convergence_test`、`recovery_committed_tombstone_test`、`recovery_unfinished_transaction_test`、`recovery_error_surface_test`、`wal_recovery_large_test`、`recovery_tail_persistence_test`；
  - 本 Iteration 结束时实际目标集合与批内目标数按执行时 `tests/*.rs` 重新核对（每批 8–12 目标，不重不漏）。
+ - 既有 B02 偶发失败由 ISS109 承载（Iteration 005 / T11）；Iteration 000 的最终接受判定依赖 Iteration 005 落地后在最终代码重跑 B02 整批（12 目标）确认退出 0 / 0 failed。
 - Diagnostic boundary: `src/wal/{record,writer,buffer}.rs`（失败分类、批回滚、等待结果、粘性失败、shutdown）、`src/storage/error.rs`（结果/错误变体与 sqlstate 保持）、`src/transaction/manager.rs::commit`（持久确认与失败清理）、`src/database.rs`（commit/close/checkpoint/maybe_auto_checkpoint/group wait/backup）、`src/transaction/group.rs`（决议错误分类/等待结果）、`src/executor/truncate.rs`、`src/cli/lifecycle.rs` 与 `src/cli/mod.rs`（checkpoint/close 错误呈现）、受影响测试目标。
 - Non-goals: BufferPool 取消（T3/Iteration 001）；事务句柄归属/Drop（T4）、提交取消终局与 ISS102（T5）、写闸门终局释放（T6/Iteration 002）；ISS113 复现与修复（T7/T8/Iteration 003）；`close` 文件锁合同文档对齐（T9/Iteration 004）；页/WAL/文件格式与恢复协议更改；显式事务内 DDL（MS71）；公开门面收窄（MS72）；server 会话（MS75）；并行多写者；Lean 路线/`formal/`；项目级产物编辑。
 
@@ -71,11 +73,25 @@
 ### Iteration 004: close-lock-and-delivery
 
 - Tasks: T9, T10
-- Depends on: Iteration 000、Iteration 001、Iteration 002、Iteration 003（全部实现与测试结果稳定，T10 全量开始后不再改代码）
+- Depends on: Iteration 000、Iteration 001、Iteration 002、Iteration 003（全部实现与测试结果稳定，T10 全量开始后不再改代码）；T10 的最终树必须包含按 M23 追加的 Iteration 005 / T11 修复，Iteration 005 未完成时 T10 不得开始（全量开始后任何代码改动作废重跑）。
 - Stable result: `close` 文件锁合同与中英文 README、RustDoc、锁回归测试一致（文档对齐：锁随最后一个 `Database` 句柄/进程退出释放）；README 与模块边界同步清单与实现一致；最终树在仓库级排他锁下完整通过 M19 分批全量（覆盖对账 0，各批 0 failed）；ISS 处置与验证记录齐备，change 具备收尾条件。
-- Verification boundary: T9 受影响目标（`database_file_lock_test`、`readonly_session_test`、`session_lifecycle_test`、`cli_test`、`cli_session_test`、`backup_test`、`backup_cli_test`、`checkpoint_command_test`、`checkpoint_skip_test`，M19 分批、批间串行、`--test-threads=1`）；T10 收尾全量档：在最终树冻结后、持有 `<git-common-dir>/full-test.lock` 期间按 M19 对执行时实际 `ls tests/*.rs | sort` 的全部测试目标分批（每批 8–12 目标、一次独立 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test … -- --test-threads=1 < /dev/null` 调用、批间严格串行；`--lib --bins` 单独一批）。当前 N=204 ⇒ 17 批×12 文件 + 1 批 `--lib --bins` = 18 批；实施若新增测试文件，按 `B=ceil(N/12)`、前 `B×12−N` 批 11 个、其余 12 个重算。取锁时机与等待策略：在 T9 与所有代码/测试/文档修改完成、最终树冻结后，执行 `exec 9>"$(git rev-parse --git-common-dir)/full-test.lock"; flock 9`（阻塞等待至锁释放或用户取消；记录直接获得/等待后获得；从第一批前持有到末批结束，成功/失败/取消/中断释放；无法加锁或用户取消按停止条件停止，不启动第二个全量；不在全量开始后改代码，否则作废重跑）。覆盖对账 missing/extra/duplicate 全 0，逐批保留退出码与 `^test result: ` 计数。
+- Verification boundary: T9 受影响目标（`database_file_lock_test`、`readonly_session_test`、`session_lifecycle_test`、`cli_test`、`cli_session_test`、`backup_test`、`backup_cli_test`、`checkpoint_command_test`、`checkpoint_skip_test`，M19 分批、批间串行、`--test-threads=1`）；T10 收尾全量档：在最终树冻结后、持有 `<git-common-dir>/full-test.lock` 期间按 M19 对执行时实际 `ls tests/*.rs | sort` 的全部测试目标分批（每批 8–12 目标、一次独立 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test … -- --test-threads=1 < /dev/null` 调用、批间严格串行；`--lib --bins` 单独一批）。当前 N=205（原 204 + Iteration 000 新增 `commit_failure_test.rs`）⇒ B=ceil(205/12)=18 个文件批（前 11 批各 11 个、后 7 批各 12 个）+ 1 批 `--lib --bins` = 19 批；实施若新增测试文件，按 `B=ceil(N/12)`、前 `B×12−N` 批 11 个、其余 12 个重算。取锁时机与等待策略：在 T9、Iteration 005 的 T11（ISS109 修复）与所有代码/测试/文档修改完成、最终树冻结后，执行 `exec 9>"$(git rev-parse --git-common-dir)/full-test.lock"; flock 9`（阻塞等待至锁释放或用户取消；记录直接获得/等待后获得；从第一批前持有到末批结束，成功/失败/取消/中断释放；无法加锁或用户取消按停止条件停止，不启动第二个全量；不在全量开始后改代码，否则作废重跑）。覆盖对账 missing/extra/duplicate 全 0，逐批保留退出码与 `^test result: ` 计数。
 - Diagnostic boundary: `README.md`、`README.zh-CN.md`、`src/database.rs::close` 文档与 `tests/database_file_lock_test.rs`；收尾全量中任何失败目标按 M19 Runbook 单用例复核一次并记录；范围外产品缺陷按 M20/M23 报告，不在收尾扩范围。
 - Non-goals: 显式 `File::unlock`/`close(self)` 驱动的锁释放与 closed 状态（D7 已拒绝，留 MS75 owned shutdown 候选）；任何新功能或行为变更（除 T9 文档/回归）；改写项目级产物（由主分支收尾单元处理）；页/WAL/文件格式/恢复协议变更；Lean 路线/`formal/`。
+
+### Iteration 005: iss109-rollback-index-restore
+
+- Tasks: T11
+- Depends on: Iteration 000（T1/T2 实现已落地于 `68d4662`，`TransactionManager::abort_local_cleanup` 使 `abort_cleanup_versions` 在提交失败本地清理路径新增可达性）；与 Iteration 001–004 无实现依赖；T11 只改事务回滚/中止清理的索引还原路径与测试。
+- Stable result: ISS109 修复——显式事务对同一行 UPDATE→DELETE（含多次 UPDATE、UPSERT DO UPDATE、rekey 交换、PK→NULL/keyless、INSERT→UPDATE→DELETE、多行/跨表等版本链形态）回滚时，PK、唯一与二级索引按版本链确定性还原为每个存活版本各恰 1 条，不再依赖 `HashSet` 迭代顺序、不重复插入、不残留指向已中止或中间版本的条目；`search_all(key)` 恰 1 条，点查与全表扫描各 1 行；U→T 与 T→U 两种清理顺序均由确定性测试覆盖且终态一致；同根因出现点已分类并闭环；修复后在最终代码上重跑 MS70 Iteration 000 的 B02 整批（12 目标）退出 0 / 0 failed。
+- Verification boundary: 受影响回归集（默认档，不取仓库级全量锁；M19 分批、`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、每批 8–12 目标、一次独立 `cargo test … -- --test-threads=1 < /dev/null` 调用、批间严格串行；按执行时实际 `tests/*.rs` 核对目标不重不漏）：
+  - B00（1 目标）：`--lib --bins`（含 `src/transaction/manager.rs` 内联确定性清理顺序测试，如适用）；
+  - B01（12 目标，原样重跑 Iteration 000 的 B02 恢复条件）：`group_commit_protocol_test`、`group_recovery_test`、`group_statement_matrix_test`、`group_tx_session_test`、`caller_operation_tx_test`、`statement_cancellation_test`、`explicit_tx_test`、`default_isolation_test`、`single_writer_guard_test`、`cross_db_dml_test`、`truncate_test`、`insert_select_test`；
+  - B02（12 目标，索引/回滚/事务受影响面，含 T1 提交失败本地清理路径与 keyless 回归）：`update_index_maintenance_test`、`upsert_test`、`mvcc_abort_test`、`mvcc_tombstone_visibility_test`、`dml_tombstone_abandon_window_test`、`index_manager_test`、`secondary_index_test`、`non_int_primary_key_test`、`non_int_unique_constraint_test`、`composite_index_lifecycle_test`、`commit_failure_test`、`keyless_row_test`；
+  - B03（9 目标，页所有权/键编码/二级索引/恢复受影响面）：`index_page_ownership_test`、`key_type_conformance_test`、`non_int_secondary_index_test`、`string_secondary_index_test`、`recovery_committed_tombstone_test`、`recovery_unfinished_transaction_test`、`mvcc_commit_test`、`tx_statement_test`、`keyless_eq_routing_test`；
+  - 若 T11 新增测试文件或发现其它受影响目标，按同一 M19 规则重算批次并记录覆盖对账；本 Iteration 不运行无过滤全量、不取仓库级全量锁（WHOLE-SUITE 档留 Iteration 004 / T10 在最终树冻结后执行）。
+- Diagnostic boundary: `src/transaction/manager.rs` 的 `abort_cleanup_versions` / `restore_tombstone_index_entries` / `versions_created_by` / `read_prev_index_keys` 与 `commit_with_tables`/`abort_local_cleanup` 对清理的调用；`src/executor/update.rs`/`upsert.rs`/`delete.rs`/`insert.rs` 的索引换指与反向映射（只读核对，如需同根因修正由 T11 Task Definition 界定）；`src/storage/btree/index_manager.rs` 的 `search_all`/`insert`/`update`/`delete_exact`/`delete_exact_rebalancing`/`find_key_by_row_id`（核对幂等与重复键语义，不修改其全局语义）；`tests/explicit_tx_test.rs`、`tests/mvcc_abort_test.rs` 与 `src/transaction/manager.rs` 内联测试；同根因出现点（`src/wal/recovery.rs::rebuild_pk_indexes`、`src/storage/data/table_manager.rs` 索引重建/列重写、`src/executor/create_index.rs::backfill_tree` 等）只读核对与分类。
+- Non-goals: 重设计索引多版本化或改变索引树允许同键多条目的既有语义/格式；改 WAL/页/文件/恢复协议/隔离语义/写闸门分派；修改或弱化既有 `explicit_tx_test` 断言；返工 T1/T2 已交付实现或改写 Iteration 000/其它已交接 Cycle；BufferPool/事务句柄/Drop/取消终局/ISS113/close 文档（Iteration 001–004）；项目级产物/README/`formal/`；最终 M19 全量（Iteration 004 T10）；新增依赖/身份证明机制/判定层/专用脚本/`evidence/`。
 
 ## 平衡审计
 
@@ -84,5 +100,7 @@
 - **Iteration 002** 承载 T4、T5、T6：T4（句柄归属/Drop/死状态）是 T5/T6 的句柄与回收基础；T5（提交点、不可取消终局任务、取消/失败/未知状态机，ISS102 确定性复现）决定终局分类；T6（写闸门在成功/失败/超时/取消各终局路径的释放与零泄漏，ISS88）依赖 T4/T5 的终局与清理结果，三者共同形成“句柄不可伪造、取消与恢复一致、闸门不泄漏”的稳定事务生命周期结果，诊断范围同源（manager/database/pipeline/group）。拆分审计：T5 明确不扩大 `session_gate` 覆盖以保留 ISS113 的独立复现窗口，因此不与 Iteration 003 合并；T6 的闸门故障域独立于提交-检查点竞态但仍共享终局状态，拆到别处会让取消路径的闸门语义悬空。
 - **Iteration 003** 承载 T7、T8：T7（测试支撑与三类确定性 RED）满足 MS70 拆分信号“新增提交暂停点先做独立验证”，并与 T8 形成同一 ISS113 根因的复现→修复闭环；T8 修复单文件/组决议/中止三类同根因路径，需 T5/T6 终局状态与闸门结果稳定后实施；两者分任务保持 RED 证据独立，但属同一 Iteration（同一提交-检查点并发故障域、同一验证边界与诊断范围）。
 - **Iteration 004** 承载 T9、T10：T9（ISS94 文档对齐+锁回归）是轻量交付闭合但会改 README/测试，必须与全量门同 Iteration 且排在 T10 前；T10 冻结最终树后执行仓库级锁下的 M19 全量，形成整个 change 的交付稳定结果。T9 不拆为单独 Iteration 因单个文档/小回归不构成足够阶段成果；T10 不拆到独立 Iteration 因全量验证必须在最后一次代码/文档/测试修改之后、且无后续改动才有效（MS69 先例将收尾全量并入最后修复 Iteration）。
-- **任务归属与依赖**：T1–T2 → Iteration 000；T3 → Iteration 001；T4–T6 → Iteration 002；T7–T8 → Iteration 003；T9–T10 → Iteration 004。每个任务只属于一个 Iteration；依赖只指向同一或更早 Iteration（000 无；001 无；002 依赖 000；003 依赖 002 与 000；004 依赖 000–003）。首个 Iteration 仅覆盖持久化/关闭/组终局合同，不承载整个 change。
+- **Iteration 005** 承载 T11：T11 修复 ISS109（`abort_cleanup_versions` B 趟按 `HashSet` 顺序重复还原索引条目，MS70 T1 的 `abort_local_cleanup` 也到达该函数），补齐确定性回归并关闭 Iteration 000 A3 的 B02 缺口；单独成 Iteration 是因为它需要新的根因调查、设计选择（design D10）、Task Definition、Gate 2 与 B02 重跑，且不并入已交接的 Iteration 000；同根因的 `abort_cleanup_versions` A/B 桶与三类索引分支一并覆盖，不扩到索引多版本化或无关优化。
+- **任务归属与依赖**：T1–T2 → Iteration 000；T3 → Iteration 001；T4–T6 → Iteration 002；T7–T8 → Iteration 003；T9–T10 → Iteration 004；T11 → Iteration 005。每个任务只属于一个 Iteration；除下面注明的最终接受依赖外，Iteration 依赖只指向更早 Iteration（000 无；001 无；002 依赖 000；003 依赖 002 与 000；004 依赖 000–003；005 依赖 000 的实现，不依赖 001–004）。依赖方向：**Iteration 005 依赖 Iteration 000 的实现**（`abort_cleanup_versions` 与 `abort_local_cleanup` 已在 `68d4662` 落地）；**Iteration 000 的最终接受判定依赖 Iteration 005 落地后在最终代码重跑 B02 整批（12 目标）退出 0 / 0 failed**；Iteration 004 的 T10 最终树全量必须包含 Iteration 005 的修复并在其完成后执行。首个 Iteration 仅覆盖持久化/关闭/组终局合同，不承载整个 change。
+- **Iteration 005 平衡与拆分信号**：ISS109 修复与其确定性回归是一个内聚结果（根因同属 `abort_cleanup_versions` 的版本链/索引还原），不拆为多个 Iteration；若修复需要改变 `IndexManager::insert` 的跨模块公共语义、索引树格式或超出事务回滚域，按 M24 记录专家结论并停下回报用户拍板；若同根因出现点跨模块且修复范围明显变大，停止并回报 Plan。
 - **拆分信号**：若 T1 的 `write_batch` 批回滚/失败分类因 OS/文件语义不可在现有范围验证，或需要改变 WAL 帧/记录格式，停止回报 Plan（按 MS70 拆分信号“改变 WAL 帧语义先做独立验证”）；若 T3 需要改 `AsyncStorage` trait 必需语义或无法在取消安全下避免旧写覆盖，停止回报 Plan 拆分；若 T2 的显式 checkpoint/close 错误合同导致大量非测试调用方行为分叉或需要改 CLI 退出码矩阵，停回报 Plan 确认；若 T5/T6 需要改变事务隔离/提交协议或引入新身份机制，停止回报；若 T7 RED 不出现、或 T8 修复需要改恢复协议/WAL 帧/checkpoint 位点格式，停止回报 Plan；若 T9 选择显式 unlock/closed 状态扩大范围，停回报由用户决定；若 M19 全量暴露范围外产品缺陷，按 M20/M23 报告而不扩范围修补。
