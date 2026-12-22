@@ -360,7 +360,7 @@ None（未发现新的可复用 Runbook 流程；未发现当前 change 范围�
 
 ## Plan Review
 
-- Review Result: pending
+- Review Result: accepted
 
 **Findings**
 
@@ -389,11 +389,22 @@ None（未发现新的可复用 Runbook 流程；未发现当前 change 范围�
 - 注释陈旧：`src/wal/buffer.rs:72-74,137` 仍描述 `session_gate`「非测试构建没有读取点/提交路径尚未持有」，实际 checkpoint/backup/commit 均读取；`src/wal/writer.rs:80` `wal_path` 注释「非测试路径无直接读点」，实际生产 `pause_*` 经 `wal_path()` 取值。建议顺手更正（不单独阻塞）。
 - `src/transaction/manager.rs::abort` 错误分支两个 arm 均 `tx.disarm()`，可合并为条件登记（局部风格，不阻塞）。
 
+**复审 Findings（2026-12-22，基线 `49bcc8e`；以下关闭上一轮 F1/F2/F3 阻塞项，原 Findings 1–3 与 Minor 保留为历史）**
+
+- R1（原 Findings 1 / F1 关闭——生产不可达与用例迁移核对）：`src/transaction/mod.rs:6-7` 为 `#[cfg(test)] pub(crate) mod commit_window;`，`src/transaction/commit_window.rs` 的 `CommitWindowGate`、`reached`/`release`、`arm_commit_before_durable`/`arm_commit_after_durable`、`pause_before_durable`/`pause_after_durable` 全部为 `pub(crate)`；全仓 `rg` 无 `pub use`、公开签名或 `tests/` 引用该模块/类型（`tests/commit_cancellation_test.rs` 仅依赖既有 `group_window`）。生产提交路径 6 处调用（`src/transaction/manager.rs:347-348,357-358,437-438,478-479`、`src/transaction/group.rs:219-220,240-241`）均前置 `#[cfg(test)]`；`src/wal/buffer.rs` 与 `src/wal/writer.rs` 的 `wal_path()` 均为 `#[cfg(test)] pub(crate)` 且仅返回 `&self.wal_path` 字段引用（无 I/O、无文件打开、无分配；生产构建该模块与调用点均不编译，故无每提交路径解析/哈希开销；测试构建未布防时 `pause` 仅短锁查表一次即立即返回、不阻塞、不改行为）。`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo build --lib` 退出 0；`nm -C --defined-only target/debug/librtsql.rlib | grep -E 'rtsql::transaction::commit_window|arm_commit_(before|after)_durable|pause_(before|after)_durable'` 无匹配（退出 1；既有 `executor::ddl_commit_window` 符号不属本模块、未触碰）。敏感性：临时还原 `pub mod` 与 `pub` 可见性后同构建退出 0 且 `nm` 出现 `rtsql::transaction::commit_window::arm_commit_before_durable`/`arm_commit_after_durable`（两符号），恢复后 `git diff --exit-code` 空且最终构建无匹配。用例迁移强度：7 个迁入 `commit_window::tests` 的用例逐函数体比对与迁移前完全一致（仅 `rtsql::`→`crate::` 与缩进归一），保留的 `group_commit_cancel_before_decision_unwinds_without_decision` 亦逐字一致；无删弱断言。单独运行 `cargo test --lib transaction::commit_window::tests -- --test-threads=1 < /dev/null` 退出 0：`7 passed; 0 failed; 0 ignored`；`commit_cancellation_test` 1/0/0。F1 关闭。
+- R2（原 Findings 2 / F2 关闭——abort 失败重试回收）：`src/transaction/group.rs::abort_member` 在 `abort_by_id` 后以 `has_live_phase` 判定：阶段已清除才 `release_terminal_write_gates`；仍 live（清理失败）则保留闸门并 `member.db.transaction_manager.register_abandoned(member.tx_id)` 登记到成员自身 owner。`Database::rollback` 参与者、`commit_with_participants` Err 分支与 `unwind_members` 均经 `abort_member`；`register_abandoned` 为 `HashSet` 幂等登记，不重复释放；阶段已清除时不误登记；错误被复用于重试而非静默丢弃。重试路径可达：`reclaim_own_abandoned` 依次 drain `implicit_transactions` 与 `take_abandoned` → `reclaim_implicit_tx`（仅 Active 阶段继续）→ `abort_by_id`；成功（阶段清除）才 `release_terminal_write_gates`，失败经 `requeue_abandoned` 放回供下次重试；触发点覆盖写语句入口、`begin`/`commit`/`rollback`、`checkpoint`/`close`/`maybe_auto_checkpoint` 与回收触发点（`src/database.rs:1278,1349,1699,1789,2006,2016` 等）。确定性回归 `database::tests::rollback_participant_abort_failure_keeps_retryable_reclaim_until_success`：注入不可读 RowId 使参与库 abort 确定性失败（零预算、无 sleep/超时判据），断言参与事务仍 active 且 `tx_write_gate_held(part_id)==true`；丢弃坏账目并 `other.begin()` 重试后 active 清空、闸门释放、零预算写成功且无 `DatabaseLocked`、崩溃式重开两库一致。敏感性：临时移除 `else { register_abandoned }` → 定向用例退出 101，`panicked at src/database.rs:4136:9: retry success must clear the failed participant transaction`；恢复后 `git diff --exit-code` 空。F2 关闭。
+- R3（原 Findings 3 / F3 关闭——routed auto-commit 跨库闸门回收）：`Database::reclaim_peers: Arc<Mutex<Vec<Weak<Database>>>>` 与 `register_reclaim_peer` 以 `Arc::downgrade` 弱引用 + `Weak::ptr_eq` 去重，不延长关联库生命周期；`reclaim_abandoned_implicit_transactions` 拆自身 `reclaim_own_abandoned` + `reclaim_peer_abandoned`：在短锁块内 `upgrade` 并清理死弱引用，块结束释放 std Mutex 后才 `.await` 逐个驱动关联库自身回收（不递归、无环、不代理关联库错误面，失败由关联库 `requeue_abandoned` 保留）；若关联库已 drop，其 `auto_commit_write_guards` 表随实例 drop 一并释放所持主库/目标库 guard，死弱引用在下次回收清理，无悬垂。`StatementGateLease` 携带 `peer_notify: Option<Arc<Notify>>`，语句在终局完成前被取消时 `StatementGateLease::drop` 通知主库 `abandoned_notify`，唤醒等待写者触发回收；`src/pipeline.rs` DML 跨库臂在寄存主库闸门时登记关联库并传递通知，Call/CTAS/alter_table 无跨库主库寄存在目标库的情形传 `None`。锁序保持唯一 `write_gate → session_gate`：新回收路径不取写闸门、不取 session_gate，std Mutex 均在 `.await` 前释放（M13）；`acquire_write_gate*` 以绝对 deadline + `notified` 唤醒循环，单次 `notify_one` 无忙等/活锁。确定性回归 `database::tests::routed_auto_commit_cancel_before_durable_reclaims_main_write_gate`：零预算、ATTACH 目标、`BEFORE_DURABLE` 取消语句 future（`gate.reached()` 轮询 + 5s 仅作夹具防死锁错误，无 sleep 判据）；断言主库 active 空、目标库保留被放弃事务；主库 `reclaim_abandoned_implicit_transactions()` 后两库 active 清空；两库零预算连续写成功非 `DatabaseLocked`；被取消行不生效、崩溃式重开一致。写语句入口在设计上亦于取写闸门前触发同一回收（`src/pipeline.rs:682` 等），等待写者经 notify 唤醒。敏感性：临时移除 `register_reclaim_peer` 分支 → 定向用例退出 101，`panicked at src/database.rs:4272:9: main reclaim must reach the attached target and clear its transaction`；恢复后 `git diff --exit-code` 空。F3 关闭。
+- R4（既有 accepted 结论未被回退）：D5 公开面逐项一致（`TransactionState`/`Transaction::state()` 仅余注释、`Transaction::new` 为 `pub(crate)`、`Snapshot::new` 保持 `pub`、`TransactionError::{InvalidHandle,ForeignTransaction,NotActive}` 且 `StorageError::sqlstate()` 仅 `SerializationFailure`→`40001`、其余 `None`；无 `commit_window` 公开重导出，无需用户拍板）。M13 逐处合规：`session_gate` 为 tokio Mutex owned guard（不属 `std::sync::Mutex` 跨 await 违反面）；`commit_waiters`/`TxPhase`/`TxOwner::abandoned`/`in_tx_write_guards`/`auto_commit_write_guards`/`reclaim_peers` 均为短同步临界区，无 `.await` 持锁；`StatementGateLease::drop`/`Transaction::drop` 无 I/O/spawn/await。T5 提交点与终局路径未改（`enqueue_commit_checked` 临界区内记录入队 + waiter 登记，返回后无 await 即 `mark_committing`+`disarm`+`spawn`），7 个迁移用例体与首次 RED 时逐字一致，既有 RED 真实性与 T1 失败分类结论沿用（覆盖范围未变）；`drop(session_guard)` 仍在 `finish_commit_terminal`/`pause_after_durable` 之前（ISS113 窗口保留给 Iteration 003）。T6 终局路径保持：`release_group_write_gates` 仍只释放 `!has_live_phase` 成员，F2/F3 补齐参与者/跨库闸门；既有组超时/成员失败/回滚/回收/提交清理失败闸门用例在 B00/B01 全部通过；既有测试改写与迁移无删弱。
+- R5（独立复跑、测试基数与 T10 批次一致性）：全部 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、cargo test 均 `-- --test-threads=1 < /dev/null`、逐目标/批独立调用、批间严格串行；未取仓库级全量锁、未运行无过滤全量。`cargo check --all-targets` 退出 0，仅既有告警（`.cargo/config` 弃用提示、未修改的 `tests/wal_pair_integrity_test.rs::open_ok` dead_code、未修改的 `tests/caller_operation_test.rs` 未用 `Write`/`Child`），`src/` 零告警、无新增告警。B00 `cargo test --lib --bins -- --test-threads=1 < /dev/null` 退出 0：lib **663 passed; 0 failed; 1 ignored**，bins **0 passed; 0 failed; 0 ignored**。B01 12 目标逐目标独立退出 0，合计 **148 passed; 0 failed; 0 ignored**（`commit_cancellation_test` 1、`commit_failure_test` 9、`explicit_tx_test` 39、`statement_cancellation_test` 9、`default_isolation_test` 14、`default_concurrency_test` 6、`serializable_isolation_test` 19、`single_writer_guard_test` 18、`group_commit_protocol_test` 10、`group_statement_matrix_test` 7、`group_tx_session_test` 9、`caller_operation_tx_test` 7）。B02 8 目标逐目标独立退出 0，合计 **123 passed; 0 failed; 0 ignored**（`cross_db_dml_test` 19、`ctas_test` 17、`alter_table_test` 21、`tx_statement_test` 21、`session_lifecycle_test` 7、`recovery_unfinished_transaction_test` 8、`recovery_committed_tombstone_test` 25、`wal_buffer_test` 5）。追加 T6 取锁/回收路径 `backup_test` 退出 0：7/0/0。`ls tests/*.rs | wc -l` 实测 **206** ⇒ `B=ceil(206/12)=18` 个文件批（前 10 批各 11 个、后 8 批各 12 个）+ `--lib --bins` 1 批 = **19 批**，与 `tasks.md` Iteration 004 / T10 行记录一致。
+- R6（范围、规范与 Minor）：`git diff --name-only 1958133 49bcc8e` 为 12 文件（`.agents/.../iterations/002.../000-initial.md`、`tasks.md`、`src/database.rs`、`src/executor/alter_table.rs`、`src/pipeline.rs`、`src/transaction/commit_window.rs`、`src/transaction/group.rs`、`src/transaction/manager.rs`、`src/transaction/mod.rs`、`src/wal/buffer.rs`、`src/wal/writer.rs`、`tests/commit_cancellation_test.rs`）。`src/wal/*` 仅注释更正与 `wal_path` 的 `#[cfg(test)]` 标注，无 WAL/页/文件格式、checkpoint 位点、恢复分类、隔离/快照/毒化、`session_gate` 覆盖、写闸门分派/锁序、`Cargo.toml`/依赖/feature 变更；无 `evidence/`/判定层/身份证明机制/新依赖；新增行无 `println!`/`eprintln!`、无 `sleep` 判据（测试中的 5s 仅既有夹具防死锁守卫）。Minor 两项已修复（陈旧注释更正、`manager::abort` 冗余分支合并），无新增阻塞/非阻塞实质 finding；无新领域分叉，未触发新 M24 咨询。
+
 **Acceptance Gaps**
 
 - A3：Findings 2（rollback/组错误路径参与者 abort 失败保留闸门无重试登记，永久残闸）与 Findings 3（routed auto-commit 取消失败把主库写闸门困在目标库、主库回收无法释放）未满足「回滚/回收失败保留闸门供重试」「所有路径零残闸」「零预算后续写可获闸门」。
 - A4：Findings 1（新增公开可达的 `transaction::commit_window` 布防 API 与生产停顿面）不满足「无公开 API 越界（除 D5 明确批准项）」。
 - A1/A2：无缺口——句柄 owner/活动校验、Drop 回收、阶段表、提交点原子入队与不可取消终局任务、组决议前后取消语义、确定性 RED/GREEN 与崩溃重开一致均经代码与运行核对成立。
+
+- 关闭记录（2026-12-22 复审，基线 `49bcc8e`）：原 A4（Findings 1）已由 R1 关闭（`commit_window` 生产不可达、无公开布防/停顿面）；原 A3（Findings 2/3）已由 R2/R3 关闭（abort 失败成员登记自身 owner 可重试释放；routed 跨库闸门由主库回收驱动释放）；A1/A2 维持无缺口。当前无未关闭 Acceptance Gap；以上原缺口记录保留为历史。
 
 **Evidence**
 
@@ -411,6 +422,21 @@ None（未发现新的可复用 Runbook 流程；未发现当前 change 范围�
   - 新增 `tests/commit_cancellation_test.rs` 被实际运行并计数（B01 首目标：8 passed; 0 failed；`tests/*.rs` 实测 206）。
   - Findings 2/3 复现探针：临时 inline 测试运行（`cargo test --lib review_probe -- --test-threads=1 --nocapture`，2 passed）后 `git restore src/database.rs`，`git status`/`git diff` 干净。
 
+**复审独立证据（2026-12-22，基线 `49bcc8e`；工作区在本次文件改动前干净）**
+
+- 复核提交与范围：`git diff --name-only 1958133 49bcc8e` 12 文件（清单见 R6）；`git diff 1958133 49bcc8e -- src tests` 新增行无 `println!`/`eprintln!`/`sleep`/身份字段；`src/wal/*` 仅注释 + `#[cfg(test)]` 标注改动。
+- 生产导出面：`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo build --lib` 退出 0；`nm -C --defined-only target/debug/librtsql.rlib | grep -E 'rtsql::transaction::commit_window|arm_commit_(before|after)_durable|pause_(before|after)_durable'` 退出 1（无匹配）。敏感性：临时将 `mod.rs` 还原为 `pub mod commit_window;` 并把 `CommitWindowGate`/`arm_*` 还原为 `pub` → 同构建退出 0，`nm` 出现 `T rtsql::transaction::commit_window::arm_commit_before_durable` 与 `arm_commit_after_durable` → 恢复后 `git diff --exit-code` 空，最终 `cargo build --lib` 退出 0、同 grep 退出 1。源码 6 处 `pause_*` 调用前均为 `#[cfg(test)]`；`wal_path()` 仅返回字段引用且 `#[cfg(test)]`。
+- 迁移等价性：Python 函数体逐字归一比对（仅缩进与 `rtsql::`→`crate::`）`commit_window::tests` 7 个用例与原 `tests/commit_cancellation_test.rs` 同名用例 `IDENTICAL`；保留的 `group_commit_cancel_before_decision_unwinds_without_decision` `IDENTICAL`。
+- 独立运行（全部 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、`-- --test-threads=1 < /dev/null`、批间串行；不取全量锁）：
+  - `cargo check --all-targets` 退出 0（告警仅既有 5 项：`.cargo/config` 弃用、`wal_pair_integrity_test::open_ok` dead_code、`caller_operation_test` 两个 unused import，src 零告警）。
+  - `cargo test --lib transaction::commit_window::tests -- --test-threads=1 < /dev/null` 退出 0：`7 passed; 0 failed; 0 ignored; 657 filtered out`。
+  - B00 `cargo test --lib --bins -- --test-threads=1 < /dev/null` 退出 0：lib `663 passed; 0 failed; 1 ignored`；bins `0 passed; 0 failed; 0 ignored`。
+  - B01 12 目标逐目标独立调用均退出 0：`commit_cancellation_test` 1/0/0、`commit_failure_test` 9/0/0、`explicit_tx_test` 39/0/0、`statement_cancellation_test` 9/0/0、`default_isolation_test` 14/0/0、`default_concurrency_test` 6/0/0、`serializable_isolation_test` 19/0/0、`single_writer_guard_test` 18/0/0、`group_commit_protocol_test` 10/0/0、`group_statement_matrix_test` 7/0/0、`group_tx_session_test` 9/0/0、`caller_operation_tx_test` 7/0/0；合计 **148 passed; 0 failed; 0 ignored**。
+  - B02 8 目标逐目标独立调用均退出 0：`cross_db_dml_test` 19/0/0、`ctas_test` 17/0/0、`alter_table_test` 21/0/0、`tx_statement_test` 21/0/0、`session_lifecycle_test` 7/0/0、`recovery_unfinished_transaction_test` 8/0/0、`recovery_committed_tombstone_test` 25/0/0、`wal_buffer_test` 5/0/0；合计 **123 passed; 0 failed; 0 ignored**。
+  - `cargo test --test backup_test -- --test-threads=1 < /dev/null` 退出 0：`7 passed; 0 failed; 0 ignored`。
+  - `ls tests/*.rs | wc -l` = 206；`B=ceil(206/12)=18`（前 10 批 11 目标、后 8 批 12 目标）+ `--lib --bins` = 19 批，与 `tasks.md` T10 记录一致。
+- 敏感性核对（临时改动后均恢复、`git diff --exit-code` 空；最终全量回归在恢复后执行）：F2 临时移除 `abort_member` 的 `else { register_abandoned }` → `cargo test --lib rollback_participant_abort_failure_keeps_retryable_reclaim_until_success -- --test-threads=1 < /dev/null` 退出 101，`panicked at src/database.rs:4136:9: retry success must clear the failed participant transaction`；F3 临时移除 `pipeline.rs` 的 `register_reclaim_peer` 分支 → `cargo test --lib routed_auto_commit_cancel_before_durable_reclaims_main_write_gate -- --test-threads=1 < /dev/null` 退出 101，`panicked at src/database.rs:4272:9: main reclaim must reach the attached target and clear its transaction`。
+
 **Follow-up Decision**
 
 不判 accepted，也无需 rework/replan 新 Cycle 或用户拍板：三项阻塞均为有限修复，修复目标仍在现有 T5/T6 Task Definition、Invariants 与 Acceptance 内，不需要新调查、新接口/错误语义或 Gate 2 重过。要求 Act 在当前 Cycle 修复并覆盖验证：
@@ -421,10 +447,14 @@ None（未发现新的可复用 Runbook 流程；未发现当前 change 范围�
 4. 顺手更正 Minor 陈旧注释。
 完成后把 `Act Response` 覆盖为最新 `reported`，复跑受影响目标、B00/B01/B02（若测试文件变化按 M19 重算并记录覆盖对账）及 `cargo check --all-targets`，Plan 重新 Review。
 
+**最终接受（2026-12-22 复审，基线 `49bcc8e`）**
+
+判 **accepted**（以上原当前 Cycle 修复判定保留为历史）：原 Findings 1/2/3（F1/F2/F3）全部经代码阅读、独立复跑与敏感性核对关闭；原 A3/A4 缺口关闭，A1/A2 无缺口；既有 D5/M13/T5/T6 结论无回退；范围仅 12 个允许文件，无格式/协议/依赖/公开面越界，无身份证明机制/判定层/`evidence/`。无需当前 Cycle 修复、无需 rework/replan、无需用户拍板或新的 M24 咨询。按 Iteration Map 推进：当前 Iteration 002 接受并展开 Iteration 003（T7/T8，ISS113 确定性复现与根因修复）；最终全量门仍由 Iteration 004 / T10 在最终树冻结后持仓库级锁执行。
+
 **Next Cycle**
 
 None
 
 **Next Iteration**
 
-None
+`.agents/changes/2026-12-21-ms70-transaction-durability-cancellation/iterations/003-commit-checkpoint-race/000-initial.md`（Iteration 002 accepted 后按 Iteration Map 展开，Gate 2 PASS / ready；原 pending 阶段的 None 保留为历史）
