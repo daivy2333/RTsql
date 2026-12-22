@@ -229,3 +229,51 @@ None（未发现新的可复用 Runbook 流程或范围外新 Issue 候选；`re
 ### 未解决问题
 
 无阻塞项。静态待确认的两处动态判定边界已如实记录（多行 rekey 交换旧代码单跑未 RED；keyless UPDATE 与 INSERT 合并用例旧 RED 先停在 insert 断言），修复后均由确定性断言覆盖；若 Plan 要求逐分支独立旧代码 RED，可在 Review 中判定，不影响当前 A1/A2/A3 行为验证结论。
+
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+- F1（T11 实现与 design D10 逐阶段核对通过）：独立阅读 `git show 4d57bf9 -- src/transaction/manager.rs` 的每个 hunk 与当前源码（`src/transaction/manager.rs` 的 `abort_cleanup_versions` / `cleanup_table_versions` / `resolve_restore_target` / `derive_index_keys_from_tuple` / `read_version_index_keys` / `FallbackRestoreKeys` / `ensure_index_entry` / `read_prev_index_keys` 与 `#[cfg(test)]` 新增用例），核对实现与 D10 四阶段一致：
+  - 阶段 1（改头/索引前求目标）：`cleanup_table_versions` 先用 `read_version_header` 读取全部事务版本头，经 `resolve_restore_target` 沿 `next_version` 跳过 `create_tx_id == tx_id` 版本与已中和（`create_tx_id == 0 && is_deleted()`）版本、遇其它事务墓碑停止，取首个存活目标；`target_ids` 汇总去重后排序；此阶段不写任何头或索引。
+  - 阶段 2（逐索引精确清理）：对每个事务版本，候选键取反向映射键（`find_key_by_row_id`）与版本自身 tuple 派生键（`read_version_index_keys` → `derive_index_keys_from_tuple` 复用 `extract_index_keys` 单一派生源）；PK/唯一/二级均先 `search_all(key)` 确认含 `(key, row_id)`，PK 用 `delete_exact_rebalancing`，唯一/二级用 `delete_exact`，不使用歧义 `delete`/`update`；`FallbackRestoreKeys` 仅记录实际删除的键与对应目标。
+  - 阶段 3（目标幂等还原）：去重目标经 `read_prev_index_keys` 从目标 tuple 一次派生 PK/唯一/二级键，`ensure_index_entry` 先 `search_all(key).contains(&row_id)`，已含目标则跳过，否则 `insert`；按 `(key, row_id)`/目标版本维度去重，不按全局 key 去重（保留二级同值多行与哈希碰撞 PK 多行合法条目）；目标 tuple 不可解码（`Ok(None)`，`mvcc_abort_test` raw 夹具）时只回插阶段 2 实际记录的删除键，不凭空回插未删除条目。
+  - 阶段 4（统一中和）：全部索引清理/还原完成后统一 `update_version_header_in_data_page(buffer_pool, row_id, header.mark_aborted(), &[])`（`mark_aborted` 保留 `next_version` 链指针）。
+  - `abort_cleanup_versions` 合并 `tx_versions ⊕ versions_created_by` 后按 `(page_id, slot_id)` 排序去重再调用 `cleanup_table_versions`；`restore_tombstone_index_entries` 已删除且无孤儿调用；`read_prev_index_keys` 的 `DerivedIndexKeys` 别名与 `Ok(None)` 回退语义保持。Act Response「与计划的偏差」核对属实：删除旧 B 趟函数、候选键双来源、不可解码回退按实际删除键记录、新增用例均在 T11 Required behavior / Additional verification 范围内。
+- F2（无新索引语义、公共面、格式或恢复协议变更）：`git show --stat 4d57bf9` 仅 4 个文件：`src/transaction/manager.rs`、`tests/explicit_tx_test.rs`、`tests/commit_failure_test.rs`、本 Cycle 文件。`src/storage/btree/index_manager.rs`、`src/storage/btree/` 全局语义、`src/executor/{update,upsert,delete,insert}.rs`、`src/wal/`、`src/storage/` 页/文件/站点格式、恢复协议、`Snapshot::is_visible`/隔离语义、写闸门与公开 API 均零改动；`manager.rs` 的修改仅限 `abort_cleanup_versions` + 私有 helper + `#[cfg(test)]` 新增测试，无新增依赖、无身份证明机制/判定层/专用脚本/`evidence/`。
+- F3（既有断言未改写；新增测试合规）：`git diff --unified=0 68d4662 4d57bf9 -- tests/explicit_tx_test.rs tests/commit_failure_test.rs src/transaction/manager.rs` 在测试文件无任何删除行（仅新增导入/helper/用例），`manager.rs` 删除行仅旧清理实现/注释与被取代的 `restore_tombstone_index_entries`；测试计数 `explicit_tx_test` 21→36（+15）、`commit_failure_test` 8→9（+1）、`--lib` 新增 1 个顺序测试（642 passed + 1 ignored = 643 总数一致）。新增集成用例均经 `open_db()`/`fixture()` 各自独立 TempDir；`tests/*.rs` 仍为 205（未新增文件）；新测试无 `sleep`/重试/固定哈希种子判定（多行/跨表集合比较显式排序，顺序单测显式传 `[U,T]`/`[T,U]`/`[U,U,T]`）；既有 `rollback_of_update_then_delete_restores_pre_update_version` 断言逐字保留。
+- F4（独立复核验证 — 本 Review 实跑，均 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、单次/单目标或 12 目标批 `-- --test-threads=1 < /dev/null`、批间串行、未取全量锁）：
+  - 单用例稳定性：`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 连续 20 次独立进程 = **20/20 PASS**（每次 `1 passed; 0 failed; 0 ignored; 35 filtered out`，退出码 0）。叠加 Act 自报 12/12（同一最终树；沿用其覆盖未变结论）共 32/32 连续通过；修复前旧代码该用例在 Act RED 与 Plan 基线复现中失败（沿用 Iteration 000 Review 与 Act Response）。
+  - B02 整批（Iteration 000 的 B02 = 本 Iteration B01，12 目标）：`cargo test --test group_commit_protocol_test --test group_recovery_test --test group_statement_matrix_test --test group_tx_session_test --test caller_operation_tx_test --test statement_cancellation_test --test explicit_tx_test --test default_isolation_test --test single_writer_guard_test --test cross_db_dml_test --test truncate_test --test insert_select_test -- --test-threads=1 < /dev/null` 退出 **0**：caller_operation_tx 7 + cross_db_dml 19 + default_isolation 14 + explicit_tx 36 + group_commit_protocol 10 + group_recovery 6 + group_statement_matrix 7 + group_tx_session 9 + insert_select 12 + single_writer_guard 18 + statement_cancellation 9 + truncate 7 = **154 passed / 0 failed / 0 ignored**（含目标用例所在 `explicit_tx_test` 36/36）；A3 恢复条件在最终代码（HEAD `4d57bf9`）满足。
+  - `cargo check --all-targets` 退出 0：仅既有告警（未修改的 `tests/wal_pair_integrity_test.rs` `open_ok` dead_code、`tests/caller_operation_test.rs` `Write`/`Child` 未用导入）；无新增告警。
+  - `--lib` 顺序测试 `transaction::manager::tests::cleanup_table_versions_is_order_independent_for_update_delete_chain`：退出 0，`1 passed; 0 failed; 0 ignored; 642 filtered out`（三序终态一致）。
+  - `mvcc_abort_test`：退出 0，`3 passed; 0 failed; 0 ignored`（不可解码 raw 夹具回退保持）；`commit_failure_test`：退出 0，`9 passed; 0 failed; 0 ignored`（含新增提交失败本地清理三索引回归）。
+  - 沿用 Act Response 的其余未失效结论：RED 阶段（`--lib` 顺序测试 `[T,U]` 重复 `[S,S]`；`explicit_tx_test` 27 passed/9 failed；`commit_failure_test` 新用例旧代码偶发单跑通过）与受影响批 B00 642/0/1 + bins 0/0/0、B02（索引面 12 目标）145/0/0、B03 97/0/0；覆盖未变化且本 Review 独立复核了其中关键目标与恢复条件批次。
+- F5（出现点分类核对 — 分类诚实且同根因出现点已收敛）：
+  - 多行 rekey 交换记为「待确认（动态未命中 RED，保留覆盖）」恰当：旧 A 趟歧义 `delete` 在该小表条目顺序下恰好命中本事务条目，旧代码单跑通过，不能计作已复现 RED；新代码用精确删除并按 `(key,row_id)` 还原，`rollback_of_multi_row_rekey_swap_restores_both_rows` 锁定两行三索引完整条目与旧键点查，已收敛。
+  - keyless UPDATE 与 INSERT 同用例旧 RED 先停在 INSERT 断言属实：keyless INSERT 回滚旧 B 趟只插不删，确定性残留唯一/二级条目（同用例首个断言失败）；keyless UPDATE 属同函数同根因（旧 B 趟不清理指向 U 的唯一/二级条目，且 A 趟按 PK 反向映射分桶不覆盖 keyless），修复后同用例 INSERT 与 UPDATE 两向均断言唯一/旧二级条目恰一条、新值无残留、旧值仍占用，已收敛；Act 未把它记为独立动态 RED，未夸大证据。
+  - 其余出现点（`commit_mark_versions`、`wal/recovery.rs::rebuild_pk_indexes`、`table_manager.rs` 重建/GC、`create_index.rs::backfill_tree`、扫描可见性集合、正常 INSERT/UPDATE/UPSERT/DELETE 写路径与 recovery redo）保持不动，核对不属「无序集合还原并重复插入」根因模式；`recovery.rs:1587-1596` Delete redo 既有 `find_key_by_row_id` + 歧义 `delete` 观察项不在本任务范围且无动态复现证据，维持原有观察项，不构成未收敛出现点或 Issue 候选。无范围外实质缺陷发现。
+- F6（规范与范围）：M13（新代码无跨 `.await` 持 `std::sync::Mutex`、闭包内无 `.await`、BTree 写仍经 `IndexManager` 既有 `spawn_blocking`）；M19（Act 与本 Review 的所有 cargo 调用均 `--test-threads=1 < /dev/null`、逐目标/批内独立调用、批间串行、无无过滤全量、未取仓库级全量锁；`tests/*.rs` N=205 未变）；M22（diff 无新增 `println!`/`eprintln!` 直写，错误走 `Result`）；未改项目级产物、`formal/`、Issue 条目、Runbook、README、其它已交接 Cycle；工作区干净。
+- Minor（非阻塞，记录不改）：(1) `resolve_restore_target` 返回 `Result<Option<RowId>>` 但内部对 `read_version_header` 错误 `break` 返回 `Ok(None)`——沿袭旧 `restore_tombstone_index_entries` 的容忍语义（`tests/mvcc_abort_test.rs` 等同型），未引入新行为差异；(2) `cleanup_table_versions` / `push_index_key_candidate` 对版本/候选键做 `Vec` 线性去重与包含检查——仅在回滚/中止路径且规模小，不影响正常写热路径；(3) `read_version_index_keys` 对已 `mark_aborted` 版本仍可读取原 tuple（`update_version_header_in_data_page` 只改头），但 `search_all` 在位确认与 `ensure_index_entry` 使重复清理保持幂等，已核对无重复删除/误插。
+
+**Evidence**
+
+- 提交与现场：worktree `/home/daivy/projects/RTsql-changes/2026-12-21-ms70-transaction-durability-cancellation`，分支 `changes/2026-12-21-ms70-transaction-durability-cancellation`，HEAD `4d57bf9`（`git show --stat 4d57bf9` 4 文件 +1886/-270），基点 `8b587c4`；`git status --short` 干净；`ls tests/*.rs | wc -l` = 205。
+- 源码：`src/transaction/manager.rs`（`abort_cleanup_versions`、`cleanup_table_versions`、`resolve_restore_target`、`derive_index_keys_from_tuple`、`read_version_index_keys`、`push_index_key_candidate`、`FallbackRestoreKeys`/`fallback_keys_for`、`ensure_index_entry`、`read_prev_index_keys`、`#[cfg(test)]::cleanup_table_versions_is_order_independent_for_update_delete_chain`）；`tests/explicit_tx_test.rs` 新增 15 用例与 `tests/commit_failure_test.rs` 新增 1 用例；只读核对 `src/storage/btree/index_manager.rs`（`search_all`/`insert`/`delete_exact`/`delete_exact_rebalancing`/`find_key_by_row_id`）、`src/transaction/version_chain.rs::mark_aborted`、`src/storage/data_page.rs`、`src/wal/recovery.rs::extract_index_keys`、`src/executor/{update,delete,upsert,insert}.rs`。
+- 独立运行结果（本 Review 实跑，按上文 F4 命令与约束）：20/20 单用例独立进程通过；B02/B01 12 目标批 154 passed / 0 failed / 0 ignored（退出 0）；`cargo check --all-targets` 退出 0（仅既有告警）；`--lib` 顺序测试 1/0/0；`mvcc_abort_test` 3/0/0；`commit_failure_test` 9/0/0。
+- 沿用 Act Response 未失效结论：RED 证据（`--lib` `[T,U]` `[S,S]`、`explicit_tx_test` 9 failed、`commit_failure_test` 新用例旧代码偶发通过）、B00 lib 642/0/1 + bins 0/0/0、B02（索引面 12 目标）145/0/0、B03 97/0/0、单用例 12/12；Act Response 的 Gate 3/Gate 4 自检与出现点分类记录（F5 独立核对）。
+- 文档与规范：design D10、tasks T11/Iteration 005、本 Cycle Plan Context（`ready`，Gate 2 PASS）与 Act Response；Iteration 000 最终接受关闭证据见 `iterations/000-durable-outcome-contract/000-initial.md` 的 Plan Review 追加记录；M13/M19/M20/M22/M23/M24。
+
+**Follow-up Decision**
+
+判 `accepted`：T11 实现与 design D10 四阶段一致，根因（HashSet 顺序重复还原/立即前驱/只按 PK 反向映射分桶/非 PK 索引残留）已修，同根因出现点分类核对已收敛；A1（R9/S15）、A2（R9 根因同型）、A3（R8 恢复条件 B02 12 目标在最终代码 154/0/0）均满足，无阻塞项与 Acceptance Gap。Minor 项不阻塞 Acceptance，记录不改。无需当前 Cycle 修复、无需 rework/replan、无需新专家咨询（未出现新的领域判断分叉，沿用 D10 已核对的 M24 backend 结论）。本次 Review 与后续 Iteration 001 展开在 change 分支提交。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+`.agents/changes/2026-12-21-ms70-transaction-durability-cancellation/iterations/001-buffer-pool-cancel-safety/000-initial.md`（Iteration 005 accepted 后按 Iteration Map 展开，Gate 2 PASS / ready）

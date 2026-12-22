@@ -143,6 +143,7 @@ MS69 已合入 master（合并提交 `1bcb203`，当前基点 `8b587c4`），交
 - **风险与回滚**：风险为清理逻辑漏覆盖形态、陈旧反向映射导致 `delete_exact` `KeyNotFound`、同键多行被误去重、不可解码夹具回归、回滚路径新增 `search_all` 检查的局部开销（正常写热路径零新增）；缓解：T11 按形态表逐一 RED→GREEN、精确删除前确认在位、按 `(key,row_id)`/目标版本去重、保留回退分支、幂等重试；无格式/数据/接口迁移，回滚仅代码/测试 revert。
 - **验证**：T11 定向测试（含 `--lib` 双序顺序单测与 `explicit_tx_test` 真实入口，`mvcc_abort_test` 回退保持）+ 受影响批 B00/B01（原样重跑 Iteration 000 B02 的 12 目标）/B02/B03；最终 M19 全量留 Iteration 004 T10 在最终树（含 T11）冻结后持仓库级全量锁执行；本 Iteration 不取全量锁。
 - **收尾同步**：不改变模块职责与对外行为边界（仅修正回滚/中止索引还原正确性），不改公开 API/README；`MOD06-transaction.md` 可由收尾 docs-maintainer 核对记录「显式事务回滚/中止清理按版本链确定性还原索引条目、无重复/悬空」；ISS109 关闭与指针更新由 experience-recorder 按用户指令执行（附本 Iteration Review accepted 与 B02 重跑结果）。
+- **落地结论（2026-12-22，Iteration 005 / T11 commit `4d57bf9`，Plan Review accepted）**：四阶段清理已按 D10 落地于 `src/transaction/manager.rs`（`abort_cleanup_versions` → `cleanup_table_versions` / `resolve_restore_target` / 逐索引精确清理 / `ensure_index_entry` 幂等还原 / 统一 `mark_aborted`）；删除 `restore_tombstone_index_entries`，未改 `IndexManager` 公共语义、BTree 全局语义、执行器写路径、WAL/页/文件格式、恢复协议、隔离/写闸门/公开 API；新增 15 个 `explicit_tx_test`、1 个 `commit_failure_test` 与 1 个 `--lib` 顺序测试，既有断言未改写。出现点分类与处理：已复现点修复并回归；多行 rekey 交换与 keyless UPDATE 按动态未独立 RED 如实分类、修复由统一精确清理覆盖并保留确定性断言；其它出现点保持不动（不属根因模式）。Iteration 000 A3 由最终代码 B02 整批 12 目标 154/0/0 关闭；Iteration 000 与 Iteration 005 均 accepted，下一可执行 Iteration 001 已展开 ready。
 
 ## 实现顺序与依赖
 

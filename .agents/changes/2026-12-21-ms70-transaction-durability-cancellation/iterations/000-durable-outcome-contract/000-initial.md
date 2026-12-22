@@ -257,7 +257,7 @@ None（无新增候选；阻塞相关的既有 open Issue `ISS109-update-delete-
 
 ## Plan Review
 
-- Review Result: replan-required
+- Review Result: accepted
 
 **Findings**
 
@@ -274,10 +274,12 @@ None（无新增候选；阻塞相关的既有 open Issue `ISS109-update-delete-
 - F4（ISS109 修复方向与 M24 专家咨询 — 非阻塞决策，独立核对后采纳）：按 M24 咨询只读 `backend` 专家（Orca dispatch `ctx_3a19842fe43f` / task `task_89a12a31a0be`，`--agent omp`，`--worktree path:本 worktree`，只读源码/Issue/测试，未运行 cargo、未修改项目文件或 worktree；报告 `/tmp/ms70-iss109-backend-report.md` 已核对，临时 spec/报告交付前删除、worker 已 release）。采纳结论（写入 design D10 与本 Iteration 005 Task Definition）：以候选 ②「版本链回溯求目标 + 目标集合去重 + 幂等还原」为正确性核心，在 `abort_cleanup_versions` 内做局部统一清理——先读版本头求每个事务版本跳过本事务版本后的首个存活目标（去重目标集合），再逐索引类型（PK/唯一/二级）用精确原语清理指向事务版本的条目（确认 `search_all` 在位、PK `delete_exact_rebalancing`、唯一/二级 `delete_exact`，不用歧义 `delete`/`update`），随后按目标 tuple 派生键幂等插入（`search_all` 已含目标则跳过；目标 tuple 不可解码时保留原反查键回退以兼容 `tests/mvcc_abort_test.rs`），最后统一 `mark_aborted`；不改 `IndexManager::insert`/BTree 全局语义、不改正常写路径执行器、不改格式/公开 API。被替代方案：候选 ①（B 桶仅还原删除墓碑）单独会破坏 `UPDATE SET PK=NULL`/keyless/唯一/二级场景且仍被已中和中间版本截断；候选 ③（确定性排序）单独不修 A 趟多版本/中间版本/PK→NULL/rekey 交换，RowId 不保证时间序；全局 `IndexManager::insert` 查重/改 `update` 清理反向映射改变 storage/index 公共语义与正常写入/恢复/DDL 性能；均拒绝。专家另确认同函数 A 趟多处静态待确认根因（同事务多 UPDATE、UPSERT 双 DO UPDATE 旧反向映射、多行 rekey 交换歧义删除、`INSERT→UPDATE` 指向中间版本、PK→NULL/keyless 唯一/二级残留），一并纳入 T11 先行测试判定与同一清理修复。
 - F5（根因模式出现点排查 — 非阻塞，已写入 Iteration 005）：Plan + 专家检索全仓得到：已复现 = B 趟+`restore_tombstone_index_entries` 三索引无条件 insert 与 PK 反向映射分桶混淆 UPDATE 版本/DELETE 墓碑（根因环节）；待确认 = A 趟 `indexed` 桶多版本/立即前驱/非 PK 索引残留、rekey 交换歧义 delete、keyless/PK→NULL 残留等（见 F4）；不适用 = `commit_mark_versions`（只写提交标记/清缓存）、`recovery.rs::rebuild_pk_indexes`（新建空树、每链唯一存活版本、跨链 PK/UNIQUE 重复显式 `RedoFailed`）、`table_manager.rs` 的 `backfill_added_column_tree`/`alter_drop_column`/`gc_table`/`table_has_live_rows`/`max_data_page_tx_id`（`pointed`/`visited` 仅成员判定，页序 Vec，每行一次）、`create_index.rs::backfill_tree`（新建树、`seen` 仅 slot 查重）、`data_scan`/`index_range_scan` 可见性/成员集合（无索引写入）、`insert`/`update`/`upsert`/recovery 正常写路径（非无序还原；`IndexManager::update` 旧映射不清为放大器，在清理侧规避）。专家记录的 `recovery.rs:1587-1596` Delete redo 既有 `find_key_by_row_id`+歧义 `delete` 路径（`redo_count==0`）不属本模式，本次不动，列为观察项。
 - F6（非阻塞 Minor findings，不影响 Acceptance，记录不改）：(1) `src/wal/buffer.rs:778/785` 测试断言消息仍引用已删除的 `append_commit_and_wait`（仅字符串文案，无行为影响）；(2) `Database::commit_dispatch` 以 `matches!(e, StorageError::ExecutionError(_))` 保持写闸门的启发式当前只由 `abort_local_cleanup` 失败产生，T6 扩展错误分类时需复核；(3) CLI `CommittedLocalPending` 分支无独立 CLI 集成用例，当前由 `TransactionSession` + pipeline `SqlError` 测试覆盖，共享 `StatementFailure::Sql` 路径；(4) `commit_with_participants` 在超时/未收敛时仍释放 roster 写闸门的旧行为属 Iteration 002 T6（ISS88）范围，本 Cycle 未触碰，不作为 T1/T2 缺口。
+- F7（最终接受判定 — 2026-12-22 Reviewer 追加；原 F1–F6 与下方 A3 缺口记录保留为历史，不抹掉）：按 M23 追加的 Iteration 005 / T11 已由提交 `4d57bf9` 落地并经其 Plan Review 判 `accepted`。A3 缺口关闭证据：Iteration 005 Review（本 Reviewer）在最终代码 `4d57bf9` 独立重跑 MS70 Iteration 000 的 B02 整批（12 目标：`group_commit_protocol_test`、`group_recovery_test`、`group_statement_matrix_test`、`group_tx_session_test`、`caller_operation_tx_test`、`statement_cancellation_test`、`explicit_tx_test`、`default_isolation_test`、`single_writer_guard_test`、`cross_db_dml_test`、`truncate_test`、`insert_select_test`）退出 **0**、**154 passed / 0 failed / 0 ignored**（逐目标计数见 Iteration 005 Review Evidence；`explicit_tx_test` 36/36）；既有失败用例 `explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 在本 Reviewer 20 次独立进程单用例运行 **20/20 PASS**（`1 passed; 0 failed; 35 filtered out`），叠加 Act 12/12 共 32/32 连续通过，且缺陷根因已由 D10 四阶段确定性清理修复（旧代码 RED 与基线复现见原 F2/Act Response）。T1/T2 的 A1/A2 延续原 F1 核对结论无缺口。据此 Iteration 000 的 A3 缺口关闭，Iteration 000 最终接受，后续执行前沿为 Iteration 001（本轮随 Iteration 005 accepted 展开）。
 
 **Acceptance Gaps**
 
 - A3（R8 本 Cycle 部分）：要求 B00–B03 四批各自退出 0 / 0 failed、覆盖对账无遗漏。B00（641/0/1 + bins）、B01（81/0/0）、B02b（78/0/0，补执行 8 目标）、B03（61/0/0）、B04（75/0/0）通过；B02 不满足稳定通过：Act 3 次整批均退出 101（`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 20/1，后续 8 目标未执行），本 Review 独立跑 1 次整批通过 139/0/0，但单用例当前 7/12、基线 5/13 失败且根因未修，不能判为通过；该缺口只能由 Iteration 005 / T11 修复 ISS109 后在最终代码重跑 B02 整批（12 目标）0 failed 关闭。A1、A2 无 Acceptance Gap。
+- 关闭记录（2026-12-22 Reviewer 追加）：上述 A3 缺口已由 Iteration 005 / T11（提交 `4d57bf9`，其 Plan Review `accepted`）关闭——最终代码上 B02 整批 12 目标 Reviewer 实跑 154/0/0（退出 0），目标单用例 Reviewer 20/20 + Act 12/12 连续 32/32 PASS；原 A3 缺口记录保留为历史，不再是未关闭 Gap。当前无未关闭 Acceptance Gap。
 
 **Evidence**
 
@@ -285,10 +287,13 @@ None（无新增候选；阻塞相关的既有 open Issue `ISS109-update-delete-
 - 源码（HEAD `68d4662`）：`src/wal/record.rs:1039-1070`、`src/wal/writer.rs:410-560`、`src/wal/buffer.rs:37-548`、`src/storage/error.rs:210-235`、`src/transaction/manager.rs:146-360`、`src/transaction/group.rs:57-330`、`src/transaction/session.rs:80-90`、`src/database.rs:39-54,530-590,1199-1390,1439-1450,1506-1545,1726-1750,1760-1875,1958-1980`、`src/pipeline.rs:667-690,903-980,1093-1120,1635-1660,1870-1885`、`src/cli/mod.rs:1306-1345`；ISS109 根因位置 `src/transaction/manager.rs:92,273,595-800,817-950,969`、`src/storage/btree/index_manager.rs:348,455-489,502-646,792-810,826`、`src/storage/btree/node.rs:195-218`、`src/executor/update.rs:487-531,553-984`、`src/executor/delete.rs:453-594`、`tests/explicit_tx_test.rs:584-633`。
 - 独立动态结果（本 Review 实跑，均 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、批间串行、`--test-threads=1 < /dev/null`）：`cargo check --all-targets` 退出 0（仅既有告警）；B00 lib 641/0/1、bins 0/0/0；B01 81/0/0；B02 1 次 139/0/0（偶发，不作为稳定通过）；B02b 78/0/0；B03 61/0/0；B04 75/0/0；当前树单用例 12 次 5/7；基线 `eb99dbc` 强制重建（二进制不含 `commit outcome unknown`）13 次 8/5。沿用 Act Response 的 T1/T2 RED/GREEN、敏感性证据（3 项临时移除守卫→RED→还原 diff 一致）与 B02 3 次失败记录（覆盖未失效）。
 - 文档与规范：`proposal.md`（新增 R9/S15、明确不做、消费 Issue、Gate 1 记录）、`tasks.md`（T11/Iteration 005/Iteration 004/000 更新/平衡审计）、`design.md`（新增 D10、实现顺序第 6 项）、本 Cycle Plan Review、新建 `iterations/005-iss109-rollback-index-restore/000-initial.md`（Gate 2 PASS、ready）；M13/M19/M20/M22/M23/M24；专家报告 dispatch/task 与核对见 F4。
+- A3 关闭证据（2026-12-22 Reviewer 追加，最终代码 `4d57bf9`）：Iteration 005 提交 `4d57bf9` 仅 4 文件（`src/transaction/manager.rs`、`tests/explicit_tx_test.rs`、`tests/commit_failure_test.rs`、Iteration 005 Cycle 文件），经 Iteration 005 Plan Review 独立核对实现与 design D10 四阶段一致并判 `accepted`；该 Review 实跑（`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、`--test-threads=1 < /dev/null`、批间串行）B02 整批 12 目标退出 0 / 154 passed / 0 failed / 0 ignored，`explicit_tx_test::rollback_of_update_then_delete_restores_pre_update_version` 连续 20 次独立进程 20/20 PASS（另 Act 12/12，合计 32/32）；`--lib` 顺序测试 1/0/0、`mvcc_abort_test` 3/0/0、`commit_failure_test` 9/0/0、`cargo check --all-targets` 退出 0（仅既有告警）。`tests/*.rs` 仍为 205，工作区干净。
 
 **Follow-up Decision**
 
 判 `replan-required`（非 accepted、非当前 Cycle 有限修复、非同目录 rework）：T1/T2 实现与验证独立核对通过（F1），A1/A2 满足；仅 A3 因既有 open ISS109 的 B02 偶发失败未满足。ISS109 修复需要新的 Task Definition、design 选择（D10）、Gate 2 与最终代码 B02 重跑；按 M23 不另建 change、不推回路线重排：在当前 change 追加 Iteration 005 / T11 承载修复（design D10），创建 ready Cycle。不创建 Iteration 000 同目录 replan Cycle——T1/T2 交付已核对保留，Iteration 000 最终接受判定延后到 Iteration 005 落地并重跑 B02 通过；本 Cycle Plan Context 与 Act Response 不改写，ISS109 条目不改由 Recorder 按用户指令关闭/更新指针。
+
+最终接受（2026-12-22 Reviewer 追加；以上 replan-required 判定保留为历史）：Iteration 005 / T11 已在 `4d57bf9` 修复 ISS109 并经 Iteration 005 Plan Review 判 `accepted`，A3 关闭证据见 F7、Acceptance Gaps 关闭记录与 Evidence 追加项；据此把最终 `Review Result` 写为 `accepted`，Iteration 000 最终接受，A1/A2/A3 均满足、无未关闭 Acceptance Gap。采用「在本 Cycle 文件 `## Plan Review` 追加关闭证据」而非新建 Iteration 000 同目录 Cycle 文件，保留原 Review 的明确决定（「不创建 Iteration 000 同目录 replan Cycle——T1/T2 交付已核对保留，Iteration 000 最终接受判定延后到 Iteration 005 落地并重跑 B02 通过」）：T1/T2 交付与 A1/A2 结论未变化且已核对保留，A3 缺口由已交接的 Iteration 005 / T11 accepted 结果关闭，不存在需要重新执行的 Iteration 000 工作，也不创建多余额外 Cycle 或改写已交接 Plan Context/Act Response；本次只追加关闭证据并更新最终结论。后续可执行前沿为 Iteration 001（本轮随 Iteration 005 accepted 展开为 ready Cycle）。
 
 **Iteration Plan Update**
 
@@ -304,4 +309,4 @@ None（无新增候选；阻塞相关的既有 open Issue `ISS109-update-delete-
 
 **Next Iteration**
 
-`None`（当前 Iteration 000 未被 accepted（A3 未满足）；承载 ISS109 修复与 B02 重跑的新 Iteration 005 已按 M23 追加并展开，其 ready Cycle 见 `Next Cycle` 与 `Iteration Plan Update`）
+`iterations/001-buffer-pool-cancel-safety/000-initial.md`（2026-12-22 最终接受后随 Iteration 005 accepted 展开；原记录「None（当前 Iteration 000 未被 accepted（A3 未满足）；承载 ISS109 修复与 B02 重跑的新 Iteration 005 已按 M23 追加并展开，其 ready Cycle 见 `Next Cycle` 与 `Iteration Plan Update`）」保留为历史）
