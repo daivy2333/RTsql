@@ -302,25 +302,31 @@ struct AutoCommitGateEntry {
 pub(crate) struct StatementGateLease {
     map: Arc<Mutex<HashMap<u64, AutoCommitGateEntry>>>,
     tx_id: u64,
+    /// MS70 T6 修复（F3）：跨库登记时主库的句柄放弃通知——语句在终局完成前
+    /// 被取消时通知主库等待者触发回收（主库回收驱动关联库清理并释放主库闸门）。
+    peer_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Drop for StatementGateLease {
     fn drop(&mut self) {
-        let removed = {
+        let (removed, notify) = {
             let mut map = self.map.lock().unwrap();
             match map.get_mut(&self.tx_id) {
                 Some(entry) => {
                     entry.statement_alive = false;
                     if entry.terminal_done {
-                        map.remove(&self.tx_id)
+                        (map.remove(&self.tx_id), None)
                     } else {
-                        None
+                        (None, self.peer_notify.clone())
                     }
                 }
-                None => None,
+                None => (None, None),
             }
         };
         drop(removed);
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
     }
 }
 
@@ -430,6 +436,11 @@ pub struct Database {
     /// 路由携带），按隐式事务 id 登记并随终局清理释放——语句 future 取消
     /// 不再提前释放；失败/未决保留供重试/fail-stop。
     auto_commit_write_guards: Arc<Mutex<HashMap<u64, AutoCommitGateEntry>>>,
+    /// MS70 T6 修复（F3）：路由到附加目标的 auto-commit 语句把主库闸门一并
+    /// 登记在目标库终局表；主库在此记录关联库（弱引用，不延长其生命周期），
+    /// 主库回收触发点同时驱动关联库自身回收，使寄存在目标库的主库闸门可
+    /// 从主库常规触发点回收释放。
+    reclaim_peers: Arc<Mutex<Vec<std::sync::Weak<Database>>>>,
     /// 打开时从页加密器复制的 32 字节。明文库和 `:memory:` 是 `None`。
     #[cfg(feature = "crypto")]
     encryption_key: Option<[u8; 32]>,
@@ -1120,6 +1131,7 @@ impl Database {
             lock_wait_budget: lock_wait.unwrap_or(crate::storage::DEFAULT_LOCK_WAIT),
             in_tx_write_guards: Arc::new(Mutex::new(HashMap::new())),
             auto_commit_write_guards: Arc::new(Mutex::new(HashMap::new())),
+            reclaim_peers: Arc::new(Mutex::new(Vec::new())),
             #[cfg(feature = "crypto")]
             encryption_key,
         })
@@ -1492,6 +1504,44 @@ impl Database {
     /// 中止本身失败（I/O 错误）时保留登记项，由下一个触发点重试；错误点名
     /// 返回给触发方（下一次写语句 / checkpoint）。
     pub(crate) async fn reclaim_abandoned_implicit_transactions(&self) -> Result<()> {
+        let result = self.reclaim_own_abandoned().await;
+        self.reclaim_peer_abandoned().await;
+        result
+    }
+
+    /// MS70 T6 修复（F3）：登记路由语句的关联库（按实例去重；弱引用不延长
+    /// 附加库句柄生命周期）。
+    pub(crate) fn register_reclaim_peer(&self, peer: &Arc<Database>) {
+        let mut peers = self.reclaim_peers.lock().unwrap();
+        let incoming = Arc::downgrade(peer);
+        if peers.iter().any(|existing| existing.ptr_eq(&incoming)) {
+            return;
+        }
+        peers.push(incoming);
+    }
+
+    /// 驱动关联库的自身回收（不递归其关联库，避免循环）；失败由关联库内部
+    /// 重新入册，主库不代理其错误面（闸门保留由后续触发点重试）。
+    async fn reclaim_peer_abandoned(&self) {
+        let peers: Vec<Arc<Database>> = {
+            let mut peers = self.reclaim_peers.lock().unwrap();
+            let mut live = Vec::with_capacity(peers.len());
+            let mut upgraded = Vec::with_capacity(peers.len());
+            for weak in peers.iter() {
+                if let Some(db) = weak.upgrade() {
+                    live.push(weak.clone());
+                    upgraded.push(db);
+                }
+            }
+            *peers = live;
+            upgraded
+        };
+        for peer in peers {
+            let _ = peer.reclaim_own_abandoned().await;
+        }
+    }
+
+    async fn reclaim_own_abandoned(&self) -> Result<()> {
         let mut pending: Vec<u64> = {
             let mut registry = self.implicit_transactions.lock().unwrap();
             registry.drain().collect()
@@ -2380,6 +2430,7 @@ impl Database {
         &self,
         tx_id: u64,
         gates: Vec<AutoCommitWriteGate>,
+        peer_notify: Option<Arc<tokio::sync::Notify>>,
     ) -> StatementGateLease {
         {
             let mut map = self.auto_commit_write_guards.lock().unwrap();
@@ -2393,6 +2444,7 @@ impl Database {
         StatementGateLease {
             map: self.auto_commit_write_guards.clone(),
             tx_id,
+            peer_notify,
         }
     }
 
@@ -3983,6 +4035,299 @@ mod tests {
             !db.tx_write_gate_held(tx_id),
             "retry cleanup success must release the write gate"
         );
+    }
+
+    /// MS70 T6 修复（F2）：多文件回滚中参与库 abort 清理失败（不可读 RowId）
+    /// 后保留闸门与可重试登记；后续触发点重试清理成功释放闸门，零预算写
+    /// 恢复，崩溃重开与运行期结论一致。
+    #[tokio::test]
+    async fn rollback_participant_abort_failure_keeps_retryable_reclaim_until_success() {
+        use crate::parser::parse_sql;
+        use crate::pipeline::{
+            execute_stage_in_tx_routed, plan_stage_routed, AttachRoute, RoutedTables,
+        };
+        use crate::storage::RowId;
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("main.db");
+        let other_path = dir.path().join("other.db");
+        let main = Database::open_with_lock_wait(
+            &main_path,
+            IsolationLevel::RepeatableRead,
+            None,
+            Some(std::time::Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        let other = Arc::new(
+            Database::open_with_lock_wait(
+                &other_path,
+                IsolationLevel::RepeatableRead,
+                None,
+                Some(std::time::Duration::ZERO),
+            )
+            .await
+            .unwrap(),
+        );
+        main.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        other
+            .execute_sql("CREATE TABLE u (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        main.checkpoint().await.unwrap();
+        other.checkpoint().await.unwrap();
+        let mut dbs = HashMap::new();
+        dbs.insert("o".to_string(), other.clone());
+        let route = AttachRoute::new(dbs);
+
+        let tx = main.begin().await.unwrap();
+        let main_tx_id = tx.id();
+        main.execute_in_tx("INSERT INTO t VALUES (1)", &tx)
+            .await
+            .unwrap();
+        let sql = "INSERT INTO o.u VALUES (5)";
+        let stmts = parse_sql(sql).expect("parse routed sql");
+        let stmt = stmts.first().expect("one statement");
+        let mut routed = RoutedTables::new();
+        let plan = plan_stage_routed(&main, sql, stmt, Some(&route), &mut routed)
+            .await
+            .unwrap();
+        execute_stage_in_tx_routed(&main, plan, main_tx_id, &routed)
+            .await
+            .unwrap();
+        let part_tx_id = other
+            .transaction_manager
+            .active_transactions()
+            .await
+            .into_iter()
+            .next()
+            .expect("participant active");
+        let meta = other.table_manager.get_table("u").await.unwrap();
+        let bad_rid = RowId::new(meta.data_page_head.0 as u32, 60_000);
+        drop(meta);
+        other
+            .transaction_manager
+            .record_version(part_tx_id, "u", bad_rid)
+            .await;
+
+        main.rollback(tx)
+            .await
+            .expect("main rollback must keep reporting Ok on participant abort failure");
+        assert!(
+            other
+                .transaction_manager
+                .active_transactions()
+                .await
+                .contains(&part_tx_id),
+            "failed participant abort must keep the transaction active for retry"
+        );
+        assert!(
+            other.tx_write_gate_held(part_tx_id),
+            "failed participant abort must keep its write gate until cleanup succeeds"
+        );
+
+        // 修复参与库版本账目后，下一个触发点（begin）必须能重试回收成功。
+        other
+            .transaction_manager
+            .discard_tx_version_tables(part_tx_id, &["u".to_string()])
+            .await;
+        let trigger = other.begin().await.expect("retry reclaim must succeed at next trigger");
+        assert!(
+            !other
+                .transaction_manager
+                .active_transactions()
+                .await
+                .contains(&part_tx_id),
+            "retry success must clear the failed participant transaction"
+        );
+        assert!(
+            !other.tx_write_gate_held(part_tx_id),
+            "retry success must release the participant write gate"
+        );
+        other.rollback(trigger).await.unwrap();
+
+        // 零预算写不再被残闸阻塞；未提交的参与者行不生效。
+        other
+            .execute_sql("INSERT INTO u VALUES (9)")
+            .await
+            .expect("zero-budget write must succeed after participant retry cleanup");
+        match other.execute_sql("SELECT id FROM u ORDER BY id").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => assert_eq!(rows, vec![vec![Value::Int(9)]]),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        match main.execute_sql("SELECT id FROM t").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => assert!(rows.is_empty()),
+            other => panic!("expected rows, got {other:?}"),
+        }
+
+        main.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
+        other.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
+        drop(routed);
+        drop(route);
+        drop(other);
+        drop(main);
+        let main_re = Database::open(&main_path).await.unwrap();
+        let other_re = Database::open(&other_path).await.unwrap();
+        match main_re.execute_sql("SELECT id FROM t").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => assert!(rows.is_empty()),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        match other_re.execute_sql("SELECT id FROM u ORDER BY id").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => assert_eq!(rows, vec![vec![Value::Int(9)]]),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        main_re.close().await.unwrap();
+        other_re.close().await.unwrap();
+    }
+
+    /// MS70 T6 修复（F3）：路由到附加目标的 auto-commit DML 在提交点前取消
+    /// 后，主库语句级写闸门不得困在目标库表中：主库回收触发点驱动关联库
+    /// 回收并释放两库闸门，零预算后续写成功且无残闸。
+    #[tokio::test]
+    async fn routed_auto_commit_cancel_before_durable_reclaims_main_write_gate() {
+        use crate::parser::parse_sql;
+        use crate::pipeline::{execute_stage_routed, plan_stage_routed, AttachRoute, RoutedTables};
+        use crate::transaction::commit_window::arm_commit_before_durable;
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("main.db");
+        let other_path = dir.path().join("other.db");
+        let main = Database::open_with_lock_wait(
+            &main_path,
+            IsolationLevel::RepeatableRead,
+            None,
+            Some(std::time::Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        let other = Arc::new(
+            Database::open_with_lock_wait(
+                &other_path,
+                IsolationLevel::RepeatableRead,
+                None,
+                Some(std::time::Duration::ZERO),
+            )
+            .await
+            .unwrap(),
+        );
+        main.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        other
+            .execute_sql("CREATE TABLE u (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        main.checkpoint().await.unwrap();
+        other.checkpoint().await.unwrap();
+        let mut dbs = HashMap::new();
+        dbs.insert("o".to_string(), other.clone());
+        let route = AttachRoute::new(dbs);
+
+        let sql = "INSERT INTO o.u VALUES (5)";
+        let stmts = parse_sql(sql).expect("parse routed sql");
+        let stmt = stmts.first().expect("one statement");
+        let mut routed = RoutedTables::new();
+        let plan = plan_stage_routed(&main, sql, stmt, Some(&route), &mut routed)
+            .await
+            .unwrap();
+
+        let gate = arm_commit_before_durable(&other_path);
+        let runner = main.clone();
+        let routed_task = routed.clone();
+        let handle = tokio::spawn(async move { execute_stage_routed(&runner, plan, &routed_task).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !gate.reached() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("routed BEFORE_DURABLE window must be reached");
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            main.transaction_manager
+                .active_transactions()
+                .await
+                .is_empty(),
+            "main library must hold no active transaction after routed cancel"
+        );
+        assert_eq!(
+            other.transaction_manager.active_transactions().await.len(),
+            1,
+            "attached target keeps the abandoned implicit transaction until reclaim"
+        );
+
+        // 主库回收触发点必须可达目标库（清理目标事务并释放主库/目标库闸门）。
+        main.reclaim_abandoned_implicit_transactions()
+            .await
+            .unwrap();
+        assert!(
+            main.transaction_manager
+                .active_transactions()
+                .await
+                .is_empty(),
+            "main active set must stay empty after reclaim"
+        );
+        assert!(
+            other
+                .transaction_manager
+                .active_transactions()
+                .await
+                .is_empty(),
+            "main reclaim must reach the attached target and clear its transaction"
+        );
+
+        // 零预算写不再 DatabaseLocked（主库与目标库闸门均已释放）。
+        main.execute_sql("INSERT INTO t VALUES (1)")
+            .await
+            .expect("zero-budget main write must succeed after routed cancel reclaim");
+        main.execute_sql("INSERT INTO t VALUES (2)")
+            .await
+            .expect("second zero-budget main write must prove no residual gate");
+        other
+            .execute_sql("INSERT INTO u VALUES (9)")
+            .await
+            .expect("zero-budget target write must succeed after routed cancel reclaim");
+        other
+            .execute_sql("INSERT INTO u VALUES (10)")
+            .await
+            .expect("second zero-budget target write must prove no residual gate");
+        match main.execute_sql("SELECT id FROM t ORDER BY id").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => {
+                assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]])
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        match other.execute_sql("SELECT id FROM u ORDER BY id").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => {
+                assert_eq!(rows, vec![vec![Value::Int(9)], vec![Value::Int(10)]])
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+
+        main.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
+        other.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
+        drop(routed);
+        drop(route);
+        drop(other);
+        drop(main);
+        let main_re = Database::open(&main_path).await.unwrap();
+        let other_re = Database::open(&other_path).await.unwrap();
+        match main_re.execute_sql("SELECT id FROM t ORDER BY id").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => {
+                assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]])
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        match other_re.execute_sql("SELECT id FROM u ORDER BY id").await.unwrap() {
+            SqlOutcome::Rows { rows, .. } => {
+                assert_eq!(rows, vec![vec![Value::Int(9)], vec![Value::Int(10)]])
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        main_re.close().await.unwrap();
+        other_re.close().await.unwrap();
     }
 
 }

@@ -414,7 +414,10 @@ impl Executor for AlterTableExecutor {
                 let _gate_lease = self
                     .statement_gate
                     .take()
-                    .map(|gate| self.database.register_auto_commit_write_gates(tx_id, vec![gate]));
+                    .map(|gate| {
+                        self.database
+                            .register_auto_commit_write_gates(tx_id, vec![gate], None)
+                    });
                 let mut guard = self.database.implicit_tx_guard(tx_id);
 
                 let table_manager = std::sync::Arc::clone(&self.database.table_manager);
@@ -560,7 +563,10 @@ impl Executor for AlterTableExecutor {
                 let _gate_lease = self
                     .statement_gate
                     .take()
-                    .map(|gate| self.database.register_auto_commit_write_gates(tx_id, vec![gate]));
+                    .map(|gate| {
+                        self.database
+                            .register_auto_commit_write_gates(tx_id, vec![gate], None)
+                    });
                 // MS34 Iter000（T01）：语句作用域守卫——语句 future 被放弃时
                 // 守卫析构，tx id 记入登记表，由下一个触发点回收；正常提交或
                 // 中止成功后显式解除。

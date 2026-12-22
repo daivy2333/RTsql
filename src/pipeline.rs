@@ -876,7 +876,7 @@ async fn execute_stage_routed_gated(
             let tx = database.transaction_manager.begin().await;
             let tx_id = tx.id();
             let _gate_lease = write_gate.take().map(|gate| {
-                database.register_auto_commit_write_gates(tx_id, vec![gate])
+                database.register_auto_commit_write_gates(tx_id, vec![gate], None)
             });
             let mut guard = database.implicit_tx_guard(tx_id);
             let handler = match database.operation_handler(&node.name) {
@@ -1023,7 +1023,8 @@ async fn execute_stage_routed_gated(
             // 并发写同一附加表同样串行等价。MS69 Iteration 003（T9/D9）：本臂
             // 只服务 DML 形状（始终独占）；按写形状类别 + 会话主库隔离级别经
             // 同一构造点取 guard。
-            let mut target_write_gate = if !std::ptr::eq(target_db, database) {
+            let cross_db = !std::ptr::eq(target_db, database);
+            let mut target_write_gate = if cross_db {
                 let kind = write_plan_kind(&plan)
                     .expect("the DML arm plan must be classified as a write shape");
                 Some(AutoCommitWriteGate::acquire(target_db, database.isolation, kind).await?)
@@ -1037,6 +1038,16 @@ async fn execute_stage_routed_gated(
             let tx_id = tx.id();
             // MS70 T6：主库/附加目标语句级闸门随隐式事务登记并持至终局；
             // 语句作用域租约保留到本语句臂返回/取消。
+            // MS70 T6 修复（F3）：附加目标把主库闸门一并寄存到目标库终局表
+            // 时，主库登记该关联库（弱引用），使主库常规回收触发点可驱动
+            // 目标库回收并释放寄存在目标库的主库闸门；语句取消时同时唤醒
+            // 主库写闸门等待者触发回收。
+            let cross_db_main_gate = cross_db && write_gate.is_some();
+            if cross_db_main_gate {
+                if let Some(entry) = routed.get(&target_name) {
+                    database.register_reclaim_peer(&entry.db);
+                }
+            }
             let mut statement_gates = Vec::new();
             if let Some(gate) = target_write_gate.take() {
                 statement_gates.push(gate);
@@ -1044,10 +1055,16 @@ async fn execute_stage_routed_gated(
             if let Some(gate) = write_gate.take() {
                 statement_gates.push(gate);
             }
+            let peer_notify =
+                cross_db_main_gate.then(|| database.transaction_manager.abandoned_notify());
             let _gate_lease = if statement_gates.is_empty() {
                 None
             } else {
-                Some(target_db.register_auto_commit_write_gates(tx_id, statement_gates))
+                Some(target_db.register_auto_commit_write_gates(
+                    tx_id,
+                    statement_gates,
+                    peer_notify,
+                ))
             };
             // MS69（T1/D1）：auto-commit DML 以隐式事务 begin 快照解析行
             //（目标库自身事务管理器/隔离级别）。
@@ -1606,7 +1623,7 @@ async fn execute_ctas_routed(
     let tx = database.transaction_manager.begin().await;
     let tx_id = tx.id();
     let _gate_lease = statement_gate.map(|gate| {
-        database.register_auto_commit_write_gates(tx_id, vec![gate])
+        database.register_auto_commit_write_gates(tx_id, vec![gate], None)
     });
     // MS34 Iter000（T01）：语句作用域守卫——语句 future 被放弃时守卫析构，
     // tx id 记入登记表，由下一个触发点回收；正常提交或中止成功后显式解除。

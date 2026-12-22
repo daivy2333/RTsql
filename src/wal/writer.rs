@@ -77,7 +77,8 @@ pub struct WalWriter {
 }
 
 impl WalWriter {
-    /// 本写入器的 WAL 文件路径（测试支撑路径键；非测试路径无直接读点）。
+    /// 本写入器的 WAL 文件路径（测试支撑路径键；仅测试构建的提交暂停点读取）。
+    #[cfg(test)]
     pub(crate) fn wal_path(&self) -> &std::path::Path {
         &self.wal_path
     }

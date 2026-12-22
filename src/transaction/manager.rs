@@ -344,6 +344,7 @@ impl TransactionManager {
                     start.elapsed(),
                 );
             }
+            #[cfg(test)]
             crate::transaction::commit_window::pause_before_durable(wal.wal_path()).await;
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -353,6 +354,7 @@ impl TransactionManager {
             let wait_result = wal.append_and_wait_checked(record, tx_id).await;
             drop(session_guard);
             if wait_result.is_ok() {
+                #[cfg(test)]
                 crate::transaction::commit_window::pause_after_durable(wal.wal_path()).await;
             }
             if let Err(e) = wait_result {
@@ -432,6 +434,7 @@ impl TransactionManager {
                 start.elapsed(),
             );
         }
+        #[cfg(test)]
         crate::transaction::commit_window::pause_before_durable(wal.wal_path()).await;
 
         let timestamp = std::time::SystemTime::now()
@@ -472,6 +475,7 @@ impl TransactionManager {
             // `commit_mark_versions`/活跃移除/中止序列化（ISS113 留 T7/T8）。
             drop(session_guard);
             if wait_result.is_ok() {
+                #[cfg(test)]
                 crate::transaction::commit_window::pause_after_durable(wal_for_task.wal_path())
                     .await;
             }
@@ -651,17 +655,10 @@ impl TransactionManager {
         }
         let tx_id = tx.id();
         let outcome = self.abort_by_id(tx_id, buffer_pool, tables).await;
-        match &outcome {
-            Ok(()) => tx.disarm(),
-            Err(_) => {
-                if !self.is_active_transaction(tx_id).await {
-                    tx.disarm();
-                } else {
-                    self.register_abandoned(tx_id);
-                    tx.disarm();
-                }
-            }
+        if outcome.is_err() && self.is_active_transaction(tx_id).await {
+            self.register_abandoned(tx_id);
         }
+        tx.disarm();
         outcome
     }
 

@@ -3,7 +3,8 @@
 //! M3: Implement transaction ID allocation and MVCC snapshot read
 
 mod error;
-pub mod commit_window;
+#[cfg(test)]
+pub(crate) mod commit_window;
 pub mod group;
 pub mod group_window;
 mod manager;

@@ -70,8 +70,8 @@ pub struct WALBuffer {
     paused: AtomicBool,
     /// 把「取走缓冲、write_batch、唤醒已取走的等待者」串成一次刷盘。
     flush_gate: Mutex<()>,
-    /// 会话闸门。本模块的刷盘、暂停、恢复、停止和追加都不获取它。
-    /// 提交路径尚未持有它，非测试构建没有读取点。
+    /// 会话闸门。本模块的刷盘、暂停、恢复、停止和追加都不获取它；
+    /// checkpoint/backup 与提交等待在外部获取它。
     #[allow(dead_code)]
     session_gate: Arc<Mutex<()>>,
     /// 暂停、恢复或停止时唤醒后台循环和容量刷盘等待。
@@ -133,7 +133,7 @@ impl WALBuffer {
     }
 
     /// 会话闸门的共享引用。调用方在外部持有它时，本模块的刷盘路径不能再获取它。
-    /// 提交路径尚未持有它，非测试构建没有调用点。
+    /// checkpoint/backup 与提交等待均通过此口持有会话闸门。
     #[allow(dead_code)]
     pub(crate) fn session_gate(&self) -> &Mutex<()> {
         self.session_gate.as_ref()
@@ -144,7 +144,9 @@ impl WALBuffer {
         self.session_gate.clone()
     }
 
-    /// 本缓冲的 WAL 文件路径（测试支撑的路径键，与数据库路径同源）。
+    /// 本缓冲的 WAL 文件路径（测试支撑的路径键，与数据库路径同源；
+    /// 仅测试构建的提交暂停点读取）。
+    #[cfg(test)]
     pub(crate) fn wal_path(&self) -> &std::path::Path {
         self.wal_writer.wal_path()
     }

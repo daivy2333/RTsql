@@ -178,13 +178,19 @@ pub(crate) async fn abort_member(member: &GroupMember) {
         .abort_by_id(member.tx_id, &member.db.buffer_pool, &tables)
         .await;
     // MS70 T6（ISS88）：只有 abort 清理完成（阶段已清除）才释放成员写闸门；
-    // 中止失败保留闸门与可重试登记，由后续回收/重试成功后释放。
+    // 中止失败保留闸门并登记到成员自身库的可重试回收路径，后续触发点重试
+    // 清理成功后释放闸门（不静默丢弃、不提前释放）。
     if !member
         .db
         .transaction_manager
         .has_live_phase(member.tx_id)
     {
         member.db.release_terminal_write_gates(member.tx_id);
+    } else {
+        member
+            .db
+            .transaction_manager
+            .register_abandoned(member.tx_id);
     }
 }
 
@@ -210,6 +216,7 @@ async fn commit_member(member: &GroupMember, group_id: u64) {
         tx_id: member.tx_id,
         timestamp: unix_millis(),
     };
+    #[cfg(test)]
     crate::transaction::commit_window::pause_before_durable(wal.wal_path()).await;
     let prepared = match wal.enqueue_commit_checked(record, member.tx_id).await {
         Ok(prepared) => prepared,
@@ -230,6 +237,7 @@ async fn commit_member(member: &GroupMember, group_id: u64) {
         .mark_committing(member.tx_id);
     let wait_result = prepared.wait(&wal).await;
     if wait_result.is_ok() {
+        #[cfg(test)]
         crate::transaction::commit_window::pause_after_durable(wal.wal_path()).await;
     }
     if let Err(e) = wait_result {
