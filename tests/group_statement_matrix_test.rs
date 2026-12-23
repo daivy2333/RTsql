@@ -12,7 +12,7 @@
 //! 本任务零产品代码改动（`src/**` 不在本任务 diff）。
 
 #![cfg(all(feature = "network", feature = "cli"))]
-use rtsql::database::Database;
+use rtsql::database::{CommitOutcome, Database};
 use rtsql::parser::parse_sql;
 use rtsql::pipeline::{execute_stage_in_tx_routed, plan_stage_routed, AttachRoute, RoutedTables};
 use rtsql::storage::IoFailPoint;
@@ -196,16 +196,36 @@ async fn s2_window1_prepare_batch_failure_commit_err_all_ineffective() {
             "main must carry its unwind AbortTxn"
         );
         assert!(
-            wal_records(&other_path)
+            !wal_records(&other_path)
                 .iter()
                 .any(|record| matches!(record, WalRecord::AbortTxn { tx_id } if *tx_id == part_tx)),
-            "participant must carry its unwind AbortTxn"
+            "sticky WAL failure must reject the unwind AbortTxn for the failed participant"
+        );
+        assert!(
+            !wal_records(&other_path).iter().any(
+                |record| matches!(record, WalRecord::CommitTxn { tx_id, .. } if *tx_id == part_tx)
+            ),
+            "failed prepare batch must leave no CommitTxn for the participant"
         );
         assert!(
             !wal_records(&main_path)
                 .iter()
                 .any(|record| matches!(record, WalRecord::GroupDecision { .. })),
             "no decision may exist after a prepare failure"
+        );
+
+        let shutdown_err = other
+            .wal_buffer
+            .as_ref()
+            .unwrap()
+            .shutdown()
+            .await
+            .expect_err("sticky WAL failure must surface through participant shutdown");
+        assert!(
+            shutdown_err
+                .to_string()
+                .contains("injected io failure (wal fsync)"),
+            "shutdown must carry the sticky prepare failure: {shutdown_err}"
         );
 
         drop(route);
@@ -363,10 +383,34 @@ async fn s10_post_decision_participant_batch_failure_self_heal() {
         other.arm_io_failure(IoFailPoint::WalFsync);
         gate.release();
 
-        // 决议已持久即终局：语句级 COMMIT 返回 Ok（解释注记 2——参与者提交
-        // 批失败不再以错误形态上抛）。收敛等待走满有界轮询（失败成员不出
-        // 活跃集），耗时可观测、不作断言对象。
-        handle.await.unwrap().expect("commit must return Ok");
+        // 决议已持久即终局：语句级 COMMIT 返回 Ok(CommittedLocalPending)
+        // （失败成员未在窗口内收敛），不误报未提交。
+        match handle
+            .await
+            .unwrap()
+            .expect("commit must return a structured outcome")
+        {
+            CommitOutcome::CommittedLocalPending { unresolved_tx_ids } => {
+                assert!(
+                    unresolved_tx_ids.contains(&part_tx),
+                    "pending outcome must list failed participant tx {part_tx}: {unresolved_tx_ids:?}"
+                );
+                assert_eq!(
+                    unresolved_tx_ids,
+                    vec![part_tx],
+                    "only the failed participant may remain unresolved: {unresolved_tx_ids:?}"
+                );
+            }
+            other => panic!("expected CommittedLocalPending, got {other:?}"),
+        }
+        assert!(
+            !main
+                .transaction_manager
+                .active_transactions()
+                .await
+                .contains(&main_tx),
+            "the primary transaction must have converged locally"
+        );
 
         // 分离段完成锚点：主库 CommitTxn 在册。
         wait_wal_has(
@@ -383,18 +427,36 @@ async fn s10_post_decision_participant_batch_failure_self_heal() {
             "the failed member's commit batch must be absent from its WAL"
         );
 
-        // T6 门控见证：该文件 close 的 checkpoint 跳过截断——WAL 字节不动
-        // （准备记录物理保留，恢复决议判定自愈的现场）。
+        // T6 门控见证：该文件 close 的 checkpoint 对未决组报错且不截断——
+        // WAL 与位点字节不动（准备记录物理保留，恢复决议判定自愈的现场）。
         let wal_len_before = std::fs::metadata(other_path.with_extension("wal"))
             .unwrap()
             .len();
-        other.close().await.unwrap();
+        let site_path = other_path.with_extension("checkpoint");
+        let site_before = std::fs::read(&site_path).unwrap();
+        let close_err = other
+            .close()
+            .await
+            .expect_err("close with a pending group must report an error");
+        assert!(
+            matches!(
+                close_err,
+                rtsql::storage::StorageError::PendingTransactionGroups { .. }
+                    | rtsql::storage::StorageError::CloseFailed { .. }
+            ),
+            "unexpected close error: {close_err:?}"
+        );
         assert_eq!(
             std::fs::metadata(other_path.with_extension("wal"))
                 .unwrap()
                 .len(),
             wal_len_before,
-            "close with a pending group must skip the checkpoint truncation"
+            "close with a pending group must not truncate the WAL"
+        );
+        assert_eq!(
+            std::fs::read(&site_path).unwrap(),
+            site_before,
+            "close with a pending group must not move the checkpoint site"
         );
         drop(route);
         // 主库句柄 drop 不 close——WAL 文件保留决议记录（S3 形态的查询现场）。

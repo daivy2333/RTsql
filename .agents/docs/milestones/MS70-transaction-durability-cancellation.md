@@ -1,13 +1,13 @@
 # MS70 事务终局、持久化与取消合同
 
-- Status: planned
+- Status: completed（2026-12-23。change `2026-12-21-ms70-transaction-durability-cancellation` 已收尾，全文在 git 历史中。Iteration 000/001/002/003/005/006 均 Review accepted，Iteration 004 T9 合格保留、T10 全量门由 M23 追加的 Iteration 006 闭合：Iteration 000 交付 WAL 写盘失败分类/批回滚/粘性失败、统一 checked 等待与提交确认、`WALBuffer::shutdown` 结果、`CommitOutcome::CommittedLocalPending` 与未决组 checkpoint/close 错误合同；Iteration 001 交付 BufferPool 取消安全写盘与同步 `clock_hand`；Iteration 002 交付事务句柄归属/私有构造/Drop 回收、提交点与不可取消终局状态机、写闸门终局释放（ISS88/ISS92/ISS102）；Iteration 003 对 ISS113 提交-检查点/组决议/中止三类交错先确定性复现后修复；Iteration 004 T9 对齐 close 文件锁合同文档与锁回归（ISS94）；Iteration 005 修复 ISS109 回滚/中止索引确定性、幂等还原与同根因清理；Iteration 006 恢复提交终局与组提交成员子任务内诊断等待/页读归属、Queue 起点在提交点捕获并新增确定性回归（ISS116，既有断言不改、RED→GREEN）；T1–T12 全部完成，无剩余 Iteration/Cycle（`Next Cycle: None`、`Next Iteration: None`）。最终树冻结后持仓库级排他锁 `<git-common-dir>/full-test.lock` 完成 M19 分批全量：19 批 / 208 目标全部退出 0、0 failed，合计 3252 passed / 0 failed / 3 ignored，覆盖对账 missing/extra/duplicate 全 0。涉及 ISS 的处置：ISS88、ISS89、ISS90、ISS92、ISS93、ISS94、ISS102、ISS113 由本 change 修复或文档对齐（ISS113 先复现后修复），ISS109 按 M23 追加 Iteration 005 修复，本 change 引入的诊断等待归属回归由 Recorder 登记 ISS116 后按 M23 追加 Iteration 006 修复；Issue 关闭与指针更新由 experience-recorder 在本 change 合入后按用户指令执行。中英文 README 已同步 close 文件锁合同、提交结果/失败语义、checkpoint/close 未决组错误与 WAL fail-stop 合同（`82780b2`/`b92e4b2`），本次修复无新增 SQL/错误文本/SQLSTATE/API/格式变化。）
 - Outcome: 事务提交、回滚、取消、组提交与关闭路径具有明确终局（已提交、未提交或结果未知）；WAL 写盘失败不再伪装成功，写闸门在真正完成持久化与可见性更新后释放，取消不会丢失脏页或在运行期与重开恢复之间产生相反结论，BufferPool 取消安全，`close` 锁语义与文档一致。
 - Rationale: MS68 的 Serializable 与后续 server 会话事务都需要可靠的提交/取消结果。审计确认写闸门提前释放、WAL 普通等待者吞失败、BufferPool 取消丢状态、组等待超时丢弃与 auto-commit 取消竞态等共享原语缺口。
 - Dependencies: MS69
 - Scope: ISS88（显式事务写闸门释放时机与提交可见性更新顺序）；ISS89（BufferPool 写盘 future 取消恢复与驱逐锁）；ISS90（单文件提交 WAL 写盘失败传播与检查等待结果）；ISS92（Transaction 句柄不可伪造、失败/取消回收与 Drop/RAII 语义，清理未使用状态）；ISS93（未决组等待超时、checkpoint 跳过、shutdown 刷盘失败的可观察结果合同）；ISS94（close 文件锁释放或 README 合同对齐）；ISS102（auto-commit 取消与恢复判定一致，先补确定性复现）。
 - Non-goals: 显式事务 DDL 合同与 SQLSTATE 分类（MS71）；公开 API 门面收窄（MS72）；server 会话 TTL 与幂等存储（MS75）；并行多写者。
 - Stable result: 提交、回滚、取消、组提交与关闭在成功返回时确有相应持久化与可见性结果，失败、取消或超时给出明确终局或结果未知；事务句柄与写闸门无泄漏。
-- Exit criteria: 提交成功仅出现在 WAL 已确认持久、版本标记完成且活跃集移除后；WAL 写盘失败、BufferPool 写盘取消、提交取消与组等待超时均有确定性测试覆盖；事务句柄伪造被拒、丢弃与失败路径可回收；close 锁合同与 README 一致；ISS88、ISS89、ISS90、ISS92、ISS93、ISS94、ISS102 逐一处置关闭；受影响回归集按 M19 通过。
-- Related changes: None
+- Exit criteria: 逐条达成（各 Iteration accepted，最终树仓库级锁下 M19 分批全量 19 批 3252 passed / 0 failed / 3 ignored、覆盖对账全 0；详见 Status）——提交成功仅在 WAL 确认持久、版本提交标记完成且活跃集移除后返回；WAL 写盘失败、BufferPool 写盘取消、提交取消与组等待超时均有确定性测试覆盖；事务句柄伪造被拒、丢弃与失败路径可回收；close 锁合同与中英文 README 一致；ISS88、ISS89、ISS90、ISS92、ISS93、ISS94、ISS102、ISS113 及 M23 追加承载的 ISS109、ISS116 均已修复或对齐（关闭由 experience-recorder 执行）；受影响回归集按 M19 通过。
+- Related changes: `2026-12-21-ms70-transaction-durability-cancellation`（已收尾，全文在 git 历史中）
 - Consumes: ISS88、ISS89、ISS90、ISS92、ISS93、ISS94、ISS102、ISS113
 - Split signals: 若单文件取消/恢复需要新增提交暂停点或改变 WAL 帧语义，先做独立验证；BufferPool 取消修复与事务协议不共享代码时可按故障域拆分；组等待超时合同需要独立设计时拆出。

@@ -116,7 +116,7 @@ async fn seed_recovery_fixture(path: &Path) -> u64 {
     let head = meta.data_page_head.0;
 
     // WAL 落盘（shutdown ≠ close，不触发 checkpoint / 不截断 WAL）。
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     // 脏页落盘（WAL 不截断 ⇒ 重开触发全量重放）。
     db.buffer_pool.flush_all().await.unwrap();
     drop(db);
@@ -151,7 +151,7 @@ async fn seed_uncommitted_fixture(path: &Path) -> u64 {
     let meta = db.table_manager.get_table("t").await.unwrap();
     let head = meta.data_page_head.0;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     db.buffer_pool.flush_all().await.unwrap();
     drop(db);
 

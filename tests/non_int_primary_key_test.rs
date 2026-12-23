@@ -73,7 +73,7 @@ async fn create_table_text_primary_key_accepted() {
     );
     expect_affected(&db, "INSERT INTO t2 VALUES ('B', 2)", 1).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R9/S15（T2）：八种可键控类型的显式主键建表 + 插入成功；外键、
@@ -163,7 +163,7 @@ async fn create_table_all_keyable_types_accepted() {
     }
     expect_affected(&db, "INSERT INTO k_int VALUES (3, 2, NULL)", 1).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S15（T2）：AUTOINCREMENT 在非 INT 主键上仍点名拒绝；INTEGER 主键
@@ -202,7 +202,7 @@ async fn autoincrement_on_non_int_pk_still_rejected() {
     )
     .await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -230,7 +230,7 @@ async fn text_pk_duplicate_insert_rejected_zero_side_effect() {
     expect_affected(&db, "INSERT INTO t VALUES ('B', 3)", 1).await;
     expect_count(&db, "t", 2).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R8/S8（T3）：全部可键控类型的主键唯一性与相等语义——同值重复拒绝、
@@ -309,7 +309,7 @@ async fn all_keyable_pk_types_enforce_uniqueness_and_equality() {
     expect_affected(&db, "INSERT INTO u_float VALUES (0.0, 4)", 1).await;
     expect_error(&db, "INSERT INTO u_float VALUES (-0.0, 5)", "Duplicate key").await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R8（T3）：NaN 键值以 InvalidKeyValue 点名拒绝（SQL 无 NaN 字面量通道，
@@ -422,7 +422,7 @@ async fn key_position_type_mismatch_rejected_by_declared_type() {
     )
     .await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// A2（T3）：NULL 键位保持无键行——落库、不入索引、NULL 互不冲突（可重插）。
@@ -444,7 +444,7 @@ async fn null_key_position_is_keyless_row() {
     expect_affected(&db, "INSERT INTO t VALUES (NULL, 2)", 1).await;
     expect_affected(&db, "INSERT INTO t VALUES ('A', 3)", 1).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S13（T3）：UPDATE 改键成功后旧值可重插；改键碰撞零副作用（整语句回滚、
@@ -477,7 +477,7 @@ async fn text_pk_update_rekey_success_and_collision_zero_side_effect() {
         other => panic!("Expected QueryResult, got {:?}", other),
     }
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S14（T3）：DELETE 后同值可重插（键条目随删除释放）。
@@ -493,7 +493,7 @@ async fn text_pk_delete_then_reinsert() {
     expect_affected(&db, "INSERT INTO t VALUES ('A', 2)", 1).await;
     expect_count(&db, "t", 1).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S16（T3）：UPSERT 三形态与 REPLACE 对 TEXT 主键的冲突仲裁按值核验。
@@ -527,7 +527,7 @@ async fn text_pk_upsert_and_replace_enforce_uniqueness() {
         other => panic!("Expected QueryResult, got {:?}", other),
     }
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S13/S14 邻面（T3）：TEXT 主键表经 `ALTER TABLE DROP COLUMN` 窄化重写后，
@@ -553,7 +553,7 @@ async fn text_pk_table_rewritable_after_drop_column() {
     expect_affected(&db, "INSERT INTO t VALUES ('A')", 1).await;
     expect_count(&db, "t", 1).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -607,7 +607,7 @@ async fn text_pk_equality_uses_index_scan() {
     let rows = query_rows(&db, "SELECT code FROM t").await;
     assert_eq!(rows, vec![vec![serde_json::json!("A")]]);
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R4/S2（T4）：构造哈希碰撞输入——两个不同值共享同一派生键——等值查询
@@ -673,7 +673,7 @@ async fn hashed_key_collision_equality_returns_only_matching_row() {
     expect_affected(&db, "INSERT INTO t VALUES ('C', 4)", 1).await;
     expect_count(&db, "t", 3).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S16（T3）：并发同键插入——一方成功一方重复，表内恰一行。
@@ -696,7 +696,7 @@ async fn concurrent_same_key_inserts_one_success_one_duplicate() {
     );
     expect_count(&db, "t", 1).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R4/S2/S12（T15）：碰撞态下单行与全表 UPDATE/DELETE 按探测值定位核验。
@@ -828,7 +828,7 @@ async fn collision_state_update_delete_locate_by_probe_value() {
     expect_affected(&db, "DELETE FROM t", 2).await;
     expect_count(&db, "t", 0).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S16（T3）：取消 TEXT 键写入后索引自洽——既有键可查、被取消键可重插、
@@ -908,5 +908,5 @@ async fn cancelled_text_key_write_keeps_index_consistent() {
         report.findings
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }

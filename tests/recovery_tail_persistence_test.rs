@@ -61,7 +61,7 @@ async fn seed_schema(db: &Database) {
 
 /// 崩溃模拟（同 seed_pending_wal 纪律）：WAL 落盘（shutdown ≠ close）后 drop。
 async fn crash(db: Database) {
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 }
 

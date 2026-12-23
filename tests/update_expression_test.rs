@@ -84,7 +84,7 @@ async fn literal_baseline_preserved() {
             vec![json!(2), json!(20), json!("bob"), json!(1.5)]
         ]
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -110,7 +110,7 @@ async fn column_reference_expression() {
         vec![vec![json!(1), json!(11)], vec![json!(2), json!(20)]],
         "v = v + 1 必须按旧行求值且仅命中行变更"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S13：常量 / 标量函数 / CAST 右值逐行求值生效。
@@ -133,7 +133,7 @@ async fn constant_function_cast_right_values() {
         ],
         "常量/函数/CAST 右值必须逐行生效"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -156,7 +156,7 @@ async fn multi_column_same_row_snapshot() {
         vec![vec![json!(6), json!(5)]],
         "多列赋值必须基于同一旧行快照（b = 旧 a = 5）"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// 多列语句的任一列门序失败 → 全语句零副作用（第一列的变更不落盘）。
@@ -182,7 +182,7 @@ async fn multi_column_gate_failure_zero_side_effect() {
         vec![vec![json!(1), json!(10), json!("ada")]],
         "多列语句任一列失败必须全语句零副作用"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -207,7 +207,7 @@ async fn float_upgrade_and_date_coerce() {
         vec![vec![json!(2.0), json!("2024-01-15")]],
         "FLOAT 升格与日期 coerce 必须在表达式结果上生效"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S15：表达式结果为 NULL 落 NOT NULL 列 → 零副作用拒绝。
@@ -228,7 +228,7 @@ async fn not_null_enforced_on_expression_result() {
     );
     let rows = query_rows(to_response(db.execute_sql("SELECT x FROM n").await));
     assert_eq!(rows, vec![vec![json!(7)]], "NOT NULL 拒绝必须零副作用");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S15：表达式结果跨类型 → 写入类型门点名拒绝零副作用。
@@ -247,7 +247,7 @@ async fn type_gate_rejects_cross_type_result() {
         db.execute_sql("SELECT v FROM t WHERE id = 1").await,
     ));
     assert_eq!(rows, vec![vec![json!(10)]], "类型门拒绝必须零副作用");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -278,7 +278,7 @@ async fn key_column_expression_rekey() {
         db.execute_sql("SELECT id FROM t WHERE id = 1").await,
     ));
     assert!(rows.is_empty(), "旧键位不再可达");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S16：rekey 碰撞预检——新键命中既有行 → DuplicateKey 零副作用。
@@ -302,7 +302,7 @@ async fn key_column_rekey_collision_zero_side_effect() {
         vec![vec![json!(1), json!(10)], vec![json!(2), json!(20)]],
         "rekey 碰撞拒绝必须零副作用"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S16：键列表达式产生非 Int 结果 → KeyTypeMismatch 零副作用。
@@ -321,7 +321,7 @@ async fn key_column_non_int_result_rejected() {
         db.execute_sql("SELECT id FROM t WHERE id = 1").await,
     ));
     assert_eq!(rows, vec![vec![json!(1)]], "键列类型门拒绝必须零副作用");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -355,7 +355,7 @@ async fn unique_column_expression_update() {
         db.execute_sql("SELECT code FROM u WHERE id = 1").await,
     ));
     assert_eq!(rows, vec![vec![json!(101)]], "唯一列表达式更新生效");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// 次级索引条目随表达式更新迁移（等值路由可达新值、不可达旧值）。
@@ -374,7 +374,7 @@ async fn secondary_index_maintained_on_expression_update() {
         db.execute_sql("SELECT id FROM t WHERE v = 10").await,
     ));
     assert!(rows.is_empty(), "次级索引旧键条目必须清除");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -408,7 +408,7 @@ async fn check_violation_update_rejected() {
         db.execute_sql("SELECT age FROM t WHERE id = 1").await,
     ));
     assert_eq!(rows, vec![vec![json!(10)]], "violating update must not persist");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R5/S7：表级 CHECK（多列引用）对合并行求值——只 SET 其中一列使合并行
@@ -449,7 +449,7 @@ async fn check_table_level_check_evaluated_on_merged_row() {
         db.execute_sql("SELECT a, b FROM t2 WHERE id = 1").await,
     ));
     assert_eq!(rows, vec![vec![json!(10), json!(8)]]);
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R5/S7（R3 面）：`UPDATE SET col = NULL`（列无 NOT NULL）→ Unknown 满足
@@ -468,7 +468,7 @@ async fn check_null_update_satisfies() {
     exec_ok(&db, "UPDATE n SET x = NULL WHERE id = 1").await;
     let rows = query_rows(to_response(db.execute_sql("SELECT x FROM n WHERE id = 1").await));
     assert_eq!(rows, vec![vec![json!(null)]], "NULL must satisfy (Unknown)");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -495,5 +495,5 @@ async fn expression_update_persists_across_restart() {
         vec![vec![json!(1), json!(20)]],
         "表达式更新必须跨重启持久"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }

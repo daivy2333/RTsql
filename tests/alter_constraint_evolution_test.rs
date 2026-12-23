@@ -388,7 +388,7 @@ async fn added_check_matches_table_level_check_across_writes_dump_restore() {
 /// 崩溃模拟（drop_persistence_test.rs / rename_table_test.rs 先例同型）：WAL
 /// shutdown（缓冲记录落盘）后 drop（不 close，脏页丢失）。
 async fn crash(db: Database) {
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 }
 

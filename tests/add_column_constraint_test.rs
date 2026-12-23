@@ -147,7 +147,7 @@ async fn add_column_pk_unique_existing_rows_checked_and_backfilled() {
     expect_affected(&db, "ALTER TABLE tn ADD COLUMN k2 INT UNIQUE", 0).await;
 
     // ---- close 重开：加列唯一性保持（positional + 扩展双轨读回） ----
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
     let db2 = Database::open(&db_path(&dir)).await.unwrap();
     expect_error(&db2, "INSERT INTO tu VALUES (9, 1, 'z')", "Duplicate key").await;
@@ -159,7 +159,7 @@ async fn add_column_pk_unique_existing_rows_checked_and_backfilled() {
     .await;
     expect_count(&db2, "tu", 7).await;
     expect_count(&db2, "ts", 2).await;
-    db2.wal_buffer.as_ref().unwrap().shutdown().await;
+    db2.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db2);
 
     // ---- dump → restore：真二进制往返保持强制 ----
@@ -263,14 +263,14 @@ async fn add_column_pk_migrates_identity_and_enforced() {
     expect_count(&db, "tq", 2).await;
 
     // ---- close 重开：迁移后的 PK 门保持 ----
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
     let db2 = Database::open(&db_path(&dir)).await.unwrap();
     expect_error(&db2, "INSERT INTO tp VALUES (40, 1)", "Duplicate key").await;
     expect_count(&db2, "tp", 3).await;
     expect_error(&db2, "INSERT INTO tq VALUES (4, 'v')", "Duplicate key").await;
     expect_count(&db2, "tq", 2).await;
-    db2.wal_buffer.as_ref().unwrap().shutdown().await;
+    db2.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db2);
 
     // ---- dump → restore：主键渲染与重建生效 ----
@@ -392,12 +392,12 @@ async fn add_column_fk_existing_rows_checked_and_enforced() {
     expect_affected(&db, "ALTER TABLE c3 ADD COLUMN pid INT REFERENCES p(id)", 0).await;
 
     // ---- close 重开：FK 门保持 ----
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
     let db2 = Database::open(&db_path(&dir)).await.unwrap();
     expect_error(&db2, "INSERT INTO c VALUES (50, 3)", "FOREIGN KEY").await;
     expect_count(&db2, "c", 3).await;
-    db2.wal_buffer.as_ref().unwrap().shutdown().await;
+    db2.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db2);
 
     // ---- dump → restore：FK 渲染与重建生效（真二进制） ----

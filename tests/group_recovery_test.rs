@@ -39,7 +39,7 @@ async fn rows(db: &Database, sql: &str) -> Vec<Vec<Value>> {
 /// 崩溃模拟（`ddl_crash_recovery_test.rs` 先例）：WAL 落盘后 drop（不 close，
 /// 脏页丢弃）。
 async fn crash(db: Database) {
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 }
 

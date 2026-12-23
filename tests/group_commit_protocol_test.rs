@@ -240,16 +240,36 @@ async fn s2_window1_prepare_batch_failure_all_ineffective() {
         "primary must carry its unwind AbortTxn"
     );
     assert!(
-        wal_records(&participant_path).iter().any(
+        !wal_records(&participant_path).iter().any(
             |record| matches!(record, WalRecord::AbortTxn { tx_id } if *tx_id == participant_tx)
         ),
-        "participant must carry its unwind AbortTxn"
+        "sticky WAL failure must reject the unwind AbortTxn for the failed participant"
+    );
+    assert!(
+        !wal_records(&participant_path).iter().any(
+            |record| matches!(record, WalRecord::CommitTxn { tx_id, .. } if *tx_id == participant_tx)
+        ),
+        "failed prepare batch must leave no CommitTxn for the participant"
     );
     assert!(
         !wal_records(&primary_path)
             .iter()
             .any(|record| matches!(record, WalRecord::GroupDecision { .. })),
         "no decision may exist after a failed prepare phase"
+    );
+    let shutdown_err = participant
+        .db
+        .wal_buffer
+        .as_ref()
+        .unwrap()
+        .shutdown()
+        .await
+        .expect_err("sticky WAL failure must surface through participant shutdown");
+    assert!(
+        shutdown_err
+            .to_string()
+            .contains("injected io failure (wal fsync)"),
+        "shutdown must carry the sticky prepare failure: {shutdown_err}"
     );
 
     drop(primary_member);

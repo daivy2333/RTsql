@@ -23,6 +23,19 @@ use tokio::task::spawn_blocking;
 /// [`WalWriter::set_checkpoint_bytes_threshold`]）。`0` 表示禁用自动触发。
 pub const DEFAULT_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 
+/// T1（ISS90）测试支撑：批写盘故障注入（默认未武装、一次性消费，仅
+/// `#[cfg(test)]` 内联测试可见）。
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TestBatchFault {
+    /// 写完前 `records_before_failure` 条后注入写失败；`rollback_fails` 决定
+    /// 回退是否也失败。
+    FailAfter {
+        records_before_failure: usize,
+        rollback_fails: bool,
+    },
+}
+
 /// WAL 写入器（追加写入 + fsync）
 ///
 /// 持有单一持久文件句柄，全部 IO 操作经 `Arc<Mutex<File>>` 串行完成
@@ -58,9 +71,18 @@ pub struct WalWriter {
     /// 锁纪律（M13）：async 路径不持 `std::sync::Mutex` 跨 `.await`——临界
     /// 区只做集合增删，不含等待点。
     unfinished_tx_ids: Mutex<HashSet<u64>>,
+    /// T1：测试批故障（`#[cfg(test)]` 一次性）。
+    #[cfg(test)]
+    test_batch_fault: Mutex<Option<TestBatchFault>>,
 }
 
 impl WalWriter {
+    /// 本写入器的 WAL 文件路径（测试支撑路径键；仅测试构建的提交暂停点读取）。
+    #[cfg(test)]
+    pub(crate) fn wal_path(&self) -> &std::path::Path {
+        &self.wal_path
+    }
+
     /// 打开或创建 WAL 文件
     pub fn open(db_path: &std::path::Path) -> Result<Self, WalError> {
         Self::open_with_io_failpoint(db_path, Arc::new(Mutex::new(None)), None)
@@ -150,6 +172,8 @@ impl WalWriter {
             #[cfg(feature = "crypto")]
             cipher,
             unfinished_tx_ids: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            test_batch_fault: Mutex::new(None),
         })
     }
 
@@ -392,10 +416,21 @@ impl WalWriter {
         .map_err(|e| WalError::IoError(e.to_string()))?
     }
 
+    /// T1：测试批故障武装（一次性消费）。
+    #[cfg(test)]
+    pub(crate) fn arm_test_batch_fault(&self, fault: TestBatchFault) {
+        *self.test_batch_fault.lock().unwrap() = Some(fault);
+    }
+
     /// 批量写入 WAL 记录（带 LSN + CRC32）
     ///
     /// 遍历 records，对每条调用 serialize_with_lsn(lsn) → write_all
     /// 最后一次性 fsync
+    ///
+    /// T1（ISS90）：失败分类与批回退——在文件锁内记录批前偏移；写/同步
+    /// 失败时尝试 `set_len(base_offset)` + `sync_all()` 回退到批前。可证明
+    /// 批字节未持久（写前失败或回退+同步成功）→ `WalError::IoError` 确定
+    /// 失败；无法证明（回退/同步失败、任务异常）→ `WalError::WriteOutcomeUnknown`。
     pub async fn write_batch(&self, records: Vec<(u64, WalRecord)>) -> Result<(), WalError> {
         // change 2026-12-06-committed-tombstone-recovery（D4）：批内的 Begin 帧
         // 在交给写盘路径时记入；终结帧的移除延后到整批成功之后——整批返回错误
@@ -427,17 +462,39 @@ impl WalWriter {
         // 参与者刷盘失败 → 恢复补提交」自愈分支可达的前提。生产路径无人
         // arm，注入面默认惰性（MS33 T2.1 先例）。
         let io_failpoint = Arc::clone(&self.io_failpoint);
+        #[cfg(test)]
+        let test_fault = self.test_batch_fault.lock().unwrap().take();
         #[cfg(feature = "crypto")]
         let cipher = self.cipher.clone();
 
-        let appended = spawn_blocking(move || {
+        let appended = spawn_blocking(move || -> Result<u64, WalError> {
             if consume_io_failpoint(&io_failpoint, IoFailPoint::WalFsync) {
                 return Err(WalError::IoError("injected io failure (wal fsync)".into()));
             }
+            if consume_io_failpoint(&io_failpoint, IoFailPoint::WalOutcomeUnknown) {
+                return Err(WalError::WriteOutcomeUnknown(
+                    "injected write outcome unknown (wal batch)".into(),
+                ));
+            }
             let mut file = file.lock().unwrap();
+            let base_offset = file
+                .metadata()
+                .map_err(|e| WalError::IoError(e.to_string()))?
+                .len();
             let mut appended = 0u64;
+            let mut failure: Option<String> = None;
 
-            for (lsn, record) in &records {
+            for (_index, (lsn, record)) in records.iter().enumerate() {
+                #[cfg(test)]
+                if let Some(TestBatchFault::FailAfter {
+                    records_before_failure, ..
+                }) = test_fault
+                {
+                    if _index == records_before_failure {
+                        failure = Some("injected partial batch write failure".to_string());
+                        break;
+                    }
+                }
                 let inner = record.serialize_with_lsn(*lsn);
                 #[cfg(feature = "crypto")]
                 let buf = if let Some(cipher) = cipher.as_deref() {
@@ -447,18 +504,55 @@ impl WalWriter {
                 };
                 #[cfg(not(feature = "crypto"))]
                 let buf = inner;
-                file.write_all(&buf)
-                    .map_err(|e| WalError::IoError(e.to_string()))?;
+                if let Err(e) = file.write_all(&buf) {
+                    failure = Some(e.to_string());
+                    break;
+                }
                 appended += buf.len() as u64;
             }
+            if failure.is_none() {
+                if let Err(e) = file.sync_all() {
+                    failure = Some(e.to_string());
+                }
+            }
 
-            file.sync_all()
-                .map_err(|e| WalError::IoError(e.to_string()))?;
-
-            Ok(appended)
+            match failure {
+                Some(detail) => {
+                    let rollback_fails = {
+                        #[cfg(test)]
+                        {
+                            matches!(
+                                test_fault,
+                                Some(TestBatchFault::FailAfter {
+                                    rollback_fails: true,
+                                    ..
+                                })
+                            )
+                        }
+                        #[cfg(not(test))]
+                        {
+                            false
+                        }
+                    };
+                    if rollback_fails {
+                        return Err(WalError::WriteOutcomeUnknown(format!(
+                            "{detail}; rollback to offset {base_offset} failed: injected rollback failure"
+                        )));
+                    }
+                    match file.set_len(base_offset).and_then(|_| file.sync_all()) {
+                        Ok(()) => Err(WalError::IoError(detail)),
+                        Err(rollback_err) => Err(WalError::WriteOutcomeUnknown(format!(
+                            "{detail}; rollback to offset {base_offset} failed: {rollback_err}"
+                        ))),
+                    }
+                }
+                None => Ok(appended),
+            }
         })
         .await
-        .map_err(|e| WalError::IoError(e.to_string()))??;
+        .map_err(|e| {
+            WalError::WriteOutcomeUnknown(format!("write_batch task join failed: {e}"))
+        })??;
 
         // D4：整批成功落盘后，批内的终结记录把事务号移出「未结束」集合。
         {
@@ -513,12 +607,10 @@ fn identity_frame_bytes(
 
 #[cfg(test)]
 mod tests {
-    use super::WalWriter;
+    use super::{TestBatchFault, WalWriter};
     use crate::storage::RowId;
-    #[cfg(feature = "crypto")]
     use crate::wal::reader::WalReader;
-    use crate::wal::record::WalRecord;
-    #[cfg(feature = "crypto")]
+    use crate::wal::record::{WalError, WalRecord};
     use std::sync::Arc;
     use tempfile::NamedTempFile;
 
@@ -654,5 +746,101 @@ mod tests {
             Some((lsn2, decision.clone()))
         );
         assert_eq!(reader.read_next_with_lsn().unwrap(), None);
+    }
+
+    /// T1（ISS90）：`write_batch` 失败分类——写前失败/部分写后回滚成功
+    /// 归为确定失败（`WalError::IoError`，文件回到批前偏移），部分写后
+    /// 回滚失败与注入未知归为 `WalError::WriteOutcomeUnknown`。
+    #[tokio::test]
+    async fn write_batch_known_absent_vs_unknown_classification() {
+        use crate::storage::IoFailPoint;
+
+        // 1) 写前失败：`WalFsync` 整批零字节失败 → 确定失败，WAL 仍空。
+        let db = NamedTempFile::new().unwrap();
+        let slot = Arc::new(std::sync::Mutex::new(Some(IoFailPoint::WalFsync)));
+        let writer = WalWriter::open_with_io_failpoint(db.path(), slot, None).unwrap();
+        let err = writer
+            .write_batch(vec![(0, WalRecord::BeginTxn { tx_id: 1 })])
+            .await
+            .expect_err("armed WalFsync must fail the batch");
+        assert!(
+            matches!(&err, WalError::IoError(msg) if msg.contains("injected io failure (wal fsync)")),
+            "pre-write failure must be a known IoError, got {err:?}"
+        );
+        let wal_path = db.path().with_extension("wal");
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            0,
+            "pre-write failure must leave zero bytes in the WAL"
+        );
+
+        // 2) 部分写后回滚成功：批内第二条写失败 → set_len+sync 成功，
+        //    确定失败、文件回到批前长度且只保留既有批前记录。
+        let db = NamedTempFile::new().unwrap();
+        let writer = WalWriter::open(db.path()).unwrap();
+        let seed = WalRecord::BeginTxn { tx_id: 9 };
+        writer.write_batch(vec![(0, seed.clone())]).await.unwrap();
+        let wal_path = db.path().with_extension("wal");
+        let base_len = std::fs::metadata(&wal_path).unwrap().len();
+        let first = WalRecord::BeginTxn { tx_id: 10 };
+        let second = WalRecord::CommitTxn {
+            tx_id: 10,
+            timestamp: 0,
+        };
+        let second_lsn = base_len + first.serialize_with_lsn(base_len).len() as u64;
+        writer.arm_test_batch_fault(TestBatchFault::FailAfter {
+            records_before_failure: 1,
+            rollback_fails: false,
+        });
+        let err = writer
+            .write_batch(vec![(base_len, first), (second_lsn, second)])
+            .await
+            .expect_err("partial write must fail the batch");
+        assert!(
+            matches!(err, WalError::IoError(_)),
+            "rollback+sync success must classify as known IoError, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            base_len,
+            "rollback must truncate back to the batch-start offset"
+        );
+        let records = WalReader::open(&wal_path).unwrap().read_all().unwrap();
+        assert_eq!(records, vec![seed], "no partial frame may remain readable");
+
+        // 3) 部分写后回滚失败：无法证明批字节缺席 → `WriteOutcomeUnknown`。
+        let db = NamedTempFile::new().unwrap();
+        let writer = WalWriter::open(db.path()).unwrap();
+        let first = WalRecord::BeginTxn { tx_id: 21 };
+        let second = WalRecord::CommitTxn {
+            tx_id: 21,
+            timestamp: 0,
+        };
+        let second_lsn = first.serialize_with_lsn(0).len() as u64;
+        writer.arm_test_batch_fault(TestBatchFault::FailAfter {
+            records_before_failure: 1,
+            rollback_fails: true,
+        });
+        let err = writer
+            .write_batch(vec![(0, first), (second_lsn, second)])
+            .await
+            .expect_err("partial write must fail the batch");
+        assert!(
+            matches!(err, WalError::WriteOutcomeUnknown(_)),
+            "failed rollback must classify as WriteOutcomeUnknown, got {err:?}"
+        );
+
+        // 4) 注入未知：一次性 `WalOutcomeUnknown` → `WriteOutcomeUnknown`。
+        let db = NamedTempFile::new().unwrap();
+        let slot = Arc::new(std::sync::Mutex::new(Some(IoFailPoint::WalOutcomeUnknown)));
+        let writer = WalWriter::open_with_io_failpoint(db.path(), slot, None).unwrap();
+        let err = writer
+            .write_batch(vec![(0, WalRecord::BeginTxn { tx_id: 31 })])
+            .await
+            .expect_err("armed WalOutcomeUnknown must fail the batch");
+        assert!(
+            matches!(err, WalError::WriteOutcomeUnknown(_)),
+            "injected unknown must classify as WriteOutcomeUnknown, got {err:?}"
+        );
     }
 }

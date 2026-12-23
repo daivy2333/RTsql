@@ -694,7 +694,7 @@ async fn attached_routed_writes_crash_recovery() {
 
     // 崩溃模拟：冲刷 WAL 后台缓冲后丢弃实例（不 close、不 checkpoint）。
     // `route` 持有 `other` 的 Arc 克隆——一并丢弃以释放文件锁。
-    other.wal_buffer.as_ref().unwrap().shutdown().await;
+    other.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(other);
     drop(route);
     drop(main);
@@ -925,7 +925,7 @@ async fn attached_commit_checkpoint_failure_preserves_data() {
     );
 
     // 崩溃丢弃 + 修复现场后重开：数据经 WAL 恢复。
-    other.wal_buffer.as_ref().unwrap().shutdown().await;
+    other.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(other);
     drop(route);
     drop(main);

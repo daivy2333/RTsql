@@ -210,6 +210,24 @@ pub enum StorageError {
     #[error("WAL error: {0}")]
     WalError(String),
 
+    /// MS70 Iteration 000（T1）：提交写盘结果未知与本地最终化失败。
+    /// SQLSTATE 保持 `None`（MS71 再细化）。
+    #[error("commit outcome unknown: tx {tx_id}: {detail}")]
+    CommitOutcomeUnknown { tx_id: u64, detail: String },
+
+    #[error("commit persisted but local finalization failed: tx {tx_id}: {detail}")]
+    CommittedLocalFinalizationFailed { tx_id: u64, detail: String },
+
+    /// MS70 Iteration 000（T2）：显式 checkpoint/close 遇未决组拒绍（不截断
+    /// WAL/位点）。`group_ids` 排序；SQLSTATE 保持 `None`。
+    #[error("checkpoint refused: pending transaction groups remain: {group_ids:?}")]
+    PendingTransactionGroups { group_ids: Vec<u64> },
+
+    /// MS70 Iteration 000（T2）：`close` 的 checkpoint 与 WAL shutdown 均
+    /// 失败时同时点名两阶段原因；单侧失败直接返回该侧错误。
+    #[error("close failed: checkpoint failed: {checkpoint}; WAL shutdown failed: {shutdown}")]
+    CloseFailed { checkpoint: String, shutdown: String },
+
     /// MS65 Iteration 001（D13/T7）：依赖对象在位——被引用父表 DROP/TRUNCATE
     /// 与 FK 键列 DROP COLUMN 的点名拒绝（`object` 点名对象——表或
     /// `表.列`，`dependents` 渲染依赖方清单）。pipeline `storage_error_

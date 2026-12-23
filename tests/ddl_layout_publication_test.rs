@@ -112,7 +112,7 @@ async fn setup_with_lock_wait(dir: &TempDir, lock_wait: Option<Duration>) -> Dat
 /// 不 checkpoint、不截断 WAL）。
 async fn crash(db: Database) {
     if let Some(wal) = db.wal_buffer.as_ref() {
-        wal.shutdown().await;
+        wal.shutdown().await.unwrap();
     }
     drop(db);
 }

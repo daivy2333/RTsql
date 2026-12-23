@@ -476,7 +476,7 @@ async fn composite_recovery_matches_live_rows() {
         exec(&db, "CREATE INDEX idx_age_name ON t(age, name)").await;
         exec(&db, "INSERT INTO t VALUES (5, 13, 'ok')").await;
         exec(&db, "UPDATE t SET age = 14 WHERE id = 1").await;
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     }
 
     let db = Database::open(&path).await.unwrap();

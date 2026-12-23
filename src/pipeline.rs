@@ -1,4 +1,4 @@
-use crate::database::{Database, ImplicitTxGuard, OperationContext};
+use crate::database::{CommitOutcome, Database, ImplicitTxGuard, OperationContext};
 use crate::diagnostics::{
     close_stage, finish_delivered_rows, note_first_delivered_row, open_stage, record_stage,
     stage_instant, Module, Summary,
@@ -606,7 +606,7 @@ pub async fn execute_stage_routed(
     plan: PhysicalPlan,
     routed: &RoutedTables,
 ) -> std::result::Result<SqlOutcome, SqlError> {
-    execute_stage_routed_gated(database, plan, routed, WriteGatePolicy::Acquire).await
+    execute_stage_routed_gated(database, plan, routed, WriteGatePolicy::Acquire, None).await
 }
 
 /// MS62 T5：写闸门获取策略——`Acquire` 为入口默认（写形状计划取闸门，
@@ -623,7 +623,7 @@ enum WriteGatePolicy {
 /// 形状取独占（ISS85/R5 串行保持），9 个 DDL 形状取共享（DDL 之间按既有
 /// 按表窄化合同并发）；Serializable 全部 15 个写形状仍取独占。两类 guard
 /// 都持至语句事务提交/回滚完成、随本语句作用域释放。
-enum AutoCommitWriteGate {
+pub(crate) enum AutoCommitWriteGate {
     Shared {
         _guard: tokio::sync::OwnedRwLockReadGuard<()>,
     },
@@ -658,6 +658,7 @@ async fn execute_stage_routed_gated(
     plan: PhysicalPlan,
     routed: &RoutedTables,
     policy: WriteGatePolicy,
+    carried_gate: Option<AutoCommitWriteGate>,
 ) -> std::result::Result<SqlOutcome, SqlError> {
     // MS26 T2：只读拒绝面——6 个执行入口（`execute` / `execute_stage` /
     // `execute_stage_routed` / `execute_in_tx` / `execute_stage_in_tx` /
@@ -666,6 +667,24 @@ async fn execute_stage_routed_gated(
     // 覆盖全部入口。
     if let Some(rejection) = readonly_rejection(database, &plan) {
         return Err(rejection);
+    }
+    // MS70 T1（ISS90）：WAL 粘性失败（fail-stop）后写语句入口拒绝；
+    // 读语句可继续。
+    if write_plan_kind(&plan).is_some() {
+        if let Err(e) = database.ensure_wal_writable() {
+            return Err(SqlError {
+                message: e.to_string(),
+                sqlstate: e.sqlstate().map(str::to_string),
+            });
+        }
+        // MS70 T4：回收触发点必须在取得写闸门之前——否则被放弃的显式事务
+        // 可能正持有写闸门，回收被自身残闸挡在等待上。
+        if let Err(reclaim_err) = database.reclaim_abandoned_implicit_transactions().await {
+            return Err(SqlError {
+                message: format!("Reclaim failed: {}", reclaim_err),
+                sqlstate: None,
+            });
+        }
     }
     // MS62 T5：写闸门——写形状计划在两叶入口（`readonly_rejection` 消费点
     // 之后同点）取得，持至本语句执行完成（guard 随函数作用域释放）。备份
@@ -683,7 +702,10 @@ async fn execute_stage_routed_gated(
     // Iteration 003（T9/D9）：按写形状类别 + 会话隔离级别分派——默认 RR/RC
     // 的 DML/CALL 独占（ISS85）、DDL 共享（既有按表窄化并发合同），
     // Serializable 全部 15 写形状独占。
-    let _write_gate = if policy == WriteGatePolicy::Acquire {
+    // MS70 T6：写闸门 guard 在隐式事务开始时转交登记表（按事务 id 持有至
+    // 终局），语句 future 取消不提前释放；InsertSelect 递归把已持有闸门随
+    // `carried_gate` 交接给内层 DML 隐式事务。
+    let mut write_gate = if policy == WriteGatePolicy::Acquire {
         match write_plan_kind(&plan) {
             Some(kind) => Some(
                 AutoCommitWriteGate::acquire(database, database.isolation, kind).await?,
@@ -691,7 +713,7 @@ async fn execute_stage_routed_gated(
             None => None,
         }
     } else {
-        None
+        carried_gate
     };
     // MS32 Iter003（design D4）：语句级预算——语句入口取上限快照构造，语句
     // 结束随执行器树丢弃（计数不跨语句）。limit 0（默认）时 charge/release
@@ -743,10 +765,10 @@ async fn execute_stage_routed_gated(
         // MS21 Iter003 (T3-b/c)：ALTER TABLE 直包执行器（DDL 臂同型；执行后
         // 清缓存——引用该表的 SELECT 计划若曾被缓存，全清封死复活窗口）。
         PhysicalPlan::AlterTable(_) => {
-            let executor: Box<dyn Executor + Send> = Box::new(AlterTableExecutor::new(
-                plan.clone(),
-                Arc::new(database.clone()),
-            ));
+            let executor: Box<dyn Executor + Send> = Box::new(
+                AlterTableExecutor::new(plan.clone(), Arc::new(database.clone()))
+                    .with_statement_gate(write_gate.take()),
+            );
             let response = execute_executor(executor).await;
             bump_schema_version(database);
             response
@@ -784,7 +806,8 @@ async fn execute_stage_routed_gated(
         PhysicalPlan::CreateTableAsSelect(node) => {
             // MS20 T4：CTAS 是混合面（SELECT 物化 + 建表 + 落行），没有单一
             // executor —— 走 `execute_ctas_routed`。缓存清理与 DDL 臂同款。
-            let response = execute_ctas_routed(database, node, routed, &budget).await;
+            let response = execute_ctas_routed(database, node, routed, &budget, write_gate.take())
+                .await;
             bump_schema_version(database);
             response
         }
@@ -829,6 +852,7 @@ async fn execute_stage_routed_gated(
                 normalized,
                 routed,
                 WriteGatePolicy::Held,
+                write_gate.take(),
             ))
             .await
         }
@@ -851,6 +875,9 @@ async fn execute_stage_routed_gated(
             }
             let tx = database.transaction_manager.begin().await;
             let tx_id = tx.id();
+            let _gate_lease = write_gate.take().map(|gate| {
+                database.register_auto_commit_write_gates(tx_id, vec![gate], None)
+            });
             let mut guard = database.implicit_tx_guard(tx_id);
             let handler = match database.operation_handler(&node.name) {
                 Some(entry) => entry.handler,
@@ -863,6 +890,7 @@ async fn execute_stage_routed_gated(
                         .await
                         .is_ok();
                     if aborted {
+                        database.release_terminal_write_gates(tx_id);
                         guard.disarm();
                     }
                     return Err(SqlError {
@@ -893,7 +921,7 @@ async fn execute_stage_routed_gated(
             let run_result = (handler)(context, node.args.clone()).await;
             match run_result {
                 Ok(()) => match database.commit(tx).await {
-                    Ok(()) => {
+                    Ok(CommitOutcome::Committed) => {
                         guard.disarm();
                         for participant_guard in guards.lock().unwrap().iter_mut() {
                             participant_guard.disarm();
@@ -901,6 +929,19 @@ async fn execute_stage_routed_gated(
                         Ok(SqlOutcome::AffectedRows(
                             write_count.load(std::sync::atomic::Ordering::SeqCst),
                         ))
+                    }
+                    Ok(CommitOutcome::CommittedLocalPending { unresolved_tx_ids }) => {
+                        guard.disarm();
+                        for participant_guard in guards.lock().unwrap().iter_mut() {
+                            participant_guard.disarm();
+                        }
+                        Err(SqlError {
+                            message: format!(
+                                "commit committed; local convergence pending: {:?}",
+                                unresolved_tx_ids
+                            ),
+                            sqlstate: None,
+                        })
                     }
                     Err(commit_err) => Err(SqlError {
                         message: format!("Commit failed: {}", commit_err),
@@ -942,6 +983,12 @@ async fn execute_stage_routed_gated(
             if let Some(rejection) = readonly_rejection(target_db, &plan) {
                 return Err(rejection);
             }
+            if let Err(e) = target_db.ensure_wal_writable() {
+                return Err(SqlError {
+                    message: e.to_string(),
+                    sqlstate: e.sqlstate().map(str::to_string),
+                });
+            }
 
             // MS34 Iter000（T01）：回收先于本语句的隐式事务——被放弃的上一条
             // 隐式语句必须在下一条写语句之前完成回滚（活跃集清空、索引条目
@@ -976,7 +1023,8 @@ async fn execute_stage_routed_gated(
             // 并发写同一附加表同样串行等价。MS69 Iteration 003（T9/D9）：本臂
             // 只服务 DML 形状（始终独占）；按写形状类别 + 会话主库隔离级别经
             // 同一构造点取 guard。
-            let _target_write_gate = if !std::ptr::eq(target_db, database) {
+            let cross_db = !std::ptr::eq(target_db, database);
+            let mut target_write_gate = if cross_db {
                 let kind = write_plan_kind(&plan)
                     .expect("the DML arm plan must be classified as a write shape");
                 Some(AutoCommitWriteGate::acquire(target_db, database.isolation, kind).await?)
@@ -988,6 +1036,36 @@ async fn execute_stage_routed_gated(
             // transaction, buffer pool and WAL all belong to the target db.
             let tx = target_db.transaction_manager.begin().await;
             let tx_id = tx.id();
+            // MS70 T6：主库/附加目标语句级闸门随隐式事务登记并持至终局；
+            // 语句作用域租约保留到本语句臂返回/取消。
+            // MS70 T6 修复（F3）：附加目标把主库闸门一并寄存到目标库终局表
+            // 时，主库登记该关联库（弱引用），使主库常规回收触发点可驱动
+            // 目标库回收并释放寄存在目标库的主库闸门；语句取消时同时唤醒
+            // 主库写闸门等待者触发回收。
+            let cross_db_main_gate = cross_db && write_gate.is_some();
+            if cross_db_main_gate {
+                if let Some(entry) = routed.get(&target_name) {
+                    database.register_reclaim_peer(&entry.db);
+                }
+            }
+            let mut statement_gates = Vec::new();
+            if let Some(gate) = target_write_gate.take() {
+                statement_gates.push(gate);
+            }
+            if let Some(gate) = write_gate.take() {
+                statement_gates.push(gate);
+            }
+            let peer_notify =
+                cross_db_main_gate.then(|| database.transaction_manager.abandoned_notify());
+            let _gate_lease = if statement_gates.is_empty() {
+                None
+            } else {
+                Some(target_db.register_auto_commit_write_gates(
+                    tx_id,
+                    statement_gates,
+                    peer_notify,
+                ))
+            };
             // MS69（T1/D1）：auto-commit DML 以隐式事务 begin 快照解析行
             //（目标库自身事务管理器/隔离级别）。
             let statement_snapshot = target_db.statement_snapshot(Some(tx_id)).await;
@@ -1026,6 +1104,9 @@ async fn execute_stage_routed_gated(
                                 .is_ok(),
                             None => false,
                         };
+                        if aborted || !target_db.transaction_manager.has_live_phase(tx_id) {
+                            target_db.release_terminal_write_gates(tx_id);
+                        }
                         if aborted {
                             guard.disarm();
                         }
@@ -1056,6 +1137,7 @@ async fn execute_stage_routed_gated(
                                 sqlstate: None,
                             });
                         }
+                        target_db.release_terminal_write_gates(tx_id);
                         guard.disarm();
                     }
                 }
@@ -1064,13 +1146,27 @@ async fn execute_stage_routed_gated(
                     // ——每个提交库按自身阈值检查，design D3）。既有文案形态
                     // 不变——内层错误已点名 `checkpoint failed`
                     // （`wal-auto-checkpoint` R4）；本臂不做破坏性清理。
-                    if let Err(commit_err) = target_db.commit(tx).await {
-                        return Err(SqlError {
-                            message: format!("Commit failed: {}", commit_err),
-                            sqlstate: None,
-                        });
+                    match target_db.commit(tx).await {
+                        Ok(CommitOutcome::Committed) => {
+                            guard.disarm();
+                        }
+                        Ok(CommitOutcome::CommittedLocalPending { unresolved_tx_ids }) => {
+                            guard.disarm();
+                            return Err(SqlError {
+                                message: format!(
+                                    "commit committed; local convergence pending: {:?}",
+                                    unresolved_tx_ids
+                                ),
+                                sqlstate: None,
+                            });
+                        }
+                        Err(commit_err) => {
+                            return Err(SqlError {
+                                message: format!("Commit failed: {}", commit_err),
+                                sqlstate: None,
+                            });
+                        }
                     }
-                    guard.disarm();
                 }
             }
             response
@@ -1393,6 +1489,7 @@ async fn execute_ctas_routed(
     node: &CreateTableAsSelectNode,
     routed: &RoutedTables,
     budget: &SharedBudget,
+    statement_gate: Option<AutoCommitWriteGate>,
 ) -> std::result::Result<SqlOutcome, SqlError> {
     // MS34 Iter000（T01）：回收先于本语句的隐式事务——被放弃的上一条隐式
     // 语句必须在下一条写语句之前完成回滚。放在建表之前：回收失败不留半张
@@ -1525,6 +1622,9 @@ async fn execute_ctas_routed(
     // 6. 隐式事务落行。
     let tx = database.transaction_manager.begin().await;
     let tx_id = tx.id();
+    let _gate_lease = statement_gate.map(|gate| {
+        database.register_auto_commit_write_gates(tx_id, vec![gate], None)
+    });
     // MS34 Iter000（T01）：语句作用域守卫——语句 future 被放弃时守卫析构，
     // tx id 记入登记表，由下一个触发点回收；正常提交或中止成功后显式解除。
     let mut guard = database.implicit_tx_guard(tx_id);
@@ -1538,6 +1638,7 @@ async fn execute_ctas_routed(
                 .is_ok();
             // 中止失败时保留登记项——下一个触发点重试回收。
             if aborted {
+                database.release_terminal_write_gates(tx_id);
                 guard.disarm();
             }
             let _ = database.table_manager.drop_table(&node.table_name).await;
@@ -1579,6 +1680,7 @@ async fn execute_ctas_routed(
             .is_ok();
         // 中止失败时保留登记项——下一个触发点重试回收。
         if aborted {
+            database.release_terminal_write_gates(tx_id);
             guard.disarm();
         }
         let _ = database.table_manager.drop_table(&node.table_name).await;
@@ -1592,13 +1694,17 @@ async fn execute_ctas_routed(
     //    fsync、版本已标 committed），沿用上面的 drop_table 会删掉已提交
     //    数据的表，违反 `wal-auto-checkpoint` R4。故拆两段：事务提交本身
     //    失败才清理，提交成功后的 checkpoint 失败只点名传播（表存活）。
-    if let Err(e) = database
-        .transaction_manager
-        .commit(tx, &database.buffer_pool)
-        .await
-    {
-        // 提交失败：事务可能仍活跃——登记项保留，由下一个触发点回收。
-        let _ = database.table_manager.drop_table(&node.table_name).await;
+    let tx_tables = database.resolve_tx_tables(tx_id).await;
+    if let Err(e) = database.commit_tx_terminal(tx, tx_tables).await {
+        // 提交失败：确定失败已由提交入口清理；未知/本地最终化失败保持
+        // fail-stop（不删表——已可能提交）。
+        if !matches!(
+            e,
+            StorageError::CommitOutcomeUnknown { .. }
+                | StorageError::CommittedLocalFinalizationFailed { .. }
+        ) {
+            let _ = database.table_manager.drop_table(&node.table_name).await;
+        }
         return Err(SqlError {
             message: format!("Commit failed: {e}"),
             sqlstate: None,
@@ -1818,6 +1924,23 @@ async fn execute_stage_in_tx_routed_gated(
     // 先按只读状态点名，事务保持活跃（沿既有语句级失败语义）。
     if let Some(rejection) = readonly_rejection(database, &plan) {
         return Err(rejection);
+    }
+    // MS70 T1（ISS90）：WAL 粘性失败（fail-stop）后显式事务写语句入口
+    // 拒绝；读语句可继续。
+    if write_plan_kind(&plan).is_some() {
+        if let Err(e) = database.ensure_wal_writable() {
+            return Err(SqlError {
+                message: e.to_string(),
+                sqlstate: e.sqlstate().map(str::to_string),
+            });
+        }
+        // MS70 T4：回收触发点在取得写闸门之前（避免被放弃事务的残闸挡住）。
+        if let Err(reclaim_err) = database.reclaim_abandoned_implicit_transactions().await {
+            return Err(SqlError {
+                message: format!("Reclaim failed: {}", reclaim_err),
+                sqlstate: None,
+            });
+        }
     }
     // MS62 T5：写闸门（与 `execute_stage_routed_gated` 同点同理由——两叶
     // 入口各挂一次；写形状持至本语句执行完成，读计划不取）。
@@ -3219,7 +3342,10 @@ async fn open_or_reuse_participant(
     if let Some(existing) = database.in_tx_participant_tx_id(main_tx_id, &entry.db) {
         return existing;
     }
-    let participant_tx = entry.db.transaction_manager.begin().await;
+    let mut participant_tx = entry.db.transaction_manager.begin().await;
+    // MS70 T4：参与事务归主逻辑事务的参与注册表所有，不归任何调用方句柄；
+    // 句柄立即 disarm，避免 Drop 把活跃参与事务登记成 abandoned。
+    participant_tx.disarm();
     database.register_in_tx_participant(main_tx_id, entry.db.clone(), participant_tx.id());
     participant_tx.id()
 }

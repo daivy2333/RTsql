@@ -57,8 +57,15 @@ pub enum GroupCommitError {
         tx_id: u64,
         source: String,
     },
-    /// 主库决议记录未能持久化。
+    /// 主库决议记录未能持久化（确定失败）。
     DecisionFailed { group_id: u64, source: String },
+    /// 主库决议记录写盘结果未知（MS70 T2）——不得 unwind/中止成员，保留
+    /// 未决组登记，由恢复判定终局。
+    DecisionOutcomeUnknown {
+        group_id: u64,
+        tx_id: u64,
+        source: String,
+    },
     /// 成员没有 WAL 通道（只读 / 内存库不能作为组成员）。
     NoWalChannel { tx_id: u64 },
 }
@@ -77,6 +84,14 @@ impl std::fmt::Display for GroupCommitError {
             GroupCommitError::DecisionFailed { group_id, source } => {
                 write!(f, "group {group_id} decision failed: {source}")
             }
+            GroupCommitError::DecisionOutcomeUnknown {
+                group_id,
+                tx_id,
+                source,
+            } => write!(
+                f,
+                "group {group_id} decision outcome unknown for tx {tx_id}: {source}"
+            ),
             GroupCommitError::NoWalChannel { tx_id } => {
                 write!(f, "group member tx {tx_id} has no WAL channel")
             }
@@ -162,10 +177,21 @@ pub(crate) async fn abort_member(member: &GroupMember) {
         .transaction_manager
         .abort_by_id(member.tx_id, &member.db.buffer_pool, &tables)
         .await;
-    // MS62 Iteration 004（T12-R5/design D15）/ MS69（T2/D3）：成员经 in-tx 叶
-    // 登记的写闸门 guard 在 abort 清理之后释放（幂等、不阻塞不取锁）；组
-    // 回滚分流与取消 unwind 同施，避免等待写者观察半中止状态。
-    member.db.release_tx_write_gate(member.tx_id);
+    // MS70 T6（ISS88）：只有 abort 清理完成（阶段已清除）才释放成员写闸门；
+    // 中止失败保留闸门并登记到成员自身库的可重试回收路径，后续触发点重试
+    // 清理成功后释放闸门（不静默丢弃、不提前释放）。
+    if !member
+        .db
+        .transaction_manager
+        .has_live_phase(member.tx_id)
+    {
+        member.db.release_terminal_write_gates(member.tx_id);
+    } else {
+        member
+            .db
+            .transaction_manager
+            .register_abandoned(member.tx_id);
+    }
 }
 
 /// unwind：全员走既有中止路径 + 清册（T6 注销面）。R2 的唯一回滚机制。
@@ -176,24 +202,59 @@ async fn unwind_members(roster: &[GroupMember], group_id: u64) {
     }
 }
 
-/// 决议后段的成员提交：`CommitTxn` 追加 + 检查等待 + 版本标 committed + 出
-/// 活跃集 + 清册。检查等待 `Err`（整批丢弃）→ 跳过本地提交且**保留**该成员
-/// 的未决组登记——T6 门控继续保住其准备记录，恢复决议判定自愈（S10 形态）。
-async fn commit_member(member: &GroupMember, group_id: u64) {
+/// 决议后段的成员提交（MS70 T5 / ISS113）：`CommitTxn` 入队
+///（`enqueue_commit_checked` 原子步）即提交点，此后等待持久确认；整个成员
+/// 本地终局（等待持久 → 版本提交标记 → `commit_by_id`/活跃移除 → 终局写
+/// 闸门释放 → 自身 pending 组登记注销）在成员自身 `session_gate` 下执行，
+/// 并发 checkpoint 只能看到提交前 pending 错误或页已标提交可安全 flush。
+/// 主库（`is_primary`）的未决组登记留给协调者在全员本地终局成功后注销；
+/// 失败/未知/未收敛保留登记。本函数运行在分离终局任务中，外部调用方 future
+/// 丢弃不取消；确定失败/未知结果不写 `AbortTxn`。返回是否完成本地终局。
+async fn commit_member(member: &GroupMember, group_id: u64, is_primary: bool) -> bool {
     let wal = match wal_channel(member) {
         Ok(wal) => wal,
-        Err(_) => return,
+        Err(_) => return false,
     };
+    let session_guard = wal.session_gate_owned().lock_owned().await;
     let record = WalRecord::CommitTxn {
         tx_id: member.tx_id,
         timestamp: unix_millis(),
     };
-    if wal
-        .append_and_wait_checked(record, member.tx_id)
-        .await
-        .is_err()
-    {
-        return;
+    #[cfg(test)]
+    crate::transaction::commit_window::pause_before_durable(wal.wal_path()).await;
+    let prepared = match wal.enqueue_commit_checked(record, member.tx_id).await {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            if matches!(e, crate::wal::WalError::WriteOutcomeUnknown(_)) {
+                member
+                    .db
+                    .transaction_manager
+                    .mark_indeterminate(member.tx_id)
+                    .await;
+            }
+            drop(session_guard);
+            return false;
+        }
+    };
+    member
+        .db
+        .transaction_manager
+        .mark_committing(member.tx_id);
+    let wait_result = prepared.wait(&wal).await;
+    if wait_result.is_ok() {
+        #[cfg(test)]
+        crate::transaction::commit_window::pause_after_durable(wal.wal_path()).await;
+    }
+    if let Err(e) = wait_result {
+        if matches!(e, crate::wal::WalError::WriteOutcomeUnknown(_)) {
+            member
+                .db
+                .transaction_manager
+                .mark_indeterminate(member.tx_id)
+                .await;
+        }
+        drop(session_guard);
+        return false;
     }
     // `CommitTxn` 已持久——后续失败不再影响恢复结论（恢复按 WAL 分类重放），
     // 仅影响本会话的内存可见性；保守保留未决组登记。
@@ -204,7 +265,13 @@ async fn commit_member(member: &GroupMember, group_id: u64) {
         .await
         .is_err()
     {
-        return;
+        member
+            .db
+            .transaction_manager
+            .mark_committed_pending(member.tx_id)
+            .await;
+        drop(session_guard);
+        return false;
     }
     if member
         .db
@@ -213,9 +280,16 @@ async fn commit_member(member: &GroupMember, group_id: u64) {
         .await
         .is_err()
     {
-        return;
+        drop(session_guard);
+        return false;
     }
-    member.db.unregister_pending_group(group_id);
+    // MS70 T6：成员终局本地提交完成（阶段已清除）后才释放其写闸门。
+    member.db.release_terminal_write_gates(member.tx_id);
+    if !is_primary {
+        member.db.unregister_pending_group(group_id);
+    }
+    drop(session_guard);
+    true
 }
 
 /// 组协调者原语（T7 / R1、R2）。语句无关：调用方自行完成各成员的
@@ -294,6 +368,16 @@ impl GroupCoordinator {
             timestamp: unix_millis(),
         };
         if let Err(e) = wal.append_and_wait_checked(decision, primary_tx_id).await {
+            if matches!(e, crate::wal::WalError::WriteOutcomeUnknown(_)) {
+                // MS70 T2：决议写盘结果未知——不 unwind/不中止任何成员，
+                // 保留未决组登记；guard 解除以免 Drop 触发 unwind。
+                guard.disarm();
+                return Err(GroupCommitError::DecisionOutcomeUnknown {
+                    group_id,
+                    tx_id: primary_tx_id,
+                    source: e.to_string(),
+                });
+            }
             unwind_members(&roster, group_id).await;
             guard.disarm();
             return Err(GroupCommitError::DecisionFailed {
@@ -304,14 +388,35 @@ impl GroupCoordinator {
 
         // 决议已持久 → 解除取消守卫（此后放弃不再回滚——决议即终局）。
         guard.disarm();
+        // MS70 T5：决议持久即全员提交终局——标记 Committing 终局保护，回收/
+        // 中止不得对已提交成员写 AbortTxn 或清理版本。
+        for member in &roster {
+            member
+                .db
+                .transaction_manager
+                .mark_group_committed_terminal(member.tx_id);
+        }
 
         // 决议后段分离驱动（detached——外部 future 丢弃不取消，S5 决议后丢弃
-        // → 提交完成）。
+        // → 提交完成）。ISS113：主库未决组登记保留至全员本地提交完成；任一
+        // 成员失败/未知/未收敛则保留，由恢复决议自愈兜底。
         let members = roster.clone();
+        let statement_scope = crate::diagnostics::capture_statement_scope();
         tokio::spawn(async move {
-            for member in &members {
-                commit_member(member, group_id).await;
-            }
+            crate::diagnostics::with_statement_scope(statement_scope, async move {
+                let mut all_completed = true;
+                for (index, member) in members.iter().enumerate() {
+                    if !commit_member(member, group_id, index == 0).await {
+                        all_completed = false;
+                    }
+                }
+                if all_completed {
+                    if let Some(primary) = members.first() {
+                        primary.db.unregister_pending_group(group_id);
+                    }
+                }
+            })
+            .await;
         });
 
         // 暂停点二：决议持久后 / 参与者提交前——分离段已派出，丢弃本 future

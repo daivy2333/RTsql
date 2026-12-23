@@ -108,7 +108,7 @@ async fn create_table_non_int_and_composite_unique_declared_and_persisted() {
     );
 
     // close 重开：TableMeta 唯一索引在位（lib API 检查承载）。
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
     let db2 = Database::open(&db_path(&dir)).await.unwrap();
 
@@ -147,7 +147,7 @@ async fn create_table_non_int_and_composite_unique_declared_and_persisted() {
         "p reopened: positional root loaded from catalog"
     );
 
-    db2.wal_buffer.as_ref().unwrap().shutdown().await;
+    db2.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S15（T7）→ MS65 Iter001（D5）翻转后的拒绝形态：FK 声明矩阵越界面（父表
@@ -185,7 +185,7 @@ async fn rejection_surface_unchanged_and_named_unique_folds() {
         "n: folded named UNIQUE must not register in the extended section"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -226,7 +226,7 @@ async fn non_int_unique_duplicate_rejected_side_effect_free() {
     .await;
     expect_count(&db, "u", 4).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R3/S4（T8 First test）：组合 UNIQUE(a,b)——(1,'x')、(2,'x')、(1,NULL)、
@@ -250,7 +250,7 @@ async fn composite_unique_duplicate_and_null_semantics() {
     expect_error(&db, "INSERT INTO c VALUES (5, 1, 'x')", "Duplicate key").await;
     expect_count(&db, "c", 4).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// T7 承载面与 DROP COLUMN 的交互（Gate 3 自检发现）：扩展唯一约束节的键列
@@ -278,7 +278,7 @@ async fn extended_unique_ordinals_shift_with_dropped_column() {
     to_response(db.execute_sql("ALTER TABLE u DROP COLUMN x").await);
     to_response(db.execute_sql("ALTER TABLE c DROP COLUMN x").await);
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 
     // 重开：库可打开，约束仍指向正确列。
@@ -300,7 +300,7 @@ async fn extended_unique_ordinals_shift_with_dropped_column() {
     expect_error(&db2, "INSERT INTO u VALUES (2, 'a@x')", "Duplicate key").await;
     expect_error(&db2, "INSERT INTO c VALUES (2, 'a', 'b')", "Duplicate key").await;
 
-    db2.wal_buffer.as_ref().unwrap().shutdown().await;
+    db2.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R3/S4 延伸（Gate 3 自检发现）：全 INT 组合键走有序形态时每列 8 字节，
@@ -322,7 +322,7 @@ async fn composite_unique_beyond_int_key_capacity_still_enforced() {
     expect_error(&db, "INSERT INTO k VALUES (3, 1, 2, 3, 4, 5)", "Duplicate key").await;
     expect_count(&db, "k", 2).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R8（NaN 键值面）：FLOAT 唯一列 NaN → InvalidKeyValue 点名唯一列、
@@ -490,7 +490,7 @@ async fn six_write_ports_enforce_non_int_and_composite_unique() {
     }
     expect_count(&db, "wr", 1).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// Review F1（AG1/S5×S8）：FLOAT 声明的唯一键列在 DO UPDATE 臂按既有
@@ -530,7 +530,7 @@ async fn float_unique_column_int_literal_promoted_in_do_update() {
     let scalar = query_scalar(&db, "SELECT ratio FROM f WHERE id = 2").await;
     assert_eq!(scalar, serde_json::json!(2.0), "rejected DO UPDATE must leave the row intact");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// Review F1（AG1/S5×S8）：含 FLOAT 分量的组合 UNIQUE 同面——整数写入组合
@@ -578,7 +578,7 @@ async fn composite_float_component_int_literal_promoted_in_do_update() {
         "rejected DO UPDATE must leave column b intact"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S5（批量中途违反）：批量 INSERT 第二行违反唯一 → 整语句回滚，零副作用。
@@ -600,7 +600,7 @@ async fn batch_insert_mid_row_violation_rolls_back_whole_statement() {
     .await;
     expect_count(&db, "u", 1).await;
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 // ===========================================================================
@@ -632,7 +632,7 @@ async fn non_int_unique_survives_crash_recovery() {
         expect_affected(&db, "INSERT INTO c VALUES (2, 1, NULL)", 1).await;
         expect_affected(&db, "INSERT INTO c VALUES (3, 2, 'x')", 1).await;
         // 崩溃：shutdown 后 drop，不 close。
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
         drop(db);
     }
 
@@ -656,7 +656,7 @@ async fn non_int_unique_survives_crash_recovery() {
     let scalar = query_scalar(&db, "SELECT id FROM u WHERE email = 'b@x'").await;
     assert_eq!(scalar, serde_json::json!(3), "equality hit after recovery");
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// R7/S11（T9 First test）：真二进制 dump 断言 DDL 含列级与表级 UNIQUE →
@@ -699,7 +699,7 @@ async fn dump_renders_non_int_unique_and_roundtrips() {
         expect_affected(&db, "INSERT INTO u VALUES (2, NULL)", 1).await;
         expect_affected(&db, "INSERT INTO c VALUES (1, 1, 'x')", 1).await;
         expect_affected(&db, "INSERT INTO c VALUES (2, 1, NULL)", 1).await;
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
         drop(db);
     }
 
@@ -888,7 +888,7 @@ async fn first_column_unique_without_explicit_pk_enforced() {
     );
 
     // ---- close 重开：首列 UNIQUE 强制保持 ----
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
     let db2 = Database::open(&db_path(&dir)).await.unwrap();
     expect_error(&db2, "INSERT INTO tu VALUES ('a', 5)", "Duplicate key").await;
@@ -905,7 +905,7 @@ async fn first_column_unique_without_explicit_pk_enforced() {
                 .await,
         );
         expect_affected(&db3, "INSERT INTO fs VALUES ('a', 1)", 1).await;
-        db3.wal_buffer.as_ref().unwrap().shutdown().await;
+        db3.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
         drop(db3);
     }
     let run_cli = |args: &[&str]| {
@@ -956,5 +956,5 @@ async fn first_column_unique_without_explicit_pk_enforced() {
     let (code, stdout, stderr) = run_cli(&["check", restored_str]);
     assert_eq!(code, 0, "check failed: {stdout} {stderr}");
 
-    db2.wal_buffer.as_ref().unwrap().shutdown().await;
+    db2.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }

@@ -121,7 +121,7 @@ async fn close_reopen_keeps_non_int_pk() {
         other => panic!("Expected QueryResult, got {:?}", other),
     }
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S10（dump/restore 臂）：显式 TEXT 主键表 dump 的 DDL 含 PRIMARY KEY 渲染；

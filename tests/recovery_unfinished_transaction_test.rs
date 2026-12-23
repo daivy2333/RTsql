@@ -59,7 +59,8 @@ async fn crash(db: Database) {
         .as_ref()
         .expect("read-write session has a WAL buffer")
         .shutdown()
-        .await;
+        .await
+        .expect("WAL shutdown must succeed in crash helper");
     drop(db);
 }
 

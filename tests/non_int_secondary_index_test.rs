@@ -115,7 +115,7 @@ async fn create_index_accepts_all_keyable_types_and_assigns_generation_two() {
         "generation assignment follows the key-column type set: any non-INT key column is generation 2, all-INT stays generation 1"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// T10 GREEN（持久面）：gen-2 索引 close→reopen 后世代读回、等值派生同源、
@@ -183,7 +183,7 @@ async fn gen2_index_survives_reopen_with_equality_and_maintenance() {
         "post-reopen delete must drop the gen-2 entry"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// T11 首测（R6/S7 读取面）：超容量长字符串入树且等值走 `IndexScanAll`
@@ -295,7 +295,7 @@ async fn over_capacity_secondary_index_equality_hits() {
         "blob equality must return only the matching row"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// T11 首测（R5/S6）：非 INT 键列（单列与混型组合）上的范围谓词不走索引
@@ -384,7 +384,7 @@ async fn non_int_key_column_range_stays_scan() {
         "all-INT index range must still route to IndexRangeScan idx_n, got: {plan}"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// T11 首测（R4）：二级索引树内的同键异值碰撞态下，两个值各自的等值查询
@@ -464,5 +464,5 @@ async fn secondary_equality_collision_returns_only_matching_row() {
         "collision state: txt = 'B' must return only the matching row (no missing row)"
     );
 
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }

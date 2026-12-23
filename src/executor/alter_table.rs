@@ -11,6 +11,7 @@
 //! 显式事务内调用在 pipeline 执行期拒绝（D13，0A000），不达此执行器。
 
 use crate::database::Database;
+use crate::pipeline::AutoCommitWriteGate;
 use crate::executor::{DataScanExecutor, ExecResult, Executor, InsertExecutor, PhysicalPlan};
 use crate::storage::page_format::ColumnType as StorageColumnType;
 use crate::storage::Result;
@@ -21,6 +22,9 @@ pub struct AlterTableExecutor {
     plan: PhysicalPlan,
     database: Arc<Database>,
     executed: bool,
+    /// MS70 T6：auto-commit 语句级写闸门（RENAME/DROP COLUMN 隐式事务开启时
+    /// 转交数据库按事务 id 持有至终局；未开启隐式事务的臂随执行器释放）。
+    statement_gate: Option<AutoCommitWriteGate>,
 }
 
 impl AlterTableExecutor {
@@ -30,7 +34,14 @@ impl AlterTableExecutor {
             plan,
             database,
             executed: false,
+            statement_gate: None,
         }
+    }
+
+    /// MS70 T6：携带外层 auto-commit 写闸门 guard。
+    pub(crate) fn with_statement_gate(mut self, gate: Option<AutoCommitWriteGate>) -> Self {
+        self.statement_gate = gate;
+        self
     }
 }
 
@@ -400,6 +411,13 @@ impl Executor for AlterTableExecutor {
                     })?;
                 let tx = self.database.transaction_manager.begin().await;
                 let tx_id = tx.id();
+                let _gate_lease = self
+                    .statement_gate
+                    .take()
+                    .map(|gate| {
+                        self.database
+                            .register_auto_commit_write_gates(tx_id, vec![gate], None)
+                    });
                 let mut guard = self.database.implicit_tx_guard(tx_id);
 
                 let table_manager = std::sync::Arc::clone(&self.database.table_manager);
@@ -419,10 +437,8 @@ impl Executor for AlterTableExecutor {
                     // 最后同步步 4 的内存面（引用旧名的视图 `ViewMeta.sql`
                     // 就地更新；TableManager 不持有 views，执行器臂协调）。
                     Ok(Ok(renamed_views)) => {
-                        self.database
-                            .transaction_manager
-                            .commit(tx, &self.database.buffer_pool)
-                            .await?;
+                        let tx_tables = self.database.resolve_tx_tables(tx_id).await;
+                        self.database.commit_tx_terminal(tx, tx_tables).await?;
                         guard.disarm();
                         self.database
                             .table_manager
@@ -450,6 +466,7 @@ impl Executor for AlterTableExecutor {
                             .is_ok();
                         // 中止失败时保留登记项——下一个触发点重试回收。
                         if aborted {
+                            self.database.release_terminal_write_gates(tx_id);
                             guard.disarm();
                         }
                         Err(error)
@@ -543,6 +560,13 @@ impl Executor for AlterTableExecutor {
                     })?;
                 let tx = self.database.transaction_manager.begin().await;
                 let tx_id = tx.id();
+                let _gate_lease = self
+                    .statement_gate
+                    .take()
+                    .map(|gate| {
+                        self.database
+                            .register_auto_commit_write_gates(tx_id, vec![gate], None)
+                    });
                 // MS34 Iter000（T01）：语句作用域守卫——语句 future 被放弃时
                 // 守卫析构，tx id 记入登记表，由下一个触发点回收；正常提交或
                 // 中止成功后显式解除。
@@ -564,10 +588,8 @@ impl Executor for AlterTableExecutor {
                     .await;
                 match result {
                     Ok(pending) => {
-                        self.database
-                            .transaction_manager
-                            .commit(tx, &self.database.buffer_pool)
-                            .await?;
+                        let tx_tables = self.database.resolve_tx_tables(tx_id).await;
+                        self.database.commit_tx_terminal(tx, tx_tables).await?;
                         // 库属隐式事务已提交 → 解除语句作用域守卫。
                         guard.disarm();
                         // change 2026-10-25-ms37-defect-ledger-closure
@@ -610,6 +632,7 @@ impl Executor for AlterTableExecutor {
                             .is_ok();
                         // 中止失败时保留登记项——下一个触发点重试回收。
                         if aborted {
+                            self.database.release_terminal_write_gates(tx_id);
                             guard.disarm();
                         }
                         Err(e)

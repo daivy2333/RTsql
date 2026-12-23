@@ -44,7 +44,7 @@ async fn craft_legacy_brick(path: &std::path::Path) {
         let db = Database::open(path).await.unwrap();
         exec_ok(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
         exec_ok(&db, "INSERT INTO t VALUES (1, 10)").await;
-        db.wal_buffer.as_ref().unwrap().shutdown().await;
+        db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
         drop(db);
     }
     // 单表新库的 page 0 仅含 t 行：重置为空 0x03 页即「表定义从未

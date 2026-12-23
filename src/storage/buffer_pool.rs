@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::Semaphore;
 
 use dashmap::DashMap;
 
@@ -17,6 +17,8 @@ use crate::transaction::{Snapshot, VersionHeader};
 /// See `design.md` 决策 2 for the selection rationale.
 const MISS_SEMAPHORE_PERMITS: usize = 16;
 
+type PageTable = DashMap<PageId, Arc<std::sync::Mutex<PageFrame>>>;
+
 pub struct BufferPool {
     /// Page cache: PageId → Arc<Mutex<PageFrame>>
     ///
@@ -28,7 +30,7 @@ pub struct BufferPool {
     /// SAFETY: Each PageFrame uses std::sync::Mutex. This is safe because:
     /// 1. PageGuard/PageDataGuard are never held across .await points
     /// 2. All Mutex lock/unlock operations are in sync code (no .await between lock and unlock)
-    pages: DashMap<PageId, Arc<std::sync::Mutex<PageFrame>>>,
+    pages: Arc<PageTable>,
     /// Per-page MVCC visibility map for fast-path skipping.
     /// DashMap provides lock-free concurrent access — no deadlock risk
     /// with existing page cache locks.
@@ -42,7 +44,8 @@ pub struct BufferPool {
     /// (R1: "Double-checked single loading per page"): only one thread
     /// can be in the load path for a given page at a time.
     loading_locks: DashMap<PageId, Arc<tokio::sync::Mutex<()>>>,
-    clock_hand: RwLock<Vec<PageId>>,
+    /// 驱逐时钟：短同步临界区，任何 `.await` 期间都不持有（M13）。
+    clock_hand: Arc<std::sync::Mutex<Vec<PageId>>>,
     capacity: usize,
     storage: Arc<dyn AsyncStorage>,
 }
@@ -59,6 +62,164 @@ fn claim_dirty_for_write(frame: &std::sync::Mutex<PageFrame>) -> Option<Page> {
     Some(page)
 }
 
+/// 按写盘结果收尾单个已认领页：清在途；失败恢复脏位，成功保留在途期间的再改脏。
+fn finish_write_in_flight(pages: &PageTable, page_id: PageId, success: bool) {
+    if let Some(entry) = pages.get(&page_id) {
+        let mut frame_guard = entry.value().lock().unwrap();
+        frame_guard.write_in_flight = false;
+        if !success {
+            frame_guard.dirty = true;
+        }
+    }
+}
+
+fn finish_pages_in_flight(pages: &PageTable, page_ids: &[PageId], success: bool) {
+    for page_id in page_ids {
+        finish_write_in_flight(pages, *page_id, success);
+    }
+}
+
+/// 已认领但尚未发出的写盘页。调用方 future 被取消或提前返回 Err 时，
+/// Drop 把这些页恢复为 `dirty = true`、`write_in_flight = false`。
+struct PendingClaims {
+    pages: Arc<PageTable>,
+    entries: Vec<(PageId, Page)>,
+}
+
+impl PendingClaims {
+    fn new(pages: Arc<PageTable>, entries: Vec<(PageId, Page)>) -> Self {
+        Self { pages, entries }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 队首相邻页号差 1 的连续段长度（已按页号升序）。
+    fn contiguous_prefix_len(&self) -> usize {
+        let mut end = 1;
+        while end < self.entries.len() {
+            let previous = self.entries[end - 1].0;
+            let current = self.entries[end].0;
+            if previous.0.checked_add(1) != Some(current.0) {
+                break;
+            }
+            end += 1;
+        }
+        end
+    }
+
+    fn take_prefix(&mut self, count: usize) -> Vec<Page> {
+        self.entries
+            .drain(..count)
+            .map(|(_, page)| page)
+            .collect()
+    }
+}
+
+impl Drop for PendingClaims {
+    fn drop(&mut self) {
+        for (page_id, _) in &self.entries {
+            finish_write_in_flight(&self.pages, *page_id, false);
+        }
+    }
+}
+
+/// 在独立 task 中执行写盘并用写盘 task 自身完成终态收尾：调用方 future
+/// 被丢弃只放弃等待，不会丢掉已发出写的结果。
+fn spawn_flush_write(
+    pages: Arc<PageTable>,
+    storage: Arc<dyn AsyncStorage>,
+    pages_to_write: Vec<Page>,
+) -> tokio::task::JoinHandle<Result<()>> {
+    tokio::spawn(async move {
+        let page_ids: Vec<PageId> = pages_to_write.iter().map(|page| page.id).collect();
+        let write_result = if pages_to_write.len() >= 2 {
+            storage.write_page_run(pages_to_write).await
+        } else {
+            storage.write_page(page_ids[0], &pages_to_write[0]).await
+        };
+        finish_pages_in_flight(&pages, &page_ids, write_result.is_ok());
+        write_result
+    })
+}
+
+async fn await_flush_write(
+    handle: tokio::task::JoinHandle<Result<()>>,
+    pages: &PageTable,
+    page_ids: &[PageId],
+) -> Result<()> {
+    match handle.await {
+        Ok(result) => result,
+        Err(join_error) => {
+            finish_pages_in_flight(pages, page_ids, false);
+            Err(StorageError::JoinError(join_error))
+        }
+    }
+}
+
+/// 驱逐候选的写盘终态：清在途；失败恢复脏位；成功且仍脏或有引用时留在池内
+/// 并回 clock，成功且干净才移出页表。返回是否已移出页表。
+fn finalize_evicted_page(
+    pages: &PageTable,
+    clock_hand: &std::sync::Mutex<Vec<PageId>>,
+    candidate_id: PageId,
+    success: bool,
+) -> bool {
+    let frame = match pages.get(&candidate_id) {
+        Some(entry) => entry.value().clone(),
+        None => return false,
+    };
+    let mut frame_guard = frame.lock().unwrap();
+    frame_guard.write_in_flight = false;
+    if !success {
+        frame_guard.dirty = true;
+    }
+    let remove = success && !frame_guard.dirty && frame_guard.ref_count == 0;
+    drop(frame_guard);
+    if remove {
+        pages.remove(&candidate_id);
+        return true;
+    }
+    if pages.contains_key(&candidate_id) {
+        clock_hand.lock().unwrap().push(candidate_id);
+    }
+    false
+}
+
+fn spawn_evict_write(
+    pages: Arc<PageTable>,
+    clock_hand: Arc<std::sync::Mutex<Vec<PageId>>>,
+    storage: Arc<dyn AsyncStorage>,
+    candidate_id: PageId,
+    page_copy: Page,
+) -> tokio::task::JoinHandle<Result<bool>> {
+    tokio::spawn(async move {
+        let write_result = storage.write_page(candidate_id, &page_copy).await;
+        let removed =
+            finalize_evicted_page(&pages, &clock_hand, candidate_id, write_result.is_ok());
+        match write_result {
+            Ok(()) => Ok(removed),
+            Err(error) => Err(error),
+        }
+    })
+}
+
+async fn await_evict_write(
+    handle: tokio::task::JoinHandle<Result<bool>>,
+    pages: &PageTable,
+    clock_hand: &std::sync::Mutex<Vec<PageId>>,
+    candidate_id: PageId,
+) -> Result<bool> {
+    match handle.await {
+        Ok(result) => result,
+        Err(join_error) => {
+            finalize_evicted_page(pages, clock_hand, candidate_id, false);
+            Err(StorageError::JoinError(join_error))
+        }
+    }
+}
+
 impl BufferPool {
     pub fn new(capacity: usize, storage: Arc<dyn AsyncStorage>) -> Result<Self> {
         if capacity == 0 {
@@ -66,11 +227,11 @@ impl BufferPool {
         }
 
         Ok(Self {
-            pages: DashMap::new(),
+            pages: Arc::new(DashMap::new()),
             vis_map: DashMap::new(),
             miss_sem: Arc::new(Semaphore::new(MISS_SEMAPHORE_PERMITS)),
             loading_locks: DashMap::new(),
-            clock_hand: RwLock::new(Vec::new()),
+            clock_hand: Arc::new(std::sync::Mutex::new(Vec::new())),
             capacity,
             storage,
         })
@@ -108,6 +269,8 @@ impl BufferPool {
         //
         // Acquire ordering: miss_sem → loading_lock → pages → clock_hand.
         // loading_lock is per-page, so different pages load in parallel.
+        // clock_hand is a short synchronous critical section, never held across
+        // .await (M13).
         let loading_lock = self
             .loading_locks
             .entry(page_id)
@@ -132,7 +295,7 @@ impl BufferPool {
 
         // 7. Insert into cache (DashMap shard-locked; no global lock)
         self.pages.insert(page_id, frame.clone());
-        self.clock_hand.write().await.push(page_id);
+        self.clock_hand.lock().unwrap().push(page_id);
 
         drop(permit);
 
@@ -167,21 +330,25 @@ impl BufferPool {
     }
 
     async fn evict_one(&self) -> Result<()> {
-        let mut clock_hand = self.clock_hand.write().await;
+        let max_attempts = {
+            let clock_hand = self.clock_hand.lock().unwrap();
+            clock_hand.len() * 2
+        };
         let mut attempts = 0;
-        let max_attempts = clock_hand.len() * 2;
 
         while attempts < max_attempts {
-            if clock_hand.is_empty() {
-                return Err(StorageError::BufferPoolFull);
-            }
-
-            let candidate_id = clock_hand.remove(0);
+            let candidate_id = {
+                let mut clock_hand = self.clock_hand.lock().unwrap();
+                if clock_hand.is_empty() {
+                    return Err(StorageError::BufferPoolFull);
+                }
+                clock_hand.remove(0)
+            };
             attempts += 1;
 
             // Lock-free lookup on DashMap (per-shard RwLock).
             let frame = match self.pages.get(&candidate_id) {
-                Some(f) => f.clone(),
+                Some(entry) => entry.value().clone(),
                 None => continue,
             };
 
@@ -197,11 +364,9 @@ impl BufferPool {
                 // 引用中与写入在途都不能移出池：在途页的脏标记已被清掉，
                 // 但写盘还没返回，按干净页 remove 会丢掉尚未落盘的新内容。
                 if frame_guard.ref_count > 0 || frame_guard.write_in_flight {
-                    clock_hand.push(candidate_id);
                     EvictChoice::Defer
                 } else if frame_guard.clock_bit {
                     frame_guard.clock_bit = false;
-                    clock_hand.push(candidate_id);
                     EvictChoice::Defer
                 } else if frame_guard.dirty {
                     let page = frame_guard.page.clone();
@@ -214,34 +379,33 @@ impl BufferPool {
             };
 
             match choice {
-                EvictChoice::Defer => continue,
+                EvictChoice::Defer => {
+                    self.clock_hand.lock().unwrap().push(candidate_id);
+                    continue;
+                }
                 EvictChoice::RemoveClean => {
                     self.pages.remove(&candidate_id);
                     return Ok(());
                 }
                 EvictChoice::Write(page_copy) => {
-                    let write_result = self.storage.write_page(candidate_id, &page_copy).await;
-                    let failed = write_result.is_err();
-                    let still_dirty = {
-                        let mut frame_guard = frame.lock().unwrap();
-                        frame_guard.write_in_flight = false;
-                        if failed {
-                            frame_guard.dirty = true;
-                        }
-                        frame_guard.dirty
-                    };
-                    if let Err(e) = write_result {
-                        // 页留在池内，也留在 clock 上，否则这一帧占着容量却再也不会被选中。
-                        clock_hand.push(candidate_id);
-                        return Err(e);
+                    let handle = spawn_evict_write(
+                        Arc::clone(&self.pages),
+                        Arc::clone(&self.clock_hand),
+                        Arc::clone(&self.storage),
+                        candidate_id,
+                        page_copy,
+                    );
+                    let removed = await_evict_write(
+                        handle,
+                        &self.pages,
+                        &self.clock_hand,
+                        candidate_id,
+                    )
+                    .await?;
+                    if removed {
+                        return Ok(());
                     }
-                    if still_dirty {
-                        // 等待写盘期间又被改脏：旧副本已经写出，新内容必须留在池内。
-                        clock_hand.push(candidate_id);
-                        continue;
-                    }
-                    self.pages.remove(&candidate_id);
-                    return Ok(());
+                    continue;
                 }
             }
         }
@@ -268,28 +432,6 @@ impl BufferPool {
         self.flush_claimed(to_write).await
     }
 
-    /// Give the dirty bit back to every page of `collected` from index
-    /// `from` on — the pages this flush cleared but did not successfully
-    /// write. A page that a concurrent writer re-dirtied in the meantime
-    /// stays dirty (the bit is set again, which is its correct state).
-    /// The in-flight flag is cleared for the same pages: the write attempt
-    /// has returned.
-    fn restore_dirty_from(&self, collected: &[(PageId, Page)], from: usize) {
-        for (page_id, _) in collected.iter().skip(from) {
-            self.finish_write_in_flight(*page_id, false);
-        }
-    }
-
-    fn finish_write_in_flight(&self, page_id: PageId, success: bool) {
-        if let Some(entry) = self.pages.get(&page_id) {
-            let mut frame_guard = entry.value().lock().unwrap();
-            frame_guard.write_in_flight = false;
-            if !success {
-                frame_guard.dirty = true;
-            }
-        }
-    }
-
     /// change 2026-10-13 T3 (design D4): flush the given pages in the given
     /// order; non-dirty pages are skipped. Same per-page discipline as
     /// `flush_all` — the frame lock is held only to copy the page and clear
@@ -305,11 +447,12 @@ impl BufferPool {
                 // Iteration 004 (RDP R1): a failed write must hand the dirty
                 // bit back — the page keeps its content pending instead of
                 // being treated as already persisted.
-                if let Err(e) = self.storage.write_page(page_id, &page).await {
-                    self.restore_dirty_from(&[(page_id, page)], 0);
-                    return Err(e);
-                }
-                self.finish_write_in_flight(page_id, true);
+                let handle = spawn_flush_write(
+                    Arc::clone(&self.pages),
+                    Arc::clone(&self.storage),
+                    vec![page],
+                );
+                await_flush_write(handle, &self.pages, &[page_id]).await?;
             }
         }
         Ok(())
@@ -339,40 +482,23 @@ impl BufferPool {
     /// 认领之后按页号升序切出相邻页号差为 1 的最大段。长度大于等于 2 的段
     /// 调用 `write_page_run`，单页仍调用 `write_page`。
     ///
-    /// 脏位在认领时已经清掉。当前段失败时，从该段第一页到已排序向量末尾
-    /// 交还脏位并清除 `write_in_flight`：段内尚未单独返回的页，以及更后面
-    /// 还没尝试的页，都会重新变脏。更早已经成功的段保持清洁。
+    /// 脏位在认领时已经清掉。尚未发出的段由 `PendingClaims` 守卫在取消或
+    /// 提前返回时恢复脏位并清 `write_in_flight`；已发出的段在独立写盘 task
+    /// 内按结果收尾。当前段失败时，段内所有页及其后还没尝试的页都会重新
+    /// 变脏，更早已经成功的段保持清洁。
     async fn flush_claimed(&self, mut claimed: Vec<(PageId, Page)>) -> Result<()> {
         claimed.sort_by_key(|(page_id, _)| *page_id);
-        let mut start = 0;
-        while start < claimed.len() {
-            let mut end = start + 1;
-            while end < claimed.len() {
-                let previous = claimed[end - 1].0;
-                let current = claimed[end].0;
-                if previous.0.checked_add(1) != Some(current.0) {
-                    break;
-                }
-                end += 1;
-            }
-            let write_result = if end - start >= 2 {
-                let pages = claimed[start..end]
-                    .iter()
-                    .map(|(_, page)| page.clone())
-                    .collect();
-                self.storage.write_page_run(pages).await
-            } else {
-                let (page_id, page) = &claimed[start];
-                self.storage.write_page(*page_id, page).await
-            };
-            if let Err(error) = write_result {
-                self.restore_dirty_from(&claimed, start);
-                return Err(error);
-            }
-            for (page_id, _) in &claimed[start..end] {
-                self.finish_write_in_flight(*page_id, true);
-            }
-            start = end;
+        let mut pending = PendingClaims::new(Arc::clone(&self.pages), claimed);
+        while !pending.is_empty() {
+            let segment_len = pending.contiguous_prefix_len();
+            let segment = pending.take_prefix(segment_len);
+            let segment_ids: Vec<PageId> = segment.iter().map(|page| page.id).collect();
+            let handle = spawn_flush_write(
+                Arc::clone(&self.pages),
+                Arc::clone(&self.storage),
+                segment,
+            );
+            await_flush_write(handle, &self.pages, &segment_ids).await?;
         }
         Ok(())
     }
@@ -556,8 +682,10 @@ impl BufferPool {
     pub async fn free_page(&self, page_id: PageId) -> Result<()> {
         // M31: DashMap atomic remove (per-shard lock, not global).
         self.pages.remove(&page_id);
-        let mut hand = self.clock_hand.write().await;
-        hand.retain(|id| *id != page_id);
+        {
+            let mut hand = self.clock_hand.lock().unwrap();
+            hand.retain(|id| *id != page_id);
+        }
         self.storage.free_page(page_id).await
     }
 
@@ -683,7 +811,8 @@ mod tests {
     use super::*;
     use crate::storage::FileStorage;
     use async_trait::async_trait;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
+    use std::future::Future;
     use std::sync::Mutex;
     use tempfile::tempdir;
 
@@ -1011,6 +1140,653 @@ mod tests {
         assert!(
             !storage.write_page_ids.lock().unwrap().contains(&PageId(6)),
             "page 6 must not be written after the previous run failed"
+        );
+    }
+
+    /// 取消测试用可控存储：`write_page`/`write_page_run` 共用调用序号，
+    /// 按 `outcomes` 队列返还成功或失败（耗尽后默认成功）；`gate_call`
+    /// 指定的第 N 次调用先发 entered 再等 release 放行。成功才记录字节。
+    struct ControlledWriteStorage {
+        persisted: Mutex<HashMap<PageId, Page>>,
+        write_calls: Mutex<Vec<PageId>>,
+        run_calls: Mutex<Vec<Vec<PageId>>>,
+        next_call: Mutex<usize>,
+        gate_call: Option<usize>,
+        outcomes: Mutex<VecDeque<bool>>,
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl ControlledWriteStorage {
+        fn new(gate_call: Option<usize>, outcomes: &[bool]) -> Arc<Self> {
+            Arc::new(Self {
+                persisted: Mutex::new(HashMap::new()),
+                write_calls: Mutex::new(Vec::new()),
+                run_calls: Mutex::new(Vec::new()),
+                next_call: Mutex::new(0),
+                gate_call,
+                outcomes: Mutex::new(outcomes.iter().copied().collect()),
+                entered: Mutex::new(None),
+                release: Mutex::new(None),
+            })
+        }
+
+        fn arm_gate(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *self.entered.lock().unwrap() = Some(entered_tx);
+            *self.release.lock().unwrap() = Some(release_rx);
+            (entered_rx, release_tx)
+        }
+
+        fn begin_call(&self) -> (bool, bool) {
+            let call = {
+                let mut next = self.next_call.lock().unwrap();
+                *next += 1;
+                *next
+            };
+            let succeed = self.outcomes.lock().unwrap().pop_front().unwrap_or(true);
+            (succeed, self.gate_call == Some(call))
+        }
+
+        async fn wait_gate(&self, gated: bool) {
+            if !gated {
+                return;
+            }
+            let entered = self.entered.lock().unwrap().take();
+            if let Some(tx) = entered {
+                let _ = tx.send(());
+            }
+            let release = self.release.lock().unwrap().take();
+            if let Some(rx) = release {
+                let _ = rx.await;
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AsyncStorage for ControlledWriteStorage {
+        async fn read_page(&self, page_id: PageId) -> Result<Page> {
+            Ok(self
+                .persisted
+                .lock()
+                .unwrap()
+                .get(&page_id)
+                .cloned()
+                .unwrap_or_else(|| Page::new(page_id)))
+        }
+
+        async fn write_page(&self, page_id: PageId, page: &Page) -> Result<()> {
+            self.write_calls.lock().unwrap().push(page_id);
+            let (succeed, gated) = self.begin_call();
+            self.wait_gate(gated).await;
+            if succeed {
+                self.persisted
+                    .lock()
+                    .unwrap()
+                    .insert(page_id, page.clone());
+                Ok(())
+            } else {
+                Err(StorageError::Io(std::io::Error::other(
+                    "injected write failure",
+                )))
+            }
+        }
+
+        async fn write_page_run(&self, pages: Vec<Page>) -> Result<()> {
+            let ids: Vec<PageId> = pages.iter().map(|page| page.id).collect();
+            self.run_calls.lock().unwrap().push(ids);
+            let (succeed, gated) = self.begin_call();
+            self.wait_gate(gated).await;
+            if succeed {
+                let mut persisted = self.persisted.lock().unwrap();
+                for page in pages {
+                    persisted.insert(page.id, page);
+                }
+                Ok(())
+            } else {
+                Err(StorageError::Io(std::io::Error::other(
+                    "injected run failure",
+                )))
+            }
+        }
+
+        async fn allocate_page(&self) -> Result<PageId> {
+            Ok(PageId(0))
+        }
+
+        async fn free_page(&self, _page_id: PageId) -> Result<()> {
+            Ok(())
+        }
+
+        async fn sync(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn page_count(&self) -> u64 {
+            self.persisted.lock().unwrap().len() as u64
+        }
+    }
+
+    fn controlled_storage(
+        gate_call: Option<usize>,
+        outcomes: &[bool],
+    ) -> (
+        Arc<ControlledWriteStorage>,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let storage = ControlledWriteStorage::new(gate_call, outcomes);
+        let (entered_rx, release_tx) = storage.arm_gate();
+        (storage, entered_rx, release_tx)
+    }
+
+    async fn dirty_page_with_byte(pool: &BufferPool, id: u64, byte: u8) {
+        let guard = pool.get_page(PageId(id)).await.unwrap();
+        guard.modify_page(|page| page.data.fill(byte));
+    }
+
+    async fn yield_background_finalize() {
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+    }
+
+    fn persisted_has(storage: &ControlledWriteStorage, id: u64, byte: u8) -> bool {
+        let persisted = storage.persisted.lock().unwrap();
+        match persisted.get(&PageId(id)) {
+            Some(page) => page.data.iter().all(|value| *value == byte),
+            None => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_all_cancel_during_inflight_write_restores_dirty_and_rewrites_latest() {
+        // 成功分支：在途期间再改脏，旧写成功只落旧副本，后续 flush 写出最新字节。
+        let (storage, entered_rx, release_tx) = controlled_storage(Some(1), &[true]);
+        let pool = Arc::new(
+            BufferPool::new(8, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        dirty_page_with_byte(&pool, 1, 0x11).await;
+
+        let flushing = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.flush_all().await })
+        };
+        entered_rx.await.expect("write_page entered");
+        assert_eq!(frame_state(&pool, 1), (false, true));
+        assert!(pool.pages.contains_key(&PageId(1)));
+
+        pool.flush_all().await.unwrap();
+        assert_eq!(
+            storage.write_calls.lock().unwrap().len(),
+            1,
+            "in-flight page must not be written concurrently"
+        );
+
+        let guard = pool.get_page(PageId(1)).await.unwrap();
+        guard.modify_page(|page| page.data.fill(0x22));
+        drop(guard);
+        assert_eq!(frame_state(&pool, 1), (true, true));
+
+        flushing.abort();
+        assert!(
+            flushing.await.unwrap_err().is_cancelled(),
+            "flush future must be cancelled"
+        );
+        assert_eq!(
+            frame_state(&pool, 1),
+            (true, true),
+            "cancellation must leave the in-flight write ownership intact"
+        );
+
+        let _ = release_tx.send(());
+        yield_background_finalize().await;
+        assert_eq!(
+            frame_state(&pool, 1),
+            (true, false),
+            "completed success clears in-flight and keeps the page dirty when re-dirtied"
+        );
+        assert!(
+            persisted_has(&storage, 1, 0x11),
+            "the in-flight write persists the claimed copy"
+        );
+
+        pool.flush_all().await.unwrap();
+        assert!(persisted_has(&storage, 1, 0x22));
+        assert_eq!(frame_state(&pool, 1), (false, false));
+        assert_eq!(storage.write_calls.lock().unwrap().len(), 2);
+
+        // 失败分支：放行失败后页恢复脏位并清在途，后续 flush 写出最新字节。
+        let (storage, entered_rx, release_tx) = controlled_storage(Some(1), &[false]);
+        let pool = Arc::new(
+            BufferPool::new(8, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        dirty_page_with_byte(&pool, 2, 0x33).await;
+        let flushing = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.flush_all().await })
+        };
+        entered_rx.await.expect("write_page entered");
+        flushing.abort();
+        assert!(flushing.await.unwrap_err().is_cancelled());
+
+        let _ = release_tx.send(());
+        yield_background_finalize().await;
+        assert_eq!(
+            frame_state(&pool, 2),
+            (true, false),
+            "failed in-flight write restores dirty and clears in-flight"
+        );
+        assert!(pool.pages.contains_key(&PageId(2)));
+        assert!(!storage.persisted.lock().unwrap().contains_key(&PageId(2)));
+
+        pool.flush_all().await.unwrap();
+        assert!(persisted_has(&storage, 2, 0x33));
+        assert_eq!(frame_state(&pool, 2), (false, false));
+    }
+
+    #[tokio::test]
+    async fn flush_pages_cancel_restores_unwritten_and_inflight_pages() {
+        // 成功前缀页 0 保持清洁；页 1 在途被取消；页 2 尚未发出。
+        let (storage, entered_rx, release_tx) = controlled_storage(Some(2), &[true, true]);
+        let pool = Arc::new(
+            BufferPool::new(8, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        for (id, byte) in [(0u64, 0x40u8), (1, 0x41), (2, 0x42)] {
+            dirty_page_with_byte(&pool, id, byte).await;
+        }
+
+        let flushing = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move {
+                pool.flush_pages(&[PageId(0), PageId(1), PageId(2)]).await
+            })
+        };
+        entered_rx.await.expect("page 1 write entered");
+        assert_eq!(
+            frame_state(&pool, 0),
+            (false, false),
+            "successful prefix page stays clean"
+        );
+        assert!(persisted_has(&storage, 0, 0x40));
+        assert_eq!(frame_state(&pool, 1), (false, true));
+        assert_eq!(
+            frame_state(&pool, 2),
+            (true, false),
+            "unwritten page stays dirty and not in flight"
+        );
+        assert_eq!(
+            storage.write_calls.lock().unwrap().as_slice(),
+            &[PageId(0), PageId(1)],
+            "page 2 must not be issued while page 1 is in flight"
+        );
+
+        flushing.abort();
+        assert!(flushing.await.unwrap_err().is_cancelled());
+        let _ = release_tx.send(());
+        yield_background_finalize().await;
+        assert_eq!(
+            frame_state(&pool, 1),
+            (false, false),
+            "cancelled in-flight page completes clean after success"
+        );
+        assert!(persisted_has(&storage, 1, 0x41));
+        assert_eq!(frame_state(&pool, 2), (true, false));
+        assert!(!storage.persisted.lock().unwrap().contains_key(&PageId(2)));
+
+        pool.flush_pages(&[PageId(0), PageId(1), PageId(2)])
+            .await
+            .unwrap();
+        assert!(persisted_has(&storage, 2, 0x42));
+        assert_eq!(frame_state(&pool, 2), (false, false));
+        assert_eq!(
+            storage.write_calls.lock().unwrap().as_slice(),
+            &[PageId(0), PageId(1), PageId(2)]
+        );
+
+        // 失败分支：页 1 在途写失败恢复脏位，页 2 未写出且保持脏。
+        let (storage, entered_rx, release_tx) = controlled_storage(Some(1), &[false]);
+        let pool = Arc::new(
+            BufferPool::new(8, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        dirty_page_with_byte(&pool, 1, 0x51).await;
+        dirty_page_with_byte(&pool, 2, 0x52).await;
+        let flushing = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.flush_pages(&[PageId(1), PageId(2)]).await })
+        };
+        entered_rx.await.expect("write_page entered");
+        flushing.abort();
+        assert!(flushing.await.unwrap_err().is_cancelled());
+        let _ = release_tx.send(());
+        yield_background_finalize().await;
+        assert_eq!(frame_state(&pool, 1), (true, false));
+        assert_eq!(frame_state(&pool, 2), (true, false));
+        assert!(!storage.persisted.lock().unwrap().contains_key(&PageId(1)));
+        assert!(!storage.persisted.lock().unwrap().contains_key(&PageId(2)));
+
+        pool.flush_pages(&[PageId(1), PageId(2)])
+            .await
+            .unwrap();
+        assert!(persisted_has(&storage, 1, 0x51));
+        assert!(persisted_has(&storage, 2, 0x52));
+        assert_eq!(frame_state(&pool, 1), (false, false));
+        assert_eq!(frame_state(&pool, 2), (false, false));
+
+        // 无取消时成功前缀与后续页都保持清洁。
+        let storage = ControlledWriteStorage::new(None, &[]);
+        let pool = Arc::new(
+            BufferPool::new(8, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        dirty_page_with_byte(&pool, 1, 0x61).await;
+        dirty_page_with_byte(&pool, 2, 0x62).await;
+        pool.flush_pages(&[PageId(1), PageId(2)]).await.unwrap();
+        assert!(persisted_has(&storage, 1, 0x61));
+        assert!(persisted_has(&storage, 2, 0x62));
+        assert_eq!(frame_state(&pool, 1), (false, false));
+        assert_eq!(frame_state(&pool, 2), (false, false));
+    }
+
+    #[tokio::test]
+    async fn flush_all_except_run_cancel_restores_claimed_run_pages() {
+        let exclude = std::collections::HashSet::from([PageId(9)]);
+
+        // 取消后阻塞 run 失败：已完成段清洁，失败段与未发出页恢复脏。
+        let (storage, entered_rx, release_tx) = controlled_storage(Some(2), &[true, false]);
+        let pool = Arc::new(
+            BufferPool::new(16, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        for (id, byte) in [
+            (0u64, 0x10u8),
+            (1, 0x11),
+            (3, 0x13),
+            (4, 0x14),
+            (6, 0x16),
+            (9, 0x19),
+        ] {
+            dirty_page_with_byte(&pool, id, byte).await;
+        }
+        let flushing = {
+            let pool = Arc::clone(&pool);
+            let exclude = exclude.clone();
+            tokio::spawn(async move { pool.flush_all_except(&exclude).await })
+        };
+        entered_rx.await.expect("second run write entered");
+        assert_eq!(frame_state(&pool, 0), (false, false));
+        assert_eq!(frame_state(&pool, 1), (false, false));
+        assert!(persisted_has(&storage, 0, 0x10));
+        assert!(persisted_has(&storage, 1, 0x11));
+        assert_eq!(frame_state(&pool, 3), (false, true));
+        assert_eq!(frame_state(&pool, 4), (false, true));
+        assert_eq!(frame_state(&pool, 9), (true, false));
+
+        flushing.abort();
+        assert!(flushing.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            frame_state(&pool, 6),
+            (true, false),
+            "claimed-but-unsent page is restored by the drop guard"
+        );
+        assert!(storage.write_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            storage.run_calls.lock().unwrap().as_slice(),
+            &[vec![PageId(0), PageId(1)], vec![PageId(3), PageId(4)]]
+        );
+        assert_eq!(frame_state(&pool, 3), (false, true));
+        assert_eq!(frame_state(&pool, 4), (false, true));
+
+        let _ = release_tx.send(());
+        yield_background_finalize().await;
+        assert_eq!(frame_state(&pool, 3), (true, false));
+        assert_eq!(frame_state(&pool, 4), (true, false));
+        assert!(!storage.persisted.lock().unwrap().contains_key(&PageId(3)));
+        assert!(!storage.persisted.lock().unwrap().contains_key(&PageId(4)));
+
+        pool.flush_all_except(&exclude).await.unwrap();
+        for (id, byte) in [(0u64, 0x10u8), (1, 0x11), (3, 0x13), (4, 0x14), (6, 0x16)] {
+            assert!(persisted_has(&storage, id, byte));
+            assert_eq!(frame_state(&pool, id), (false, false));
+        }
+        assert_eq!(frame_state(&pool, 9), (true, false));
+        assert!(!storage.persisted.lock().unwrap().contains_key(&PageId(9)));
+        pool.flush_all().await.unwrap();
+        assert!(persisted_has(&storage, 9, 0x19));
+        assert_eq!(frame_state(&pool, 9), (false, false));
+
+        // 取消后阻塞 run 成功：在途段清洁，未发出页恢复脏并在下一次 flush 写出。
+        let (storage, entered_rx, release_tx) = controlled_storage(Some(2), &[true, true]);
+        let pool = Arc::new(
+            BufferPool::new(16, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        for (id, byte) in [
+            (0u64, 0x20u8),
+            (1, 0x21),
+            (3, 0x23),
+            (4, 0x24),
+            (6, 0x26),
+            (9, 0x29),
+        ] {
+            dirty_page_with_byte(&pool, id, byte).await;
+        }
+        let flushing = {
+            let pool = Arc::clone(&pool);
+            let exclude = exclude.clone();
+            tokio::spawn(async move { pool.flush_all_except(&exclude).await })
+        };
+        entered_rx.await.expect("second run write entered");
+        flushing.abort();
+        assert!(flushing.await.unwrap_err().is_cancelled());
+        assert_eq!(frame_state(&pool, 6), (true, false));
+        assert!(storage.write_calls.lock().unwrap().is_empty());
+
+        let _ = release_tx.send(());
+        yield_background_finalize().await;
+        assert_eq!(frame_state(&pool, 3), (false, false));
+        assert_eq!(frame_state(&pool, 4), (false, false));
+        assert!(persisted_has(&storage, 3, 0x23));
+        assert!(persisted_has(&storage, 4, 0x24));
+        assert_eq!(frame_state(&pool, 6), (true, false));
+
+        pool.flush_all_except(&exclude).await.unwrap();
+        for (id, byte) in [(0u64, 0x20u8), (1, 0x21), (3, 0x23), (4, 0x24), (6, 0x26)] {
+            assert!(persisted_has(&storage, id, byte));
+            assert_eq!(frame_state(&pool, id), (false, false));
+        }
+        assert_eq!(frame_state(&pool, 9), (true, false));
+        pool.flush_all().await.unwrap();
+        assert!(persisted_has(&storage, 9, 0x29));
+        assert_eq!(frame_state(&pool, 9), (false, false));
+    }
+
+    #[tokio::test]
+    async fn evict_one_cancel_requeues_candidate_and_releases_clock() {
+        // 取消后放行成功：候选干净完成驱逐并移出池，clock 不再持有。
+        let (storage, entered_rx, release_tx) = controlled_storage(Some(1), &[true]);
+        let pool = Arc::new(
+            BufferPool::new(1, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        dirty_page_with_byte(&pool, 1, 0xA1).await;
+        let evicting = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.evict_one().await })
+        };
+        entered_rx.await.expect("evict write entered");
+        {
+            let mut free = std::pin::pin!(pool.free_page(PageId(99)));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(
+                matches!(
+                    free.as_mut().poll(&mut cx),
+                    std::task::Poll::Ready(Ok(()))
+                ),
+                "clock_hand must not be held across await (free_page must progress)"
+            );
+        }
+        assert!(pool.pages.contains_key(&PageId(1)));
+        assert_eq!(frame_state(&pool, 1), (false, true));
+
+        evicting.abort();
+        assert!(evicting.await.unwrap_err().is_cancelled());
+        let _ = release_tx.send(());
+        yield_background_finalize().await;
+        assert!(!pool.pages.contains_key(&PageId(1)));
+        assert!(persisted_has(&storage, 1, 0xA1));
+
+        // 取消后放行成功但期间再改脏：页留在池内回 clock，下一次驱逐写出最新字节。
+        let (storage, entered_rx, release_tx) = controlled_storage(Some(1), &[true]);
+        let pool = Arc::new(
+            BufferPool::new(1, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        dirty_page_with_byte(&pool, 1, 0xB1).await;
+        let evicting = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.evict_one().await })
+        };
+        entered_rx.await.expect("evict write entered");
+        let guard = pool.get_page(PageId(1)).await.unwrap();
+        guard.modify_page(|page| page.data.fill(0xB2));
+        drop(guard);
+        assert_eq!(frame_state(&pool, 1), (true, true));
+        evicting.abort();
+        assert!(evicting.await.unwrap_err().is_cancelled());
+        let _ = release_tx.send(());
+        yield_background_finalize().await;
+        assert_eq!(frame_state(&pool, 1), (true, false));
+        assert!(pool.pages.contains_key(&PageId(1)));
+        assert!(persisted_has(&storage, 1, 0xB1));
+
+        pool.evict_one().await.unwrap();
+        assert!(!pool.pages.contains_key(&PageId(1)));
+        assert!(persisted_has(&storage, 1, 0xB2));
+
+        // 非取消失败：错误上浮，候选恢复脏并回到 clock，下一次驱逐成功。
+        let storage = ControlledWriteStorage::new(None, &[false]);
+        let pool = Arc::new(
+            BufferPool::new(1, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        dirty_page_with_byte(&pool, 1, 0xC1).await;
+        assert!(pool.evict_one().await.is_err());
+        assert!(pool.pages.contains_key(&PageId(1)));
+        assert_eq!(frame_state(&pool, 1), (true, false));
+        pool.evict_one().await.unwrap();
+        assert!(!pool.pages.contains_key(&PageId(1)));
+        assert!(persisted_has(&storage, 1, 0xC1));
+
+        // 取消后放行失败：候选恢复脏并回 clock，后续驱逐成功。
+        let (storage, entered_rx, release_tx) = controlled_storage(Some(1), &[false]);
+        let pool = Arc::new(
+            BufferPool::new(1, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        dirty_page_with_byte(&pool, 1, 0xD1).await;
+        let evicting = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.evict_one().await })
+        };
+        entered_rx.await.expect("evict write entered");
+        evicting.abort();
+        assert!(evicting.await.unwrap_err().is_cancelled());
+        let _ = release_tx.send(());
+        yield_background_finalize().await;
+        assert_eq!(frame_state(&pool, 1), (true, false));
+        assert!(pool.pages.contains_key(&PageId(1)));
+        assert!(!storage.persisted.lock().unwrap().contains_key(&PageId(1)));
+        pool.evict_one().await.unwrap();
+        assert!(!pool.pages.contains_key(&PageId(1)));
+        assert!(persisted_has(&storage, 1, 0xD1));
+    }
+
+    #[tokio::test]
+    async fn redirty_during_inflight_write_blocks_concurrent_write_and_preserves_latest() {
+        let (storage, entered_rx, release_tx) = controlled_storage(Some(1), &[true]);
+        let pool = Arc::new(
+            BufferPool::new(8, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        dirty_page_with_byte(&pool, 1, 0x51).await;
+        let flushing = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.flush_all().await })
+        };
+        entered_rx.await.expect("write_page entered");
+        assert_eq!(frame_state(&pool, 1), (false, true));
+
+        let guard = pool.get_page(PageId(1)).await.unwrap();
+        guard.modify_page(|page| page.data.fill(0x52));
+        drop(guard);
+        assert_eq!(frame_state(&pool, 1), (true, true));
+
+        pool.flush_all().await.unwrap();
+        assert_eq!(
+            storage.write_calls.lock().unwrap().as_slice(),
+            &[PageId(1)],
+            "in-flight page must block a concurrent second write"
+        );
+
+        let _ = release_tx.send(());
+        assert!(flushing.await.unwrap().is_ok());
+        assert_eq!(frame_state(&pool, 1), (true, false));
+        assert!(persisted_has(&storage, 1, 0x51));
+
+        pool.flush_all().await.unwrap();
+        assert!(persisted_has(&storage, 1, 0x52));
+        assert_eq!(frame_state(&pool, 1), (false, false));
+        assert_eq!(
+            storage.write_calls.lock().unwrap().as_slice(),
+            &[PageId(1), PageId(1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_before_dispatch_restores_dirty_without_write_call() {
+        let (storage, entered_rx, release_tx) = controlled_storage(Some(1), &[false]);
+        let pool = Arc::new(
+            BufferPool::new(16, Arc::clone(&storage) as Arc<dyn AsyncStorage>).unwrap(),
+        );
+        dirty_page_with_byte(&pool, 0, 0x60).await;
+        dirty_page_with_byte(&pool, 1, 0x61).await;
+        dirty_page_with_byte(&pool, 3, 0x63).await;
+
+        let flushing = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.flush_all().await })
+        };
+        entered_rx.await.expect("run write entered");
+        assert_eq!(frame_state(&pool, 0), (false, true));
+        assert_eq!(frame_state(&pool, 1), (false, true));
+        assert_eq!(frame_state(&pool, 3), (false, true));
+
+        flushing.abort();
+        assert!(flushing.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            frame_state(&pool, 3),
+            (true, false),
+            "claimed-but-unsent page is restored without a write call"
+        );
+        assert!(storage.write_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            storage.run_calls.lock().unwrap().as_slice(),
+            &[vec![PageId(0), PageId(1)]]
+        );
+
+        let _ = release_tx.send(());
+        yield_background_finalize().await;
+        assert_eq!(frame_state(&pool, 0), (true, false));
+        assert_eq!(frame_state(&pool, 1), (true, false));
+
+        pool.flush_all().await.unwrap();
+        for (id, byte) in [(0u64, 0x60u8), (1, 0x61), (3, 0x63)] {
+            assert!(persisted_has(&storage, id, byte));
+            assert_eq!(frame_state(&pool, id), (false, false));
+        }
+        assert_eq!(storage.write_calls.lock().unwrap().as_slice(), &[PageId(3)]);
+        assert_eq!(
+            storage.run_calls.lock().unwrap().as_slice(),
+            &[vec![PageId(0), PageId(1)], vec![PageId(0), PageId(1)]]
         );
     }
 }

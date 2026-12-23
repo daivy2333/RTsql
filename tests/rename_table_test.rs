@@ -427,7 +427,7 @@ async fn expect_fk_violation(db: &Database, sql: &str, what: &str) {
 /// 崩溃模拟：WAL shutdown（缓冲记录落盘）后 drop（不 close，脏页丢失）→
 /// 重开走恢复（ddl_crash_recovery_test.rs 先例同型）。
 async fn crash(db: Database) {
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
     drop(db);
 }
 

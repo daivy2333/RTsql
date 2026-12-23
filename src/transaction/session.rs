@@ -7,7 +7,7 @@
 //! the design D3 contract text byte for byte, and `sqlstate` is `Some("40001")`
 //! only for serialization failures (MS68 design D11).
 
-use crate::database::Database;
+use crate::database::{CommitOutcome, Database};
 use crate::result::SqlError;
 use crate::transaction::Transaction;
 
@@ -80,8 +80,10 @@ impl TransactionSession {
 
     /// Commit and close the session transaction.
     ///
-    /// Errors with `no active transaction` when idle.
-    pub async fn commit(&mut self, db: &Database) -> Result<(), SqlError> {
+    /// Errors with `no active transaction` when idle. The returned outcome
+    /// distinguishes a fully committed transaction from one whose group
+    /// decision is durable while local member convergence is still pending.
+    pub async fn commit(&mut self, db: &Database) -> Result<CommitOutcome, SqlError> {
         match self.tx.take() {
             None => Err(session_contract_error("no active transaction")),
             Some(tx) => db.commit(tx).await.map_err(session_storage_error),

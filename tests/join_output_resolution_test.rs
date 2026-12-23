@@ -455,7 +455,7 @@ async fn select_order_bare_path() {
         vec![vec![json!("x"), json!("b")], vec![json!("y"), json!("a")]],
         "rows: {rows:?}"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S39：WHERE 裁剪路径按 SELECT 序（Filter 承载裁剪）。
@@ -468,7 +468,7 @@ async fn select_order_where_path() {
             .await,
     ));
     assert_eq!(rows, vec![vec![json!("y"), json!("a")]], "rows: {rows:?}");
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S40：ORDER BY 裁剪路径按 SELECT 序（Sort 承载裁剪，排序键在裁剪之外
@@ -486,7 +486,7 @@ async fn select_order_order_by_path() {
         vec![vec![json!("y"), json!("a")], vec![json!("x"), json!("b")]],
         "rows: {rows:?}"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S41：重复项重复产出；`SELECT *` 表序不变。
@@ -511,7 +511,7 @@ async fn select_order_duplicates_and_star() {
         ],
         "rows: {rows:?}"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }
 
 /// S41：消费面表头随输出序——CTAS 列名取输出表头（与 Scan 基座一致）。
@@ -532,5 +532,5 @@ async fn select_order_ctas_column_names() {
         vec![vec![json!("x"), json!("b")], vec![json!("y"), json!("a")]],
         "rows: {rows:?}"
     );
-    db.wal_buffer.as_ref().unwrap().shutdown().await;
+    db.wal_buffer.as_ref().unwrap().shutdown().await.unwrap();
 }

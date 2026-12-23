@@ -49,13 +49,16 @@ fn bench_wal_baseline(c: &mut Criterion) {
                 buffer.append(record).await;
             }
             buffer
-                .append(WalRecord::CommitTxn {
-                    tx_id: base_tx,
-                    timestamp: 0,
-                })
-                .await;
-            buffer.append_commit_and_wait(base_tx).await.unwrap();
-            buffer.shutdown().await;
+                .append_and_wait_checked(
+                    WalRecord::CommitTxn {
+                        tx_id: base_tx,
+                        timestamp: 0,
+                    },
+                    base_tx,
+                )
+                .await
+                .unwrap();
+            buffer.shutdown().await.unwrap();
         });
     });
 
@@ -90,18 +93,21 @@ fn bench_wal_group_commit(c: &mut Criterion) {
                                 buffer.append(record).await;
                             }
                             buffer
-                                .append(WalRecord::CommitTxn {
+                                .append_and_wait_checked(
+                                    WalRecord::CommitTxn {
+                                        tx_id,
+                                        timestamp: 0,
+                                    },
                                     tx_id,
-                                    timestamp: 0,
-                                })
-                                .await;
-                            buffer.append_commit_and_wait(tx_id).await.unwrap();
+                                )
+                                .await
+                                .unwrap();
                         }));
                     }
                     for h in handles {
                         let _ = h.await;
                     }
-                    buffer.shutdown().await;
+                    buffer.shutdown().await.unwrap();
                 }
             });
         });
@@ -140,18 +146,21 @@ fn bench_wal_capacity_impact(c: &mut Criterion) {
                                 buffer.append(record).await;
                             }
                             buffer
-                                .append(WalRecord::CommitTxn {
+                                .append_and_wait_checked(
+                                    WalRecord::CommitTxn {
+                                        tx_id,
+                                        timestamp: 0,
+                                    },
                                     tx_id,
-                                    timestamp: 0,
-                                })
-                                .await;
-                            buffer.append_commit_and_wait(tx_id).await.unwrap();
+                                )
+                                .await
+                                .unwrap();
                         }));
                     }
                     for h in handles {
                         let _ = h.await;
                     }
-                    buffer.shutdown().await;
+                    buffer.shutdown().await.unwrap();
                 }
             });
         });
