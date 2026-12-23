@@ -232,3 +232,53 @@ None（未发现新的可复用 Runbook 流程；本次回归已由 Recorder 登
 
 无阻塞项。`alter_table` 四处 detached spawn 与 `data_scan` 预取 spawn 两处同根因既有观察项不在 T12 范围，保持原分类不改，留待 Plan/Recorder 后续承载；组路径因公开 Summary 无等待计数/来源字段未新增 `Queue>0` 用例（由同一 helper 代码路径 + 既有组协议/取消回归 + Review 核对覆盖）。收尾同步清单待 docs-maintainer / Recorder 按用户指令执行。
 
+## Plan Review
+
+- Review Result: accepted
+
+**Findings**
+
+- F1（T12 实现与 design D11 方案 A / testing 计时约束逐项一致；偏差原因：无实质偏差，helper 命名、字段名与回归落点属 Plan 授权的非实质实现选择，非 Plan 遗漏/错误、非 Act 偏离）：
+  - `src/diagnostics.rs:861-885`：新增 crate 私有不透明句柄 `StatementStageScope(Arc<Mutex<StageStack>>)`（tuple 字段私有）与 `capture_statement_scope()`/`with_statement_scope()`；捕获经 `STATEMENT_STAGES.try_with` 克隆句柄，无绑定/采集关闭返回 `None`；恢复分支以 `STATEMENT_STAGES.scope(scope.0, future).await` 绑定同一任务阶段栈，`None` 分支原样 await；`STATEMENT_STAGES`/`StageStack` 仍保持私有；`record_wait`/`wait_timing_start`/`current_wait_slot`/`PageReadTimer` 及 `try_with` 静默容错一字未改；公开诊断类型/字段/默认配置未变。
+  - `src/transaction/manager.rs:480-505`：`commit_terminal_owned` 在调用方任务、`tokio::spawn` 前捕获 `statement_scope`，整个终局子任务 future（`prepared.wait` → `finish_commit_terminal` → `release_terminal_if_cleared` → `drop(session_guard)` → `result_tx.send`）以 `with_statement_scope` 包裹；提交点原子段（`enqueue_commit_checked`）、`mark_committing`、`tx.disarm()`、`session_gate` 覆盖、暂停点、终局分类/错误面与 oneshot 协议不变（diff 仅捕获/包裹与缩进）。
+  - `src/transaction/group.rs:404-422`：`commit_group` 在决议持久、全员 `mark_group_committed_terminal` 之后、detached spawn 前捕获 scope，整个成员循环（`commit_member` ×N 与主库 pending 注销）在 `with_statement_scope` 内；组协议、unwind、收敛与 pending 保留语义不变。`commit_with_participants` 在 `commit` 阶段仍 open 时等待 `wait_group_members_resolved_for_group`（`src/database.rs:1462`），正常收敛路径下成员终局等待写入发起语句的 `commit` 阶段；迟到/取消路径按 F2 丢弃。
+  - `src/wal/buffer.rs:254-276,571-596`：`enqueue_commit_checked` 在 `flush_gate` 临界区内、记录入队后取 `notified_at`，仅当 `slot.is_some()`（采集打开且有语句绑定）时设 `queue_start: Option<Instant>`；`PreparedCommit` 携带该字段；`PreparedCommit::wait` 删除子任务内 `wait_timing_start()` 起点，改用 `self.queue_start` 的 elapsed，并按既有 `saturating_sub(io).saturating_sub(schedule)` 扣减 `slot.last_flush(self.stage_id)` 的 Io/Schedule 后 `record_wait(Category::Queue, queue)`；`slot=None` 时 `queue_start=None`，不取起点、不计时、不产生伪记录。
+- F2（作用域恢复时序与迟到记录安全独立核对通过）：语句正常结束或 `StatementScope` 丢弃时，`StageStack::finish`（`src/diagnostics.rs:759-762`）清空 `open` 并取走 `root_children`，已形成摘要的阶段 `StageNode` 在 `close_stage` 时已拷贝 waits。子任务迟到执行时，`record_wait`/`record_page_read` 只见空 `open`，写入 `ROOT_STAGE_ID` 槽（`bucket_mut`）或随 `Arc` 释放丢弃，不进入任何阶段/摘要、不污染已形成摘要；子任务不调用 `open_stage`/`close_stage`（全仓调用点仅 `database.rs`、`pipeline.rs`、`StageTimer` 均在语句任务内），不会触发 `debug_assert_eq!(open.name, name)`；`Arc` 持有保证不悬垂、不 panic。`StatementScope::record` 先释放 `StageStack` 锁再调 `session.record_statement`，无锁序反转。
+- F3（Queue 计时语义独立核对通过）：起点为提交点入队/交接处（`notified_at` 位于入队后、waiter 登记与 `pending_tx.send` 前，且与 `CommitWaiter.notified_at` 同值，Schedule 计算沿用同一基准），覆盖真实入队到通知唤醒的等待，避免子任务首次 poll 前 `Notify` permit 已存导致 elapsed≈0；Io/Schedule 通过 `last_flush` 扣减一次，不重复计入 Queue；`elapsed.saturating_sub(io).saturating_sub(schedule)` 与类别语义保持（`Schedule <= wait_total` 不变）。全仓 `record_wait(Category::Queue, …)` 仅此一处（`src/wal/buffer.rs:595`），父任务侧仅在 `commit_with_tables` 路径的 `append_and_wait_checked` 内记 Lock（`record_wait(Category::Lock, …)`），无父子重复记 Queue。`flush_locked` 粘性失败分支无 `record_flush` 时 `last_flush=None` 按 0 扣减（既有失败路径语义，`record_wait` 容错未改）。
+- F4（M13/M22 与范围边界核对通过；偏差原因：无）：新增/持有锁仅为 `StageStack`/`WaitSlot` 既有短同步临界区，无 `std::sync::Mutex` 跨 `.await`，锁序 `StageStack → WaitSlot` 不变，无新全局锁；无新增 `println!`/`eprintln!`/直写出口、依赖/feature、身份证明机制、判定层、专用脚本或 `evidence/`；`StatementStageScope` 为 `pub(crate)`，不构成公开 API/诊断模型变化。`git diff --name-only 57d6c21..5131c4e` 恰为 5 个计划 Target 文件（`src/diagnostics.rs`、`src/transaction/{manager,group}.rs`、`src/wal/buffer.rs`、`tests/diagnostics_wait_test.rs`，+130/−28）；`57d6c21..73cc927` 仅追加 `5131c4e` 与本 Cycle 文件（`73cc927`，Act Response +101）；`tests/diagnostics_wait_test.rs` 为 +58/−0（仅新增 `commit_queue_wait_attributed_to_issuing_statement` 与注释，既有 6 用例与断言零删除/零修改）；`ls tests/*.rs | wc -l`=206（未新增测试文件）；未改项目级产物/README/Runbook/Issue/`formal/`/主仓库工作区，写入前工作区干净（HEAD `73cc927`）。
+- F5（验证与过程事实核对；偏差原因归类：验证限制属 Plan 既有记录，过程事实属现状变化（基础设施中断），非 Plan 遗漏/错误、非 Act 偏离）：
+  - RED/GREEN 沿用 Act Response：编排者在临时 worktree（修复前父提交 `57d6c21` + 仅新增测试文件）独立复跑新增用例退出 **101**、`0 passed; 1 failed; 0 ignored; 6 filtered out`，失败点 `tests/diagnostics_wait_test.rs:157:5` 且 `WaitTotals.by_category[2]`（Queue）=`0ns`，前置夹具/摘要计数断言通过；修复后整文件连续 5 次退出 0、`7 passed; 0 failed; 0 ignored`。本 Review 独立复跑（`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`，逐目标独立、`--test-threads=1 < /dev/null`、批间严格串行）：`diagnostics_wait_test` 7/0/0、`commit_cancellation_test` 1/0/0、`commit_failure_test` 9/0/0、`group_commit_protocol_test` 10/0/0、`group_tx_session_test` 9/0/0、`diagnostics_facade_test` 10/0/0、`diagnostics_statement_test` 14/0/0、`diagnostics_comparison_test` 8/0/0，全部退出 0，合计 **68 passed / 0 failed / 0 ignored**。
+  - 新增用例断言强度核对：`AffectedRows(1)`、摘要数 1、`Wal/commit` 阶段 `count==1` 且 `Queue>ZERO`、仅 `Wal/commit` 阶段有正 Queue、随后 `SELECT id FROM t == [[Int(1)]]`、摘要数 2、查询摘要无 `commit` 阶段且全部阶段 `wait_total()==ZERO`；独立 `tempdir`、无 sleep/重复/平均/随机种子，符合 Plan。
+  - A2 全量沿用 Act Response：冻结树 HEAD `5131c4e`（`git status --short` 空）下直接获得 `/home/daivy/projects/RTsql/.git/full-test.lock` 排他锁，按 `ls tests/*.rs | sort` N=206 分 19 批（前 10 批 11 目标、后 8 批 12 目标 + `--lib --bins` 单独批），逐批退出 0、failed 0，合计 **3252 passed / 0 failed / 3 ignored**（208 目标 / 208 条 `test result:` 行；覆盖对账 missing/extra/duplicate 全 0；B00–B05 与修复前一致，B06 由 5/1 变 7/0，差额 +1 与新增用例一致）；本次 Review 不重跑 19 批全量，算术/覆盖一致性核对无矛盾。`cargo check --all-targets` 沿用 Act 结论（退出 0，仅既有测试告警，`src/` 无告警；覆盖未变），本 Review 未重跑。
+  - 过程事实：实现 worker 在提交 `5131c4e` 后失联，其自述/transcript 不可得；RED/GREEN、`cargo check --all-targets` 与 19 批全量由编排者在 `5131c4e` 上独立重取并写入 Act Response。因代码/测试已固化于可复核提交、本 Review 独立读 diff 并复跑 8 个定向目标全部一致、全量逐批计数可核对，该现状变化不影响本次结论效力；仅无法追溯该 worker 的中间记录，不构成 Acceptance Gap。
+  - 已记录的限制（非阻塞）：组路径无独立 `Queue>0` 用例（公开 Summary 无等待计数/来源字段，修复前组语句已有 prep/decision Queue>0；由同一 helper 代码路径 + 上述组协议/取消/提交失败回归 + 静态核对覆盖）；`tests/diagnostics_wait_test.rs:8-9` 既有注释与 M19 串行不一致属既有 ISS104 范围（相对基点未改）；`alter_table.rs` 四处 detached spawn 与 `data_scan.rs` 预取 spawn 属范围外既有观察项（不改、不扩），维持 Plan 分类，不构成 A1–A3 缺口或本次阻塞 finding。
+- F6（Acceptance 逐条闭合）：
+  - **A1 满足**：既有 `commit_wait_classes_present` 断言未改且 GREEN；新增 `commit_queue_wait_attributed_to_issuing_statement` 修复前 RED（Queue=0ns）/修复后 GREEN；整文件 7/0/0；提交终局子任务内 Queue 与页读/失败清理等待经恢复作用域归属发起语句 `commit` 阶段且不泄漏至随后查询（新增用例完整断言）；Queue 起点在提交点捕获（F3）；group spawn 经同一 helper 恢复归属（F1，无绑定调用返回 `None`）；`record_wait` 容错/既有断言/公开模型/SQL 结果/错误文本/SQLSTATE 不变；受影响回归与 `cargo check --all-targets` 通过；同根因出现点分类记录完整（Act Response 分类与本 Review 核对一致）。
+  - **A2 满足**：最终树 `5131c4e` 冻结后在仓库级锁下完成 19 批 M19 全量，逐批退出 0 / failed 0，覆盖对账全 0，无过滤全量/默认并行度/跳批，全量后仅写本 Cycle Act Response（F5）。
+  - **A3 满足**：收尾同步清单以最终全量通过树产出（MOD01/02/05/06/07/08、MS70 状态建议含计数 3252/0/3 与 19 批、README 沿用 `82780b2`/`b92e4b2` 合同核对、Issue 指针含原 ISS88/89/90/92/93/94/102/109/113 与 ISS116）；未修改项目级产物/Issue/README/Runbook（Act Response 明确交由 docs-maintainer/Recorder 执行）。
+
+**Acceptance Gaps**
+
+- 无（None）。A1、A2、A3 均满足；F5 记录的验证限制与范围外既有观察项均不阻塞 Acceptance，无需当前 Cycle 修复。
+
+**Evidence**
+
+- 现场：worktree `/home/daivy/projects/RTsql-changes/2026-12-21-ms70-transaction-durability-cancellation`，分支 `changes/2026-12-21-ms70-transaction-durability-cancellation`，HEAD `73cc927`，change 基点 `8b587c4`；本 Review 写入前 `git status --short` 空；`ls tests/*.rs | wc -l` = 206。
+- 提交与 diff：`git diff --name-only 57d6c21..5131c4e` = 5 个 Target 文件；`git diff --numstat 57d6c21..5131c4e -- tests/diagnostics_wait_test.rs` = `58 0`；`git show --stat 5131c4e` = 5 files +130/−28；`git diff --name-only 57d6c21..73cc927` = 上述 5 文件 + `iterations/006-diagnostics-wait-attribution/000-initial.md`；`git show --stat 73cc927` = 本 Cycle 文件 +101。
+- 源码核对点：`src/diagnostics.rs:861-885,759-762,504-520,1068-1105`；`src/transaction/manager.rs:430-505`；`src/transaction/group.rs:206-291,340-425`；`src/wal/buffer.rs:210-294,465-596`；`src/database.rs:1435-1480`；`tests/diagnostics_wait_test.rs:135-185`。
+- 本次 Review 实跑（`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`，逐目标独立、`--test-threads=1 < /dev/null`、串行、未取全量锁）：`diagnostics_wait_test` 7/0/0、`commit_cancellation_test` 1/0/0、`commit_failure_test` 9/0/0、`group_commit_protocol_test` 10/0/0、`group_tx_session_test` 9/0/0、`diagnostics_facade_test` 10/0/0、`diagnostics_statement_test` 14/0/0、`diagnostics_comparison_test` 8/0/0；全部退出 0，合计 68 passed / 0 failed / 0 ignored。
+- 沿用 Act Response 未失效结论（编排者在 `5131c4e` 上独立重取）：RED 退出 101（0/1/0，`tests/diagnostics_wait_test.rs:157:5`，Queue=0ns）、GREEN 整文件连续 5 次 7/0/0、`cargo check --all-targets` 退出 0（仅既有测试告警）、冻结树 19 批 M19 全量 3252/0/3（逐批表见 Act Response「验证」节）、覆盖对账 missing/extra/duplicate 全 0。
+- 计划产物与规范：本 Cycle Plan Context/Act Response 未改写；`design.md` D11、`proposal.md` R10/S16、`tasks.md` T12/Iteration 006、M13/M19/M22/M23/M24。
+
+**Follow-up Decision**
+
+判 **`accepted`**：T12 实现与 design D11 方案 A/testing 约束一致，A1/A2/A3 均满足且无未关闭 Acceptance Gap，无范围外已复现实质缺陷，无需当前 Cycle 修复、无需 rework/replan、无需新专家咨询（无新的领域判断分叉，沿用 D11 已核对 M24 结论）。当前 Iteration 006 完成；其最终全量结果同时满足 Iteration 004 T10 的恢复条件（T10 的完成以本 Iteration 最终全量结果为准），Iteration 004 A2 缺口据此关闭（不重写已交接的 Iteration 004 Cycle 文件，状态同步交 docs-maintainer）。按命令红线不调用其它技能、不归档 change、不修改项目级产物；本次 Review 仅写入本 Cycle 文件并提交。
+
+**Next Cycle**
+
+None
+
+**Next Iteration**
+
+None
+
