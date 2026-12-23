@@ -3,7 +3,7 @@
 - Status: active
 - Last validated: 2026-09-24
 - Environment: Linux x86_64、Rust/Cargo、criterion.rs；RTsql 测试套件（`tests/` 集成 + `#[cfg(test)]` 单元）与 `benches/`（criterion）
-- Source: 2026-09-24 knowledge spec 退役迁移（原 K20 测试诊断框架 / K21 baseline 纪律 / K34 tempdir leak / K35 bench 技巧集，按原编号保留小节）；完整原文与退役映射见清理 carrier（ARC-202609241843b，经 `openspec/specs/knowledge/spec.md` 底部 arc 指引定位）；基准对比方法另见 `ms08-bench-comparison.md`
+- Source: 2026-09-24 knowledge spec 退役迁移（原 K20 测试诊断框架 / K21 baseline 纪律 / K34 tempdir leak / K35 bench 技巧集，按原编号保留小节）；完整原文与退役映射见清理 carrier（ARC-202609241843b，经 `openspec/specs/knowledge/spec.md` 底部 arc 指引定位）；基准对比方法另见 `ms08-bench-comparison`（已归档，全文在 git 历史中：`git show 99f794a:.agents/runbooks/ms08-bench-comparison.md`）
 
 ## 适用范围
 

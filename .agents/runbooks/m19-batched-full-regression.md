@@ -9,7 +9,7 @@
 
 - 需要给出「全量回归通过」结论时（公共规则 M19 强制分批：一次无目标过滤的 `cargo test` 不作为全量结论）。
 - 验证某次改动没有破坏既有行为，需要每批的 passed/failed 计数作为交付证据。
-- 不适用：单次定向验证（`cargo test --test <name>` 可用默认并行度，M19 明确不约束）；单测或 bench 跑太久/假死的诊断（见 `.agents/runbooks/test-bench-diagnosis.md`）；基准 baseline 对比（见 `.agents/runbooks/ms08-bench-comparison.md`）。
+- 不适用：单次定向验证（`cargo test --test <name>` 可用默认并行度，M19 明确不约束）；单测或 bench 跑太久/假死的诊断（见 `.agents/runbooks/test-bench-diagnosis.md`）；基准 baseline 对比（`ms08-bench-comparison` 已归档，全文在 git 历史中：`git show 99f794a:.agents/runbooks/ms08-bench-comparison.md`）。
 
 ## 前置条件
 
