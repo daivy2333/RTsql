@@ -1,6 +1,6 @@
 # 显式事务 UPDATE→DELETE 回滚时按 HashSet 顺序重复还原索引条目导致偶发测试失败
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-20
 - Source: change `2026-12-20-lean-formal-verification` 的 Iteration 018（`iterations/018-iss108-stats-integer-precision/000-initial.md`）Act Response 的完整 M19 分批回归 B06 批失败记录与 Plan Review「范围外实质缺陷 Issue 候选（B06）」静态根因定位；按 M23 goal 注入授权由 experience-recorder 登记。
 - Environment: Linux x86_64（WSL2）；Rust 2021 edition / Cargo；change 分支 `changes/2026-12-20-lean-formal-verification`（工作树 `/home/daivy/projects/RTsql-changes/2026-12-20-lean-formal-verification`，登记时 HEAD `cf7ebb9`，Act 提交 `b553d6e`）；`src/transaction/`、`src/storage/btree/`、`src/executor/delete.rs`、`src/executor/update.rs`、`tests/explicit_tx_test.rs` 在 master `b9f460a` 与 change 分支一致（change 分支相对 master 的产品差异仅在 `src/executor/value.rs`、`src/executor/value_ref.rs`、`src/executor/join.rs`）。
@@ -42,6 +42,8 @@
 M20 承载落点协调：本缺陷位于事务/存储索引层（`src/transaction/manager.rs`、`src/storage/btree/`），按 M20 承载落点规则属「落在存储/索引层的由存储域后续 change 承载」；M20 的适用边界同时写明 autopilot goal 驱动下同一批实施产出的实质缺陷由 M23 就地承载。按任务要求两个指针均保留：`fixed → change 2026-12-20-lean-formal-verification`（M23 追加 Iteration）与 `scheduled → 存储域后续 change`（M20 落点规则），由 `plan` 在排期时裁定采用哪一个，登记方不自行排除。
 
 修复方向（Plan Review 建议）：按根因覆盖所有索引类型与顺序依赖（B 桶仅对删除墓碑还原，或版本链去重 + 幂等插入 + 排序）；补确定性回归（回滚后 `search_all(key)` 恰 1 条、点查/全扫描各 1 行，覆盖两种清理顺序）。
+
+2026-12-23 关闭（按用户指令；fixed → 提交 `4d57bf9`（Iteration 005 T11，M23 追加 Iteration 承载），随 MS70 合入 master 的合并提交 `41f4935`，里程碑 `.agents/docs/milestones/MS70-transaction-durability-cancellation.md` Status: completed/Exit criteria）。回滚/中止索引还原确定性：`abort_cleanup_versions` 对事务版本按 `(page_id, slot_id)` 排序去重后交 `cleanup_table_versions` 统一处理——解析去重还原目标（`resolve_restore_target`）、逐事务版本按 PK/唯一/二级精确清理（`delete_exact_rebalancing`/`delete_exact`）、幂等目标还原（`ensure_index_entry`，不可解码目标按原删除键回退）、最后统一 `mark_aborted`；移除依赖 `HashSet` 顺序的 `restore_tombstone_index_entries`。同根因出现点分类（已复现/待确认/不适用）见 `git show 41f4935^2^:.agents/changes/2026-12-21-ms70-transaction-durability-cancellation/iterations/005-iss109-rollback-index-restore/000-initial.md` Act Response「自检」。回归：`tests/explicit_tx_test.rs` 新增回滚索引确定性用例（含 `rollback_of_update_then_delete_restores_single_index_entries`，既有 `rollback_of_update_then_delete_restores_pre_update_version` 连续 12 次通过）、`tests/commit_failure_test.rs::commit_failure_local_cleanup_restores_single_update_delete_index_entries` 与 `src/transaction/manager.rs` 内联 `cleanup_table_versions_is_order_independent_for_update_delete_chain`（`[U,T]`/`[T,U]`/`[U,U,T]` 三序终态一致）。最终树验证：持仓库级排他锁完成 M19 分批全量 19 批 / 208 目标，逐批退出 0、0 failed，合计 3252 passed / 0 failed / 3 ignored，覆盖对账 missing/extra/duplicate 全 0（批次表见 `git show 41f4935^2^:.agents/changes/2026-12-21-ms70-transaction-durability-cancellation/iterations/006-diagnostics-wait-attribution/000-initial.md` Act Response「验证」节）。
 
 ## 证据
 

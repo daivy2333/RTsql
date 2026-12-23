@@ -1,6 +1,6 @@
 # 提交终局移入 tokio::spawn 后 WAL flush 等待诊断归属丢失（Category::Queue 恒 0）
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-22
 - Source: MS70 change `2026-12-21-ms70-transaction-durability-cancellation` 的 Iteration 004（`iterations/004-close-lock-and-delivery/000-initial.md`）Act Response（Status: blocked，提交 `9a9341b`）「与计划的偏差」「验证」「Issue 候选（M23；本 change 引入的实质缺陷）」与「阻塞交接」：B06 批 `diagnostics_wait_test::commit_wait_classes_present` 三次退出 101；由用户 goal「以agent派发的形式继续规划处理，要求遵守各种规范，处理中途发现的iss」按 M20/M23 goal 注入授权派发 `experience-recorder` 登记。
 - Environment: Linux x86_64（WSL2）；rustc 1.99.1 (58cf8f9c3 2026-10-13) / cargo 1.99.1 (5f94df478 2026-08-27)；证据现场为 MS70 change worktree `/home/daivy/projects/RTsql-changes/2026-12-21-ms70-transaction-durability-cancellation`（分支 `changes/2026-12-21-ms70-transaction-durability-cancellation`，基点 master `8b587c4d1612202063ee83034baef628cb6d76bd`，采集时 HEAD `9a9341b1561f21c04d1e3a1da2dd3c9e083183f6`，工作树干净；回归引入提交 `85bb14e40d6dfb3d2f6c81f70e2558b49da5b78e`；全量最终树冻结于 `b92e4b2`）；主仓库 master `a4963d7242ebe2923b186fc693c258e3fdf38f31`；全量验证按 M19 分批串行（`--test-threads=1`）并持仓库级排他锁 `/home/daivy/projects/RTsql/.git/full-test.lock`。证据形态：既有回归测试失败现象 + 源码/提交核对；登记阶段未修改产品代码、未重跑验证。
@@ -52,6 +52,8 @@ the commit stage waits for the flush to release it: WaitTotals { by_category: [1
 修复方向（建议，不下结论）：让提交终局在子任务中发生的等待仍能计入发起语句的诊断摘要——例如调用方在 `tokio::spawn` 前捕获 `STATEMENT_STAGES` 的 `Arc`，子任务内以 `STATEMENT_STAGES.scope(arc, …)` 重新建立作用域；或由子任务回传等待时长、由调用方在自己的 task-local 中记录；或把等待计量移到调用方任务。**不得弱化既有诊断断言（`commit_wait_classes_present` 等）、不得把 `try_with` 的静默丢弃改成别的掩盖方式。** 具体方案、承载 Iteration 与实现粒度由 `plan` 在修复规划中裁定。
 
 不在本条目范围内（以免后续误扩）：不涉及诊断语义变更、SQL 结果与错误文本变更、M22 门面重构、ISS105 的整体改造、ISS106（固定 sleep/墙钟用例）的范围；不改变 MS70 已确认的终局/持久化合同与错误面。
+
+2026-12-23 关闭（按用户指令；fixed → 提交 `5131c4e`（Iteration 006 T12，M23 追加 Iteration 承载），随 MS70 合入 master 的合并提交 `41f4935`，里程碑 `.agents/docs/milestones/MS70-transaction-durability-cancellation.md` Status: completed/Exit criteria）。提交终局移入 `tokio::spawn` 后 WAL flush 等待诊断归属丢失已修复：诊断门面（`src/diagnostics.rs`）新增不透明语句作用域捕获/恢复 helper（`StatementStageScope`/`capture_statement_scope`/`with_statement_scope`），`commit_terminal_owned` 与 `commit_group` 的子任务恢复发起语句的阶段绑定；Queue 等待起点改在调用方提交点捕获；新增确定性回归 `commit_queue_wait_attributed_to_issuing_statement`（修复前 RED：`Queue=0ns`；修复后 GREEN，`tests/diagnostics_wait_test.rs` 整文件 7 passed / 0 failed / 0 ignored，既有 `commit_wait_classes_present` 断言不改转 GREEN）。该修复只覆盖 task-local 不跨 `tokio::spawn` 这一子面，不覆盖 ISS105 的未绑定库入口、`spawn_blocking` 传播与直写日志面，故 ISS105 保持 open；`alter_table.rs`/`data_scan.rs` 既有 detached spawn 属范围外既有观察项，未扩范围（见 Iteration 006 Act Response）。最终树验证：持仓库级排他锁完成 M19 分批全量 19 批 / 208 目标，逐批退出 0、0 failed，合计 3252 passed / 0 failed / 3 ignored，覆盖对账 missing/extra/duplicate 全 0（批次表见 `git show 41f4935^2^:.agents/changes/2026-12-21-ms70-transaction-durability-cancellation/iterations/006-diagnostics-wait-attribution/000-initial.md` Act Response「验证」节）。
 
 ## 证据
 

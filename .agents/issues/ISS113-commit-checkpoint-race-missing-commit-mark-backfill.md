@@ -1,6 +1,6 @@
 # 事务提交与 checkpoint 并发时提交标记回填可能缺失（待确认，未复现）
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-21
 - Source: MS69 change worktree `/home/daivy/projects/RTsql-changes/2026-12-21-ms69-default-isolation-concurrency` 的 `.agents/changes/2026-12-21-ms69-default-isolation-concurrency/iterations/004-iss112-committed-tombstone-recovery/000-initial.md`「Act Response」（Status: reported，提交 `46d7476`）的「Experience Candidates」「未解决问题」「验证·提交-检查点并发窗口核对」；design D10（提交 `9b05789`）「风险与残余未知项」；该 Cycle 的 Risks and Notes「提交-检查点并发窗口（专家静态推断，未复现）」；由用户 goal 2026-12-21「以agent派发的形式继续规划处理，要求遵守各种规范，处理中途发现的iss」按 M20/M23 派发 `experience-recorder` 登记。
 - Environment: Linux x86_64（WSL2），cargo/rustc 1.99.1。证据现场为 MS69 change worktree `/home/daivy/projects/RTsql-changes/2026-12-21-ms69-default-isolation-concurrency`（分支 `changes/2026-12-21-ms69-default-isolation-concurrency`，基点 master `9a4bcdd`，HEAD `46d7476`）；主仓库 master `768da1c` 不含 MS69 改动，本缺陷仅存在于未合并的 MS69 分支。测试与验证按 M19 串行分批（`--test-threads=1`、`CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`、stdin `/dev/null`），全量验证持仓库级排他锁 `/home/daivy/projects/RTsql/.git/full-test.lock`。
@@ -51,6 +51,8 @@ None。
 - 本 Issue 为**待确认缺陷**，`Status: open`；当前无已复现路径，不写成已确认缺陷，也未排除。
 - 承载方式：由 MS69 change `2026-12-21-ms69-default-isolation-concurrency` 承载后续判定（该 change 即将收尾合并 master；修复承载点由 `plan` 在该 change 收尾前或后续 Iteration 裁定，或按公共规则 › 缺陷 的最小成本路径另行承载）。该窗口的修复预期涉及 `session_gate` 覆盖范围、提交/检查点顺序或恢复协议（并发与生命周期原语），按 M20/M23 与 MS69 Iteration 004 的 Excluded scope，不在当前 ISS112 最小修复内扩范围；后续由 `plan`（必要时按 M24 咨询）决定确定性复现与修复/排除方案，并保留默认 RR 视图与既有恢复/WAL 语义。
 - 同类排查中组提交主库 `GroupDecision` 截断与中止路径同为静态未复现项，建议后续 `plan` 一并评估是否并入本 Issue 的承载或分别处理；本 Issue 不做代码/测试修改。
+
+2026-12-23 关闭（按用户指令；fixed → 提交 `63930b5`（Iteration 003 T7/T8），随 MS70 合入 master 的合并提交 `41f4935`，里程碑 `.agents/docs/milestones/MS70-transaction-durability-cancellation.md` Status: completed/Exit criteria）。三类静态交错先确定性复现（RED）后修复：提交终局的 `session_gate` 覆盖整个终局（持久等待 → 版本提交标记 → 活跃集移除/账目清理 → 写闸门释放）；组提交成员持自身 `session_gate`，主库未决组保留至全员本地完成；中止/回滚在 `session_gate` 下序列化，checkpoint/backup 已持锁区用 `abort_by_id_locked` 并在解锁后清理参与者/peer，使并发 checkpoint 只能看到提交前或已标提交后的页状态。回归：`src/transaction/commit_window.rs` 内联 `commit_checkpoint_window_preserves_committed_row_after_crash`、`group_decision_survives_primary_checkpoint_when_participant_commit_fails`、`abort_checkpoint_window_preserves_seed_row_after_crash`（修复后各 1 passed / 0 failed）。最终树验证：持仓库级排他锁完成 M19 分批全量 19 批 / 208 目标，逐批退出 0、0 failed，合计 3252 passed / 0 failed / 3 ignored，覆盖对账 missing/extra/duplicate 全 0（批次表见 `git show 41f4935^2^:.agents/changes/2026-12-21-ms70-transaction-durability-cancellation/iterations/006-diagnostics-wait-attribution/000-initial.md` Act Response「验证」节）。
 
 ## 证据
 

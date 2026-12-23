@@ -1,6 +1,6 @@
 # 未决组提交的等待超时被丢弃，checkpoint/close 静默跳过并返回成功，shutdown 不传播刷盘失败
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-18
 - Source: `.agents/analysis/2026-12-17-business-surface-and-architecture-audit.md`（只读静态审计，采集 revision `6b983a2`；当前 master `f18c6bb` 代码面一致）
 - Environment: Linux x86_64（WSL2）。源码与既有测试核对；未运行动态复现。
@@ -29,6 +29,8 @@ None。只读审计发现，未引发已记录故障。
 同类排查：Not yet（登记时）。规划提案中归属事务终局与持久化合同阶段（待用户批准后更新为 scheduled → MSxx）。
 
 2026-12-18 用户批准新路线：scheduled → MS70（待实施）。
+
+2026-12-23 关闭（按用户指令；fixed → 提交 `68d4662`，随 MS70 合入 master 的合并提交 `41f4935`，里程碑 `.agents/docs/milestones/MS70-transaction-durability-cancellation.md` Status: completed/Exit criteria）。未决组等待超时/成员失败不再被静默丢弃：`commit_with_participants` 返回可观察错误并保留主库未决组；checkpoint/close 对未决组给出错误合同（`PendingTransactionGroups`，WAL/位点不动，close 仍完成 WAL shutdown）；`WALBuffer::shutdown` 返回 `Result` 传播刷盘失败，`CommitOutcome::CommittedLocalPending` 暴露未决组结果（Iteration 000 T2）。回归：`tests/commit_failure_test.rs`、`tests/group_commit_protocol_test.rs`、`tests/group_statement_matrix_test.rs`、`tests/wal_buffer_test.rs`。最终树验证：持仓库级排他锁完成 M19 分批全量 19 批 / 208 目标，逐批退出 0、0 failed，合计 3252 passed / 0 failed / 3 ignored，覆盖对账 missing/extra/duplicate 全 0（批次表见 `git show 41f4935^2^:.agents/changes/2026-12-21-ms70-transaction-durability-cancellation/iterations/006-diagnostics-wait-attribution/000-initial.md` Act Response「验证」节）。
 
 ## 证据
 

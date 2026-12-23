@@ -1,6 +1,6 @@
 # BufferPool 写盘 future 被取消时丢失 dirty/write_in_flight 状态
 
-- Status: open
+- Status: closed
 - Filed: 2026-12-18
 - Source: `.agents/analysis/2026-12-17-business-surface-and-architecture-audit.md`（只读静态审计，采集 revision `6b983a2`；当前 master `f18c6bb` 代码面一致）
 - Environment: Linux x86_64（WSL2）。源码路径已核对；取消后实际故障形态未动态复现。
@@ -30,6 +30,8 @@ None。只读审计发现，未引发已记录故障。
 同类排查：Not yet（登记时）。规划提案中归属事务终局与持久化合同阶段（待用户批准后更新为 scheduled → MSxx）。
 
 2026-12-18 用户批准新路线：scheduled → MS70（待实施）。
+
+2026-12-23 关闭（按用户指令；fixed → 提交 `40500a1`，随 MS70 合入 master 的合并提交 `41f4935`，里程碑 `.agents/docs/milestones/MS70-transaction-durability-cancellation.md` Status: completed/Exit criteria）。BufferPool 写盘取消安全：取消或写失败统一恢复脏页与写盘状态（drop 守卫覆盖 future 被丢弃的取消路径），`evict_one` 不跨 `.await` 持 `clock_hand`（Iteration 001 T3）。回归：`src/storage/buffer_pool.rs` 内联 `storage::buffer_pool` 10 用例（含新增取消与恢复用例）。最终树验证：持仓库级排他锁完成 M19 分批全量 19 批 / 208 目标，逐批退出 0、0 failed，合计 3252 passed / 0 failed / 3 ignored，覆盖对账 missing/extra/duplicate 全 0（批次表见 `git show 41f4935^2^:.agents/changes/2026-12-21-ms70-transaction-durability-cancellation/iterations/006-diagnostics-wait-attribution/000-initial.md` Act Response「验证」节）。
 
 ## 证据
 
