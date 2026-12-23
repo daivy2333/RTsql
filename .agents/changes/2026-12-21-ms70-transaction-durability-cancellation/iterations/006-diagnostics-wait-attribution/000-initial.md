@@ -131,3 +131,104 @@ PASS（无 BLOCKED，无 SKIPPED）。审批来源：派发 goal 注入声明本
 - 非实质选择留给 Act：diagnostics helper 命名与模块内位置、`PreparedCommit` 携带起点的字段名/类型表达、局部注释与测试排版；不得因此改变公开 API/行为/错误语义或引入新依赖/身份机制/判定层/脚本/`evidence/`。
 - 停止条件：同一验证点连续失败 3 次、同一问题连续修复 3 次未解决、根因无法确认、改动面明显超出预期、需决定新接口/错误语义、需跨模块公共面/格式变更或扩大范围——停止并回报 Plan/用户（按 M24/M20/M23）。
 
+## Act Response
+
+- Status: reported
+
+### 实际改动
+
+完成 T12（提交终局跨任务诊断等待归属回归修复、确定性回归与最终树 M19 全量）：
+
+- 修复提交 `5131c4e`（`git show 5131c4e --stat`：5 files changed, 130 insertions(+), 28 deletions(-)），方案来源 M24 只读 `backend` 专家方案 A（dispatch `ctx_e7d2337a2091` / task `task_78ff0283f101`，记录于 design D11）：
+  - `src/diagnostics.rs`：新增 crate 私有不透明句柄 `StatementStageScope` 与捕获/恢复 helper `capture_statement_scope()`、`with_statement_scope()`；`STATEMENT_STAGES`/`StageStack` 仍保持私有；**未改** `record_wait`/`wait_timing_start`/`current_wait_slot` 的 `try_with` 静默容错。
+  - `src/transaction/manager.rs`：`TransactionManager::commit_terminal_owned` 在 spawn 前 `capture_statement_scope()`，整个终局子任务 future 用 `with_statement_scope` 包裹；提交点/阶段/`disarm`/`session_gate`/暂停点/终局分类/oneshot 全部不变。
+  - `src/transaction/group.rs`：`GroupCoordinator::commit_group` 在决议持久后 detached spawn 前捕获语句作用域，整个成员提交子任务 future 用同一 helper 包裹；组协议/unwind/收敛/终局语义不变。
+  - `src/wal/buffer.rs`：`WALBuffer::enqueue_commit_checked` 与 `PreparedCommit`（新增 `queue_start: Option<Instant>`）把 Queue 等待起点改在调用方提交点入队/交接处捕获并随 `PreparedCommit` 交子任务；`PreparedCommit::wait` 用该起点计算 elapsed 并按既有 `saturating_sub(io).saturating_sub(schedule)` 记 Queue。
+  - `tests/diagnostics_wait_test.rs`：新增确定性回归 `commit_queue_wait_attributed_to_issuing_statement`；既有 6 个用例与断言一字未改。
+- 未修改 `record_wait`/`wait_timing_start`/`current_wait_slot` 的 `try_with` 容错策略、公开诊断模型/字段/默认配置、SQL 结果/错误文本/SQLSTATE、WAL/页/文件/恢复格式、写闸门/隔离/组协议/提交终局语义；未新增依赖/feature/`println!`/`eprintln!`/身份证明机制/判定层/专用脚本/`evidence/`；`tests/*.rs` 仍为 206 个文件（未新增测试文件）。
+- 本 Cycle 文件（本 Act Response）；未修改 Plan Context、同 change 其它文件、项目级产物（milestones、tasks、SNAPSHOT、模块条目、M/I/R、Issue、Runbook）、README、`formal/`/Lean worktree 或主仓库工作区。
+
+### 与计划的偏差
+
+- （现状变化）本 Cycle 的产品代码与测试实现由一个 act worker 完成，该 worker 的终端在提交 `5131c4e` 后、全量回归期间因基础设施中断失联（Agent 进程丢失），其自述与 transcript 不可得。因此编排者在 HEAD `5131c4e` 上独立重新取证：在修复前临时 worktree（`57d6c21`）重跑新增回归 RED、重跑 GREEN、跑 `cargo check --all-targets`，并在冻结树上持仓库级锁完成 19 批全量。影响：代码与测试的实际改动已由 `5131c4e` 固化（5 文件、+130/−28）并被上述取证覆盖；除下列非实质实现选择外未发现范围或验收偏差。
+- （非实质实现选择，按 Plan「非实质选择留给 Act」）diagnostics helper 采用 `StatementStageScope`/`capture_statement_scope`/`with_statement_scope` 命名，`PreparedCommit` 携带 `queue_start: Option<Instant>`；新增回归放入既有 `tests/diagnostics_wait_test.rs` 不新增文件；既有 6 个用例与断言未改写。
+- （按 Plan 记录的验证限制）组提交语句在修复前已有 prepare/decision 阶段的 `Queue>0`，公开 Summary 无等待计数/来源字段，无法用 `Queue>0` 区分成员等待归属，因此未新增组 `Queue>0` 用例；组修复由同一 facade helper 代码路径 + 既有组协议/取消回归 + Review 核对覆盖。
+
+### 自检
+
+- Gate 3 任务级 Review（`review › 清单` 任务级短表）：
+  - 需求符合：T12 Targets 全部落地（diagnostics 捕获/恢复 helper、`commit_terminal_owned`、`commit_group`、`enqueue_commit_checked`/`PreparedCommit` Queue 起点捕获、新增回归）；`record_wait`/`wait_timing_start`/`current_wait_slot` 的 `try_with` 静默容错未改；公开诊断模型/配置/直写出口/持久化格式/事务与取消终局语义未改（M22/M13）；无计划外修改（`5131c4e` 仅 5 个计划 Target 文件）。
+  - 测试：先行测试在修复前代码上观察 RED（失败点在行为断言 `Category::Queue > Duration::ZERO`，`Queue=0ns`，前置夹具已通过）；修复后 GREEN（整文件 7/0/0，连续 5 次一致）；既有断言未删改放宽；新增测试沿用既有 `diagnostics_wait_test.rs` 独立 TempDir 形态与 `--test-threads=1`，无 sleep/重试/固定随机种子判定。
+  - 计划内/代码：无新增依赖/feature/直写出口/身份证明机制/判定层/专用脚本/`evidence/`；`src/` 无新增编译警告（`cargo check --all-targets` 退出 0，告警仅既有测试告警）；实现与 design D11 方案 A 一致（在调用方任务捕获、子任务 future 恢复作用域、Queue 起点前置捕获）。
+- Gate 4 Verified Completion：T12 Test 与 Additional verification 均满足——RED/GREEN/`cargo check --all-targets` 已实跑；最终树在仓库级排他锁下完成 19 批 M19 全量（3252 passed / 0 failed / 3 ignored，覆盖对账 missing/extra/duplicate 全 0）；T12 Additional verification 要求的同根因出现点分类与收尾同步清单见下。
+- 同根因出现点分类（T12 Additional verification）：
+  - **已复现并修复**：`src/transaction/manager.rs` `commit_terminal_owned` 的 `tokio::spawn`（提交终局子任务）——本 change 自身引入的回归点（修复前 `commit_wait_classes_present` 失败、`Queue=0ns`）。
+  - **已确认同根因、同一 helper 一并修复**：`src/transaction/group.rs` `commit_group` 决议后 detached spawn 内的成员提交（`current_wait_slot()`/`wait_timing_start()` 因无 task-local 得 `None`，成员终局等待统计此前静默丢失）。
+  - **待确认既有观察项、不在 T12 范围、不改**：`src/executor/alter_table.rs` 四处 detached spawn（目录写/改名，子任务页读 `PageReadTimer` 无绑定）、`src/executor/data_scan.rs` 预取 spawn（opt-in，默认关闭）。
+  - **不适用**：其余不涉及跨任务阶段绑定的路径。
+- 遗留 Minor：无（未发现需要修复的 Critical/Important 问题，无待处理的 Minor）；验证限制（组路径无独立 `Queue>0` 用例）已记录，不构成 Acceptance gap。
+- 最终全量前后 `git status --short` 核对：执行时 HEAD `5131c4e`、树冻结且干净；全量期间未修改树，完成后仅写入并提交本 Cycle 文件 Act Response。
+
+### 验证
+
+环境/约定：所有 cargo 调用 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2`（RED 另指定 `CARGO_TARGET_DIR`），`-- --test-threads=1 < /dev/null`，目标/批次严格串行（M19）。
+
+- 先行 RED（在修复前代码上观察；临时 worktree，HEAD `57d6c21` = 修复提交父提交，仅放入新增测试文件，未改产品代码；观察后 `git worktree remove --force` 删除，主 worktree 树未改动）：
+  - 命令：`CARGO_TARGET_DIR=<MS70 worktree>/target CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test --test diagnostics_wait_test commit_queue_wait_attributed_to_issuing_statement -- --exact --test-threads=1 < /dev/null`
+  - 结果：退出 **101**，`test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out`。
+  - 失败点：`tests/diagnostics_wait_test.rs:157:5` — `the commit terminal task attributes its flush wait to the issuing statement: WaitTotals { by_category: [162.33µs, 1.936µs, 0ns, 4.643886ms, 19.147µs], pages: 0 }`；`Category::Queue` 为 `0ns`（索引 2 = Queue；Compute/Lock/Io/Schedule 正常）。前置断言（`summaries.len()==1`、`Wal commit count==1`）已通过，失败在 `Queue > Duration::ZERO` 行为断言，不是夹具未命中。
+- 修复后 GREEN 与定向验证（HEAD `5131c4e`）：
+  - `cargo test --test diagnostics_wait_test -- --test-threads=1 < /dev/null` 退出 0：`ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`（连续 5 次运行结果完全一致，无偶发）。7 个用例含既有 `commit_wait_classes_present`（原失败，现 GREEN）与新增 `commit_queue_wait_attributed_to_issuing_statement`。
+  - `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo check --all-targets` 退出 **0**：告警仅既有测试告警（`caller_operation_test` 2 条、`wal_pair_integrity_test` 1 条、`open_ok` 未使用、`Child`/`Write` 未使用导入），`src/` 无告警。
+- 最终树 M19 分批全量（收尾 WHOLE-SUITE 档）：
+  - 全量验证：直接获得锁；结果 19 批全部退出码 0、failed 全 0（3252 passed / 0 failed / 3 ignored）。
+  - 取锁：`exec 9>"$(git rev-parse --git-common-dir)/full-test.lock"; flock 9`；锁路径 `/home/daivy/projects/RTsql/.git/full-test.lock`；**直接获得锁**（`flock -n` 首次成功）；从 B00 前持有到 B18 结束，脚本退出时自动释放；锁未写入工作区/版本库/Evidence。
+  - 现场：执行时 HEAD = `5131c4edbeb317a65e345930d31ea4441d8dc50b`，`git status --short` 为空（树已冻结）。
+  - 分批：执行时 `ls tests/*.rs | sort` = **206** 个文件 ⇒ `B=ceil(206/12)=18`，前 `B×12−N=10` 批各 11 目标、后 8 批各 12 目标，`--lib --bins` 单独成批 = **19 批**；共 **208 个测试目标**、**208 条 `test result:` 摘要行**（206 文件各 1 条 + lib 1 条 + bin 1 条）。每批一次独立 `CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=2 cargo test … -- --test-threads=1 < /dev/null`，批间严格串行，无过滤全量调用、无默认并行度、无跳批。
+
+| 批 | 退出码 | passed/failed/ignored | 目标 |
+|---|---|---|---|
+| B00 | 0 | 666/0/1 | `--lib --bins`（lib 666/0/1 + bin 0/0/0） |
+| B01 | 0 | 146/0/0 | add_column_constraint, aggregate_extension, aggregate_output_shape, aggregate, alter_constraint_evolution, alter_table, attach_session, auto_increment, backup_cli, backup, btree_merge |
+| B02 | 0 | 97/0/0 | btree_scale, btree_split, btree, busy_timeout, cache_perf, caller_operation, caller_operation_tx, catalog_bounded_read, catalog_durability, chain_join, check_command |
+| B03 | 0 | 265/0/2 | checkpoint_command, checkpoint_redo_reduction, checkpoint_skip, checkpoint, cli_main_profiling, cli_session, cli, commit_cancellation, commit_failure, composite_index_lifecycle, composite_index_runtime |
+| B04 | 0 | 149/0/0 | concurrent, connection_limit, constraint_enforcement, cross_db_dml, cross_db_query, crypto_off_build, ctas, cte, data_page_bounded_read, database_file_lock, datetime_function |
+| B05 | 0 | 130/0/0 | datetime_type, ddl_catalog_transactional, ddl_crash_recovery, ddl_layout_publication, ddl_rewrite_consistency, decimal_blob, default_concurrency, default_declaration, default_isolation, default_precheck, derived_scan_alias |
+| B06 | 0 | 146/0/0 | diagnostics_comparison, diagnostics_facade, diagnostics_statement, diagnostics_wait, dml_tombstone_abandon_window, dml_tx_id, drop_persistence, drop_table_free, e2e, encryption, executor |
+| B07 | 0 | 161/0/0 | explain, explicit_tx, expression_e2e, file_header, file_storage_io, foreign_key, free_page_lifecycle, full_table_dml, gc, group_by_expr, group_commit_protocol |
+| B08 | 0 | 68/0/0 | group_recovery, group_statement_matrix, group_tx_session, hash_join_build_side, import_input_surface, index_key_encoding_evaluation, index_manager, index_page_ownership_stack_overflow, index_page_ownership, index_range_routing, index_read_bounded_read |
+| B09 | 0 | 112/0/0 | index_write_atomicity, insert_column_list, insert_select, isolation_level, join_output_resolution, join_reorder, join, key_type_conformance, keyless_eq_routing, keyless_row, legacy_compat |
+| B10 | 0 | 66/0/0 | library_dump_restore, limit, memory_db, ms53_allocator_measure, ms53_copy_measure, mvcc_abort, mvcc_commit, mvcc_record, mvcc_tombstone_visibility, nested_loop_join, network_protocol |
+| B11 | 0 | 134/0/0 | network_server, no_from_select, non_int_pk_persistence, non_int_pk_recovery, non_int_primary_key, non_int_secondary_index, non_int_unique_constraint, order_by_alias_sort, outer_join, overflow_page, param_binding, parser |
+| B12 | 0 | 248/0/0 | pg_extended, pg_integration, pg_messages, pg_protocol, pipeline, plan_cache, plan_exec, planner, predicate, prefetch, prepared_statement, projection_expression |
+| B13 | 0 | 116/0/0 | projection, pushdown, query_memory, readonly_session, recovery_bounded_read, recovery_committed_tombstone, recovery_e2e, recovery_error_surface, recovery_replay_convergence, recovery_tail_persistence, recovery, recovery_unfinished_transaction |
+| B14 | 0 | 135/0/0 | recovery_wal_convergence, recursive_differential, recursive_query, release_durability_precondition, release_path_bounded_read, rename_table, result_consumption, runtime, scalar_function, scalar_subquery_comparison, schema_persistence, secondary_index_equality |
+| B15 | 0 | 174/0/0 | secondary_index, select_distinct, self_join, serializable_isolation, serve, session_lifecycle, set_operations, single_writer_guard, sort_merge_join, sort, sql_differential, statement_cancellation |
+| B16 | 0 | 163/0/0 | storage, string_index_runtime, string_index_sql, string_secondary_index, structural_property, subquery_alias_binding, subquery, subset_insert, sync_loader, system_table, table_alias_resolution, table_manager |
+| B17 | 0 | 168/0/0 | table_statistics, truncate, tx_statement, typed_api, typed_batch_write, update_expression, update_index_maintenance, upsert, value, version_chain, view, visibility |
+| B18 | 0 | 108/0/0 | wal_auto_checkpoint, wal_buffer, wal_handle, wal_integration, wal_pair_integrity, wal_record, wal_recovery_large, wal_writer, window_function, write_failure_state, write_path_slot_bounds, write_type_conformance |
+
+- 合计：19 批全部退出码 0、failed 全 0 ⇒ **3252 passed / 0 failed / 3 ignored**。
+- 3 个 ignored 的来源：lib 的 `storage::file_storage::tests::contiguous_dirty_page_write_measure`（长期 `#[ignore]`，五次打印已记在 Iteration 000 执行记录）+ `cli_test` 的 `calibration_recovery_time`、`diagnostic_wal_parse`（长期 `#[ignore]`）。
+- 覆盖对账：执行时实际文件集合 206 个，按字典序切分每个文件目标恰好一次 ⇒ **missing 0 / extra 0 / duplicate 0**；执行前后 `ls tests/*.rs | sort` 一致；全量期间树未修改（完成后仅写入本 Cycle Act Response）。
+- 与修复前对照（Iteration 004 / Cycle 000 Act Response 的 B00–B05 记录：666/0/1、146/0/0、97/0/0、265/0/2、149/0/0、130/0/0）：逐批计数完全一致 ⇒ 本次修复未改变既有目标的行为。两棵树之间除 Iteration 005 实现（`4d57bf9`）与本修复（`5131c4e`）外内容相同，且这两者均未在 B00–B05 的目标内新增用例。
+- B06 差异：修复前 `diagnostics_wait_test` 为 5 passed / 1 failed（`Queue=0ns`、退出 101），修复后 7 passed / 0 failed ⇒ 既有断言转绿 + **+1 个新增回归用例**；本次全量合计与修复前口径的差额即 **+1**。
+- 旧基线（2026-12-07 收尾全量 3077/0/3、200 目标）已被 MS69/MS70 新增目标与用例作废，**不作判据**（M19 Runbook「基线失效的处理」）。
+
+### 收尾同步清单
+
+（T12 / T10 收尾草案，基于最终全量通过的树冻结生成；交 docs-maintainer / Recorder，Act 只记录，不执行）
+
+- 模块条目（边界变化）：`MOD01-database`、`MOD02-pipeline`、`MOD05-storage`、`MOD06-transaction`、`MOD07-wal`、`MOD08-diagnostics`（design D9 + D11：MOD08 记「等待/阶段采集归属跨提交终局子任务保持」「M22 门面作用域恢复」「无新增直写出口/字段」；MOD01/MOD06/MOD07 记提交终局/组提交成员任务等待与页读归属、Queue 起点在提交点捕获；MOD02/MOD05 核对无变化）。
+- MS70 milestone：建议在本次 19 批全 0 failed 且各 Iteration accepted 后置 `completed`（附最终计数 3252/0/3、19 批）。
+- README 中英文：`82780b2`/`b92e4b2` 已同步的 close 锁与提交合同**保持不变**；本次无新增 SQL/错误文本/SQLSTATE/格式/API 变化，诊断归属属观察面，无需新增 README 条目。
+- Issue 指针：本次回归已由 Recorder 登记为 **ISS116**（主指针 M23 → 本 change 追加的修复 Iteration = Iteration 006），随本 change 合入 master 后关闭；原 ISS88/89/90/92/93/94/102/109/113 同批处置。
+
+### Experience Candidates
+
+None（未发现新的可复用 Runbook 流程；本次回归已由 Recorder 登记为 ISS116，无新增 Issue 候选）。
+
+### 未解决问题
+
+无阻塞项。`alter_table` 四处 detached spawn 与 `data_scan` 预取 spawn 两处同根因既有观察项不在 T12 范围，保持原分类不改，留待 Plan/Recorder 后续承载；组路径因公开 Summary 无等待计数/来源字段未新增 `Queue>0` 用例（由同一 helper 代码路径 + 既有组协议/取消回归 + Review 核对覆盖）。收尾同步清单待 docs-maintainer / Recorder 按用户指令执行。
+
