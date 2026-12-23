@@ -8,6 +8,6 @@
 - Non-goals: 显式事务 DDL 合同与 SQLSTATE 分类（MS71）；公开 API 门面收窄（MS72）；server 会话 TTL 与幂等存储（MS75）；并行多写者。
 - Stable result: 提交、回滚、取消、组提交与关闭在成功返回时确有相应持久化与可见性结果，失败、取消或超时给出明确终局或结果未知；事务句柄与写闸门无泄漏。
 - Exit criteria: 逐条达成（各 Iteration accepted，最终树仓库级锁下 M19 分批全量 19 批 3252 passed / 0 failed / 3 ignored、覆盖对账全 0；详见 Status）——提交成功仅在 WAL 确认持久、版本提交标记完成且活跃集移除后返回；WAL 写盘失败、BufferPool 写盘取消、提交取消与组等待超时均有确定性测试覆盖；事务句柄伪造被拒、丢弃与失败路径可回收；close 锁合同与中英文 README 一致；ISS88、ISS89、ISS90、ISS92、ISS93、ISS94、ISS102、ISS113 及 M23 追加承载的 ISS109、ISS116 均已修复或对齐（关闭由 experience-recorder 执行）；受影响回归集按 M19 通过。
-- Related changes: `2026-12-21-ms70-transaction-durability-cancellation`（已收尾，全文在 git 历史中）
+- Related changes: `2026-12-21-ms70-transaction-durability-cancellation`（已收尾，全文在 git 历史中，收尾合并 41f4935）
 - Consumes: ISS88、ISS89、ISS90、ISS92、ISS93、ISS94、ISS102、ISS113
 - Split signals: 若单文件取消/恢复需要新增提交暂停点或改变 WAL 帧语义，先做独立验证；BufferPool 取消修复与事务协议不共享代码时可按故障域拆分；组等待超时合同需要独立设计时拆出。
